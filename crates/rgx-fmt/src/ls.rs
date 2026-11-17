@@ -78,18 +78,22 @@ pub struct PosRecord {
     pub xyzwpr: [f64; 6],
 }
 
-/// 解析后的 `.ls` 文件。`raw` 是全文；`to_string()` 原样回写（逐字节 round-trip）。
+/// 解析后的 `.ls` 文件。`raw` 是**原始字节**（GBK/UTF-8 通吃）；
+/// `to_bytes()` 原样回写（逐字节 round-trip）。字段解析用 lossy 解码——
+/// 语句字段全是 ASCII，注释乱码不影响。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LsFile {
-    pub raw: String,
+    pub raw: Vec<u8>,
     pub program_name: String,
     pub statements: Vec<Statement>,
     pub positions: Vec<PosRecord>,
+    /// `/POS` 段中出现的位置块总数（含解析失败的）——seen != parsed 即有静默丢失。
+    pub pos_blocks_seen: usize,
 }
 
 impl std::fmt::Display for LsFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.raw)
+        f.write_str(&String::from_utf8_lossy(&self.raw))
     }
 }
 
@@ -205,6 +209,11 @@ fn parse_statement(raw: &str) -> Statement {
     }
 }
 
+/// 解析带单位后缀的数值（`2414.108  mm` / `-171.348 deg`），取前导数值。
+fn parse_leading_f64(s: &str) -> Option<f64> {
+    s.split_whitespace().next()?.parse().ok()
+}
+
 /// 解析一个 `P[n]{ ... };` 位置块（取 GP1 块字段）。
 fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     let head = raw.trim_start();
@@ -223,7 +232,7 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
         .enumerate()
     {
         let v = field_after(raw, key)?;
-        xyzwpr[i] = v.trim().parse().ok()?;
+        xyzwpr[i] = parse_leading_f64(v)?;
     }
     Some(PosRecord {
         raw: raw.to_string(),
@@ -267,7 +276,16 @@ fn quoted(s: &str) -> Option<String> {
 }
 
 impl LsFile {
-    /// 解析 `.ls` 全文。非 `/PROG` 开头的文本返回 `Err`（调用方可跳过）。
+    /// 解析 `.ls` 原始字节（GBK/UTF-8 通吃）。
+    pub fn parse_bytes(raw: &[u8]) -> Result<Self, String> {
+        let text = String::from_utf8_lossy(raw);
+        let text = text.as_ref();
+        let mut out = Self::parse(text)?;
+        out.raw = raw.to_vec();
+        Ok(out)
+    }
+
+    /// 解析 `.ls` 文本（测试便利入口）。
     pub fn parse(text: &str) -> Result<Self, String> {
         let first = text.trim_start();
         if !first.starts_with("/PROG") {
@@ -286,6 +304,7 @@ impl LsFile {
             .unwrap_or_default();
         let mut statements = Vec::new();
         let mut positions = Vec::new();
+        let mut pos_blocks_seen = 0usize;
         let mut section = "";
         let mut pos_buf: Option<String> = None;
         for line in text.lines() {
@@ -317,6 +336,7 @@ impl LsFile {
                         buf.push('\n');
                         if t.contains('}') {
                             let raw = buf.clone();
+                            pos_blocks_seen += 1;
                             if let Some(rec) = parse_pos_block(&raw) {
                                 positions.push(rec);
                             }
@@ -327,6 +347,7 @@ impl LsFile {
                         buf.push_str(line);
                         buf.push('\n');
                         if t.contains('}') {
+                            pos_blocks_seen += 1;
                             if let Some(rec) = parse_pos_block(&buf) {
                                 positions.push(rec);
                             }
@@ -339,16 +360,17 @@ impl LsFile {
             }
         }
         Ok(LsFile {
-            raw: text.to_string(),
+            raw: text.as_bytes().to_vec(),
             program_name,
             statements,
             positions,
+            pos_blocks_seen,
         })
     }
 
     /// 原样回写（逐字节 round-trip）。
     pub fn to_bytes(&self) -> &[u8] {
-        self.raw.as_bytes()
+        &self.raw
     }
 }
 
@@ -431,7 +453,25 @@ P[2]{\n\
     #[test]
     fn roundtrip_is_byte_identical() {
         let f = LsFile::parse(SAMPLE).unwrap();
-        assert_eq!(f.to_string(), SAMPLE);
+        assert_eq!(f.to_bytes(), SAMPLE.as_bytes());
+        // GBK 字节也保 round-trip（字段解析 lossy 不影响原文）
+        let mut gbk = b"/PROG G
+/MN
+"
+        .to_vec();
+        gbk.extend_from_slice(&[0x3a, 0x20, 0xa1, 0xa1, 0x3b]); // ": " + GBK 字节 + ";"
+        let f = LsFile::parse_bytes(&gbk).unwrap();
+        assert_eq!(f.to_bytes(), &gbk[..]);
+    }
+
+    #[test]
+    fn parses_unit_suffixed_values_and_counts_seen() {
+        let src = "/PROG U\n/MN\n: J P[1] 100% FINE ;\n/POS\nP[1]{\n   GP1:\n\tUF : 1, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',\n\tX =  2414.108  mm,\tY =  -102.739  mm,\tZ =  1407.045  mm,\n\tW =  -171.348 deg,\tP =    -8.307 deg,\tR =  -161.762 deg\n};\nP[2]{\nBROKEN};\n/END\n";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.pos_blocks_seen, 2);
+        assert_eq!(f.positions.len(), 1);
+        assert_eq!(f.positions[0].xyzwpr[0], 2414.108);
+        assert_eq!(f.positions[0].xyzwpr[1], -102.739);
     }
 
     #[test]

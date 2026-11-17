@@ -135,14 +135,14 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
     let (mut programs, mut skipped, mut motions, mut positions) = (0usize, 0usize, 0usize, 0usize);
     let mut failures: Vec<String> = Vec::new();
     for f in &files {
-        let text = match std::fs::read_to_string(f) {
+        let text = match std::fs::read(f) {
             Ok(t) => t,
             Err(e) => {
                 failures.push(format!("{}: read error {e}", f.display()));
                 continue;
             }
         };
-        match rgx_fmt::ls::LsFile::parse(&text) {
+        match rgx_fmt::ls::LsFile::parse_bytes(&text) {
             Ok(ls) => {
                 programs += 1;
                 motions += ls
@@ -151,7 +151,7 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
                     .filter(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Motion(_)))
                     .count();
                 positions += ls.positions.len();
-                if ls.to_string() != text {
+                if ls.to_bytes() != &text[..] {
                     failures.push(format!("{}: byte round-trip mismatch", f.display()));
                 }
             }
