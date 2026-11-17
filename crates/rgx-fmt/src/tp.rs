@@ -212,12 +212,8 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
         body.get(37).copied().map(signed8).unwrap_or(0),
         body.get(38).copied().map(signed8).unwrap_or(0),
     );
-    let comment_off = 12; // 短体注释位置未勘定，保守留空
-    let comment: Vec<u8> = if body.len() > comment_off {
-        Vec::new()
-    } else {
-        Vec::new()
-    };
+    // 短体注释位置未勘定，保守留空
+    let comment: Vec<u8> = Vec::new();
     Some(TpPosition {
         index,
         uf,
