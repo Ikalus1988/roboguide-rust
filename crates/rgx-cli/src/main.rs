@@ -23,9 +23,10 @@ fn main() -> ExitCode {
         ["golden", "validate", path] => golden_validate(Path::new(path)),
         ["golden", "diff", a, b, rest @ ..] => golden_diff(Path::new(a), Path::new(b), rest),
         ["fmt", "roundtrip", path] => fmt_roundtrip(Path::new(path)),
+        ["fmt", "crosscheck", jsonl] => fmt_crosscheck(Path::new(jsonl)),
         _ => {
             eprintln!(
-                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>]"
+                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl>]"
             );
             ExitCode::from(2)
         }
@@ -173,6 +174,104 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
         ExitCode::FAILURE
     } else {
         println!("ROUNDTRIP OK");
+        ExitCode::SUCCESS
+    }
+}
+
+fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
+    let text = match std::fs::read_to_string(jsonl) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {}: {e}", jsonl.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (mut total, mut ok, mut shown, mut deferred) = (0usize, 0usize, 0usize, 0usize);
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("FAIL json parse: {e}");
+                continue;
+            }
+        };
+        let ls_path = v["ls_path"].as_str().unwrap_or("?");
+        if let Some(err) = v["error"].as_str() {
+            if shown < 5 {
+                println!("FAIL {ls_path}: decompile error {err}");
+                shown += 1;
+            }
+            continue;
+        }
+        let native = match std::fs::read(ls_path) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("FAIL {ls_path}: read {e}");
+                continue;
+            }
+        };
+        let decomp = v["decompiled_ls"].as_str().unwrap_or("").as_bytes();
+        let (a, b) = match (
+            rgx_fmt::ls::LsFile::parse_bytes(&native),
+            rgx_fmt::ls::LsFile::parse_bytes(decomp),
+        ) {
+            (Ok(a), Ok(b)) => (a, b),
+            (ra, rb) => {
+                if shown < 5 {
+                    println!(
+                        "FAIL {ls_path}: parse {} / {}",
+                        ra.err().unwrap_or_default(),
+                        rb.err().unwrap_or_default()
+                    );
+                    shown += 1;
+                }
+                continue;
+            }
+        };
+        let mut diffs = rgx_fmt::ls::crosscheck_fields(&a, &b);
+        // 反编译侧自带 meta 计数对账（rgx-fmt vs tpLs 内部一致性）
+        let ins = v["meta"]["instructionCount"].as_u64().unwrap_or(0) as usize;
+        let pos = v["meta"]["positionCount"].as_u64().unwrap_or(0) as usize;
+        if b.statements.len() != ins {
+            diffs.push(format!(
+                "decompiled statement count {} vs meta {ins}",
+                b.statements.len()
+            ));
+        }
+        if b.pos_blocks_seen != pos {
+            diffs.push(format!(
+                "decompiled pos seen {} vs meta {pos}",
+                b.pos_blocks_seen
+            ));
+        }
+        if diffs.is_empty() {
+            ok += 1;
+        } else if diffs
+            .iter()
+            .all(|d| d.starts_with("deferred") || d.starts_with("info"))
+        {
+            ok += 1;
+            deferred += 1;
+        } else if shown < 5 {
+            println!("FAIL {ls_path} ({} diffs)", diffs.len());
+            for d in diffs.iter().take(6) {
+                println!("   {d}");
+            }
+            shown += 1;
+        }
+    }
+    println!(
+        "pairs={total} ok={ok} (of which deferred={deferred}) mismatch={}",
+        total - ok
+    );
+    if total == 0 || ok < total {
+        ExitCode::FAILURE
+    } else {
+        println!("CROSSCHECK OK");
         ExitCode::SUCCESS
     }
 }

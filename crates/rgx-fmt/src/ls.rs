@@ -37,12 +37,21 @@ pub enum Termination {
     Other(String),
 }
 
+/// 运动语句中的位置引用：`P[n]` / `P[n:注释]` / `PR[n]` / `PR[n:注释]`。
+/// 注释不参与比较（TP 往返会丢注释），只比 `reg` + `index`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PosRef {
+    /// true = 位置寄存器 `PR`。
+    pub reg: bool,
+    pub index: u32,
+}
+
 /// 运动语句的结构化字段（P0 范围：类型/位置引用/速度/终止；尾段原文保留）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MotionStmt {
     pub motion: MotionType,
-    /// `P[n]` 引用（圆弧/弧焊有第 2 引用）。
-    pub pos_refs: Vec<u32>,
+    /// 目标位置引用（圆弧/弧焊有第 2 引用）。
+    pub pos_refs: Vec<PosRef>,
     pub speed: Speed,
     pub termination: Termination,
     /// ACC/Offset/TA/TB 等未拆字段的原文尾段（含前导空格，保证可回写）。
@@ -71,11 +80,17 @@ pub struct Statement {
 pub struct PosRecord {
     pub raw: String,
     pub index: u32,
+    /// `P[n:"注释"]` 的注释（TP 反编译形态携带）。
+    pub comment: Option<String>,
     pub uf: u32,
     pub ut: u32,
     pub config: String,
-    /// X Y Z W P R
-    pub xyzwpr: [f64; 6],
+    /// X Y Z W P R。关节表示形态为 `None`。
+    pub xyzwpr: Option<[f64; 6]>,
+    /// 关节表示形态的 J1–J6（度）。
+    pub joints: Option<[f64; 6]>,
+    /// 外部轴 E1（mm）。
+    pub e1: Option<f64>,
 }
 
 /// 解析后的 `.ls` 文件。`raw` 是**原始字节**（GBK/UTF-8 通吃）；
@@ -135,50 +150,81 @@ fn parse_termination(s: &str) -> Termination {
     Termination::Other(t.to_string())
 }
 
+/// 解析一个位置引用（引号感知，注释内可含空格/方括号），返回 (引用, 剩余)。
+fn parse_pos_ref(s: &str) -> Option<(PosRef, &str)> {
+    let (reg, s2) = if let Some(r) = s.strip_prefix("PR[") {
+        (true, r)
+    } else {
+        let r = s.strip_prefix("P[")?;
+        (false, r)
+    };
+    let bytes = s2.as_bytes();
+    let mut in_q: Option<u8> = None;
+    let mut end = None;
+    for (i, &c) in bytes.iter().enumerate() {
+        match in_q {
+            Some(q) => {
+                if c == q {
+                    in_q = None;
+                }
+            }
+            None => {
+                if c == b'"' || c == b'\'' {
+                    in_q = Some(c);
+                } else if c == b']' {
+                    end = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+    let end = end?;
+    let inner = &s2[..end];
+    let idx_len = inner
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(inner.len());
+    if idx_len == 0 {
+        return None;
+    }
+    let index: u32 = inner[..idx_len].parse().ok()?;
+    Some((PosRef { reg, index }, &s2[end + 1..]))
+}
+
 /// 解析运动语句内容（`:` 之后的部分），失败返回 `None`。
+/// 形态：`J|L|C|A <posref>+ <speed> <term> <tail>`，posref 支持 P/PR 带注释变体。
 fn parse_motion(body: &str) -> Option<MotionStmt> {
-    let mut it = body.split_whitespace();
-    let m = match it.next()? {
-        "J" | "j" => MotionType::Joint,
-        "L" | "l" => MotionType::Linear,
-        "C" | "c" => MotionType::Circle,
-        "A" | "a" => MotionType::Arc,
-        _ => return None,
+    let body = body.trim_start();
+    let (motion, after_type) = if let Some(r) = body.strip_prefix("J ") {
+        (MotionType::Joint, r)
+    } else if let Some(r) = body.strip_prefix("L ") {
+        (MotionType::Linear, r)
+    } else if let Some(r) = body.strip_prefix("C ") {
+        (MotionType::Circle, r)
+    } else {
+        let r = body.strip_prefix("A ")?;
+        (MotionType::Arc, r)
     };
     let mut pos_refs = Vec::new();
-    let mut tok = it.next()?;
-    loop {
-        if tok.len() > 2
-            && (tok.starts_with('P') || tok.starts_with('p'))
-            && tok[1..].starts_with('[')
-        {
-            let n: u32 = tok[2..tok.len() - 1].parse().ok()?;
-            pos_refs.push(n);
-            tok = it.next()?;
-        } else {
-            break;
-        }
+    let mut rest = after_type.trim_start();
+    while let Some((r, after)) = parse_pos_ref(rest) {
+        pos_refs.push(r);
+        rest = after.trim_start();
     }
     if pos_refs.is_empty() {
         return None;
     }
-    let speed = parse_speed(tok);
-    let term_tok = it.next()?;
-    let termination = parse_termination(term_tok);
-    // 尾段原文：从 term 之后的剩余部分（保原文含空格，便于回写）
-    let rest = if term_tok.len() + 1 < body.len() {
-        // 定位 term 之后的内容：用 term 在 body 中的最后一次出现
-        let pos = body.rfind(term_tok)? + term_tok.len();
-        body[pos..].to_string()
-    } else {
-        String::new()
-    };
+    let sp_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let speed = parse_speed(&rest[..sp_end]);
+    rest = rest[sp_end..].trim_start();
+    let tm_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let termination = parse_termination(&rest[..tm_end]);
+    let tail = &rest[tm_end..];
     Some(MotionStmt {
-        motion: m,
+        motion,
         pos_refs,
         speed,
         termination,
-        rest,
+        rest: tail.to_string(),
     })
 }
 
@@ -216,31 +262,62 @@ fn parse_leading_f64(s: &str) -> Option<f64> {
 
 /// 解析一个 `P[n]{ ... };` 位置块（取 GP1 块字段）。
 fn parse_pos_block(raw: &str) -> Option<PosRecord> {
-    let head = raw.trim_start();
-    let idx_str = head.strip_prefix('P')?;
-    let idx_str = idx_str.strip_prefix('[')?;
-    let close = idx_str.find(']')?;
-    let index: u32 = idx_str[..close].parse().ok()?;
-    let uf = field_after(raw, "UF")?.parse().ok()?;
-    let ut = field_after(raw, "UT")?.parse().ok()?;
-    // CONFIG 值含逗号（'N U T, 0, 0, 0'），直接在 "CONFIG" 之后取引号串
-    let cfg_tail = &raw[raw.find("CONFIG")?..];
-    let config = quoted(cfg_tail)?;
-    let mut xyzwpr = [0.0; 6];
-    for (i, key) in ["X =", "Y =", "Z =", "W =", "P =", "R ="]
-        .iter()
-        .enumerate()
-    {
-        let v = field_after(raw, key)?;
-        xyzwpr[i] = parse_leading_f64(v)?;
+    // 字段提取只在 {} 花括号体内做——头部注释可含 "UF"/"X =" 等字样，会毒化字段查找
+    let brace = raw.find('{')?;
+    let body = &raw[brace..raw.rfind('}')? + 1];
+    if !(body.contains("GP1") || body.contains("UF") || body.contains("CONFIG")) {
+        return None; // 坏块交给 seen!=parsed 防护报警
     }
+    let head = raw.trim_start();
+    let rest = head.strip_prefix('P')?;
+    let rest = rest.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let idx_part = &rest[..close];
+    let (idx_str, comment) = match idx_part.find(':') {
+        Some(i) => (
+            &idx_part[..i],
+            quoted_double(&idx_part[i..]).filter(|s| !s.is_empty()),
+        ),
+        None => (idx_part, None),
+    };
+    let index: u32 = idx_str.trim().parse().ok()?;
+    let uf = field_after(body, "UF")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let ut = field_after(body, "UT")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let config = body
+        .find("CONFIG")
+        .and_then(|at| quoted(&body[at..]))
+        .unwrap_or_default();
+    let mut xyzwpr = [0.0; 6];
+    let mut has_xyz = true;
+    for (i, key) in ["X", "Y", "Z", "W", "P", "R"].iter().enumerate() {
+        match field_after(body, key).and_then(parse_leading_f64) {
+            Some(v) => xyzwpr[i] = v,
+            None => has_xyz = false,
+        }
+    }
+    let mut joints = [0.0; 6];
+    let mut has_joints = true;
+    for (i, key) in ["J1", "J2", "J3", "J4", "J5", "J6"].iter().enumerate() {
+        match field_after(body, key).and_then(parse_leading_f64) {
+            Some(v) => joints[i] = v,
+            None => has_joints = false,
+        }
+    }
+    let e1 = field_after(body, "E1").and_then(parse_leading_f64);
     Some(PosRecord {
         raw: raw.to_string(),
         index,
+        comment,
         uf,
         ut,
         config,
-        xyzwpr,
+        xyzwpr: if has_xyz { Some(xyzwpr) } else { None },
+        joints: if has_joints { Some(joints) } else { None },
+        e1,
     })
 }
 
@@ -255,9 +332,13 @@ fn field_after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
                 .next_back()
                 .is_some_and(|c| c.is_ascii_alphanumeric());
         if before_ok {
-            // tolerate "UF : 0" / "UF: 0" spacing variants
+            // tolerate "UF : 0" / "UF: 0" / "J1= 1.0" spacing variants
             let rest = text[at..].trim_start();
-            let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+            let rest = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix('='))
+                .unwrap_or(rest)
+                .trim_start();
             let end = rest.find([',', '\n']).unwrap_or(rest.len());
             let frag = rest[..end].trim();
             if !frag.is_empty() {
@@ -272,6 +353,13 @@ fn field_after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
 fn quoted(s: &str) -> Option<String> {
     let start = s.find('\'')? + 1;
     let end = s[start..].find('\'')? + start;
+    Some(s[start..end].to_string())
+}
+
+/// 双引号串提取（`P[n:"注释"]` 的注释）。
+fn quoted_double(s: &str) -> Option<String> {
+    let start = s.find('"')? + 1;
+    let end = s[start..].find('"')? + start;
     Some(s[start..end].to_string())
 }
 
@@ -374,6 +462,189 @@ impl LsFile {
     }
 }
 
+/// 字段级对拍：同一程序的两个独立渲染（控制器原生 .ls vs TP 反编译 .ls′）解析结果比对。
+/// 运动语句按序逐条对（类型/位置引用/速度/终止）；位置记录按 P[n] 索引对
+/// （UF/UT/CONFIG/XYZWPR±0.01/注释/关节形态）。返回不匹配清单（空 = 全对）。
+pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
+    let mut out = Vec::new();
+    let am: Vec<&MotionStmt> = a
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StatementKind::Motion(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let bm: Vec<&MotionStmt> = b
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StatementKind::Motion(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    if am.len() != bm.len() {
+        out.push(format!("motion count {} vs {}", am.len(), bm.len()));
+    }
+    for (i, (x, y)) in am.iter().zip(bm.iter()).enumerate() {
+        if x.motion != y.motion {
+            out.push(format!("motion[{i}] type {:?} vs {:?}", x.motion, y.motion));
+        }
+        if x.pos_refs != y.pos_refs {
+            out.push(format!(
+                "motion[{i}] pos_refs {:?} vs {:?}",
+                x.pos_refs, y.pos_refs
+            ));
+        }
+        if !speed_eq(&x.speed, &y.speed) {
+            // 变速度（R[n]mm/sec）是 tpLs 反汇编的已知渲染局限（会渲染成数值百分数），
+            // 归 info 级；其余速度失配是真字段差异
+            let var_speed = [&x.speed, &y.speed]
+                .iter()
+                .any(|s| matches!(s, Speed::Other(t) if t.starts_with("R[")));
+            let tag = if var_speed { "info" } else { "mismatch" };
+            out.push(format!(
+                "{tag} motion[{i}] speed {:?} vs {:?}",
+                x.speed, y.speed
+            ));
+        }
+        if x.termination != y.termination {
+            out.push(format!(
+                "motion[{i}] termination {:?} vs {:?}",
+                x.termination, y.termination
+            ));
+        }
+    }
+    let mut bmap: std::collections::BTreeMap<u32, &PosRecord> =
+        b.positions.iter().map(|p| (p.index, p)).collect();
+    for pa in &a.positions {
+        match bmap.remove(&pa.index) {
+            None => out.push(format!("pos[{}] missing in b", pa.index)),
+            Some(pb) => {
+                let a_ph = pa.xyzwpr.is_none() && pa.joints.is_none() && pa.config.is_empty();
+                let b_ph = pb.xyzwpr.is_none() && pb.joints.is_none() && pb.config.is_empty();
+                if b_ph && !a_ph {
+                    // tpLs 对关节/扩展形态不展开（已知局限），单列 deferred 不算字段失配
+                    out.push(format!(
+                        "deferred pos[{}] joint/extended form (tpLs placeholder)",
+                        pa.index
+                    ));
+                    continue;
+                }
+                if pa.uf != pb.uf || pa.ut != pb.ut {
+                    out.push(format!(
+                        "pos[{}] uf/ut {}:{} vs {}:{}",
+                        pa.index, pa.uf, pa.ut, pb.uf, pb.ut
+                    ));
+                }
+                if pa.config != pb.config {
+                    out.push(format!(
+                        "pos[{}] config {:?} vs {:?}",
+                        pa.index, pa.config, pb.config
+                    ));
+                }
+                // tpLs 对带注释记录偏移漂移的共现指纹：注释头丢失（b 是 a 的尾缀）
+                // ⇒ 同记录 E1 读位错乱，归同一 oracle 缺陷
+                let comment_head_loss = match (&pa.comment, &pb.comment) {
+                    (Some(xa), Some(xb)) => xa.len() > xb.len() && xa.ends_with(xb),
+                    _ => false,
+                };
+                if pa.comment != pb.comment {
+                    // 注释/别名是 tpLs 口径甲声明的有损区（信号名可能不全），info 级不算字段失配
+                    out.push(format!(
+                        "info pos[{}] comment {:?} vs {:?}",
+                        pa.index, pa.comment, pb.comment
+                    ));
+                }
+                match (pa.xyzwpr, pb.xyzwpr) {
+                    (Some(xa), Some(xb)) => {
+                        for (j, (va, vb)) in xa.iter().zip(xb.iter()).enumerate() {
+                            if (va - vb).abs() > 0.01 {
+                                out.push(format!(
+                                    "pos[{}].{} {:.3} vs {:.3}",
+                                    pa.index,
+                                    ["X", "Y", "Z", "W", "P", "R"][j],
+                                    va,
+                                    vb
+                                ));
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                    (xa, xb) => out.push(format!(
+                        "pos[{}] form mismatch {:?} vs {:?}",
+                        pa.index,
+                        xa.map(|_| "xyz"),
+                        xb.map(|_| "xyz")
+                    )),
+                }
+                match (pa.joints, pb.joints) {
+                    (Some(xa), Some(xb)) => {
+                        for (j, (va, vb)) in xa.iter().zip(xb.iter()).enumerate() {
+                            if (va - vb).abs() > 0.01 {
+                                out.push(format!(
+                                    "pos[{}].J{} {:.3} vs {:.3}",
+                                    pa.index,
+                                    j + 1,
+                                    va,
+                                    vb
+                                ));
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                    (xa, xb) => out.push(format!(
+                        "pos[{}] joints form {:?} vs {:?}",
+                        pa.index,
+                        xa.map(|_| "j6"),
+                        xb.map(|_| "j6")
+                    )),
+                }
+                // E1=0 与缺省等价（tpLs 省略零值，原生写 "E1= 0.000"）
+                let ea = pa.e1.filter(|v| v.abs() > 0.01);
+                let mut eb = pb.e1.filter(|v| v.abs() > 0.01);
+                // tpLs 对带注释记录的字节偏移会漂：E1 读出垃圾浮点（实测 1.35e10 mm 量级），
+                // 伴随注释头丢失——oracle 侧已知缺陷，归 info 级并留证，不算我方字段失配
+                if eb.is_some_and(|v| v.abs() > 1e6) {
+                    out.push(format!(
+                        "info pos[{}] e1-garbage from tpLs offset quirk ({:?})",
+                        pa.index, eb
+                    ));
+                    eb = None;
+                }
+                match (ea, eb) {
+                    (Some(va), Some(vb)) => {
+                        if (va - vb).abs() > 0.01 {
+                            out.push(format!("pos[{}].E1 {:.3} vs {:.3}", pa.index, va, vb));
+                        }
+                    }
+                    (None, None) => {}
+                    _ if comment_head_loss => out.push(format!(
+                        "info pos[{}] E1 offset-quirk co-occurs with comment head-loss",
+                        pa.index
+                    )),
+                    _ => out.push(format!("pos[{}].E1 present on one side", pa.index)),
+                }
+            }
+        }
+    }
+    for (idx, _) in bmap {
+        out.push(format!("pos[{idx}] missing in a"));
+    }
+    out
+}
+
+fn speed_eq(a: &Speed, b: &Speed) -> bool {
+    match (a, b) {
+        (Speed::Percent(x), Speed::Percent(y))
+        | (Speed::MmPerSec(x), Speed::MmPerSec(y))
+        | (Speed::DegPerSec(x), Speed::DegPerSec(y))
+        | (Speed::Sec(x), Speed::Sec(y)) => (x - y).abs() < 1e-3,
+        (Speed::Other(x), Speed::Other(y)) => x == y,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,7 +694,13 @@ P[2]{\n\
             .collect();
         assert_eq!(motions.len(), 3);
         assert_eq!(motions[0].motion, MotionType::Joint);
-        assert_eq!(motions[0].pos_refs, vec![1]);
+        assert_eq!(
+            motions[0].pos_refs,
+            vec![PosRef {
+                reg: false,
+                index: 1
+            }]
+        );
         assert_eq!(motions[0].speed, Speed::Percent(100.0));
         assert_eq!(motions[0].termination, Termination::Fine);
         assert_eq!(motions[1].motion, MotionType::Linear);
@@ -431,7 +708,19 @@ P[2]{\n\
         assert_eq!(motions[1].termination, Termination::Cnt(100));
         assert!(motions[1].rest.contains("ACC20"));
         assert_eq!(motions[2].motion, MotionType::Circle);
-        assert_eq!(motions[2].pos_refs, vec![3, 4]);
+        assert_eq!(
+            motions[2].pos_refs,
+            vec![
+                PosRef {
+                    reg: false,
+                    index: 3
+                },
+                PosRef {
+                    reg: false,
+                    index: 4
+                }
+            ]
+        );
     }
 
     #[test]
@@ -443,11 +732,11 @@ P[2]{\n\
         assert_eq!(f.positions[0].config, "N U T, 0, 0, 0");
         assert_eq!(
             f.positions[0].xyzwpr,
-            [465.0, 0.0, 365.0, 180.0, -90.0, 0.0]
+            Some([465.0, 0.0, 365.0, 180.0, -90.0, 0.0])
         );
         assert_eq!(f.positions[1].index, 2);
         assert_eq!(f.positions[1].uf, 2);
-        assert_eq!(f.positions[1].xyzwpr[0], -1.5);
+        assert_eq!(f.positions[1].xyzwpr.unwrap()[0], -1.5);
     }
 
     #[test]
@@ -470,8 +759,63 @@ P[2]{\n\
         let f = LsFile::parse(src).unwrap();
         assert_eq!(f.pos_blocks_seen, 2);
         assert_eq!(f.positions.len(), 1);
-        assert_eq!(f.positions[0].xyzwpr[0], 2414.108);
-        assert_eq!(f.positions[0].xyzwpr[1], -102.739);
+        assert_eq!(f.positions[0].xyzwpr.unwrap()[0], 2414.108);
+        assert_eq!(f.positions[0].xyzwpr.unwrap()[1], -102.739);
+    }
+
+    #[test]
+    fn parses_comment_index_and_joint_form() {
+        // TP 反编译形态：P[n:"注释"] + 关节表示短体
+        let src = "/PROG U\n/MN\n: J P[1] 100% FINE ;\n/POS\nP[1:\"焊点A\"]{\n   GP1:\n\tUF : 1, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',\n\tX =  2414.108  mm,\tY =  1184.003  mm,\tZ =  1407.045  mm,\n\tW =  -171.348 deg,\tP =    -8.307 deg,\tR =  -161.762 deg\n};\nP[2]{\n   GP1:  (关节表示，len=22，未展开)\n};\n/END\n";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.pos_blocks_seen, 2);
+        assert_eq!(f.positions.len(), 2);
+        assert_eq!(f.positions[0].comment.as_deref(), Some("焊点A"));
+        assert!(f.positions[0].xyzwpr.is_some());
+        assert_eq!(f.positions[1].index, 2);
+        assert!(f.positions[1].xyzwpr.is_none()); // 关节表示
+    }
+
+    #[test]
+    fn crosscheck_matches_self_and_flags_diff() {
+        let a = LsFile::parse(SAMPLE).unwrap();
+        assert!(crosscheck_fields(&a, &a).is_empty());
+        let b = LsFile::parse(&SAMPLE.replace("J P[1] 100% FINE", "J P[1] 50% FINE")).unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(diffs.iter().any(|d| d.contains("speed")));
+    }
+
+    #[test]
+    fn parses_joint_form_fields_and_defers_against_placeholder() {
+        let native = "/PROG X
+/MN
+:J P[10] 100% CNT60 ;
+/POS
+P[10]{
+   GP1:
+	UF : 2, UT : 6,	
+	J1=   137.921 deg,	J2=    15.155 deg,	J3=    33.833 deg,
+	J4=    23.049 deg,	J5=   -93.565 deg,	J6=   -17.638 deg,
+	E1=   800.000  mm
+};
+/END
+";
+        let decomp = "/PROG X
+/MN
+:  J P[10] 100% CNT60 ;
+/POS
+P[10]{
+   GP1:  (joint form, len=40, placeholder)
+};
+/END
+";
+        let a = LsFile::parse(native).unwrap();
+        assert_eq!(a.positions[0].uf, 2);
+        assert_eq!(a.positions[0].joints.unwrap()[0], 137.921);
+        assert_eq!(a.positions[0].e1, Some(800.0));
+        let b = LsFile::parse(decomp).unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(diffs.iter().all(|d| d.starts_with("deferred")), "{diffs:?}");
     }
 
     #[test]
@@ -488,7 +832,43 @@ P[2]{\n\
         assert_eq!(m.speed, Speed::MmPerSec(25.4));
         let m = parse_motion("A P[7] P[8] 90deg/sec CNT50").unwrap();
         assert_eq!(m.motion, MotionType::Arc);
-        assert_eq!(m.pos_refs, vec![7, 8]);
+        assert_eq!(
+            m.pos_refs,
+            vec![
+                PosRef {
+                    reg: false,
+                    index: 7
+                },
+                PosRef {
+                    reg: false,
+                    index: 8
+                }
+            ]
+        );
         assert_eq!(m.speed, Speed::DegPerSec(90.0));
+    }
+
+    #[test]
+    fn parses_pr_and_commented_refs_and_crosschecks_clean() {
+        // 原生形态（带注释/空格/PR）vs 反编译形态（裸引用）——同程序两渲染应 CLEAN
+        let native = "/PROG X\n/MN\n:J PR[1:Home Position] 100% FINE    ;\n:L P[7:Check_XYZ1] 500mm/sec FINE    ;\n/POS\n/END\n";
+        let decomp =
+            "/PROG X\n/MN\n:  J PR[1] 100% FINE ;\n:  L P[7] 500mm/sec FINE ;\n/POS\n/END\n";
+        let a = LsFile::parse(native).unwrap();
+        let b = LsFile::parse(decomp).unwrap();
+        match (&a.statements[0].kind, &b.statements[0].kind) {
+            (StatementKind::Motion(x), StatementKind::Motion(y)) => {
+                assert_eq!(x.pos_refs, y.pos_refs);
+                assert_eq!(x.motion, y.motion);
+                assert_eq!(x.speed, y.speed);
+                assert_eq!(x.termination, y.termination);
+            }
+            other => panic!("both should parse as motion, got {other:?}"),
+        }
+        assert!(
+            crosscheck_fields(&a, &b).is_empty(),
+            "{:?}",
+            crosscheck_fields(&a, &b)
+        );
     }
 }
