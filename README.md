@@ -36,4 +36,5 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-门禁复跑命令随各阶段门交付时补充到本文件。
+发版门禁（全绿才可发版）：`pwsh scripts/release-gate.ps1`
+发包流程与检查单：[docs/release-process.md](docs/release-process.md)
