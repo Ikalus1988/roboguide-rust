@@ -37,6 +37,7 @@ name = "rgx-cli"
 version = "0.1.0"
 dependencies = [
  "rgx-drive",
+ "rgx-fmt",
 ]
 
 [[package]]

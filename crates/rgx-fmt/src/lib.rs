@@ -3,6 +3,8 @@
 //! 交付物：`.ls` 全语法读写、`.tp` 二进制解析（写 = 控制器编译回环 oracle）、
 //! 6 种 `.sv`、备份目录契约。对拍 oracle：tpLs.js（真源 ai-robot-backup-checker）。
 
+pub mod ls;
+
 /// `.ls` 文本的顶层段标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LsSection {

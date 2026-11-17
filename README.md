@@ -38,3 +38,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 发版门禁（全绿才可发版）：`pwsh scripts/release-gate.ps1`
 发包流程与检查单：[docs/release-process.md](docs/release-process.md)
+
+常用命令：
+
+```bash
+rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
+rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
+rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）
+```

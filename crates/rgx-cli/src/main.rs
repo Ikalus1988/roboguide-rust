@@ -22,9 +22,10 @@ fn main() -> ExitCode {
         }
         ["golden", "validate", path] => golden_validate(Path::new(path)),
         ["golden", "diff", a, b, rest @ ..] => golden_diff(Path::new(a), Path::new(b), rest),
+        ["fmt", "roundtrip", path] => fmt_roundtrip(Path::new(path)),
         _ => {
             eprintln!(
-                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]]"
+                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>]"
             );
             ExitCode::from(2)
         }
@@ -103,5 +104,75 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
     } else {
         println!("DIFF DIRTY ({} violations)", r.violations.len());
         ExitCode::FAILURE
+    }
+}
+
+fn collect_ls_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_ls_files(&p, out);
+            } else if p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("ls"))
+                .unwrap_or(false)
+            {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn fmt_roundtrip(path: &Path) -> ExitCode {
+    let mut files = Vec::new();
+    if path.is_dir() {
+        collect_ls_files(path, &mut files);
+        files.sort();
+    } else {
+        files.push(path.to_path_buf());
+    }
+    let (mut programs, mut skipped, mut motions, mut positions) = (0usize, 0usize, 0usize, 0usize);
+    let mut failures: Vec<String> = Vec::new();
+    for f in &files {
+        let text = match std::fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(e) => {
+                failures.push(format!("{}: read error {e}", f.display()));
+                continue;
+            }
+        };
+        match rgx_fmt::ls::LsFile::parse(&text) {
+            Ok(ls) => {
+                programs += 1;
+                motions += ls
+                    .statements
+                    .iter()
+                    .filter(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Motion(_)))
+                    .count();
+                positions += ls.positions.len();
+                if ls.to_string() != text {
+                    failures.push(format!("{}: byte round-trip mismatch", f.display()));
+                }
+            }
+            Err(_) => skipped += 1, // 报警日志等非程序 .ls
+        }
+    }
+    println!(
+        "files={} programs={} skipped(non-program)={} motions={} positions={}",
+        files.len(),
+        programs,
+        skipped,
+        motions,
+        positions
+    );
+    for f in &failures {
+        println!("FAIL {f}");
+    }
+    if programs == 0 || !failures.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        println!("ROUNDTRIP OK");
+        ExitCode::SUCCESS
     }
 }
