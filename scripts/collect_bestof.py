@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Best-of golden collection driver (storm-aware).
+"""Best-of golden collection driver (storm-aware, cumulative).
 
-Each attempt writes to golden_raw/attempt/ (never touches canonical files);
-after all rounds, the best attempt per slot (by target-swing match) is copied
-to golden_raw/<PROG>.<r>.samples.json. A relaunch opens each round's clean
-window; decay within a window is absorbed by later rounds.
+Storm model: each death-clock strike poisons the controller for a few
+minutes; a clean window follows. A round blasts what it can; two EMPTY runs
+in a row mean the window closed (stop early, relaunch in the next round).
+
+Data-safety rules (hard-won):
+- attempts land in golden_raw/attempt/<slot>.a<k>.<stamp> (never collide
+  across invocations), canonical files are never written directly;
+- selection is cumulative: existing canonical files seed `best`, a new
+  attempt replaces only if strictly better by target-swing match.
 
 Usage:
   python -I scripts/collect_bestof.py <workcell> [--rounds 3] [--skip-relaunch-first]
 
-Targets are the KAREL probe designs (deg):
-  RGXMOVE  J1=15   RGXMOVE2 J2=15   RGXMOVE3 J5=20
-  RGXMOVE4 J1=J2=J3=10            RGXMOVE5 J1=20
+Targets (deg): RGXMOVE J1=15 | RGXMOVE2 J2=15 | RGXMOVE3 J5=20 |
+RGXMOVE4 J1=J2=J3=10 | RGXMOVE5 J1=20. FULL = key joints within 2deg.
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ TARGETS: dict[str, dict[int, float]] = {
     "RGXMOVE5": {0: 20.0},
 }
 SLOTS = [(p, r) for p in TARGETS for r in ("r1", "r2")]
-FULL_TOL = 2.0  # deg; |swing - target| max over key joints
+FULL_TOL = 2.0
 
 
 def swing_of(path: Path) -> list[float] | None:
@@ -55,9 +59,9 @@ def quality(sw: list[float] | None, target: dict[int, float]) -> float:
     return max(abs(sw[j] - t) for j, t in target.items())
 
 
-def run_slot(workcell: str, prog: str, rnd: str, k: int) -> list[float] | None:
-    out = ATTEMPT / f"{prog}.{rnd}.a{k}.samples.json"
-    prof = ATTEMPT / f"{prog}.{rnd}.a{k}.profiler.json"
+def run_slot(workcell: str, prog: str, rnd: str, stamp: str, k: int) -> list[float] | None:
+    out = ATTEMPT / f"{prog}.{rnd}.a{k}.{stamp}.samples.json"
+    prof = ATTEMPT / f"{prog}.{rnd}.a{k}.{stamp}.profiler.json"
     subprocess.run(
         [
             sys.executable, "-I", str(SAMPLE),
@@ -77,7 +81,7 @@ def relaunch(workcell: str) -> None:
         cwd=RGMCP, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=600,
     )
-    time.sleep(25)  # 引导瞬态窗（经验库 30-45s 口径）
+    time.sleep(25)
     subprocess.run(
         [sys.executable, "tools/http_kcl.py", workcell, "--unprotect"],
         cwd=RGMCP, capture_output=True, text=True,
@@ -92,36 +96,60 @@ def main() -> int:
     ap.add_argument("--skip-relaunch-first", action="store_true")
     args = ap.parse_args()
     ATTEMPT.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%H%M%S")
 
+    # cumulative seeding: existing canonical files count as candidates
     best: dict[tuple[str, str], tuple[float, Path, list[float] | None]] = {}
+    for p, r in SLOTS:
+        cand = DATA / f"{p}.{r}.samples.json"
+        if cand.exists():
+            sw = swing_of(cand)
+            best[(p, r)] = (quality(sw, TARGETS[p]), cand, sw)
+
     for k in range(1, args.rounds + 1):
-        need = [s for s in SLOTS if quality(best.get(s, (999, None, None))[2], TARGETS[s[0]]) > FULL_TOL]
+        need = [
+            s for s in SLOTS
+            if quality(best.get(s, (999.0, None, None))[2], TARGETS[s[0]]) > FULL_TOL
+        ]
         if not need:
             break
         if k > 1 or not args.skip_relaunch_first:
             print(f"[round {k}] relaunch {args.workcell} for {len(need)} slots")
             relaunch(args.workcell)
+        empties = 0
         for p, r in need:
-            sw = run_slot(args.workcell, p, r, k)
+            sw = run_slot(args.workcell, p, r, stamp, k)
             q = quality(sw, TARGETS[p])
+            if sw is None:
+                empties += 1
+                if empties >= 2:
+                    print(f"  {p}.{r} a{k}: EMPTY (window closed, aborting round)")
+                    break
+            else:
+                empties = 0
+            out = ATTEMPT / f"{p}.{r}.a{k}.{stamp}.samples.json"
             if (p, r) not in best or q < best[(p, r)][0]:
-                out = ATTEMPT / f"{p}.{r}.a{k}.samples.json"
                 best[(p, r)] = (q, out, sw)
             tag = "FULL" if q <= FULL_TOL else f"q={q:.1f}"
             print(f"  {p}.{r} a{k}: {tag} {[round(v, 1) for v in sw] if sw else 'EMPTY'}")
 
     full = 0
     for p, r in SLOTS:
-        q, src, sw = best.get((p, r), (999, None, None))
+        q, src, sw = best.get((p, r), (999.0, None, None))
         if src is None:
             print(f"{p}.{r}: MISSING")
             continue
+        tag = "FULL" if q <= FULL_TOL else "PARTIAL"
         if q <= FULL_TOL:
             full += 1
-        prof = src.name.replace(".samples.json", ".profiler.json")
-        shutil.copy(src, DATA / f"{p}.{r}.samples.json")
-        shutil.copy(ATTEMPT / prof, DATA / f"{p}.{r}.profiler.json")
-        print(f"{p}.{r}: {'FULL' if q <= FULL_TOL else 'PARTIAL'} <- {src.name}")
+        dst = DATA / f"{p}.{r}.samples.json"
+        if src.resolve() != dst.resolve():
+            shutil.copy(src, dst)
+            prof_src = src.name.replace(".samples.json", ".profiler.json")
+            prof_dst = f"{p}.{r}.profiler.json"
+            if (src.parent / prof_src).exists():
+                shutil.copy(src.parent / prof_src, DATA / prof_dst)
+        print(f"{p}.{r}: {tag} <- {src.name}")
     print(f"slots_full={full}/{len(SLOTS)}")
     return 0 if full == len(SLOTS) else 1
 
