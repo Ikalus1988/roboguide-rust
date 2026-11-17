@@ -12,3 +12,5 @@ golden/
 *.sv
 *.wcp
 *.frw
+
+__pycache__/
