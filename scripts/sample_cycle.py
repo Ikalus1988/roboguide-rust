@@ -100,6 +100,8 @@ class Runner:
         return http_kcl(self.web, c)
 
     def prepare(self) -> None:
+        if self.args.skip_unprotect:
+            return
         if self.kcl is None:
             tool = str(Path(self.args.rgmcp_dir) / "tools" / "http_kcl.py")
             r = subprocess.run(
@@ -129,6 +131,7 @@ def main() -> int:
     p.add_argument("--channel", choices=("httpkcl", "console"), default="httpkcl")
     p.add_argument("--no-restore", action="store_true", help="keep HTTPKCL audit table unprotected")
     p.add_argument("--force", action="store_true", help="allow overwriting outputs")
+    p.add_argument("--skip-unprotect", action="store_true", help="skip per-run unprotect (fast batch mode)")
     p.add_argument("--dump-dg", type=Path, default=None)
     args = p.parse_args()
 
@@ -165,6 +168,7 @@ def main() -> int:
         return 2
     runner.prepare()
 
+    runner.cmd("RESET")  # MCTL-003 system-in-error 会拦运动语句（INTP-313），RESET 先行
     # Gate: $RMT_MASTER must be 1 for RUN (mirror e2e_exec).
     val = var_value(runner.cmd("SHOW VAR $RMT_MASTER"))
     if val != "1":
@@ -201,6 +205,7 @@ def main() -> int:
     samples: list[list[float]] = []
     running_seen = False
     ended = False
+    miss = 0
     while time.monotonic() - t0 < args.timeout_s:
         try:
             snap = http_get(web, "MD/CURPOS.DG")
@@ -214,7 +219,12 @@ def main() -> int:
         line = task_line(http_get(web, "MD/PRGSTATE.DG"), args.program)
         if line and re.search(r"RUNNING|PAUSED", line, re.IGNORECASE):
             running_seen = True
-        if running_seen and (line is None or re.search(r"ENDED|ABORTED", line, re.IGNORECASE)):
+            miss = 0
+        elif running_seen and line is None:
+            miss += 1  # PRGSTATE 报表有刷新延迟，连续丢线才算结束
+        if running_seen and (
+            re.search(r"ENDED|ABORTED", line or "", re.IGNORECASE) or miss >= 3
+        ):
             ended = True
             break
         time.sleep(interval)

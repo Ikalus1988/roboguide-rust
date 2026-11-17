@@ -21,9 +21,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["golden", "validate", path] => golden_validate(Path::new(path)),
-        ["golden", "diff", a, b] => golden_diff(Path::new(a), Path::new(b)),
+        ["golden", "diff", a, b, rest @ ..] => golden_diff(Path::new(a), Path::new(b), rest),
         _ => {
-            eprintln!("usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b>]");
+            eprintln!(
+                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]]"
+            );
             ExitCode::from(2)
         }
     }
@@ -53,7 +55,7 @@ fn golden_validate(path: &Path) -> ExitCode {
     }
 }
 
-fn golden_diff(a_path: &Path, b_path: &Path) -> ExitCode {
+fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
     let (a, b) = match (load_report(a_path), load_report(b_path)) {
         (Ok(a), Ok(b)) => (a, b),
         (ra, rb) => {
@@ -66,10 +68,31 @@ fn golden_diff(a_path: &Path, b_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let r = golden::diff_aligned(&a, &b, DiffTolerances::default());
+    // 默认容差 = P0 轮询采集口径（4Hz 弦插值误差 ~0.5°，墙钟节拍 ±0.3s 噪声）。
+    // P3 引擎对拍口径（0.1°/7%）用显式参数传入。
+    let mut tol = DiffTolerances {
+        joint_deg: 0.5,
+        cycle_pct: 15.0,
+        max_gap_ms: 250,
+    };
+    if let Some(v) = tol_args.first().and_then(|s| s.parse::<f64>().ok()) {
+        tol.joint_deg = v;
+    }
+    if let Some(v) = tol_args.get(1).and_then(|s| s.parse::<f64>().ok()) {
+        tol.cycle_pct = v;
+    }
+    // 运动起始对齐：消除 RUN 派发延迟的相位差（幂等判据的前提）。
+    let a = golden::rebase_to_onset(&a, 0.5);
+    let b = golden::rebase_to_onset(&b, 0.5);
+    let r = golden::diff_aligned(&a, &b, tol);
     println!(
-        "samples_compared={} max_joint_dev={:.4}deg cycle_delta={:.2}% max_segment_delta={:.2}%",
-        r.samples_compared, r.max_joint_dev_deg, r.cycle_delta_pct, r.max_segment_delta_pct
+        "samples_compared={} max_joint_dev={:.4}deg cycle_delta={:.2}% max_segment_delta={:.2}% (tol {}/{}%)",
+        r.samples_compared,
+        r.max_joint_dev_deg,
+        r.cycle_delta_pct,
+        r.max_segment_delta_pct,
+        tol.joint_deg,
+        tol.cycle_pct
     );
     for v in &r.violations {
         println!("VIOLATION {v}");

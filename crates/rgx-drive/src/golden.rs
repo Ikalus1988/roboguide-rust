@@ -275,6 +275,36 @@ fn truncate_violations(r: &mut DiffReport) {
     }
 }
 
+/// 把时间栅格重基到**运动起始**（首个偏离起始位姿 > `eps_deg` 的采样点）为 t=0。
+///
+/// 轮询采集的 t0 锚点是 RUN 派发时刻，两次运行的启动延迟不同（100–500ms 抖动），
+/// 直接对比会把相位差算成轨迹偏差。幂等判据先做运动起始对齐再差分。
+pub fn rebase_to_onset(report: &GoldenReport, eps_deg: f64) -> GoldenReport {
+    let mut out = report.clone();
+    if report.samples.is_empty() {
+        return out;
+    }
+    let j0 = report.samples[0].j_deg;
+    let onset_idx = report.samples.iter().position(|s| {
+        s.j_deg
+            .iter()
+            .zip(j0.iter())
+            .any(|(a, b)| (a - b).abs() > eps_deg)
+    });
+    let onset_t = match onset_idx {
+        Some(i) => report.samples[i].t_ms,
+        None => report.samples[0].t_ms, // 静止采集：锚到首采样
+    };
+    out.samples = report.samples[onset_idx.unwrap_or(0)..]
+        .iter()
+        .map(|s| GoldenSample {
+            t_ms: s.t_ms - onset_t,
+            j_deg: s.j_deg,
+        })
+        .collect();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +394,26 @@ mod tests {
     #[test]
     fn parse_gives_error_context() {
         assert!(parse("{not json").unwrap_err().contains("parse error"));
+    }
+
+    #[test]
+    fn rebase_aligns_motion_onset() {
+        let a = report_with(
+            vec![sample(300, 0.0), sample(400, 5.0), sample(500, 10.0)],
+            7.0,
+        );
+        let r = rebase_to_onset(&a, 0.5);
+        assert_eq!(r.samples.len(), 2); // 丢弃运动前采样
+        assert_eq!(r.samples[0].t_ms, 0);
+        assert_eq!(r.samples[1].t_ms, 100);
+    }
+
+    #[test]
+    fn rebase_static_run_anchors_at_first() {
+        let a = report_with(vec![sample(100, 0.0), sample(200, 0.0)], 7.0);
+        let r = rebase_to_onset(&a, 0.5);
+        assert_eq!(r.samples[0].t_ms, 0);
+        assert_eq!(r.samples[1].t_ms, 100);
     }
 
     #[test]
