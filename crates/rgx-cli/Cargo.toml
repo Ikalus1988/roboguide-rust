@@ -1,0 +1,13 @@
+[package]
+name = "rgx-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI entry: gate re-runs, differential comparison, toolchain commands"
+
+[[bin]]
+name = "rgx"
+path = "src/main.rs"
+
+[dependencies]

@@ -1,0 +1,49 @@
+# B3 分阶段计划（roboguide-rust）
+
+路线 B3 = 混合绞杀：B1（ROBOGUIDE VRC 当解算后端）先出闭环，B2（自研运动学内核）
+并行渐进，收敛一项切换一项。口径：1 人 + AI 流水线，环境税（ESET/控制器救援）已计。
+
+```
+P0 基线与地基（0–3 周）──门0──▶ P1 格式层+B1首闭环（3–8 周）──门1──▶
+P2 可视化+碰撞+工具链（8–20 周）──门2──▶ P3 运动学内核渐进替换（20–45 周）──门3
+```
+
+## P0 · 基线与地基（第 0–3 周）
+
+1. 本仓库 workspace 骨架 + CI（cargo fmt/clippy/test）✅ 2026-11-17 启动
+2. INC 金标准 v0：≥5 个代表程序 × ≥2 机型，tp_sm 驱动 RG Profiler + 关节角序列导出，
+   固化为带 `schema_version` 的基线 JSON（存 `D:\roboguide-rust-data\golden\`，不入库）
+3. 差分对拍框架 v0：同一 TP 程序产出 {RG 轨迹, RG 分段节拍} vs 自研输出，出偏差报告，幂等
+4. ESET 白名单工单推进（关键路径）
+
+## P1 · 格式层收尾 + B1 首闭环（第 3–8 周）
+
+1. `rgx-fmt`：.ls 全语法读写（字段对照 tpLs.js + kl-TPE t_MOTIONSTAT）、.tp 二进制读
+   （写 = 控制器/RG 编译回环 oracle）、6 种 .sv、备份目录契约
+2. workcell 格式侦察：克隆 R558LAB 工位二进制 diff，定位机器人基座/工具/工件位姿存储
+3. `rgx-drive`：CGTP/Telnet/HTTP KCL Rust 客户端 + tp_sm 驱动封装（golden oracle 接口）
+4. B1 全链：自研 CLI 建/改程序 → RG 工位加载验证 → Profiler → 真机下载
+
+## P2 · 可视化 + 工位 + 碰撞 + 工具链（第 8–20 周）
+
+1. `rgx-geom`：连杆网格库（主力机型 ≥10 款）、BVH、碰撞双模式（实时接触/穷举+间隙体）
+2. `rgx-viz`：动画、轨迹幽灵线、碰撞高亮、可达性云图
+3. 工位编辑：STEP/STL/IGES 导入（IGES 走分件管线）、夹具摆放、自有工位格式
+4. 工具链：TP 编辑器 + 批量检查项对接 ai-robot-backup-checker 口径
+
+## P3 · 运动学内核渐进替换 + 节拍收敛（第 20–45 周）
+
+1. `rgx-kin`：DH 参数库、FK/IK、关节/直线/圆弧插补、FINE/CNT 混合估算模型、速度包络
+2. 差分收敛战役：金标准扩到 ≥30 程序 × 3 机型，逐周对拍迭代
+3. （并行可选）RCS 采购落地 → 接 RRS-1 通道，`rgx-kin` 降为 fallback
+4. 节拍估算器 + 误差带报告输出
+
+## Kill / 降级判据
+
+任一触发 → 退回 B1 形态，不做内核替换：
+
+- G3.3 节拍偏差 >15% 且两轮调参不收敛
+- 环境问题 3 个月无解，对拍数据不可靠
+- 主力投入 <50% 超 6 周
+
+验收判据全文见 [acceptance-gates.md](acceptance-gates.md)。

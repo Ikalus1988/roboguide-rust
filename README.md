@@ -1,0 +1,39 @@
+# roboguide-rust（rgx）
+
+FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）**。
+
+定位：自研格式层 / 运动学 / 几何碰撞 / 可视化 / 工具链，ROBOGUIDE 在验收期降级为
+**保真裁判**（golden oracle），终局目标是搬运场景的离线编程自研侧独立交付。
+不与 FANUC 争 cycle time 权威性：节拍输出一律标注估算口径与误差带。
+
+- 启动：2026-11-17（P0）
+- 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
+- 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
+
+## 仓库结构
+
+```
+crates/
+  rgx-fmt/    文件格式层：.ls 读写 / .tp 解析 / .sv 六种 / 备份目录契约   (P1)
+  rgx-kin/    运动学内核：DH 参数库 / FK / IK / 插补 / 节拍估算        (P3 渐进替换)
+  rgx-geom/   几何与碰撞：连杆网格 / BVH / 接触+穷举双模式            (P2)
+  rgx-drive/  驱动层：CGTP / Telnet KCL / HTTP KCL / FTP 客户端        (P1)
+  rgx-viz/    可视化：wgpu 视口 / 轨迹幽灵线 / 碰撞高亮               (P2)
+  rgx-cli/    命令行入口：门禁复跑 / 差分对拍 / 工具链                (P0 起)
+docs/         计划、验收判据、边界协议
+```
+
+## 数据政策（重要）
+
+本仓库在**公网 GitHub**，只放代码与合成夹具。产线备份语料、INC 金标准、
+workcell 二进制样本一律存本地真源 `D:\roboguide-rust-data\`，不入库（.gitignore
+已兜底）。合成夹具确需入库时放 `tests/fixtures/` 并在 PR 说明。
+
+## 快速开始
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+门禁复跑命令随各阶段门交付时补充到本文件。

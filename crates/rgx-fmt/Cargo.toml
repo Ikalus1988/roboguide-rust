@@ -1,0 +1,9 @@
+[package]
+name = "rgx-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FANUC file formats: .ls round-trip, .tp parsing, .sv family, backup layout contracts"
+
+[dependencies]
