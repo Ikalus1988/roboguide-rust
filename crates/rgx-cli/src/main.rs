@@ -24,6 +24,7 @@ fn main() -> ExitCode {
         ["golden", "diff", a, b, rest @ ..] => golden_diff(Path::new(a), Path::new(b), rest),
         ["fmt", "roundtrip", path] => fmt_roundtrip(Path::new(path)),
         ["fmt", "crosscheck", jsonl] => fmt_crosscheck(Path::new(jsonl)),
+        ["fmt", "tpcheck", jsonl] => fmt_tpcheck(Path::new(jsonl)),
         _ => {
             eprintln!(
                 "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl>]"
@@ -174,6 +175,94 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
         ExitCode::FAILURE
     } else {
         println!("ROUNDTRIP OK");
+        ExitCode::SUCCESS
+    }
+}
+
+fn fmt_tpcheck(jsonl: &Path) -> ExitCode {
+    let text = match std::fs::read_to_string(jsonl) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {}: {e}", jsonl.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (mut total, mut ok, mut deferred, mut blank, mut shown) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tp_path = v["tp_path"].as_str().unwrap_or("?");
+        if v.get("error").is_some() {
+            continue;
+        }
+        let bytes = match std::fs::read(tp_path) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("FAIL {tp_path}: read {e}");
+                continue;
+            }
+        };
+        let tp = match rgx_fmt::tp::TpFile::parse(&bytes) {
+            Ok(t) => t,
+            Err(e) if e.starts_with("blank") => {
+                blank += 1;
+                continue;
+            }
+            Err(e) => {
+                if shown < 20 {
+                    println!("FAIL {tp_path}: parse {e}");
+                    shown += 1;
+                }
+                continue;
+            }
+        };
+        let decomp = v["decompiled_ls"].as_str().unwrap_or("");
+        let ls = match rgx_fmt::ls::LsFile::parse_bytes(decomp.as_bytes()) {
+            Ok(l) => l,
+            Err(e) => {
+                println!("FAIL {tp_path}: decompiled ls parse {e}");
+                continue;
+            }
+        };
+        let mut diffs = tp.crosscheck_vs_ls(&ls);
+        let ins_meta = v["meta"]["instructionCount"].as_u64().unwrap_or(0) as usize;
+        if tp.instructions.len() != ins_meta {
+            diffs.push(format!(
+                "mismatch tp instr {} vs meta {ins_meta}",
+                tp.instructions.len()
+            ));
+        }
+        if diffs.is_empty() {
+            ok += 1;
+        } else if diffs
+            .iter()
+            .all(|d| d.starts_with("deferred") || d.starts_with("info"))
+        {
+            ok += 1;
+            deferred += 1;
+        } else if shown < 20 {
+            println!("FAIL {tp_path} ({} diffs)", diffs.len());
+            for d in diffs.iter().take(5) {
+                println!("   {d}");
+            }
+            shown += 1;
+        }
+    }
+    println!(
+        "tp-pairs={total} ok={ok} (deferred={deferred} blank={blank}) mismatch={}",
+        total - ok - blank
+    );
+    if total == 0 || ok + blank < total {
+        ExitCode::FAILURE
+    } else {
+        println!("TPCHECK OK");
         ExitCode::SUCCESS
     }
 }

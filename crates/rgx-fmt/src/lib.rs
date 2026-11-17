@@ -4,6 +4,7 @@
 //! 6 种 `.sv`、备份目录契约。对拍 oracle：tpLs.js（真源 ai-robot-backup-checker）。
 
 pub mod ls;
+pub mod tp;
 
 /// `.ls` 文本的顶层段标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

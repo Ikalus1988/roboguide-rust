@@ -486,62 +486,12 @@ impl LsFile {
     }
 }
 
-/// 字段级对拍：同一程序的两个独立渲染（控制器原生 .ls vs TP 反编译 .ls′）解析结果比对。
-/// 运动语句按序逐条对（类型/位置引用/速度/终止）；位置记录按 P[n] 索引对
-/// （UF/UT/CONFIG/XYZWPR±0.01/注释/关节形态）。返回不匹配清单（空 = 全对）。
-pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
+/// 位置记录字段对拍（a=裁判侧，b=被检侧），ls 侧与 tp 侧共用口径。
+pub fn crosscheck_positions(a: &[PosRecord], b: &[PosRecord]) -> Vec<String> {
     let mut out = Vec::new();
-    let am: Vec<&MotionStmt> = a
-        .statements
-        .iter()
-        .filter_map(|s| match &s.kind {
-            StatementKind::Motion(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    let bm: Vec<&MotionStmt> = b
-        .statements
-        .iter()
-        .filter_map(|s| match &s.kind {
-            StatementKind::Motion(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    if am.len() != bm.len() {
-        out.push(format!("motion count {} vs {}", am.len(), bm.len()));
-    }
-    for (i, (x, y)) in am.iter().zip(bm.iter()).enumerate() {
-        if x.motion != y.motion {
-            out.push(format!("motion[{i}] type {:?} vs {:?}", x.motion, y.motion));
-        }
-        if x.pos_refs != y.pos_refs {
-            out.push(format!(
-                "motion[{i}] pos_refs {:?} vs {:?}",
-                x.pos_refs, y.pos_refs
-            ));
-        }
-        if !speed_eq(&x.speed, &y.speed) {
-            // 变速度（R[n]mm/sec）是 tpLs 反汇编的已知渲染局限（会渲染成数值百分数），
-            // 归 info 级；其余速度失配是真字段差异
-            let var_speed = [&x.speed, &y.speed]
-                .iter()
-                .any(|s| matches!(s, Speed::Other(t) if t.starts_with("R[")));
-            let tag = if var_speed { "info" } else { "mismatch" };
-            out.push(format!(
-                "{tag} motion[{i}] speed {:?} vs {:?}",
-                x.speed, y.speed
-            ));
-        }
-        if x.termination != y.termination {
-            out.push(format!(
-                "motion[{i}] termination {:?} vs {:?}",
-                x.termination, y.termination
-            ));
-        }
-    }
     let mut bmap: std::collections::BTreeMap<u32, &PosRecord> =
-        b.positions.iter().map(|p| (p.index, p)).collect();
-    for pa in &a.positions {
+        b.iter().map(|p| (p.index, p)).collect();
+    for pa in a {
         match bmap.remove(&pa.index) {
             None => out.push(format!("pos[{}] missing in b", pa.index)),
             Some(pb) => {
@@ -626,28 +576,30 @@ pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
                 }
                 // E1=0 与缺省等价（tpLs 省略零值，原生写 "E1= 0.000"）
                 let ea = pa.e1.filter(|v| v.abs() > 0.01);
-                let mut eb = pb.e1.filter(|v| v.abs() > 0.01);
-                // tpLs 对带注释记录的字节偏移会漂：E1 读出垃圾浮点（实测 1.35e10 mm 量级），
-                // 伴随注释头丢失——oracle 侧已知缺陷，归 info 级并留证，不算我方字段失配
-                if eb.is_some_and(|v| v.abs() > 1e6) {
+                let eb = pb.e1.filter(|v| v.abs() > 0.01);
+                // tpLs 对带注释记录的字节偏移会漂：E1 读出垃圾浮点（实测 1e9~1e12 mm 量级）
+                // ——oracle 侧已知缺陷，归 info 级并跳过 E1 对账
+                let garbage =
+                    ea.is_some_and(|v| v.abs() > 1e6) || eb.is_some_and(|v| v.abs() > 1e6);
+                if garbage {
                     out.push(format!(
-                        "info pos[{}] e1-garbage from tpLs offset quirk ({:?})",
-                        pa.index, eb
-                    ));
-                    eb = None;
-                }
-                match (ea, eb) {
-                    (Some(va), Some(vb)) => {
-                        if (va - vb).abs() > 0.01 {
-                            out.push(format!("pos[{}].E1 {:.3} vs {:.3}", pa.index, va, vb));
-                        }
-                    }
-                    (None, None) => {}
-                    _ if comment_head_loss => out.push(format!(
-                        "info pos[{}] E1 offset-quirk co-occurs with comment head-loss",
+                        "info pos[{}] e1-garbage from tpLs offset quirk",
                         pa.index
-                    )),
-                    _ => out.push(format!("pos[{}].E1 present on one side", pa.index)),
+                    ));
+                } else {
+                    match (ea, eb) {
+                        (Some(va), Some(vb)) => {
+                            if (va - vb).abs() > 0.01 {
+                                out.push(format!("pos[{}].E1 {:.3} vs {:.3}", pa.index, va, vb));
+                            }
+                        }
+                        (None, None) => {}
+                        _ if comment_head_loss => out.push(format!(
+                            "info pos[{}] E1 offset-quirk co-occurs with comment head-loss",
+                            pa.index
+                        )),
+                        _ => out.push(format!("pos[{}].E1 present on one side", pa.index)),
+                    }
                 }
             }
         }
@@ -655,6 +607,63 @@ pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
     for (idx, _) in bmap {
         out.push(format!("pos[{idx}] missing in a"));
     }
+    out
+}
+
+/// 字段级对拍：同一程序的两个独立渲染（控制器原生 .ls vs TP 反编译 .ls′）解析结果比对。
+/// 运动语句按序逐条对（类型/位置引用/速度/终止）；位置记录按 P[n] 索引对
+/// （UF/UT/CONFIG/XYZWPR±0.01/注释/关节形态）。返回不匹配清单（空 = 全对）。
+pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
+    let mut out = Vec::new();
+    let am: Vec<&MotionStmt> = a
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StatementKind::Motion(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let bm: Vec<&MotionStmt> = b
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StatementKind::Motion(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    if am.len() != bm.len() {
+        out.push(format!("motion count {} vs {}", am.len(), bm.len()));
+    }
+    for (i, (x, y)) in am.iter().zip(bm.iter()).enumerate() {
+        if x.motion != y.motion {
+            out.push(format!("motion[{i}] type {:?} vs {:?}", x.motion, y.motion));
+        }
+        if x.pos_refs != y.pos_refs {
+            out.push(format!(
+                "motion[{i}] pos_refs {:?} vs {:?}",
+                x.pos_refs, y.pos_refs
+            ));
+        }
+        if !speed_eq(&x.speed, &y.speed) {
+            // 变速度（R[n]mm/sec）是 tpLs 反汇编的已知渲染局限（会渲染成数值百分数），
+            // 归 info 级；其余速度失配是真字段差异
+            let var_speed = [&x.speed, &y.speed]
+                .iter()
+                .any(|s| matches!(s, Speed::Other(t) if t.starts_with("R[")));
+            let tag = if var_speed { "info" } else { "mismatch" };
+            out.push(format!(
+                "{tag} motion[{i}] speed {:?} vs {:?}",
+                x.speed, y.speed
+            ));
+        }
+        if x.termination != y.termination {
+            out.push(format!(
+                "motion[{i}] termination {:?} vs {:?}",
+                x.termination, y.termination
+            ));
+        }
+    }
+    out.extend(crosscheck_positions(&a.positions, &b.positions));
     out
 }
 
