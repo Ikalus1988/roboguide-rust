@@ -151,6 +151,30 @@ fn parse_termination(s: &str) -> Termination {
 }
 
 /// 解析一个位置引用（引号感知，注释内可含空格/方括号），返回 (引用, 剩余)。
+/// token end: whitespace inside brackets/quotes does not split the token
+/// (e.g. `R[306:Master Comm]mm/sec` is one token).
+fn token_end(s: &str) -> usize {
+    let mut depth = 0usize;
+    let mut in_q: Option<u8> = None;
+    for (i, &c) in s.as_bytes().iter().enumerate() {
+        match in_q {
+            Some(q) => {
+                if c == q {
+                    in_q = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => in_q = Some(c),
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                b' ' | b'\t' if depth == 0 => return i,
+                _ => {}
+            },
+        }
+    }
+    s.len()
+}
+
 fn parse_pos_ref(s: &str) -> Option<(PosRef, &str)> {
     let (reg, s2) = if let Some(r) = s.strip_prefix("PR[") {
         (true, r)
@@ -213,10 +237,10 @@ fn parse_motion(body: &str) -> Option<MotionStmt> {
     if pos_refs.is_empty() {
         return None;
     }
-    let sp_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let sp_end = token_end(rest);
     let speed = parse_speed(&rest[..sp_end]);
     rest = rest[sp_end..].trim_start();
-    let tm_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let tm_end = token_end(rest);
     let termination = parse_termination(&rest[..tm_end]);
     let tail = &rest[tm_end..];
     Some(MotionStmt {
@@ -816,6 +840,16 @@ P[10]{
         let b = LsFile::parse(decomp).unwrap();
         let diffs = crosscheck_fields(&a, &b);
         assert!(diffs.iter().all(|d| d.starts_with("deferred")), "{diffs:?}");
+    }
+
+    #[test]
+    fn parses_bracket_spaced_variable_speed() {
+        let m = parse_motion("J P[1] R[306:Master Comm]mm/sec FINE    ;").unwrap();
+        assert_eq!(
+            m.speed,
+            Speed::Other("R[306:Master Comm]mm/sec".to_string())
+        );
+        assert_eq!(m.termination, Termination::Fine);
     }
 
     #[test]

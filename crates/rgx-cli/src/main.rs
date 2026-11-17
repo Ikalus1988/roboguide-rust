@@ -201,7 +201,7 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
         };
         let ls_path = v["ls_path"].as_str().unwrap_or("?");
         if let Some(err) = v["error"].as_str() {
-            if shown < 5 {
+            if shown < 30 {
                 println!("FAIL {ls_path}: decompile error {err}");
                 shown += 1;
             }
@@ -221,7 +221,7 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
         ) {
             (Ok(a), Ok(b)) => (a, b),
             (ra, rb) => {
-                if shown < 5 {
+                if shown < 30 {
                     println!(
                         "FAIL {ls_path}: parse {} / {}",
                         ra.err().unwrap_or_default(),
@@ -256,7 +256,7 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
         {
             ok += 1;
             deferred += 1;
-        } else if shown < 5 {
+        } else if shown < 30 {
             println!("FAIL {ls_path} ({} diffs)", diffs.len());
             for d in diffs.iter().take(6) {
                 println!("   {d}");
