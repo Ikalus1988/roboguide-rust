@@ -103,8 +103,10 @@ def main() -> int:
     print(f"wrote {args.out} ({len(report['samples'])} samples)")
 
     if not args.skip_validate:
+        rgx = Path(__file__).resolve().parent.parent / "target" / "release" / "rgx.exe"
+        rgx_bin = str(rgx) if rgx.exists() else "rgx"
         rc = subprocess.run(
-            ["rgx", "golden", "validate", str(args.out)], check=False
+            [rgx_bin, "golden", "validate", str(args.out)], check=False
         ).returncode
         if rc != 0:
             print("rgx golden validate FAILED", file=sys.stderr)

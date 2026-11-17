@@ -128,8 +128,14 @@ def main() -> int:
     p.add_argument("--timeout-s", type=float, default=120.0)
     p.add_argument("--channel", choices=("httpkcl", "console"), default="httpkcl")
     p.add_argument("--no-restore", action="store_true", help="keep HTTPKCL audit table unprotected")
+    p.add_argument("--force", action="store_true", help="allow overwriting outputs")
     p.add_argument("--dump-dg", type=Path, default=None)
     args = p.parse_args()
+
+    for out_path in (args.out, args.profiler_out):
+        if str(out_path) not in ("/dev/null", "NUL") and out_path.exists() and not args.force:
+            print(f"refusing to overwrite {out_path} (use --force)", file=sys.stderr)
+            return 1
 
     sys.path.insert(0, str(Path(args.rgmcp_dir).resolve()))
     import rg_core as rg  # noqa: PLC0415
@@ -170,14 +176,24 @@ def main() -> int:
     print("gate $RMT_MASTER=1 OK")
 
     t0 = time.monotonic()
-    run_out = runner.cmd(f"RUN {args.program}")
-    print(f"RUN echo: {run_out.strip()[:120]}")
-    if re.search(
-        r"ERROR|Too many|TP is enabled|Unable|failed|NETWORK is the master|No application data",
-        run_out,
-        re.IGNORECASE,
-    ):
-        print("RUN refused", file=sys.stderr)
+    run_out = ""
+    for attempt in range(4):
+        run_out = runner.cmd(f"RUN {args.program}")
+        print(f"RUN echo (try {attempt + 1}): {run_out.strip()[:120]}")
+        if re.search(
+            r"ERROR|Too many|TP is enabled|Unable|failed|NETWORK is the master|No application data",
+            run_out,
+            re.IGNORECASE,
+        ):
+            if re.search(r"initialized|Protected|master", run_out, re.IGNORECASE):
+                time.sleep(2.0)  # 启动瞬态/审查表瞬态：按经验库口径重试
+                continue
+            print("RUN refused", file=sys.stderr)
+            runner.restore()
+            return 1
+        break
+    else:
+        print("RUN refused after retries", file=sys.stderr)
         runner.restore()
         return 1
 
@@ -225,6 +241,9 @@ def main() -> int:
         ),
         encoding="utf-8",
     )
+    if samples:
+        peak = max(max(abs(v - samples[0][j + 1]) for j, v in enumerate(row[1:])) for row in samples)
+        print(f"peak_dev_vs_first={peak:.2f} deg")
     print(f"wrote {args.out} ({len(samples)} samples), {args.profiler_out}")
     if len(samples) < 5:
         print("too few samples - check parser with --dump-dg", file=sys.stderr)

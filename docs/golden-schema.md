@@ -69,3 +69,16 @@ t_ms 严格递增、total_s > 0、motion/io_wait 非负。
      顺带解决"≥2 机型"要求。
 - FTP 21 端口是禁区（碰一下控制器就挂，ESET WFP）——列文件用 HTTP `DIRECTORY MD:*.*`
   或 FTP 主动模式短连接，长传一律走 UD1 目录直投。
+- **⚠️ 单控制器时分复用**：R558LAB / HandlingPRO1 / B2_FE135R1_0524_MH 的 services.txt
+  端口配置完全相同（3002/9099/9000/3080），全机同一时刻只能跑一台控制器；端口身份
+  会漂移（Hostname ROBOT vs ROBOT1），**动手前必须用磁盘 services.txt + CURPOS Hostname
+  双重钉身份**，多会话并行时先跨会话协调资源（2026-11-17 实录）。
+- **SYST-302 PFR 循环拦运动但不拦 RUN**：RUN 照样回「1 RUN」，MOVE 却死在行上
+  （实证死在 KAREL 第 18 行 MOVE）；ERRALL 里 `SYST-042 DEADMAN defeated` + `SYST-302
+  Please power off` 成对出现即此态。清法=正规电源重启（tp_sm --power-restart）。
+- **电源重启后 `$RMT_MASTER` 复位为 2**：必须重设 1，否则 RUN 回 `NETWORK is the master
+  device`；引导后 30–45s 内命令全是瞬态（initialized/Protected 均按经验库重试）。
+- **KAREL 运动绕开 MUAP**：`CURJPOS(0,0)`→`CNV_JPOS_REL`→改关节数组→`CNV_REL_JPOS`→
+  `MOVE TO jp`（JOINTPOS 直接可 MOVE），实测 J1 ±15° 采到满幅；注入链
+  UD1 直投→`COPY UD1:X.PC MD: OVERWRITE`（回显 "Copied"）→SHOW PROG 验在册→RUN。
+  KTRANS 编译：源码放纯英文目录，产物=源目录小写 .pc；WRITE 的 `:w:d` 格式符不支持 REAL。
