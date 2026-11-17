@@ -1,0 +1,291 @@
+//! 金标准 schema（`rgx-golden/v0.1`）与差分对拍。
+//!
+//! 金标准 = ROBOGUIDE（保真裁判）对同一 TP 程序导出的关节角时间序列 + Profiler 分段节拍。
+//! 采集入口见 `scripts/collect_golden.py`；判据（G0.2/G0.3/G3.2/G3.3）见
+//! `docs/acceptance-gates.md`。校验与差分**只在本模块实现一份**，CLI 与采集脚本共用，
+//! 避免契约多副本不同步。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// 当前金标准 schema 版本。
+pub const GOLDEN_SCHEMA_VERSION: &str = "rgx-golden/v0.1";
+
+/// 单个采样点：`t_ms` 为程序内相对时间，`j_deg` 为 J1–J6 关节角（度）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoldenSample {
+    pub t_ms: u64,
+    pub j_deg: [f64; 6],
+}
+
+/// Profiler 汇总（口径对齐 ROBOGUIDE Profiler 弹窗：Total / Motion / I/O Wait）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfilerReport {
+    pub total_s: f64,
+    pub motion_s: f64,
+    pub io_wait_s: f64,
+    #[serde(default)]
+    pub segments: Vec<ProfilerSegment>,
+}
+
+/// 按指令行的分段耗时。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfilerSegment {
+    pub line: u32,
+    pub label: String,
+    pub t_s: f64,
+}
+
+/// 数据来源元信息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub tool: String,
+    pub version: String,
+    pub collected_by: String,
+}
+
+/// 一份金标准报告。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoldenReport {
+    pub schema_version: String,
+    pub program: String,
+    pub robot_model: String,
+    pub source: SourceInfo,
+    pub collected_at: String,
+    pub samples: Vec<GoldenSample>,
+    pub profiler: ProfilerReport,
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
+}
+
+/// 解析 JSON 文本为金标准报告（不做业务校验，校验走 [`GoldenReport::validate`]）。
+pub fn parse(json: &str) -> Result<GoldenReport, String> {
+    serde_json::from_str(json).map_err(|e| format!("parse error: {e}"))
+}
+
+impl GoldenReport {
+    /// 结构校验：schema 版本、非空、时间栅格严格递增、节拍非负。
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.schema_version != GOLDEN_SCHEMA_VERSION {
+            errs.push(format!(
+                "schema_version: expected {GOLDEN_SCHEMA_VERSION}, got {}",
+                self.schema_version
+            ));
+        }
+        if self.program.trim().is_empty() {
+            errs.push("program: empty".to_string());
+        }
+        if self.robot_model.trim().is_empty() {
+            errs.push("robot_model: empty".to_string());
+        }
+        if self.samples.is_empty() {
+            errs.push("samples: empty".to_string());
+        }
+        for (i, w) in self.samples.windows(2).enumerate() {
+            if w[1].t_ms <= w[0].t_ms {
+                errs.push(format!(
+                    "samples[{}/{}]: t_ms not strictly increasing ({} then {})",
+                    i,
+                    i + 1,
+                    w[0].t_ms,
+                    w[1].t_ms
+                ));
+            }
+        }
+        if self.profiler.total_s.is_nan() || self.profiler.total_s <= 0.0 {
+            errs.push("profiler.total_s: must be > 0".to_string());
+        }
+        if self.profiler.motion_s < 0.0 || self.profiler.io_wait_s < 0.0 {
+            errs.push("profiler: negative durations".to_string());
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+}
+
+/// 差分容差。默认值即门禁判据：关节角 G3.2（≤0.1°）、节拍 G3.3（≤7%）。
+#[derive(Debug, Clone, Copy)]
+pub struct DiffTolerances {
+    pub joint_deg: f64,
+    pub cycle_pct: f64,
+}
+
+impl Default for DiffTolerances {
+    fn default() -> Self {
+        Self {
+            joint_deg: 0.1,
+            cycle_pct: 7.0,
+        }
+    }
+}
+
+/// 差分结果。`is_clean()` 为真才允许放行（G0.3 幂等判据：同数据两次采集 diff 必须 clean）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiffReport {
+    pub samples_compared: usize,
+    pub max_joint_dev_deg: f64,
+    pub cycle_delta_pct: f64,
+    pub max_segment_delta_pct: f64,
+    pub violations: Vec<String>,
+}
+
+impl DiffReport {
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+const MAX_VIOLATIONS: usize = 20;
+
+/// 逐点对拍 `a`（金标准/裁判）与 `b`（自研输出）。
+///
+/// P0 口径要求同一时间栅格（t_ms 逐点相等）；栅格不一致按最短长度对齐并记 violation。
+/// 关节角逐点超容差记 violation；节拍按 total_s 百分比判；分段差异只记最大值供参考。
+pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffReport {
+    let mut r = DiffReport::default();
+    if a.samples.len() != b.samples.len() {
+        r.violations.push(format!(
+            "sample count mismatch: {} vs {}",
+            a.samples.len(),
+            b.samples.len()
+        ));
+    }
+    let n = a.samples.len().min(b.samples.len());
+    r.samples_compared = n;
+    for (i, (sa, sb)) in a.samples.iter().zip(b.samples.iter()).take(n).enumerate() {
+        if sa.t_ms != sb.t_ms {
+            r.violations.push(format!(
+                "samples[{i}]: t_ms mismatch {} vs {}",
+                sa.t_ms, sb.t_ms
+            ));
+        }
+        for j in 0..6 {
+            let dev = (sa.j_deg[j] - sb.j_deg[j]).abs();
+            r.max_joint_dev_deg = r.max_joint_dev_deg.max(dev);
+            if dev > tol.joint_deg {
+                r.violations.push(format!(
+                    "samples[{i}].J{}: dev {dev:.4} deg > tol {}",
+                    j + 1,
+                    tol.joint_deg
+                ));
+            }
+        }
+        if r.violations.len() >= MAX_VIOLATIONS {
+            break;
+        }
+    }
+    if a.profiler.total_s > 0.0 {
+        let d = (b.profiler.total_s - a.profiler.total_s).abs() / a.profiler.total_s * 100.0;
+        r.cycle_delta_pct = d;
+        if d > tol.cycle_pct {
+            r.violations
+                .push(format!("cycle time delta {d:.2}% > tol {}%", tol.cycle_pct));
+        }
+    }
+    if !a.profiler.segments.is_empty() && a.profiler.segments.len() == b.profiler.segments.len() {
+        for (sa, sb) in a.profiler.segments.iter().zip(b.profiler.segments.iter()) {
+            if sa.t_s > 0.0 {
+                let d = (sb.t_s - sa.t_s).abs() / sa.t_s * 100.0;
+                r.max_segment_delta_pct = r.max_segment_delta_pct.max(d);
+            }
+        }
+    }
+    if r.violations.len() >= MAX_VIOLATIONS {
+        r.violations.truncate(MAX_VIOLATIONS);
+        r.violations.push("... (truncated)".to_string());
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(t_ms: u64, j: f64) -> GoldenSample {
+        GoldenSample {
+            t_ms,
+            j_deg: [j; 6],
+        }
+    }
+
+    fn report_with(samples: Vec<GoldenSample>, total_s: f64) -> GoldenReport {
+        GoldenReport {
+            schema_version: GOLDEN_SCHEMA_VERSION.to_string(),
+            program: "DEMO".to_string(),
+            robot_model: "M-10iA/12".to_string(),
+            source: SourceInfo {
+                tool: "ROBOGUIDE".to_string(),
+                version: "9.40".to_string(),
+                collected_by: "synthetic".to_string(),
+            },
+            collected_at: "2026-11-17T00:00:00Z".to_string(),
+            samples,
+            profiler: ProfilerReport {
+                total_s,
+                motion_s: total_s * 0.9,
+                io_wait_s: total_s * 0.1,
+                segments: vec![],
+            },
+            meta: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_synthetic() {
+        let r = report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0);
+        assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_schema_grid_and_cycle() {
+        let mut r = report_with(vec![sample(100, 0.0), sample(100, 1.0)], 0.0);
+        r.schema_version = "rgx-golden/v0.0".to_string();
+        let errs = r.validate().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("schema_version")));
+        assert!(errs.iter().any(|e| e.contains("t_ms")));
+        assert!(errs.iter().any(|e| e.contains("total_s")));
+    }
+
+    #[test]
+    fn diff_clean_when_identical() {
+        let a = report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0);
+        let r = diff(&a, &a, DiffTolerances::default());
+        assert!(r.is_clean());
+        assert_eq!(r.samples_compared, 2);
+        assert_eq!(r.max_joint_dev_deg, 0.0);
+        assert_eq!(r.cycle_delta_pct, 0.0);
+    }
+
+    #[test]
+    fn diff_flags_joint_and_cycle_deviation() {
+        let a = report_with(vec![sample(0, 0.0)], 10.0);
+        let b = report_with(vec![sample(0, 0.5)], 11.0);
+        let r = diff(&a, &b, DiffTolerances::default());
+        assert!(!r.is_clean());
+        assert!((r.max_joint_dev_deg - 0.5).abs() < 1e-9);
+        assert!((r.cycle_delta_pct - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn diff_flags_grid_mismatch() {
+        let a = report_with(vec![sample(0, 0.0), sample(100, 0.0)], 7.0);
+        let b = report_with(vec![sample(0, 0.0), sample(200, 0.0)], 7.0);
+        let r = diff(&a, &b, DiffTolerances::default());
+        assert!(!r.is_clean());
+        assert!(r.violations.iter().any(|v| v.contains("t_ms mismatch")));
+    }
+
+    #[test]
+    fn json_roundtrip() {
+        let r = report_with(vec![sample(0, 0.0)], 7.0);
+        let s = serde_json::to_string(&r).unwrap();
+        let back = parse(&s).unwrap();
+        assert_eq!(r, back);
+    }
+
+    #[test]
+    fn parse_gives_error_context() {
+        assert!(parse("{not json").unwrap_err().contains("parse error"));
+    }
+}

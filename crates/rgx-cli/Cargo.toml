@@ -11,3 +11,4 @@ name = "rgx"
 path = "src/main.rs"
 
 [dependencies]
+rgx-drive = { path = "../rgx-drive" }

@@ -26,6 +26,8 @@ pub struct Endpoint {
     pub protocol: Protocol,
 }
 
+pub mod golden;
+
 #[cfg(test)]
 mod tests {
     use super::*;
