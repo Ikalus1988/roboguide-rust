@@ -30,7 +30,7 @@ t_ms 严格递增、total_s > 0、motion/io_wait 非负。
 |---|---|---|
 | 关节角逐点偏差 | ≤ 0.1° | G3.2（CNT 混合段单列误差带，v1 暂不区分） |
 | 节拍 total_s 偏差 | ≤ 7%（搬运类目标 3%） | G3.3 |
-| 时间栅格 | t_ms 逐点相等（P0 口径） | G0.3 幂等前提 |
+| 时间栅格 | **插值对齐**（`diff_aligned` 默认口径）：在 a 的栅格上对 b 线性插值；b 缺覆盖或空洞 >250ms 记 violation | G0.3 幂等前提 |
 | 分段节拍 | 只记 max_segment_delta_pct 供参考，不设门 | — |
 
 ## 采集流程（G0.2，需 R558LAB 实测校准）
@@ -50,3 +50,22 @@ t_ms 严格递增、total_s > 0、motion/io_wait 非负。
 ≥5 个代表程序 × ≥2 机型（PNS 搬运 / MH / 点焊类各覆盖），存
 `D:\roboguide-rust-data\golden\`（不入库）。程序选择随 P0 采集日定稿，命名
 `<PROG>__<model-slug>.json`。
+
+## 现场实测注记（2026-11-17 R558LAB 采集侦察）
+
+- **通道**：控制台 9101 为死壳（登录无回显，四组凭据全试）→ 走 HTTP KCL 兜底
+  （`--unprotect` 解锁后 RUN 在 `CMDS[12]`，经验库已记）；RESTORE 会把 RUN 重新锁上，
+  采样脚本默认采完恢复、`--no-restore` 连续采集时保持解锁。
+- **闸门**：`$RMT_MASTER` 电源重启后复位为 2，必须重设 1（否则 RUN 回
+  `NETWORK is the master device`）；采样脚本已内置该闸门。
+- **CURPOS.DG 格式**：`Joint   N:      0.00`（V9.40 SpotTool+），解析器已适配。
+- **⚠️ 运动数据拦路虎**：R558LAB 是 **SpotTool+** 软件工位——TP 运动位置需要 SPOT
+  应用数据（MUAP），搬运模板程序（pushoff/grippart 等 pal_fc 族）RUN 时回
+  `No application data` 或零位移；先例（MOVE_HOME 跑到 INTP-311）证明执行通道能动，
+  缺的是位置/应用数据。两条解法待下场验证：
+  1. **KAREL 运动探针**：KAREL 位置是计算量（CURPOS()+偏移），可能绕开 MUAP 要求；
+     注入链走经验库的 UD1+COPY，KTRANS 编译注意出参独立目录。
+  2. **搬运软件工位**：从搬运机型真实备份（PR 有数据）建第二工位（from-backup 路线），
+     顺带解决"≥2 机型"要求。
+- FTP 21 端口是禁区（碰一下控制器就挂，ESET WFP）——列文件用 HTTP `DIRECTORY MD:*.*`
+  或 FTP 主动模式短连接，长传一律走 UD1 目录直投。

@@ -66,7 +66,7 @@ fn golden_diff(a_path: &Path, b_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let r = golden::diff(&a, &b, DiffTolerances::default());
+    let r = golden::diff_aligned(&a, &b, DiffTolerances::default());
     println!(
         "samples_compared={} max_joint_dev={:.4}deg cycle_delta={:.2}% max_segment_delta={:.2}%",
         r.samples_compared, r.max_joint_dev_deg, r.cycle_delta_pct, r.max_segment_delta_pct

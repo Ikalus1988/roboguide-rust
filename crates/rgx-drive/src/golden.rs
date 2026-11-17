@@ -105,10 +105,12 @@ impl GoldenReport {
 }
 
 /// 差分容差。默认值即门禁判据：关节角 G3.2（≤0.1°）、节拍 G3.3（≤7%）。
+/// `max_gap_ms`：插值对齐差分允许的最大采样空洞（不静默外推）。
 #[derive(Debug, Clone, Copy)]
 pub struct DiffTolerances {
     pub joint_deg: f64,
     pub cycle_pct: f64,
+    pub max_gap_ms: u64,
 }
 
 impl Default for DiffTolerances {
@@ -116,6 +118,7 @@ impl Default for DiffTolerances {
         Self {
             joint_deg: 0.1,
             cycle_pct: 7.0,
+            max_gap_ms: 250,
         }
     }
 }
@@ -138,9 +141,8 @@ impl DiffReport {
 
 const MAX_VIOLATIONS: usize = 20;
 
-/// 逐点对拍 `a`（金标准/裁判）与 `b`（自研输出）。
+/// 逐点对拍 `a`（金标准/裁判）与 `b`（自研输出），要求同一时间栅格（严格口径）。
 ///
-/// P0 口径要求同一时间栅格（t_ms 逐点相等）；栅格不一致按最短长度对齐并记 violation。
 /// 关节角逐点超容差记 violation；节拍按 total_s 百分比判；分段差异只记最大值供参考。
 pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffReport {
     let mut r = DiffReport::default();
@@ -175,6 +177,79 @@ pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffRepo
             break;
         }
     }
+    compare_totals(a, b, tol, &mut r);
+    truncate_violations(&mut r);
+    r
+}
+
+/// 插值对齐差分：在 `a` 的时间栅格上对 `b` 线性插值后逐点对拍（**默认口径**）。
+///
+/// 轮询采样的时间栅格天然不重合，G0.3 幂等判据用本口径：同一程序采两次，
+/// 轨迹在容差内一致即 CLEAN。`b` 覆盖不了 `a` 的时间范围、或查询点落在
+/// `> max_gap_ms` 的采样空洞里，记 violation（不静默外推）。
+pub fn diff_aligned(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffReport {
+    let mut r = DiffReport::default();
+    if a.samples.is_empty() || b.samples.is_empty() {
+        r.violations.push("empty samples on one side".to_string());
+        return r;
+    }
+    r.samples_compared = a.samples.len();
+    let b_first = b.samples[0].t_ms;
+    let b_last = b.samples[b.samples.len() - 1].t_ms;
+    for (i, sa) in a.samples.iter().enumerate() {
+        let t = sa.t_ms;
+        if t < b_first || t > b_last {
+            r.violations.push(format!(
+                "samples[{i}]: t_ms {t} outside b range [{b_first}..{b_last}] (no extrapolation)"
+            ));
+            if r.violations.len() >= MAX_VIOLATIONS {
+                break;
+            }
+            continue;
+        }
+        let (j_at, gap) = match b.samples.binary_search_by_key(&t, |s| s.t_ms) {
+            Ok(k) => (b.samples[k].j_deg, 0u64),
+            Err(ins) => {
+                // t 在 [b_first, b_last] 内 ⇒ ins 必在 1..len，可安全取 ins-1 / ins。
+                let lo = &b.samples[ins - 1];
+                let hi = &b.samples[ins];
+                let span = hi.t_ms - lo.t_ms;
+                let u = (t - lo.t_ms) as f64 / span as f64;
+                let mut j = [0.0f64; 6];
+                for (c, jc) in j.iter_mut().enumerate() {
+                    *jc = lo.j_deg[c] + (hi.j_deg[c] - lo.j_deg[c]) * u;
+                }
+                (j, span)
+            }
+        };
+        if gap > tol.max_gap_ms {
+            r.violations.push(format!(
+                "samples[{i}]: t_ms {t} falls in b gap of {gap}ms (> max {})",
+                tol.max_gap_ms
+            ));
+        }
+        for (j, jb) in j_at.iter().enumerate() {
+            let dev = (sa.j_deg[j] - jb).abs();
+            r.max_joint_dev_deg = r.max_joint_dev_deg.max(dev);
+            if dev > tol.joint_deg {
+                r.violations.push(format!(
+                    "samples[{i}].J{}: dev {dev:.4} deg > tol {}",
+                    j + 1,
+                    tol.joint_deg
+                ));
+            }
+        }
+        if r.violations.len() >= MAX_VIOLATIONS {
+            break;
+        }
+    }
+    compare_totals(a, b, tol, &mut r);
+    truncate_violations(&mut r);
+    r
+}
+
+/// 节拍 + 分段对比（两个差分口径共用）。
+fn compare_totals(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances, r: &mut DiffReport) {
     if a.profiler.total_s > 0.0 {
         let d = (b.profiler.total_s - a.profiler.total_s).abs() / a.profiler.total_s * 100.0;
         r.cycle_delta_pct = d;
@@ -191,11 +266,13 @@ pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffRepo
             }
         }
     }
-    if r.violations.len() >= MAX_VIOLATIONS {
+}
+
+fn truncate_violations(r: &mut DiffReport) {
+    if r.violations.len() > MAX_VIOLATIONS {
         r.violations.truncate(MAX_VIOLATIONS);
         r.violations.push("... (truncated)".to_string());
     }
-    r
 }
 
 #[cfg(test)]
@@ -287,5 +364,40 @@ mod tests {
     #[test]
     fn parse_gives_error_context() {
         assert!(parse("{not json").unwrap_err().contains("parse error"));
+    }
+
+    #[test]
+    fn aligned_clean_on_same_trajectory_different_grids() {
+        let a = report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0);
+        let b = report_with(vec![sample(0, 0.0), sample(50, 0.5), sample(100, 1.0)], 7.0);
+        let r = diff_aligned(&a, &b, DiffTolerances::default());
+        assert!(r.is_clean(), "violations: {:?}", r.violations);
+        assert_eq!(r.samples_compared, 2);
+    }
+
+    #[test]
+    fn aligned_interpolates_and_flags_deviation() {
+        let a = report_with(vec![sample(0, 0.0), sample(50, 0.5), sample(100, 1.0)], 7.0);
+        let b = report_with(vec![sample(0, 0.0), sample(100, 1.2)], 7.0);
+        let r = diff_aligned(&a, &b, DiffTolerances::default());
+        // t=50 处 b 插值=0.6 vs a=0.5 ⇒ 0.1 不超容差；t=100 处 1.2 vs 1.0 ⇒ 超
+        assert!(!r.is_clean());
+        assert!((r.max_joint_dev_deg - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aligned_flags_coverage_and_gap() {
+        let a = report_with(vec![sample(0, 0.0), sample(300, 0.0)], 7.0);
+        // b 不覆盖 t=300；且 [0..300] 空洞 300ms > max_gap 250ms
+        let b = report_with(vec![sample(0, 0.0)], 7.0);
+        let r = diff_aligned(&a, &b, DiffTolerances::default());
+        assert!(!r.is_clean());
+        assert!(r.violations.iter().any(|v| v.contains("outside b range")));
+
+        let b2 = report_with(vec![sample(0, 0.0), sample(300, 0.0)], 7.0);
+        let a2 = report_with(vec![sample(150, 0.0)], 7.0);
+        let r2 = diff_aligned(&a2, &b2, DiffTolerances::default());
+        assert!(!r2.is_clean());
+        assert!(r2.violations.iter().any(|v| v.contains("gap")));
     }
 }
