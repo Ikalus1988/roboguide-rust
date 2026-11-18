@@ -67,7 +67,7 @@ def parse_schema(buf):
     i = buf.find(b'\xfb')
     while i != -1:
         name, nxt = cstr_at(buf, i + 1)
-        if not re.match(r'^[A-Z][A-Z0-9_]{1,40}$', name) or nxt >= len(buf) or buf[nxt] not in (0x11, 0x12):
+        if not re.match(r'^[A-Z][A-Z0-9_]{1,40}$', name) or nxt >= len(buf) or buf[nxt] not in (0x11, 0x12, 0x13):
             i = buf.find(b'\xfb', i + 1)
             continue
         tid = buf[nxt + 1]

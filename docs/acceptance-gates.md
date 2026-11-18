@@ -21,6 +21,7 @@
 | G1.3 | workcell 字段表 v0 | 至少定位并改写生效 1 类位姿（R558LAB 实证） |
 | G1.4 | B1 全链演示 | 自研 CLI → RG 验证 → Profiler → 真机下载 1 次成功 |
 | G1.5 | 差分管道可信 | B1 模式轨迹差分恒等于 0；不为 0 先修管道 |
+| G1.6 | .sv 解析对拍 | `rgx fmt svcheck` 对 kconvars 逐叶一致：sysmast/sysservo/sysspot/syspress 100%；sysvars ≥95%（当前 97.7%，余量见 docs/sv-format.md §4）；门禁一键复跑 |
 
 ## 门 2 · 可视化 + 碰撞 + 工具链（P2）
 

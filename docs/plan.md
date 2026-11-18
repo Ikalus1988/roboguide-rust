@@ -19,7 +19,8 @@ P2 可视化+碰撞+工具链（8–20 周）──门2──▶ P3 运动学内
 ## P1 · 格式层收尾 + B1 首闭环（第 3–8 周）
 
 1. `rgx-fmt`：.ls 全语法读写（字段对照 tpLs.js + kl-TPE t_MOTIONSTAT）、.tp 二进制读
-   （写 = 控制器/RG 编译回环 oracle）、6 种 .sv、备份目录契约
+   （写 = 控制器/RG 编译回环 oracle）、6 种 .sv（✅ 对拍门禁 `rgx fmt svcheck` 上线，
+   见 docs/sv-format.md；sysvars 97.7% 余量归档）、备份目录契约
 2. workcell 格式侦察：克隆 R558LAB 工位二进制 diff，定位机器人基座/工具/工件位姿存储
 3. `rgx-drive`：CGTP/Telnet/HTTP KCL Rust 客户端 + tp_sm 驱动封装（golden oracle 接口）
 4. B1 全链：自研 CLI 建/改程序 → RG 工位加载验证 → Profiler → 真机下载
