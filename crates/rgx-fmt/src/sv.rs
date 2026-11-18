@@ -93,7 +93,16 @@ fn scalar_width(elem: u8) -> usize {
     match elem {
         23 => 2,
         24 => 1,
+        19 => 12, // VECTOR：3×f32
         _ => 4,
+    }
+}
+
+/// POSITION 标准宽随表示法（schema elem）变化：1=JOINT 13 值，6=XYZ 10 值。
+fn pos_width(elem: u8) -> usize {
+    match elem {
+        6 => 48,
+        _ => 60,
     }
 }
 
@@ -103,17 +112,48 @@ fn decode_scalar(elem: u8, raw: &[u8]) -> SvValue {
         24 => SvValue::Byte(raw[0]),
         0x10 => SvValue::Int(read_i32be(raw, 0)),
         0x11 => SvValue::Real(read_f32be(raw, 0)),
-        0x12 => SvValue::Bool(read_i32be(raw, 0) != 0),
+        0x12 => {
+            // BOOLEAN：0x7FFFFFFF = Uninitialized 哨兵（非 true）
+            let v = read_i32be(raw, 0);
+            if v == i32::MAX {
+                SvValue::Int(i32::MAX) // 复用 Int 哨兵路径归一为 Uninitialized
+            } else {
+                SvValue::Bool(v != 0)
+            }
+        }
+        19 => decode_position(raw), // VECTOR 3×f32：全 NaN = Uninitialized
+        28 => decode_config(raw),   // CONFIG 位域
         _ => SvValue::Raw(raw.iter().map(|b| format!("{b:02x}")).collect()),
     }
 }
 
 fn decode_elem_width(width: usize, elem: u8, raw: &[u8]) -> SvValue {
+    if elem == 0x01 && width >= 12 {
+        return decode_position(raw);
+    }
     match width {
         1 => SvValue::Byte(raw[0]),
         2 => SvValue::Short(read_i16be(raw, 0)),
         4 => decode_scalar(elem, raw),
         _ => SvValue::Raw(raw.iter().map(|b| format!("{b:02x}")).collect()),
+    }
+}
+
+/// POSITION 内建变体（8B 头 + N×f32 关节）。kconvars 渲染口径：
+/// 全 NaN = Uninitialized，已示教 = 空串（不展开值）。
+fn decode_position(raw: &[u8]) -> SvValue {
+    if raw.len() < 12 {
+        return SvValue::Raw(raw.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    let n = (raw.len() - 8) / 4;
+    let all_nan = (0..n).all(|k| {
+        let o = 8 + 4 * k;
+        u32::from_be_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]) == 0x7fff_ffff
+    });
+    if all_nan {
+        SvValue::Str("Uninitialized".to_string())
+    } else {
+        SvValue::Str(String::new())
     }
 }
 
@@ -135,9 +175,27 @@ fn decode_string(buf: &[u8], p: usize, maxlen: u8) -> (SvValue, usize) {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(content.len());
-        SvValue::Str(String::from_utf8_lossy(&content[..n]).into_owned())
+        let s = String::from_utf8_lossy(&content[..n]).into_owned();
+        SvValue::Str(s)
     };
     (v, p + width)
+}
+
+/// CONFIG 位域渲染（kconvars 口径）：`F R U T, 1, 1, 1`。
+/// 4B = t1,t2,t3 (i8) + bits：0x80=F/N、0x40=L/R、0x20=U/D、0x10=T/B。
+fn decode_config(raw: &[u8]) -> SvValue {
+    if raw.len() < 4 {
+        return SvValue::Raw(raw.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    let t1 = raw[0] as i8;
+    let t2 = raw[1] as i8;
+    let t3 = raw[2] as i8;
+    let bits = raw[3];
+    let l1 = if bits & 0x80 != 0 { 'F' } else { 'N' };
+    let l2 = if bits & 0x40 != 0 { 'L' } else { 'R' };
+    let l3 = if bits & 0x20 != 0 { 'U' } else { 'D' };
+    let l4 = if bits & 0x10 != 0 { 'T' } else { 'B' };
+    SvValue::Str(format!("{l1} {l2} {l3} {l4}, {t1}, {t2}, {t3}"))
 }
 
 /// 一个实例体内按 schema 字段序解码。返回 (next_off, 叶子)；失败 None（不污染输出）。
@@ -155,6 +213,15 @@ fn parse_instance(
         for f in &t.fields {
             let key = format!("{prefix}.{}", f.name);
             match f.kind {
+                0x01 => {
+                    // POSITION 内建变体（宽度随表示法，渲染口径见 decode_position）
+                    let w = pos_width(f.elem);
+                    if p + w > buf.len() {
+                        return None;
+                    }
+                    out.insert(key, decode_position(&buf[p..p + w]));
+                    p += w;
+                }
                 0x1f => {
                     let (v, np) = decode_string(buf, p, f.elem);
                     out.insert(key, v);
@@ -225,8 +292,9 @@ fn parse_instance(
                         }
                     }
                 }
-                0x20 => {
+                0x20 | 0x21 => {
                     // 数组：<cnt:u16be><width:u16be> + cnt×width
+                    // 0x21 = 复合元素数组（elem=0x01 时为 POSITION，60B/元素）
                     if p + 4 > buf.len() {
                         return None;
                     }
