@@ -397,6 +397,36 @@ fn fmt_svcheck(sv_path: &Path, txt_path: &Path) -> ExitCode {
     for m in rep.missing.iter().take(20) {
         println!("MISSING {m}");
     }
+    if !rep.diffs.is_empty() || !rep.missing.is_empty() {
+        // 按记录分组统计（缺口定位用）
+        use std::collections::BTreeMap;
+        let mut groups: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for d in &rep.diffs {
+            let rec = d
+                .split('.')
+                .next()
+                .unwrap_or(d)
+                .split('[')
+                .next()
+                .unwrap_or(d);
+            groups.entry(rec.to_string()).or_default().0 += 1;
+        }
+        for m in &rep.missing {
+            let rec = m
+                .split('.')
+                .next()
+                .unwrap_or(m)
+                .split('[')
+                .next()
+                .unwrap_or(m);
+            groups.entry(rec.to_string()).or_default().1 += 1;
+        }
+        let mut v: Vec<_> = groups.into_iter().collect();
+        v.sort_by_key(|(_, (d, m))| std::cmp::Reverse(*d.max(m)));
+        for (rec, (d, m)) in v.iter().take(15) {
+            println!("GROUP {rec}: diff={d} missing={m}");
+        }
+    }
     if !rep.absent_records.is_empty() {
         println!(
             "absent-records={} (kconvars defaults, not stored in binary)",
