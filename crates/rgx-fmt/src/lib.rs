@@ -1,9 +1,11 @@
 //! rgx-fmt — FANUC 文件格式层（B3 / M1，P1 交付）。
 //!
 //! 交付物：`.ls` 全语法读写、`.tp` 二进制解析（写 = 控制器编译回环 oracle）、
-//! 6 种 `.sv`、备份目录契约。对拍 oracle：tpLs.js（真源 ai-robot-backup-checker）。
+//! 6 种 `.sv`、备份目录契约。对拍 oracle：tpLs.js（真源 ai-robot-backup-checker）、
+//! kconvars 文本输出（`.sv`）。
 
 pub mod ls;
+pub mod sv;
 pub mod tp;
 
 /// `.ls` 文本的顶层段标记。

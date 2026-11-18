@@ -25,9 +25,10 @@ fn main() -> ExitCode {
         ["fmt", "roundtrip", path] => fmt_roundtrip(Path::new(path)),
         ["fmt", "crosscheck", jsonl] => fmt_crosscheck(Path::new(jsonl)),
         ["fmt", "tpcheck", jsonl] => fmt_tpcheck(Path::new(jsonl)),
+        ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
         _ => {
             eprintln!(
-                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl>]"
+                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl>|fmt svcheck <sv> <kconvars_txt>]"
             );
             ExitCode::from(2)
         }
@@ -362,5 +363,59 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
     } else {
         println!("CROSSCHECK OK");
         ExitCode::SUCCESS
+    }
+}
+
+fn fmt_svcheck(sv_path: &Path, txt_path: &Path) -> ExitCode {
+    let sv_bytes = match std::fs::read(sv_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read {}: {e}", sv_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let txt_bytes = match std::fs::read(txt_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read {}: {e}", txt_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let sv = match rgx_fmt::sv::SvFile::parse(&sv_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("PARSE FAIL {}: {e}", sv_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    // oracle 文本按字节 lossy 转串（GBK 内容两边同字节序列 mangling 一致，比较成立）。
+    let txt = String::from_utf8_lossy(&txt_bytes).into_owned();
+    let rep = rgx_fmt::sv::crosscheck_kconvars(&sv, &txt);
+    for d in rep.diffs.iter().take(20) {
+        println!("DIFF {d}");
+    }
+    for m in rep.missing.iter().take(20) {
+        println!("MISSING {m}");
+    }
+    if !rep.absent_records.is_empty() {
+        println!(
+            "absent-records={} (kconvars defaults, not stored in binary)",
+            rep.absent_records.len()
+        );
+    }
+    println!(
+        "svcheck {}: oracle-leaves={} match={} diff={} missing={} records={}",
+        sv_path.display(),
+        rep.oracle_leaves,
+        rep.matched,
+        rep.diffs.len(),
+        rep.missing.len(),
+        sv.records.len()
+    );
+    if rep.ok() {
+        println!("SVCHECK OK");
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
