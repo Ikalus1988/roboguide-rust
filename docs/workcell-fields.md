@@ -129,6 +129,18 @@ Systems/WList 段）+ `object/` 目录。
 - **修复路径**：① 还原件 = 把工位目录内 `*.frw.pocbak`（或原始副本）拷回
   `*.frw`，即愈；② 外改路线前置 = 破校验和（frw_crc.py issue #15）；
   ③ 备选 = RG 内部通道设值 + RG 自保存（校验和由 RG 自己维护）。
+- **E1 单字节对照·腿判定（2026-11-23 实测）**：弹窗序列全录（dlg_watch 2s 轮询）
+  ——外改加载出的**只有**「校验和不正确…从备份重载」单钮信息框（确定，无
+  「是否忽略」询问框，`mChecksumBypassed` 忽略腿在此加载路径不暴露）；后续
+  `IRobot2.get_SysVariables RPC 0x800706BA` / `RGCRobotControllers.
+  ChildSignalsEvent_OnChange` 均为机器人未起的下游噪声。⇒ **挡路 = 校验和腿
+  的「不可忽略形态」**（frw-crc.md §8 E1 分支①的变体：有校验和消息、无忽略询问）。
+- **读通道盲区表（别信阴性）**：`Rpc.read_var`(VMIP_READVA) 只认自己目录里的
+  标量/运动系变量（`$MOR_GRP[1].$CURRENT_ANG[1]`、`$SCR_GRP[1].$MCH_POS_X` ✅；
+  `$SHELL_ID`/`$UTOOL`/`$UFRAME` 全形态 ❌0x100006——含万年常量，**阴性不等于
+  不存在**）；`HttpKcl 'show var'` 是 KAREL 作用域（`$` 前缀必报 not defined）；
+  `Rpc.kcl`(CPKCL) 永远假成功 0x0（rg_rpc 文档明示）；KCL `TYPE` 走 HTTP GET
+  挂死、控制台多为死壳。$UFRAME 映射终审需 KAREL 注入或 TP GUI 通道。
 
 ## 5. 待勘清单
 
