@@ -18,7 +18,7 @@
 
 ## 2. 位姿存储定位（R558LAB 实证）
 
-### 2.1 用户坐标系 UFRAME ✅（已定位+改写验证）
+### 2.1 用户坐标系 UFRAME ✅已定位 / ⛔外改生效判负（2026-11-22，见 §4.3）
 
 `.frw` 内 `<UserFrames>` 段，每帧一条 XML 属性：
 
@@ -31,8 +31,10 @@
 - 六自由度 = XYZ（mm）+ WPR（deg），字符串小数 3 位。
 - 未设置的帧无 FrameX..FrameR 属性（`.frw.save` 版可证：RG 保存时才回写值）。
 - `UFrameNum` = 控制器 `$UFRAME[n]` 下标；`ID` 是工位内部对象 id。
-- **改写生效验证**：克隆工位改 XML → RG 加载 → KCL `TYPE $UFRAME[5]` 对读。
-  实测记录见 §4。
+- **改写生效验证（已做，判负）**：外改 XML 破坏 `.frw` 内嵌校验和 → RG 拒绝
+  完整加载（弹「工作单元文件的校验与不正确」模态框卡死引导），工位起不来、
+  「生效」无从谈起。A/B 实锤与对撞证据见 §4.3。**外改路线的前置 = 破校验和
+  （roboguide-mcp frw_crc.py issue #15，算法未破）**，或改走 RG 内部保存通道。
 
 ### 2.2 工具坐标系 UTOOL（EOATs 段）
 
@@ -49,6 +51,10 @@
 Systems/WList 段）+ `object/` 目录。
 
 ## 3. 改写工作流（安全纪律）
+
+> ⛔ **2026-11-22 起此工作流不可直接执行**：步骤 2 的外改会破坏 `.frw` 内嵌
+> 校验和，步骤 3 的加载必楔死（§4.3）。前置 = frw_crc.py issue #15 破解校验和，
+> 或把步骤 2-4 换成「RG 内部通道设值 + RG 保存」。
 
 1. `shutil.copytree` 克隆工位（排 AVIs/SavePoints/ShutdownBackup/tmp）；
 2. 只改克隆体 XML 属性值（不改 ID/Name 结构）；
@@ -95,10 +101,40 @@ Systems/WList 段）+ `object/` 目录。
     层2 环境 = FANUC 服务链楔死（State=Running 但 0 CPU 不应答）→ 换已知好
     工位对照也卡即锤定，钥匙 = 重启 `FANUC Robotics Motion Server` /
     `MPDataFilesService` / `FANUC_Server_License_Monitor`（需管理员）。
-    验证：services.txt 300s 内重写即恢复。**多实例同时中招 ⇒ 几乎必是环境层。**
+    验证：services.txt 300s 内重写即恢复。**多实例同时中招 ⇒ 几乎必是环境层**——
+    ⚠ 2026-11-22 例外实录：G13W+M4_BKTEST 双楔曾据此误判环境层，实际是**两个
+    工位都被外改过 .frw**（文件态）；对照组自身必须先验未染病（§4.3）。
+
+### 4.3 校验和判决（2026-11-22，G1.3 生效验证终判）
+
+- **弹窗证词**（卡死引导的元凶）：「工作单元文件的校验与不正确。在ROBOGUIDE的
+  外部编辑文件时发生。请尝试从工作单元目录内的备份重新加载。」——模态框卡住
+  加载线程 = frmSplash 冻结/CPU≈0/services.txt 不重写/logfile 无新写入，
+  症状与授权过期、服务链楔死、ESET 环境劣化高度相似（全机工位同死），极易误判。
+- **A/B 单变量实锤**（G13W）：`.frw` 外改版（137142B，11-19 17:09 哨兵写入）必楔；
+  还原 `.frw.pocbak` 原件（137057B）后 `RELAUNCH-OK HTTP-READY port=9000` 全绿。
+  同工位同环境唯一变量 = 外改。M4_BKTEST 同款（外改 11-20 02:03 → 此后全楔，
+  02:03 前的 01:47 引导正常）。
+- **弹窗非致命但不足以致活**：WM_CLOSE/真鼠标关掉弹窗后加载只走半步
+  （splash 关闭 +10MB）仍僵死——坏校验和的工位走不完加载链，必须还原文件。
+- **`.frw` UserFrames ↔ 控制器 `$UFRAME` 映射：未证实**。磁盘四路对撞
+  （Robot_1 *.SV/*.VR + cmosimg.bin + fromimg.bin，f32+f64 位型）对 UFrame1-4/25
+  坐标**零命中** → 强烈提示 UserFrames 是 ROBOGUIDE 布局层字段、不入控制器
+  存储（待破 CRC 后做「外改→加载→读回」正向实验终审）。
+- **读通道教训**：HttpKcl `show var` 只解析 `[PROG]VAR` 限定名（系统变量全报
+  not defined，`$SHELL_ID` 也一样——别被吓成「控制器没这变量」）；`TYPE`
+  走 HTTP GET 会挂死（超时+连接拒绝）。TCP 探针有致崩前科
+  （fanuc-rgcore-diagnostic-probe-triggers-controller-crash 课），ESET
+  崩溃链 MTBF 仍在（proxy/snpx/httpd → C0000005，2026-11-22 logfile 复现）。
+- **修复路径**：① 还原件 = 把工位目录内 `*.frw.pocbak`（或原始副本）拷回
+  `*.frw`，即愈；② 外改路线前置 = 破校验和（frw_crc.py issue #15）；
+  ③ 备选 = RG 内部通道设值 + RG 自保存（校验和由 RG 自己维护）。
 
 ## 5. 待勘清单
 
+- **`.frw` 校验和算法**（frw_crc.py issue #15）——外改路线的关键路径（§4.3）
+- **UserFrames↔$UFRAME 映射终审**：破 CRC 后做外改→加载→读回正向实验；
+  或走 RG 内部保存通道反向验证（设值→RG 保存→diff .frw）
 - UTOOL/EOAT 位姿属性（§2.2）
 - RobotInitialPositions 具体坐标编码
 - MultiSync.bin / layout 二进制区
