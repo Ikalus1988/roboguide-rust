@@ -39,6 +39,12 @@
   $MNUFRAME[k].$FIELD`，make_cm.py `user_frame` 段）。功能开关 `$USEUFRAME`
   （本机=TRUE）；`$MNUFRAMENUM` = 当前帧选择器。**控制器侧没有 `$UFRAME`
   这个名字**（840 变量目录在册的是 $MNUFRAME 族；0x100006=未知名）。
+- **写方向也解耦（11-23 终审补全）**：KCL `SET VAR $MNUFRAME[1,5].X=111`
+  写入实证（`Storage: SHADOW Access: RW : POSITION`，回读 111/222/333/10/20/30
+  全中；FRUIT 的 `.POSITION.X` 长成员形态反而不认，短成员 `.X` 是正解），
+  随后 RG 保存把 `.frw` **原样重写**（md5 不变）——控制器帧值不进 `.frw`。
+  **双向零流定案：`.frw` UserFrames 与控制器帧表完全解耦。** 另证：RG
+  序列化器同状态确定性重写（frw_crc E3 需要的同长度可重写性质成立）。
 - **改写生效验证（已做，判负）**：外改 XML 破坏 `.frw` 内嵌校验和 → RG 拒绝
   完整加载（弹「工作单元文件的校验与不正确」模态框卡死引导），工位起不来、
   「生效」无从谈起。A/B 实锤与对撞证据见 §4.3。**外改路线的前置 = 破校验和
