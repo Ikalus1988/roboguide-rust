@@ -18,7 +18,7 @@
 
 ## 2. 位姿存储定位（R558LAB 实证）
 
-### 2.1 用户坐标系 UFRAME ✅已定位 / ⛔外改生效判负（2026-11-22，见 §4.3）
+### 2.1 用户坐标系 ⛔映射证伪（2026-11-23 终审）：.frw UserFrames ≠ 控制器帧表
 
 `.frw` 内 `<UserFrames>` 段，每帧一条 XML 属性：
 
@@ -30,7 +30,15 @@
 
 - 六自由度 = XYZ（mm）+ WPR（deg），字符串小数 3 位。
 - 未设置的帧无 FrameX..FrameR 属性（`.frw.save` 版可证：RG 保存时才回写值）。
-- `UFrameNum` = 控制器 `$UFRAME[n]` 下标；`ID` 是工位内部对象 id。
+- ~~`UFrameNum` = 控制器 `$UFRAME[n]` 下标~~ **❌ 2026-11-23 证伪**：`.frw`
+  UserFrames 与控制器用户帧表**解耦**——控制器 `$MNUFRAME` 仅 9 槽（帧 10 起
+  0x100018 越界）而 `.frw` 有 99 槽；控制器帧 1-9 全零 vs `.frw` UFrame1-4
+  有真实坐标，加载零流。`UFrameNum` 只是工位侧编号。`ID` 是工位内部对象 id。
+  **用户坐标系真源 = 控制器 `$MNUFRAME[组,帧]`**（读：`Rpc.read_var`
+  `$MNUFRAME[1,n]` 回显 Group/Config/XYZ WPR；写：FRUIT .CM `SETVAR
+  $MNUFRAME[k].$FIELD`，make_cm.py `user_frame` 段）。功能开关 `$USEUFRAME`
+  （本机=TRUE）；`$MNUFRAMENUM` = 当前帧选择器。**控制器侧没有 `$UFRAME`
+  这个名字**（840 变量目录在册的是 $MNUFRAME 族；0x100006=未知名）。
 - **改写生效验证（已做，判负）**：外改 XML 破坏 `.frw` 内嵌校验和 → RG 拒绝
   完整加载（弹「工作单元文件的校验与不正确」模态框卡死引导），工位起不来、
   「生效」无从谈起。A/B 实锤与对撞证据见 §4.3。**外改路线的前置 = 破校验和
@@ -145,8 +153,9 @@ Systems/WList 段）+ `object/` 目录。
 ## 5. 待勘清单
 
 - **`.frw` 校验和算法**（frw_crc.py issue #15）——外改路线的关键路径（§4.3）
-- **UserFrames↔$UFRAME 映射终审**：破 CRC 后做外改→加载→读回正向实验；
-  或走 RG 内部保存通道反向验证（设值→RG 保存→diff .frw）
+- ~~UserFrames↔$UFRAME 映射终审~~ **已终审（11-23）：读方向证伪**（§2.1）。
+  尚存小尾巴：写方向（`$MNUFRAME` SETVAR → RG 保存 → diff .frw，验证是否
+  完全解耦）+ frw_crc E2 校验和槽位定位（RG 保存 diff 一并出）
 - UTOOL/EOAT 位姿属性（§2.2）
 - RobotInitialPositions 具体坐标编码
 - MultiSync.bin / layout 二进制区
