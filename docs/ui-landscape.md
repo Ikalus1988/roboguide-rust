@@ -60,7 +60,8 @@ egui 是「当时最成熟、经 Rerun 战斗验证的 Rust 原生 UI」；Bevy 
    场景资产走 glTF（工位/机器人模型），渲染判据 G2.3（50 万三角形 ≥30fps）进门禁。
 4. **管理型界面**：不动——checker 继续 Tauri/Web；如需联动，checker 调 rgx CLI/ffi
    （边界协议「引用不合并」继续有效）。
-5. **AI 面**：保持 CLI + 未来 MCP（RosieOS 同向）；UI 不做 agent 交互面。
+5. **AI 面**：**agent 接入控制是 rgx 正面设计目标**（CLI 机器可读/门禁一键/未来 MCP，
+   RosieOS 同向）；工作台 GUI 不承载 agent 交互，agent 与人共用同一引擎、双受众并重。
 
 ## 五、未决问题（立项时拍板）
 
