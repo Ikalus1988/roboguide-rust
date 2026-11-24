@@ -88,12 +88,13 @@ rgx-cli（不动）                     — scan/gate/tpcheck/tpbytes 是引擎�
   `D:\roboguide-rust-data\`（.gitignore 兜底）
 - `result.json`/门禁一键复跑纪律照旧；每里程碑判据必须可机器判定的部分有命令
 
-## 八、待拍板（立项书批准即开工）
+## 八、拍板记录（原待拍板项）
 
-1. M0 spike 现在开？（1–2 天，产出=回放口径附录 + 10 条对拍样例 1 条）
-2. Bevy 目标版本锁定哪一支（滞后 1 版口径下建议锁定当期稳定小版本，M1 开工时定）
-3. 应用壳产品名：`rgx workbench`（子命令式）或独立 `rgx-gui.exe`（建议后者，免安装双击
-   与 CLI 分发形态一致）
+1. ~~M0 spike 现在开？~~ **已开并完成**（2026-11-24，附录 A；顺手起了 M1 切片，见附录 B）
+2. ~~Bevy 版本锁~~ **锁 bevy =0.20.1 + bevy_egui =0.43.1**（bevy_egui 0.43 只认 ^0.20，
+   生态位约束了「滞后 1 版」落点；精确版本钉死，下个 minor 按滞后策略单独排期）
+3. ~~产品名~~ **独立 `rgx-gui` 二进制**（feature `workbench` 启用；免安装双击形态与
+   CLI 分发一致，M1 打包时进 zip）
 
 ---
 
@@ -128,3 +129,32 @@ Spatial3DView 解决）；防火墙弹窗不给权限不影响本地 .rrd 回放
 **M0 顺手沉淀**：crates.io 直连在国内网络会挂起（cargo add 实测），本机
 `~/.cargo/config.toml` 已配 rsproxy 稀疏镜像；rerun 0.43 API 位移实录
 （`log_timeless`→`log_static`，`set_time_sequence` 保留）。
+
+---
+
+## 附录 B：M1 竖切首验（2026-11-24，接 M0 同日）
+
+**交付**：`rgx-gui`（feature `workbench`，Bevy 0.20.1 + egui/bevy_egui 0.43.1）——
+窗口 + egui 控制台（标签/程序/机型/样本、播放/倍速/时间轴滑杆、J1..J6 实时读数、
+中文备注输入）+ 3D 关节空间幽灵线 + 游标球 + 坐标轴参考线 + 轨迹包围盒自动取景。
+
+**验收截图**（roboguide-rust-data/golden/）：`m1_workbench_shot4.png`——RGXMOVE4_r1
+青色幽灵线全程可见、游标沿线走（t=689ms）、J 读数与 golden 逐值一致
+（J1=50/J2=-10/J3=10）；中文渲染正常（雅黑注入）；轨迹呈直线与 G1.5 共线性
+分析（方向 (1,-1,1)）互证。`m1_workbench_shot3.png` 为中文修复后形态。
+一键复跑：`cargo run -p rgx-viz --features workbench --bin rgx-gui -- <report.json>`。
+
+**M1 中沉淀的坑（API 位移实录）**：
+- egui 0.36 面板重构：`SidePanel` 删除、统一 `Panel` 且只作用于 Ui（Context 直挂
+  已废弃）→ M1 切片用固定 `Window` 当控制台，面板化留后续
+- `Camera3d` 是带字段结构体（`::default()`），`Camera2d` 是单元结构体
+- `FontDefinitions.font_data` 现为 `Arc<FontData>`（`FontData::from_owned`）；
+  egui 默认字体无 CJK，系统 `msyh.ttc` 运行时注入（不入仓，无字体授权问题）
+- cargo 管道 `| tail` 会吞退出码（一次假阴性教训）：构建判活用 `test -x` 兜底
+
+**特征隔离已生效**：`workbench` 非默认 feature，门禁快层
+（cargo build/test --workspace）不拉 Bevy（全量测试 12 套件含 replay 不含 bevy）。
+
+**M1 剩余（后续迭代）**：多报告工程树、面板化布局、时间轴编辑、TCP 幽灵线
+（待 P3 FK）、IME 输入实测（中文显示已验，输入探针控件已放）、`rgx-gui` 进
+发包 zip（M1 收口时）。

@@ -6,6 +6,7 @@
 /// 视口目标帧率（门 2 判据 G2.3）。
 pub const TARGET_FPS: u32 = 30;
 
+#[cfg(feature = "replay")]
 pub mod replay;
 
 #[cfg(test)]

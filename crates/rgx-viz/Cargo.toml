@@ -6,6 +6,27 @@ license.workspace = true
 repository.workspace = true
 description = "Visualization: wgpu viewport, trajectory ghost trail, collision highlighting (P2)"
 
+[features]
+# 默认 = M0 回放链（rerun）。workbench（Bevy 壳）显式启用，
+# 门禁快层 cargo build/test --workspace 不拉 Bevy（章程 CI 预算条款）。
+default = ["replay"]
+replay = ["dep:rerun"]
+workbench = ["dep:bevy", "dep:bevy_egui"]
+
 [dependencies]
-rerun = "0.43.2"
+rerun = { version = "=0.43.2", optional = true }
 rgx-drive = { path = "../rgx-drive" }
+# 版本锁（章程附录 A）：bevy_egui 0.43 只认 ^0.20 ⇒ 锁 0.20.1；
+# 下个 bevy minor 出来后按「滞后 1 版」策略单独排期升级。
+bevy = { version = "=0.20.1", optional = true }
+bevy_egui = { version = "=0.43.1", optional = true }
+
+[[bin]]
+name = "rgx-replay"
+path = "src/bin/rgx-replay.rs"
+required-features = ["replay"]
+
+[[bin]]
+name = "rgx-gui"
+path = "src/bin/rgx-gui.rs"
+required-features = ["workbench"]
