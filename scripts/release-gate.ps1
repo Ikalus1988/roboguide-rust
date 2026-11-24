@@ -41,7 +41,32 @@ Invoke-Gate "artifact smoke: rgx --version" {
     }
 }
 
-# P1+ layers land here: corpus round-trip sweep (tpLs.js oracle), golden diff regression.
+# P1 layer: corpus sweep against tpLs.js oracle (comparable surface) + byte
+# second-verification. Corpora live outside the repo (data policy); when the
+# JSONL is absent the layer reports SKIP and does not block (e.g. CI without
+# data). Regenerate JSONLs with scripts/crosscheck_tp.mjs / crosscheck_tpls.mjs.
+$corpusDir = if ($env:RGX_CORPUS_DIR) { $env:RGX_CORPUS_DIR } else { "D:\roboguide-rust-data" }
+
+function Invoke-Gate-Corpus([string]$name, [string]$file, [scriptblock]$block) {
+    if (-not (Test-Path $file)) {
+        Write-Host "---- $name [SKIP: $file not found]"
+        $script:results += [PSCustomObject]@{ Name = "$name [SKIP no corpus]"; Ok = $true; Sec = 0 }
+        return
+    }
+    Invoke-Gate $name $block
+}
+
+Invoke-Gate-Corpus "tpcheck: 527 .tp vs tpLs oracle" "$corpusDir\tpcheck_corpus.jsonl" {
+    cargo run -q -p rgx-cli -- fmt tpcheck "$corpusDir\tpcheck_corpus.jsonl"
+}
+Invoke-Gate-Corpus "tpbytes: position byte round-trip" "$corpusDir\tpcheck_corpus.jsonl" {
+    cargo run -q -p rgx-cli -- fmt tpbytes "$corpusDir\tpcheck_corpus.jsonl"
+}
+Invoke-Gate-Corpus "crosscheck: .ls/.tp pairs vs tpLs oracle" "$corpusDir\ls_pairs_rg_all.jsonl" {
+    cargo run -q -p rgx-cli -- fmt crosscheck "$corpusDir\ls_pairs_rg_all.jsonl"
+}
+
+# P2+ layers land here: golden diff regression.
 
 Write-Host ""
 Write-Host "===================================================="

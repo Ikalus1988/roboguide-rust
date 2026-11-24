@@ -1,4 +1,5 @@
 /target
+/dist
 
 # 数据政策：产线备份、语料、金标准数据一律不入库（真源在本地 D:\roboguide-rust-data\）。
 # 合成夹具确需入库时，放 tests/fixtures/ 并在 PR 说明来源为合成数据。
