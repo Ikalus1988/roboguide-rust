@@ -61,7 +61,7 @@ if ($out -notmatch [regex]::Escape($ver)) {
 # (happened once: an identical version string hid a one-commit-old build).
 # every shipped subcommand must appear in the binary's usage line.
 $usage = & (Join-Path $stage "rgx.exe") __fingerprint__ 2>&1 | Out-String
-foreach ($cap in @("golden selfcheck", "fmt tpcheck", "fmt tpbytes", "fmt crosscheck", "fmt svcheck", "fmt roundtrip")) {
+foreach ($cap in @("scan", "golden selfcheck", "fmt tpcheck", "fmt tpbytes", "fmt crosscheck", "fmt svcheck", "fmt roundtrip")) {
     if ($usage -notmatch [regex]::Escape($cap)) {
         Write-Host "package: capability missing in binary: '$cap' (stale build?)"
         Write-Host "usage was: $usage"

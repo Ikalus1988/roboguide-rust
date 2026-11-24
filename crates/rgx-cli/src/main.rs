@@ -8,14 +8,31 @@ use rgx_drive::golden::{self, DiffTolerances};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    use std::io::IsTerminal;
     match argv.as_slice() {
-        [] | ["--version"] => {
+        // 双击启动：交互式批扫（拖入/粘贴文件夹）。管道/脚本无终端时打用法。
+        [] => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                interactive_scan()
+            } else {
+                print_usage();
+                ExitCode::from(2)
+            }
+        }
+        ["--version"] => {
             println!(
                 "rgx {} (roboguide-rust, phase P0)",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
         }
+        // 拖放/单路径：目录整扫或单文件检查，双击形态驻窗等回车
+        [p] if !p.starts_with('-') && (Path::new(p).is_dir() || Path::new(p).is_file()) => {
+            let code = scan_entry(Path::new(p));
+            pause_if_interactive();
+            code
+        }
+        ["scan", p] => scan_entry(Path::new(p)),
         ["gates"] => {
             println!("gate commands land with each phase gate (see docs/acceptance-gates.md)");
             ExitCode::SUCCESS
@@ -32,11 +49,320 @@ fn main() -> ExitCode {
         ["fmt", "tpbytes", jsonl] => fmt_tpbytes(Path::new(jsonl)),
         ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
         _ => {
-            eprintln!(
-                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>]"
-            );
+            print_usage();
             ExitCode::from(2)
         }
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>]"
+    );
+}
+
+/// 双击/拖放形态：终端交互 stdin 时结束后驻窗，等回车再关（防闪退）。
+fn pause_if_interactive() {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        println!();
+        println!("按回车退出…");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+}
+
+fn strip_quotes(s: &str) -> &str {
+    s.trim().trim_matches('"').trim()
+}
+
+/// 双击启动的交互式批扫：横幅 → 拖入/粘贴文件夹 → 扫描 → 驻窗。
+fn interactive_scan() -> ExitCode {
+    println!(
+        "rgx {} — FANUC 机器人程序批处理检查（免安装）",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("能力：.tp 解析+位置字节验证 / .ls 读写保真 / .sv 控制器数据解析");
+    println!();
+    println!("把备份文件夹拖进本窗口（或粘贴路径），回车开始扫描：");
+    let code = loop {
+        print!("> ");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => break ExitCode::SUCCESS, // EOF/关闭窗口
+            Ok(_) => {}
+        }
+        let p = strip_quotes(&line);
+        if p.is_empty() {
+            break ExitCode::SUCCESS;
+        }
+        let path = Path::new(p);
+        if path.is_dir() || path.is_file() {
+            break scan_entry(path);
+        }
+        println!("路径不存在：{p}（可直接把文件夹拖进本窗口）");
+    };
+    pause_if_interactive();
+    code
+}
+
+fn scan_entry(path: &Path) -> ExitCode {
+    if path.is_dir() {
+        scan_dir(path)
+    } else {
+        scan_file(path)
+    }
+}
+
+/// 单文件检查（拖放单个 .ls/.tp/.sv 时）。
+fn scan_file(f: &Path) -> ExitCode {
+    let ext = f
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let raw = match std::fs::read(f) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("✗ 读取失败 {}：{e}", f.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("检查：{}", f.display());
+    match ext.as_str() {
+        "ls" => match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
+            Err(e) => {
+                println!("  ✗ 不是可解析的 .ls 程序：{e}");
+                ExitCode::FAILURE
+            }
+            Ok(ls) => {
+                let mut issues = 0;
+                if ls.to_bytes() != &raw[..] {
+                    println!("  ✗ 字节往返不保真（读写有丢失）");
+                    issues += 1;
+                }
+                if ls.pos_blocks_seen != ls.positions.len() {
+                    println!(
+                        "  ✗ 位置块静默丢失：看到 {} 解析 {}",
+                        ls.pos_blocks_seen,
+                        ls.positions.len()
+                    );
+                    issues += 1;
+                }
+                println!(
+                    "  ✓ 程序解析 OK：语句 {} / 运动 {} / 位置 {}",
+                    ls.statements.len(),
+                    ls.statements
+                        .iter()
+                        .filter(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Motion(_)))
+                        .count(),
+                    ls.positions.len()
+                );
+                verdict(issues)
+            }
+        },
+        "tp" => match rgx_fmt::tp::TpFile::parse(&raw) {
+            Err(e) if e.starts_with("blank") => {
+                println!("  – 空白 .tp（全 0xFF），无可检查内容");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                println!("  ✗ .tp 解析失败：{e}");
+                ExitCode::FAILURE
+            }
+            Ok(tp) => {
+                let mut issues = 0;
+                let mut positions = 0;
+                for p in &tp.positions {
+                    positions += 1;
+                    let diffs = p.verify_bytes();
+                    if !diffs.is_empty() {
+                        issues += 1;
+                        println!(
+                            "  ✗ P[{}] 字节验证 {} 处：{}",
+                            p.index,
+                            diffs.len(),
+                            diffs[0]
+                        );
+                    }
+                }
+                println!(
+                    "  ✓ .tp 解析 OK：指令 {} / 位置 {}（字节验证）",
+                    tp.instructions.len(),
+                    positions
+                );
+                verdict(issues)
+            }
+        },
+        "sv" => match rgx_fmt::sv::SvFile::parse(&raw) {
+            Err(e) => {
+                println!("  ✗ .sv 解析失败：{e}");
+                ExitCode::FAILURE
+            }
+            Ok(sv) => {
+                println!("  ✓ .sv 解析 OK：类型 {}", sv.types.len());
+                ExitCode::SUCCESS
+            }
+        },
+        _ => {
+            println!("  不支持的文件类型：.{ext}（支持 .ls / .tp / .sv）");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn verdict(issues: usize) -> ExitCode {
+    if issues == 0 {
+        println!("结果：✓ 通过");
+        ExitCode::SUCCESS
+    } else {
+        println!("结果：✗ 发现 {issues} 处问题");
+        ExitCode::FAILURE
+    }
+}
+
+/// 目录整扫：.ls 读写保真 / .tp 解析+位置字节验证 / .sv 解析，同名对计数。
+fn scan_dir(root: &Path) -> ExitCode {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    println!("扫描：{}", root.display());
+    let mut issues: Vec<String> = Vec::new();
+    let (mut ls_n, mut ls_prog, mut ls_skip, mut tp_n, mut tp_blank, mut sv_n) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut motions, mut positions, mut byte_bad) = (0usize, 0usize, 0usize);
+    let mut stems: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for f in &files {
+        let ext = f
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let dir = f
+            .parent()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let stem = f
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "ls" => {
+                ls_n += 1;
+                stems.insert((dir.clone(), format!("{stem}.ls")));
+                let raw = match std::fs::read(f) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        issues.push(format!("{}: read {e}", f.display()));
+                        continue;
+                    }
+                };
+                match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
+                    Err(_) => ls_skip += 1, // 报警日志等非程序 .ls
+                    Ok(ls) => {
+                        ls_prog += 1;
+                        motions += ls
+                            .statements
+                            .iter()
+                            .filter(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Motion(_)))
+                            .count();
+                        positions += ls.positions.len();
+                        if ls.to_bytes() != &raw[..] {
+                            issues.push(format!("{}: 字节往返不保真", f.display()));
+                        }
+                        if ls.pos_blocks_seen != ls.positions.len() {
+                            issues.push(format!(
+                                "{}: 位置块静默丢失 seen={} parsed={}",
+                                f.display(),
+                                ls.pos_blocks_seen,
+                                ls.positions.len()
+                            ));
+                        }
+                    }
+                }
+            }
+            "tp" => {
+                tp_n += 1;
+                stems.insert((dir, format!("{stem}.tp")));
+                let raw = match std::fs::read(f) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        issues.push(format!("{}: read {e}", f.display()));
+                        continue;
+                    }
+                };
+                match rgx_fmt::tp::TpFile::parse(&raw) {
+                    Err(e) if e.starts_with("blank") => tp_blank += 1,
+                    Err(e) => issues.push(format!("{}: 解析失败 {e}", f.display())),
+                    Ok(tp) => {
+                        for p in &tp.positions {
+                            let diffs = p.verify_bytes();
+                            if !diffs.is_empty() {
+                                byte_bad += 1;
+                                issues.push(format!(
+                                    "{}: P[{}] 字节验证 {} 处（{}…）",
+                                    f.display(),
+                                    p.index,
+                                    diffs.len(),
+                                    diffs[0]
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "sv" => {
+                sv_n += 1;
+                let raw = match std::fs::read(f) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        issues.push(format!("{}: read {e}", f.display()));
+                        continue;
+                    }
+                };
+                if let Err(e) = rgx_fmt::sv::SvFile::parse(&raw) {
+                    issues.push(format!("{}: .sv 解析失败 {e}", f.display()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let pairs = stems
+        .iter()
+        .filter(|(d, s)| {
+            s.ends_with(".ls") && stems.contains(&(d.clone(), s.replace(".ls", ".tp")))
+        })
+        .count();
+    println!(
+        "  .ls  文件 {ls_n}：程序 {ls_prog} / 非程序跳过 {ls_skip}，运动 {motions}，位置 {positions}"
+    );
+    println!("  .tp  文件 {tp_n}：空白 {tp_blank}，位置字节验证坏 {byte_bad}");
+    println!("  .sv  文件 {sv_n}");
+    println!("  同名 .ls/.tp 对 {pairs}（字段级对拍需 oracle 环境，本模式只做解析保真）");
+    for i in issues.iter().take(20) {
+        println!("  ✗ {i}");
+    }
+    if issues.len() > 20 {
+        println!("  ……（其余 {} 处省略）", issues.len() - 20);
+    }
+    if issues.is_empty() {
+        println!("结果：✓ 全部通过");
+        ExitCode::SUCCESS
+    } else {
+        println!("结果：✗ 发现 {} 处问题", issues.len());
+        ExitCode::FAILURE
     }
 }
 
@@ -679,5 +1005,21 @@ fn fmt_svcheck(sv_path: &Path, txt_path: &Path) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_quotes_handles_console_dragdrop_paste() {
+        // 拖放进 Windows 控制台会带引号/空白
+        assert_eq!(
+            strip_quotes(r#"  "D:\backups\cell a"  "#),
+            r"D:\backups\cell a"
+        );
+        assert_eq!(strip_quotes(r"D:\plain"), r"D:\plain");
+        assert_eq!(strip_quotes(r#""""#), "");
     }
 }
