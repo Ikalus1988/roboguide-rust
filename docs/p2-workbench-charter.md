@@ -158,3 +158,24 @@ Spatial3DView 解决）；防火墙弹窗不给权限不影响本地 .rrd 回放
 **M1 剩余（后续迭代）**：多报告工程树、面板化布局、时间轴编辑、TCP 幽灵线
 （待 P3 FK）、IME 输入实测（中文显示已验，输入探针控件已放）、`rgx-gui` 进
 发包 zip（M1 收口时）。
+
+---
+
+## 附录 C：M1 迭代二（2026-11-24 夜场二，多报告 + 面板化 + IME 实测 + 打包）
+
+**交付**（对附录 B「M1 剩余」逐项）：
+
+| 项 | 状态 | 判据 |
+|---|---|---|
+| 多报告工程树 | ✅ | 左栏工程树 5 报告可点选；`--track N` 亦可初始选中；切换即重构相机取景/游标球缩放/窗口标题，J 读数跟着换（截图 `roboguide-rust-data/golden/m1_iter_shot_switch.png`） |
+| 面板化布局 | ✅ | egui 0.36 Panel：左栏=工程树+报告信息+中文备注，顶栏=播放/倍速/时间轴，底栏=J 读数，中央留 3D（根 Ui 铺 `LayerId::background()` 后挂面板，CentralPanel 不占） |
+| IME 输入实测 | ✅ | **微软拼音真机组合全链通**：预编辑「a」下划线渲染 + 候选窗正确定位 + 「zhongwen」→空格提交「中文」落备注框（截图 `m1_iter_ime_ascii.png`/`m1_iter_ime_pinyin.png`）。驱动=`scripts/win_input_probe.py`（SendInput VK 键；KEYEVENTF_UNICODE 与裸 WM_CHAR 均不达 winit，VK 键走 TranslateMessage 配对才通） |
+| rgx-gui 进发包 zip | ✅ | `package-release.ps1` 构建 `--features workbench` 的 rgx-gui.exe 入 zip/dist/SHA256SUMS，冒烟=无参打 `usage: rgx-gui` 退出码 2 |
+| G2.3 十条对拍抽样启动 | ✅ | 协议=[g23-sampling.md](g23-sampling.md)（抽样=精确采样点，n/4 与 3n/4，2×5 报告）；生成器=`scripts/g23_shots.py`（`--track/--t` 定格出图 + manifest + `--verify` 机检）；RG 侧截图待采集器专场 |
+
+**顺手修掉的实测缺陷**：游标球固定半径把小轨迹整屏吞掉 → 随取景半径 5% 缩放
+（十字线同）；窗口 800 逻辑高超出工作区被任务栏压住底栏 → 钉 1200×700；
+抓图 `GetWindowRect` 含 DWM 阴影边距 → `DwmGetWindowAttribute` 可见边界。
+
+**M1 仍在后续**：时间轴编辑、TCP 幽灵线（待 P3 FK）、G2.3 RG 侧出图与终判
+（需 RG 现场腿）、50 万三角形 ≥30fps（M2 判据）。
