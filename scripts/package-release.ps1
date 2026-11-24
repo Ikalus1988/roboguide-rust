@@ -57,15 +57,27 @@ if ($out -notmatch [regex]::Escape($ver)) {
     exit 1
 }
 
+# capability fingerprint: guard against a version-identical stale binary
+# (happened once: an identical version string hid a one-commit-old build).
+# every shipped subcommand must appear in the binary's usage line.
+$usage = & (Join-Path $stage "rgx.exe") __fingerprint__ 2>&1 | Out-String
+foreach ($cap in @("golden selfcheck", "fmt tpcheck", "fmt tpbytes", "fmt crosscheck", "fmt svcheck", "fmt roundtrip")) {
+    if ($usage -notmatch [regex]::Escape($cap)) {
+        Write-Host "package: capability missing in binary: '$cap' (stale build?)"
+        Write-Host "usage was: $usage"
+        exit 1
+    }
+}
+Write-Host "capability fingerprint: OK"
+
 $zipName = "rgx-v$ver-win-x64.zip"
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $dist $zipName) -Force
 
 $zipHash = (Get-FileHash (Join-Path $dist $zipName) -Algorithm SHA256).Hash.ToLower()
 $exeHash = (Get-FileHash (Join-Path $dist "rgx.exe") -Algorithm SHA256).Hash.ToLower()
-@(
-    "$zipHash  $zipName",
-    "$exeHash  rgx.exe"
-) | Set-Content (Join-Path $dist "SHA256SUMS") -Encoding ascii
+# LF 行尾：SHA256SUMS 要能在 Unix 侧 sha256sum -c 直接校验（CRLF 会噎住）
+$sums = "$zipHash  $zipName`n$exeHash  rgx.exe`n"
+[System.IO.File]::WriteAllText((Join-Path $dist "SHA256SUMS"), $sums, [System.Text.Encoding]::ASCII)
 
 Remove-Item $stage -Recurse -Force
 
