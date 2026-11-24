@@ -65,6 +65,9 @@ Invoke-Gate-Corpus "tpbytes: position byte round-trip" "$corpusDir\tpcheck_corpu
 Invoke-Gate-Corpus "crosscheck: .ls/.tp pairs vs tpLs oracle" "$corpusDir\ls_pairs_rg_all.jsonl" {
     cargo run -q -p rgx-cli -- fmt crosscheck "$corpusDir\ls_pairs_rg_all.jsonl"
 }
+Invoke-Gate-Corpus "golden selfcheck: G1.5 zero-claim" "$corpusDir\golden" {
+    cargo run -q -p rgx-cli -- golden selfcheck "$corpusDir\golden"
+}
 
 # P2+ layers land here: golden diff regression.
 

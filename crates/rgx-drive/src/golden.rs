@@ -305,6 +305,36 @@ pub fn rebase_to_onset(report: &GoldenReport, eps_deg: f64) -> GoldenReport {
     out
 }
 
+/// 中点加密：在相邻采样对之间插入线性插值中点（G1.5 的 0 宣证通道）。
+///
+/// 原采样点是加密序列的**结点**，`diff_aligned(orig, refine(orig))` 必须恰好
+/// 零偏差——若不为 0，是差分管道自己造偏差（插值/栅格/比较逻辑有 bug），
+/// 与采集数据无关。这就是「差分恒等于 0」的机器判据。
+pub fn refine_with_midpoints(report: &GoldenReport) -> GoldenReport {
+    let mut out = report.clone();
+    let mut samples: Vec<GoldenSample> = Vec::with_capacity(report.samples.len() * 2);
+    for w in report.samples.windows(2) {
+        samples.push(w[0].clone());
+        let (a, b) = (&w[0], &w[1]);
+        let t = (a.t_ms + b.t_ms) / 2;
+        if t == a.t_ms || t == b.t_ms {
+            continue; // 整数毫秒放不下中点，跳过（结点对不受影响）
+        }
+        let span = (b.t_ms - a.t_ms) as f64;
+        let u = (t - a.t_ms) as f64 / span;
+        let mut j = [0.0f64; 6];
+        for (c, jc) in j.iter_mut().enumerate() {
+            *jc = a.j_deg[c] + (b.j_deg[c] - a.j_deg[c]) * u;
+        }
+        samples.push(GoldenSample { t_ms: t, j_deg: j });
+    }
+    if let Some(last) = report.samples.last() {
+        samples.push(last.clone());
+    }
+    out.samples = samples;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +424,26 @@ mod tests {
     #[test]
     fn parse_gives_error_context() {
         assert!(parse("{not json").unwrap_err().contains("parse error"));
+    }
+
+    #[test]
+    fn refine_midpoints_keep_knots_exact() {
+        // G1.5 0 宣证：原采样是加密序列的结点 ⇒ 对拍必须恰好零偏差。
+        let a = report_with(
+            vec![
+                sample(0, 0.0),
+                sample(100, 1.0),
+                sample(300, 5.0),
+                sample(301, 5.1),
+            ],
+            7.0,
+        );
+        let r = refine_with_midpoints(&a);
+        // 3 个可插入区间（(0,100) (100,300) (300,301 间隔 1ms 放不下跳过））
+        assert_eq!(r.samples.len(), a.samples.len() + 2);
+        let d = diff_aligned(&a, &r, DiffTolerances::default());
+        assert!(d.is_clean(), "violations: {:?}", d.violations);
+        assert_eq!(d.max_joint_dev_deg, 0.0);
     }
 
     #[test]

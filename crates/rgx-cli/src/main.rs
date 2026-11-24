@@ -22,6 +22,7 @@ fn main() -> ExitCode {
         }
         ["golden", "validate", path] => golden_validate(Path::new(path)),
         ["golden", "diff", a, b, rest @ ..] => golden_diff(Path::new(a), Path::new(b), rest),
+        ["golden", "selfcheck", rest @ ..] => golden_selfcheck(rest),
         ["fmt", "roundtrip", path] => fmt_roundtrip(Path::new(path)),
         ["fmt", "crosscheck", jsonl, rest @ ..] => {
             fmt_crosscheck(Path::new(jsonl), rest.first().map(Path::new))
@@ -32,7 +33,7 @@ fn main() -> ExitCode {
         ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
         _ => {
             eprintln!(
-                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt svcheck <sv> <kconvars_txt>]"
+                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>]"
             );
             ExitCode::from(2)
         }
@@ -111,6 +112,98 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
     } else {
         println!("DIFF DIRTY ({} violations)", r.violations.len());
         ExitCode::FAILURE
+    }
+}
+
+/// `golden selfcheck <files-or-dirs...>` — G1.5 的 0 宣证：差分管道自洽性。
+/// 逐报告两条机器判据，必须恰好零偏差：
+/// ① 自差分 `diff(r, r) = 0`；② 中点加密自差分 `diff(r, refine(r)) = 0`
+/// （原采样是加密序列的结点，任何非零偏差都是管道自己造的）。
+fn golden_selfcheck(args: &[&str]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("usage: rgx golden selfcheck <report.json | dir>...");
+        return ExitCode::from(2);
+    }
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for a in args {
+        let p = Path::new(a);
+        if p.is_dir() {
+            let mut ents: Vec<std::path::PathBuf> = std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|x| {
+                            x.extension()
+                                .map(|e| e.eq_ignore_ascii_case("json"))
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ents.sort();
+            files.extend(ents);
+        } else {
+            files.push(p.to_path_buf());
+        }
+    }
+    let tol = rgx_drive::golden::DiffTolerances::default();
+    let (mut total, mut ok, mut invalid, mut shown) = (0usize, 0usize, 0usize, 0usize);
+    for f in &files {
+        total += 1;
+        let rep = match load_report(f) {
+            Ok(r) => r,
+            Err(e) => {
+                if shown < 20 {
+                    println!("FAIL {}: {e}", f.display());
+                    shown += 1;
+                }
+                continue;
+            }
+        };
+        // 前置 validate：坏数据（空样本等）判 INVALID，不算 0 宣证失败
+        if let Err(errs) = rep.validate() {
+            invalid += 1;
+            if shown < 20 {
+                println!("INVALID {}: {}", f.display(), errs.join("; "));
+                shown += 1;
+            }
+            continue;
+        }
+        let refined = golden::refine_with_midpoints(&rep);
+        let d1 = golden::diff_aligned(&rep, &rep, tol);
+        let d2 = golden::diff_aligned(&rep, &refined, tol);
+        let mut errs = Vec::new();
+        if !d1.is_clean() || d1.max_joint_dev_deg != 0.0 {
+            errs.push(format!(
+                "self diff: dev {:.6} violations {:?}",
+                d1.max_joint_dev_deg, d1.violations
+            ));
+        }
+        if !d2.is_clean() || d2.max_joint_dev_deg != 0.0 {
+            errs.push(format!(
+                "refine diff: dev {:.6} violations {:?}",
+                d2.max_joint_dev_deg, d2.violations
+            ));
+        }
+        if errs.is_empty() {
+            ok += 1;
+        } else if shown < 20 {
+            println!("FAIL {}", f.display());
+            for e in &errs {
+                println!("   {e}");
+            }
+            shown += 1;
+        }
+    }
+    println!(
+        "selfcheck reports={total} ok={ok} invalid={invalid} bad={}",
+        total - ok - invalid
+    );
+    if total == 0 || ok < total {
+        ExitCode::FAILURE
+    } else {
+        println!("SELFCHECK OK (0-宣证：差分管道零自造偏差)");
+        ExitCode::SUCCESS
     }
 }
 
