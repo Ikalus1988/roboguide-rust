@@ -27,6 +27,9 @@ P2 可视化+碰撞+工具链（8–20 周）──门2──▶ P3 运动学内
 
 ## P2 · 可视化 + 工位 + 碰撞 + 工具链（第 8–20 周）
 
+> 工作台 UI 立项书见 [p2-workbench-charter.md](p2-workbench-charter.md)（Bevy+egui 基座、
+> 里程碑 M0–M4、门 2 挂接；选型依据 [ui-landscape.md](ui-landscape.md)）。
+
 1. `rgx-geom`：连杆网格库（主力机型 ≥10 款）、BVH、碰撞双模式（实时接触/穷举+间隙体）
 2. `rgx-viz`：动画、轨迹幽灵线、碰撞高亮、可达性云图
 3. 工位编辑：STEP/STL/IGES 导入（IGES 走分件管线）、夹具摆放、自有工位格式

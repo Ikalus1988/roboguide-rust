@@ -53,7 +53,7 @@ egui 是「当时最成熟、经 Rerun 战斗验证的 Rust 原生 UI」；Bevy 
 ## 四、建议（分阶段，与门禁对齐）
 
 1. **现在**：CLI 双击扫描已覆盖免安装日常（11-24 已发）；不加管理 GUI。
-2. **P2 前置 spike（1–2 天）**：rgx-drive golden 轨迹 → Rerun log → 时间轴回放
+2. **P2 前置 spike（1–2 天）**（已立项：[p2-workbench-charter.md](p2-workbench-charter.md) M0）：rgx-drive golden 轨迹 → Rerun log → 时间轴回放
    「幽灵线」，对 RG 截图抽样——直接服务 G2.3 判据，先验证回放口径再谈工作台。
 3. **P2 工作台立项**：**Bevy + egui** 为基座（rgx-viz 单 crate 演进为应用壳），
    版本策略=滞后 Bevy 1 个小版本、升级单独排期（Reddit r/rust 商业实证）；
