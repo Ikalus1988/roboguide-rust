@@ -17,8 +17,8 @@
 | # | 判据 | 度量 |
 |---|---|---|
 | G1.1 | .ls 往返零丢失 | 语料 ≥200 个 .ls 读→写→控制器加载成功，语句级字段 100% 对拍 tpLs.js |
-| G1.2 | .tp 解析正确 | 抽样 ≥100 个 .tp，结构化输出与 tpLs.js 一致率 100% |
-| G1.3 | workcell 字段表 v0 | 至少定位并改写生效 1 类位姿（R558LAB 实证） |
+| G1.2 | .tp 解析正确 | ✅ 已收口（11-24）：工位语料 527 个 .tp 全量对拍 tpLs.js，**可比面一致率 100%**（tp-pairs=527 ok=527 mismatch=0）；98 件含关节/扩展形态位置记录，tpLs.js 渲染为占位符（oracle 天花板，代码注释在案），rgx 侧 44/52 双形态已解析入库。一键复跑：`node scripts/crosscheck_tp.mjs --corpus <dir> --out t.jsonl && cargo run -p rgx-cli -- fmt t.jsonl` |
+| G1.3 | workcell 字段表 v0 | ✅ 已收口（11-24）：位姿真源=控制器 `$MNUFRAME[组,帧]`，定位+改写+回读生效实证（KCL `SET VAR` 写 111/222/333/10/20/30 全中，`docs/workcell-fields.md` §2.1）；`.frw` UserFrames=工位布局层、与控制器帧表双向解耦证伪；`.frw` 外改被内嵌校验和判负（§4.3，A/B 实锤） |
 | G1.4 | B1 全链演示 | 自研 CLI → RG 验证 → Profiler → 真机下载 1 次成功 |
 | G1.5 | 差分管道可信 | B1 模式轨迹差分恒等于 0；不为 0 先修管道 |
 | G1.6 | .sv 解析对拍 | `rgx fmt svcheck` 对 kconvars 逐叶一致：sysmast/sysservo/sysspot/syspress 100%；sysvars ≥95%（当前 97.7%，余量见 docs/sv-format.md §4）；门禁一键复跑 |
