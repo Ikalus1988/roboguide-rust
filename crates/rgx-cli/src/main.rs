@@ -23,12 +23,16 @@ fn main() -> ExitCode {
         ["golden", "validate", path] => golden_validate(Path::new(path)),
         ["golden", "diff", a, b, rest @ ..] => golden_diff(Path::new(a), Path::new(b), rest),
         ["fmt", "roundtrip", path] => fmt_roundtrip(Path::new(path)),
-        ["fmt", "crosscheck", jsonl] => fmt_crosscheck(Path::new(jsonl)),
+        ["fmt", "crosscheck", jsonl, rest @ ..] => {
+            fmt_crosscheck(Path::new(jsonl), rest.first().map(Path::new))
+        }
         ["fmt", "tpcheck", jsonl] => fmt_tpcheck(Path::new(jsonl)),
+        ["fmt", "tpbody", tp] => fmt_tpbody(Path::new(tp)),
+        ["fmt", "tpbytes", jsonl] => fmt_tpbytes(Path::new(jsonl)),
         ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
         _ => {
             eprintln!(
-                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl>|fmt svcheck <sv> <kconvars_txt>]"
+                "usage: rgx [--version|gates|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt svcheck <sv> <kconvars_txt>]"
             );
             ExitCode::from(2)
         }
@@ -180,6 +184,115 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
     }
 }
 
+/// `fmt tpbody <tp>` — 逐位置记录打印原始体字节（布局勘定 / 字节验证用）。
+fn fmt_tpbody(tp: &Path) -> ExitCode {
+    let bytes = match std::fs::read(tp) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read {}: {e}", tp.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let f = match rgx_fmt::tp::TpFile::parse(&bytes) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("parse {}: {e}", tp.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{} positions={}", f.name, f.positions.len());
+    for p in &f.positions {
+        println!(
+            "P[{}] len={} uf={} ut={} cfg={:?} xyz={:?} gp2_j1={:?} e1={:?}",
+            p.index,
+            p.raw_body.len(),
+            p.uf,
+            p.ut,
+            p.config,
+            p.xyzwpr,
+            p.gp2_j1,
+            p.e1
+        );
+        for (i, chunk) in p.raw_body.chunks(16).enumerate() {
+            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            println!("  {:04x}: {}", i * 16, hex.join(" "));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `fmt tpbytes <jsonl>` — 位置记录字节往返第二验证（oracle 不可判区的
+/// 独立通道）：逐 .tp 解析全部位置，已建模字段重编码与原始体对撞。
+fn fmt_tpbytes(jsonl: &Path) -> ExitCode {
+    let text = match std::fs::read_to_string(jsonl) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {}: {e}", jsonl.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let (mut files, mut positions, mut bad_pos, mut shown, mut blank) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let tp_path = match v["tp_path"].as_str() {
+            Some(p) => p,
+            None => continue,
+        };
+        if v.get("error").is_some() {
+            continue;
+        }
+        let bytes = match std::fs::read(tp_path) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("FAIL {tp_path}: read {e}");
+                bad_pos += 1;
+                continue;
+            }
+        };
+        let tp = match rgx_fmt::tp::TpFile::parse(&bytes) {
+            Ok(t) => t,
+            Err(e) if e.starts_with("blank") => {
+                blank += 1;
+                continue;
+            }
+            Err(e) => {
+                println!("FAIL {tp_path}: parse {e}");
+                bad_pos += 1;
+                continue;
+            }
+        };
+        files += 1;
+        for p in &tp.positions {
+            positions += 1;
+            let diffs = p.verify_bytes();
+            if !diffs.is_empty() {
+                bad_pos += 1;
+                if shown < 20 {
+                    println!("FAIL {tp_path} P[{}] ({} diffs)", p.index, diffs.len());
+                    for d in diffs.iter().take(4) {
+                        println!("   {d}");
+                    }
+                    shown += 1;
+                }
+            }
+        }
+    }
+    println!("tp-files={files} positions={positions} bad={bad_pos} blank={blank}");
+    if files == 0 || bad_pos > 0 {
+        ExitCode::FAILURE
+    } else {
+        println!("TPBYTES OK");
+        ExitCode::SUCCESS
+    }
+}
+
 fn fmt_tpcheck(jsonl: &Path) -> ExitCode {
     let text = match std::fs::read_to_string(jsonl) {
         Ok(t) => t,
@@ -268,7 +381,7 @@ fn fmt_tpcheck(jsonl: &Path) -> ExitCode {
     }
 }
 
-fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
+fn fmt_crosscheck(jsonl: &Path, report: Option<&Path>) -> ExitCode {
     let text = match std::fs::read_to_string(jsonl) {
         Ok(t) => t,
         Err(e) => {
@@ -277,6 +390,7 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
         }
     };
     let (mut total, mut ok, mut shown, mut deferred) = (0usize, 0usize, 0usize, 0usize);
+    let mut records: Vec<serde_json::Value> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
@@ -290,17 +404,28 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
             }
         };
         let ls_path = v["ls_path"].as_str().unwrap_or("?");
+        let mut record = |verdict: &str, diffs: &[String]| {
+            if report.is_some() {
+                records.push(serde_json::json!({
+                    "ls_path": ls_path,
+                    "verdict": verdict,
+                    "diffs": diffs,
+                }));
+            }
+        };
         if let Some(err) = v["error"].as_str() {
             if shown < 30 {
                 println!("FAIL {ls_path}: decompile error {err}");
                 shown += 1;
             }
+            record("decompile-error", &[format!("decompile error {err}")]);
             continue;
         }
         let native = match std::fs::read(ls_path) {
             Ok(b) => b,
             Err(e) => {
                 println!("FAIL {ls_path}: read {e}");
+                record("read-error", &[format!("read {e}")]);
                 continue;
             }
         };
@@ -311,14 +436,12 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
         ) {
             (Ok(a), Ok(b)) => (a, b),
             (ra, rb) => {
+                let (ea, eb) = (ra.err().unwrap_or_default(), rb.err().unwrap_or_default());
                 if shown < 30 {
-                    println!(
-                        "FAIL {ls_path}: parse {} / {}",
-                        ra.err().unwrap_or_default(),
-                        rb.err().unwrap_or_default()
-                    );
+                    println!("FAIL {ls_path}: parse {ea} / {eb}");
                     shown += 1;
                 }
+                record("parse-error", &[format!("parse {ea} / {eb}")]);
                 continue;
             }
         };
@@ -340,18 +463,34 @@ fn fmt_crosscheck(jsonl: &Path) -> ExitCode {
         }
         if diffs.is_empty() {
             ok += 1;
+            record("ok", &diffs);
         } else if diffs
             .iter()
             .all(|d| d.starts_with("deferred") || d.starts_with("info"))
         {
             ok += 1;
             deferred += 1;
-        } else if shown < 30 {
-            println!("FAIL {ls_path} ({} diffs)", diffs.len());
-            for d in diffs.iter().take(6) {
-                println!("   {d}");
+            record("deferred", &diffs);
+        } else {
+            if shown < 30 {
+                println!("FAIL {ls_path} ({} diffs)", diffs.len());
+                for d in diffs.iter().take(6) {
+                    println!("   {d}");
+                }
+                shown += 1;
             }
-            shown += 1;
+            record("mismatch", &diffs);
+        }
+    }
+    if let Some(r) = report {
+        let mut body = String::new();
+        for rec in &records {
+            body.push_str(&rec.to_string());
+            body.push('\n');
+        }
+        if let Err(e) = std::fs::write(r, body) {
+            eprintln!("write report {}: {e}", r.display());
+            return ExitCode::FAILURE;
         }
     }
     println!(

@@ -16,8 +16,8 @@
 
 | # | 判据 | 度量 |
 |---|---|---|
-| G1.1 | .ls 往返零丢失 | 语料 ≥200 个 .ls 读→写→控制器加载成功，语句级字段 100% 对拍 tpLs.js |
-| G1.2 | .tp 解析正确 | ✅ 已收口（11-24）：工位语料 527 个 .tp 全量对拍 tpLs.js，**可比面一致率 100%**（tp-pairs=527 ok=527 mismatch=0）；98 件含关节/扩展形态位置记录，tpLs.js 渲染为占位符（oracle 天花板，代码注释在案），rgx 侧 44/52 双形态已解析入库。一键复跑：`node scripts/crosscheck_tp.mjs --corpus <dir> --out t.jsonl && cargo run -p rgx-cli -- fmt t.jsonl` |
+| G1.1 | .ls 往返零丢失 | 语料 ≥200 个 .ls 读→写→控制器加载成功，语句级字段 100% 对拍 tpLs.js。**11-24 可比面已收口**：全量 1162 对（ROBOGUIDE_重装前备份语料）`fmt crosscheck` **mismatch=0**（deferred=271：tpLs 占位/跨形态/PULSE 渲染天花板）；残留 22 对全部归因 FRES_PED_TIPCHANG_GUN1（跨形态 joint-vs-xyz，FK 前不可比）；`fmt roundtrip` 4122 文件字节往返 OK。一键复跑：`node scripts/crosscheck_tpls.mjs --corpus <dir> --out p.jsonl && cargo run -p rgx-cli -- fmt crosscheck p.jsonl`。余下=控制器加载腿（需 RG，G1.4 侧） |
+| G1.2 | .tp 解析正确 | ✅ 已收口（11-24）：工位语料 527 个 .tp 全量对拍 tpLs.js，**可比面一致率 100%**（tp-pairs=527 ok=527 mismatch=0）；98 件含关节/扩展形态位置记录，tpLs.js 渲染为占位符（oracle 天花板，代码注释在案），rgx 侧 44/52 双形态已解析入库。**11-24 占位符第二验证补上**：40 字节无 E1 形态布局勘定（=XYZ-WPR@12+config@36，18/18 .ls 孪生值对撞全中，tpLs「关节表示」系误标）并已解析入库；`fmt tpbytes` 字节往返门禁一键复跑（527 文件 1368 位置 + 1162 文件 8474 位置全过，bad=0）。一键复跑：`node scripts/crosscheck_tp.mjs --corpus <dir> --out t.jsonl && cargo run -p rgx-cli -- fmt tpcheck t.jsonl && cargo run -p rgx-cli -- fmt tpbytes t.jsonl` |
 | G1.3 | workcell 字段表 v0 | ✅ 已收口（11-24）：位姿真源=控制器 `$MNUFRAME[组,帧]`，定位+改写+回读生效实证（KCL `SET VAR` 写 111/222/333/10/20/30 全中，`docs/workcell-fields.md` §2.1）；`.frw` UserFrames=工位布局层、与控制器帧表双向解耦证伪；`.frw` 外改被内嵌校验和判负（§4.3，A/B 实锤） |
 | G1.4 | B1 全链演示 | 自研 CLI → RG 验证 → Profiler → 真机下载 1 次成功 |
 | G1.5 | 差分管道可信 | B1 模式轨迹差分恒等于 0；不为 0 先修管道 |

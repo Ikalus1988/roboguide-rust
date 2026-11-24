@@ -103,6 +103,8 @@ pub struct TpPosition {
     pub e1: Option<f64>,
     /// NUL 结尾注释（GBK 字节原样保留，比较时按有损区处理）。
     pub comment: Vec<u8>,
+    /// 原始记录体字节（供字节往返第二验证 / 布局勘定）。
+    pub raw_body: Vec<u8>,
 }
 
 /// 解析后的 `.tp` 容器。
@@ -151,7 +153,12 @@ fn render_config(bits: u8, t1: i8, t2: i8, t3: i8) -> String {
 }
 
 fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
-    // 最小体 = 2 字节索引（未示教占位槽 P[n]，真实语料实测）；字段按缺省
+    // 形态清单（真实语料勘定，18/18 .ls 孪生值对撞全中）：
+    // - 2 字节：未示教占位槽（仅索引）
+    // - 40 字节：XYZ-WPR@12..36 + config@36..40，无 E1 槽、无注释区
+    //   （tpLs 渲染「关节表示，len=40，未展开」= oracle 天花板，实为 XYZ-WPR 形态）
+    // - 44 字节：40 字节 + E1@40..44 + 注释@44
+    // - ≥52（body[2]==0x03）：GP2/扩展形态，GP2 J1@48..52，注释@52
     if body.len() < 2 {
         return None;
     }
@@ -159,70 +166,69 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
     let uf = body.get(8).copied().unwrap_or(0) as u32;
     let ut = body.get(9).copied().unwrap_or(0) as u32;
     let has_gp2 = body.len() >= 52 && body[2] == 0x03;
-    let (xyzwpr, gp2_j1, e1) = if body.len() < 44 {
-        (None, None, None) // 关节表示短体
-    } else {
-        let xyz = [
-            read_f32be(body, 12) as f64,
-            read_f32be(body, 16) as f64,
-            read_f32be(body, 20) as f64,
-            read_f32be(body, 24) as f64,
-            read_f32be(body, 28) as f64,
-            read_f32be(body, 32) as f64,
-        ];
+    if body.len() < 40 {
+        // 未示教占位槽/未知短体：字段按缺省，注释位置未勘定保守留空
         let cfg = render_config(
-            body[39],
-            signed8(body[36]),
-            signed8(body[37]),
-            signed8(body[38]),
+            body.get(39).copied().unwrap_or(0),
+            body.get(36).copied().map(signed8).unwrap_or(0),
+            body.get(37).copied().map(signed8).unwrap_or(0),
+            body.get(38).copied().map(signed8).unwrap_or(0),
         );
-        let e1 = if has_gp2 {
-            None
-        } else {
-            let v = read_f32be(body, 40) as f64;
-            if v.abs() > 1e-6 { Some(v) } else { None }
-        };
-        let j1 = if has_gp2 {
-            Some(read_f32be(body, 48) as f64)
-        } else {
-            None
-        };
-        let comment_off = if has_gp2 { 52 } else { 44 };
-        let comment: Vec<u8> = if body.len() > comment_off {
-            let raw = &body[comment_off..];
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            raw[..end].to_vec()
-        } else {
-            Vec::new()
-        };
         return Some(TpPosition {
             index,
             uf,
             ut,
             config: cfg,
-            xyzwpr: Some(xyz),
-            gp2_j1: j1,
-            e1,
-            comment,
+            xyzwpr: None,
+            gp2_j1: None,
+            e1: None,
+            comment: Vec::new(),
+            raw_body: body.to_vec(),
         });
-    };
+    }
+    let xyz = [
+        read_f32be(body, 12) as f64,
+        read_f32be(body, 16) as f64,
+        read_f32be(body, 20) as f64,
+        read_f32be(body, 24) as f64,
+        read_f32be(body, 28) as f64,
+        read_f32be(body, 32) as f64,
+    ];
     let cfg = render_config(
-        body.get(39).copied().unwrap_or(0),
-        body.get(36).copied().map(signed8).unwrap_or(0),
-        body.get(37).copied().map(signed8).unwrap_or(0),
-        body.get(38).copied().map(signed8).unwrap_or(0),
+        body[39],
+        signed8(body[36]),
+        signed8(body[37]),
+        signed8(body[38]),
     );
-    // 短体注释位置未勘定，保守留空
-    let comment: Vec<u8> = Vec::new();
+    let e1 = if has_gp2 || body.len() < 44 {
+        None
+    } else {
+        let v = read_f32be(body, 40) as f64;
+        if v.abs() > 1e-6 { Some(v) } else { None }
+    };
+    let j1 = if has_gp2 {
+        Some(read_f32be(body, 48) as f64)
+    } else {
+        None
+    };
+    let comment_off = if has_gp2 { 52 } else { 44 };
+    let comment: Vec<u8> = if body.len() > comment_off {
+        let raw = &body[comment_off..];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        raw[..end].to_vec()
+    } else {
+        Vec::new()
+    };
     Some(TpPosition {
         index,
         uf,
         ut,
         config: cfg,
-        xyzwpr,
-        gp2_j1,
+        xyzwpr: Some(xyz),
+        gp2_j1: j1,
         e1,
         comment,
+        raw_body: body.to_vec(),
     })
 }
 
@@ -341,6 +347,113 @@ impl TpPosition {
     }
 }
 
+/// `render_config` 的逆变换：`'F D T, -59, 28, 63'` → (bits, t1, t2, t3)。
+/// 只建模 0x80/0x20/0x10 三位（F/N、U/D、T/B）；其余位未勘定不参与验证。
+fn encode_config(s: &str) -> Option<(u8, i8, i8, i8)> {
+    let (head, tail) = s.split_once(',')?;
+    let mut toks = head.split_whitespace();
+    let arm = toks.next()?;
+    let elbow = toks.next()?;
+    let wrist = toks.next()?;
+    let mut ts = tail.split(',');
+    let t1: i8 = ts.next()?.trim().parse().ok()?;
+    let t2: i8 = ts.next()?.trim().parse().ok()?;
+    let t3: i8 = ts.next()?.trim().parse().ok()?;
+    let mut bits = 0u8;
+    if arm == "F" {
+        bits |= 0x80;
+    }
+    if elbow == "U" {
+        bits |= 0x20;
+    }
+    if wrist == "T" {
+        bits |= 0x10;
+    }
+    Some((bits, t1, t2, t3))
+}
+
+fn cmp_region(out: &mut Vec<String>, b: &[u8], off: usize, enc: &[u8], label: &str) {
+    if b.len() < off + enc.len() {
+        out.push(format!("{label}: raw too short (len={})", b.len()));
+    } else if b[off..off + enc.len()] != *enc {
+        out.push(format!(
+            "{label}: raw {:02x?} vs enc {:02x?}",
+            &b[off..off + enc.len()],
+            enc
+        ));
+    }
+}
+
+impl TpPosition {
+    /// 字节往返第二验证（oracle 不可判区的独立验证通道）：把已建模字段
+    /// 重新编码后与原始体字节逐段对撞，空清单 = 通过。覆盖索引/UF/UT/
+    /// XYZ-WPR/config(掩码位)/E1/GP2 J1/注释；未建模字节（2..8、10..12、
+    /// GP2 形态 40..48、config 低位）不参与。config 只比对 0xB0 掩码位。
+    pub fn verify_bytes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let b = &self.raw_body;
+        cmp_region(&mut out, b, 0, &(self.index as u16).to_be_bytes(), "index");
+        if b.len() > 8 {
+            cmp_region(&mut out, b, 8, &[self.uf as u8], "uf");
+        }
+        if b.len() > 9 {
+            cmp_region(&mut out, b, 9, &[self.ut as u8], "ut");
+        }
+        if let Some(xyz) = self.xyzwpr {
+            let mut enc = Vec::with_capacity(24);
+            for v in xyz {
+                enc.extend_from_slice(&(v as f32).to_be_bytes());
+            }
+            cmp_region(&mut out, b, 12, &enc, "xyzwpr");
+        }
+        if b.len() >= 40 {
+            match encode_config(&self.config) {
+                Some((bits, t1, t2, t3)) => {
+                    cmp_region(
+                        &mut out,
+                        b,
+                        36,
+                        &[t1 as u8, t2 as u8, t3 as u8],
+                        "config t1-t3",
+                    );
+                    if b[39] & 0xB0 != bits {
+                        out.push(format!(
+                            "config bits: raw 0x{:02x} mask 0xB0 vs enc 0x{bits:02x}",
+                            b[39]
+                        ));
+                    }
+                }
+                None => out.push(format!("config unparseable {:?}", self.config)),
+            }
+        }
+        let has_gp2 = b.len() >= 52 && b[2] == 0x03;
+        if !has_gp2 && b.len() >= 44 {
+            match self.e1 {
+                Some(v) => cmp_region(&mut out, b, 40, &(v as f32).to_be_bytes(), "e1"),
+                None => {
+                    // e1=None 的判定条件是 |raw| ≤ 1e-6（含恰好 0）
+                    let raw = read_f32be(b, 40) as f64;
+                    if raw.abs() > 1e-6 {
+                        out.push(format!("e1 none but raw {raw}"));
+                    }
+                }
+            }
+        }
+        if let Some(j1) = self.gp2_j1 {
+            cmp_region(&mut out, b, 48, &(j1 as f32).to_be_bytes(), "gp2_j1");
+        }
+        let comment_off = if has_gp2 { 52 } else { 44 };
+        if !self.comment.is_empty() {
+            cmp_region(&mut out, b, comment_off, &self.comment, "comment");
+            let end = comment_off + self.comment.len();
+            if end < b.len() && b[end] != 0 {
+                out.push(format!("comment not NUL-terminated at {end}"));
+            }
+        }
+        out
+    }
+}
+
 impl TpFile {
     /// G1.2 对拍：tp 直解 vs oracle（tpLs）LS 渲染解析结果。
     /// 名字（忽略大小写）/指令数/位置字段三线对账，返回不匹配清单。
@@ -454,6 +567,83 @@ mod tests {
         assert_eq!(p.ut, 1);
         assert_eq!(p.config, "N U T, 0, 0, 0");
         assert_eq!(p.xyzwpr.unwrap(), [465.0, 0.0, 365.0, 180.0, -90.0, 0.0]);
+    }
+
+    #[test]
+    fn parses_40byte_no_e1_form() {
+        // 40 字节形态（无 E1 槽）：XYZ-WPR@12 + config@36，与 44 字节同偏移。
+        let mut b = vec![0u8; 40];
+        b[0..2].copy_from_slice(&7u16.to_be_bytes());
+        b[2] = 0x01;
+        b[8] = 2;
+        b[9] = 3;
+        let vals: [(f32, usize); 6] = [
+            (1127.1, 12),
+            (1262.296, 16),
+            (-733.961, 20),
+            (-178.578, 24),
+            (-0.272, 28),
+            (4.294, 32),
+        ];
+        for (v, off) in vals {
+            b[off..off + 4].copy_from_slice(&f32b(v));
+        }
+        b[36] = 0xc5; // t1 = -59
+        b[37] = 0x1c; // t2 = 28
+        b[38] = 0x3f; // t3 = 63
+        b[39] = 0xd9; // 0x80|0x10 → F T（0x20 位空 → D）
+        let p = parse_pos_body(&b).unwrap();
+        assert_eq!(p.index, 7);
+        assert_eq!(p.uf, 2);
+        assert_eq!(p.ut, 3);
+        assert_eq!(p.config, "F D T, -59, 28, 63");
+        let xyz = p.xyzwpr.unwrap();
+        for (i, v) in [1127.1, 1262.296, -733.961, -178.578, -0.272, 4.294]
+            .iter()
+            .enumerate()
+        {
+            assert!((xyz[i] - v).abs() < 0.01, "xyz[{i}] {} vs {v}", xyz[i]);
+        }
+        assert_eq!(p.e1, None);
+        assert_eq!(p.gp2_j1, None);
+        assert!(p.comment.is_empty());
+        assert!(p.verify_bytes().is_empty(), "{:?}", p.verify_bytes());
+    }
+
+    #[test]
+    fn verify_bytes_catches_tamper_and_roundtrips_all_forms() {
+        // 44 字节形态正反例（E1 槽在体 40..44，注释区从 44 起）
+        let mut body = synth_pos_body(1, 0, 1);
+        body[40..44].copy_from_slice(&f32b(25.5)); // E1
+        body.extend_from_slice(b"note\0");
+        let p = parse_pos_body(&body).unwrap();
+        assert_eq!(p.e1, Some(25.5));
+        assert_eq!(p.comment, b"note");
+        assert!(p.verify_bytes().is_empty(), "{:?}", p.verify_bytes());
+        // 解析后篡原始体字节 → 必被抓住（验证的是 parse/encode 对布局的忠实度）
+        let mut pb = parse_pos_body(&body).unwrap();
+        pb.raw_body[12] ^= 0xff;
+        assert!(!pb.verify_bytes().is_empty());
+        let mut pb2 = parse_pos_body(&body).unwrap();
+        pb2.raw_body[37] ^= 0xff;
+        assert!(!pb2.verify_bytes().is_empty());
+
+        // GP2/扩展形态（52 + 注释）
+        let mut gp2 = vec![0u8; 52];
+        gp2[0..2].copy_from_slice(&3u16.to_be_bytes());
+        gp2[2] = 0x03;
+        gp2[8] = 1;
+        gp2[9] = 1;
+        for (v, off) in [(2.5f32, 12usize), (0.0, 16), (0.9, 20)] {
+            gp2[off..off + 4].copy_from_slice(&f32b(v));
+        }
+        gp2[39] = 0x30;
+        gp2[48..52].copy_from_slice(&f32b(139.723));
+        gp2.extend_from_slice(b"TipChange\0");
+        let p = parse_pos_body(&gp2).unwrap();
+        assert!((p.gp2_j1.unwrap() - 139.723).abs() < 1e-3);
+        assert_eq!(p.comment, b"TipChange");
+        assert!(p.verify_bytes().is_empty(), "{:?}", p.verify_bytes());
     }
 
     #[test]

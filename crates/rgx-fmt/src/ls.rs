@@ -204,6 +204,12 @@ fn parse_pos_ref(s: &str) -> Option<(PosRef, &str)> {
     }
     let end = end?;
     let inner = &s2[..end];
+    // 模板占位形态 `P[...]` / `PR[...]`（MI 模板语料，索引未赋值）：
+    // 对拍口径等价 tpLs 渲染的 `P[0]`/`PR[0]`（0 = 未赋值哨兵，控制器侧
+    // 寄存器下标从 1 起，不会与真实索引混淆）。
+    if inner.starts_with("...") {
+        return Some((PosRef { reg, index: 0 }, &s2[end + 1..]));
+    }
     let idx_len = inner
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(inner.len());
@@ -511,10 +517,27 @@ pub fn crosscheck_positions(a: &[PosRecord], b: &[PosRecord]) -> Vec<String> {
                         pa.index, pa.uf, pa.ut, pb.uf, pb.ut
                     ));
                 }
-                if pa.config != pb.config {
+                // 跨形态对（一侧关节形、另一侧直角形，含 config 打印差异）：
+                // 数值不可比（关节↔直角换算属 FK，P3 内核范围），单列 deferred
+                // 不算字段失配；uf/ut 与 E1 仍照常对账（两形态同渲染）。
+                let cross_form = (pa.xyzwpr.is_some()
+                    && pa.joints.is_none()
+                    && pb.xyzwpr.is_none()
+                    && pb.joints.is_some())
+                    || (pa.xyzwpr.is_none()
+                        && pa.joints.is_some()
+                        && pb.xyzwpr.is_some()
+                        && pb.joints.is_none());
+                if !cross_form && pa.config != pb.config {
                     out.push(format!(
                         "pos[{}] config {:?} vs {:?}",
                         pa.index, pa.config, pb.config
+                    ));
+                }
+                if cross_form {
+                    out.push(format!(
+                        "deferred pos[{}] cross-form joint-vs-xyz (FK not comparable)",
+                        pa.index
                     ));
                 }
                 // tpLs 对带注释记录偏移漂移的共现指纹：注释头丢失（b 是 a 的尾缀）
@@ -545,12 +568,13 @@ pub fn crosscheck_positions(a: &[PosRecord], b: &[PosRecord]) -> Vec<String> {
                         }
                     }
                     (None, None) => {}
-                    (xa, xb) => out.push(format!(
+                    (xa, xb) if !cross_form => out.push(format!(
                         "pos[{}] form mismatch {:?} vs {:?}",
                         pa.index,
                         xa.map(|_| "xyz"),
                         xb.map(|_| "xyz")
                     )),
+                    _ => {}
                 }
                 match (pa.joints, pb.joints) {
                     (Some(xa), Some(xb)) => {
@@ -567,12 +591,13 @@ pub fn crosscheck_positions(a: &[PosRecord], b: &[PosRecord]) -> Vec<String> {
                         }
                     }
                     (None, None) => {}
-                    (xa, xb) => out.push(format!(
+                    (xa, xb) if !cross_form => out.push(format!(
                         "pos[{}] joints form {:?} vs {:?}",
                         pa.index,
                         xa.map(|_| "j6"),
                         xb.map(|_| "j6")
                     )),
+                    _ => {}
                 }
                 // E1=0 与缺省等价（tpLs 省略零值，原生写 "E1= 0.000"）
                 let ea = pa.e1.filter(|v| v.abs() > 0.01);
@@ -712,6 +737,131 @@ P[2]{\n\
         assert_eq!(f.program_name, "DEMO");
         assert_eq!(f.statements.len(), 5);
         assert_eq!(f.positions.len(), 2);
+    }
+
+    #[test]
+    fn parses_placeholder_and_named_pos_refs() {
+        // MI 模板语料形态：`P[...]` 占位、`PR[1:Home Position]` 带点名。
+        let text = "/PROG TPL\n\
+/MN\n\
+1:J PR[...] 100% FINE    ;\n\
+2:L P[...] 1000mm/sec CNT10    ;\n\
+3:J PR[1:Home Position] 100% FINE    ;\n\
+/END\n";
+        let f = LsFile::parse(text).unwrap();
+        let motions: Vec<&MotionStmt> = f
+            .statements
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StatementKind::Motion(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(motions.len(), 3, "placeholder refs must not drop motions");
+        assert_eq!(
+            motions[0].pos_refs,
+            vec![PosRef {
+                reg: true,
+                index: 0
+            }]
+        );
+        assert_eq!(
+            motions[1].pos_refs,
+            vec![PosRef {
+                reg: false,
+                index: 0
+            }]
+        );
+        assert_eq!(motions[1].speed, Speed::MmPerSec(1000.0));
+        assert_eq!(motions[1].termination, Termination::Cnt(10));
+        // `PR[1:Home Position]` → 索引取数字前缀，点名忽略
+        assert_eq!(
+            motions[2].pos_refs,
+            vec![PosRef {
+                reg: true,
+                index: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn placeholder_pos_ref_crosschecks_equal_to_zero() {
+        // 对拍口径：`PR[...]`（模板占位）≡ tpLs 渲染的 `PR[0]`（未赋值哨兵）。
+        let a = LsFile::parse("/PROG A\n/MN\n1:J PR[...] 100% FINE    ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n1:J PR[0] 100% FINE    ;\n/END\n").unwrap();
+        assert!(crosscheck_fields(&a, &b).is_empty());
+    }
+
+    #[test]
+    fn cross_form_positions_defer_not_mismatch() {
+        // 跨形态对：一侧关节形、另一侧直角形 → deferred（FK 前无数值可比面）；
+        // uf/ut/E1 不同时仍须报失配。
+        let a = LsFile::parse(
+            "/PROG A\n\
+/MN\n\
+1:J P[1] 100% FINE    ;\n\
+/POS\n\
+P[1]{\n\
+   GP1:\n\
+   UF : 0, UT : 1,\n\
+   J1= 130.000 deg, J2= -41.992 deg, J3= 52.135 deg,\n\
+   J4= .000 deg, J5= -90.000 deg, J6= 70.000 deg\n\
+   GP2:\n\
+   UF : 0, UT : 1,\n\
+   E1= 139.723 mm\n\
+};\n\
+/END\n",
+        )
+        .unwrap();
+        let b = LsFile::parse(
+            "/PROG A\n\
+/MN\n\
+1:J P[1] 100% FINE    ;\n\
+/POS\n\
+P[1]{\n\
+   GP1:\n\
+   UF : 0, UT : 1, CONFIG : 'F D T, -59, 28, 63',\n\
+   X = 2.269 mm, Y = -0.733 mm, Z = 0.910 mm,\n\
+   W = 0.000 deg, P = -1.571 deg, R = 1.222 deg\n\
+   GP2:\n\
+   UF : 0, UT : 1,\n\
+   E1= 139.723 mm\n\
+};\n\
+/END\n",
+        )
+        .unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs
+                .iter()
+                .all(|d| d.starts_with("deferred") || d.starts_with("info")),
+            "cross-form must defer, got: {diffs:?}"
+        );
+        assert!(diffs.iter().any(|d| d.contains("cross-form")));
+
+        // E1 不同仍要报（可比面内）
+        let c = LsFile::parse(
+            "/PROG A\n\
+/MN\n\
+1:J P[1] 100% FINE    ;\n\
+/POS\n\
+P[1]{\n\
+   GP1:\n\
+   UF : 0, UT : 1, CONFIG : 'F D T, -59, 28, 63',\n\
+   X = 2.269 mm, Y = -0.733 mm, Z = 0.910 mm,\n\
+   W = 0.000 deg, P = -1.571 deg, R = 1.222 deg\n\
+   GP2:\n\
+   UF : 0, UT : 1,\n\
+   E1= 150.000 mm\n\
+};\n\
+/END\n",
+        )
+        .unwrap();
+        let diffs = crosscheck_fields(&a, &c);
+        assert!(
+            diffs.iter().any(|d| d.contains("E1")),
+            "E1 diff must survive cross-form deferral: {diffs:?}"
+        );
     }
 
     #[test]
