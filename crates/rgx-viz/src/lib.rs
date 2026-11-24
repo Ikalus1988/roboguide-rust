@@ -6,6 +6,8 @@
 /// 视口目标帧率（门 2 判据 G2.3）。
 pub const TARGET_FPS: u32 = 30;
 
+pub mod replay;
+
 #[cfg(test)]
 mod tests {
     use super::*;

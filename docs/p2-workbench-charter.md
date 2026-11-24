@@ -94,3 +94,37 @@ rgx-cli（不动）                     — scan/gate/tpcheck/tpbytes 是引擎�
 2. Bevy 目标版本锁定哪一支（滞后 1 版口径下建议锁定当期稳定小版本，M1 开工时定）
 3. 应用壳产品名：`rgx workbench`（子命令式）或独立 `rgx-gui.exe`（建议后者，免安装双击
    与 CLI 分发形态一致）
+
+---
+
+## 附录 A：M0 Rerun 回放口径与验收（2026-11-24 完成）
+
+**交付**：`rgx-viz` 的 `replay` 模块 + `rgx-replay` 二进制（agent 腿），
+`rgx-replay <out.rrd> <report.json>...` 一键生成回放文件；Rerun Viewer 打开即看
+（人类腿）。依赖：rerun SDK 0.43.2（本机 viewer 0.43.2 预编译 exe 在
+`D:\roboguide-rust-data\tools\rerun.exe`，已关遥测）。
+
+**口径（M0 幽灵线定义）**：
+
+| 项 | 定义 | M1+ 升级 |
+|---|---|---|
+| 幽灵线 | **关节空间轨迹线**（J1/J2/J3 作 XYZ，`/traj/{label}/joint_space`，static） | TCP 空间线：等 rgx-kin（P3）FK 落地，log 接口不变只换数据源 |
+| 游标 | 逐时刻红点（`/traj/{label}/cursor`，Points3D） | 机器人模型随动（M2 glTF） |
+| 时间轴 | golden 采样 `t_ms`（整数毫秒，timeline 名 `t_ms`） | 保持 |
+| 逐关节序列 | `/joints/{label}/J1..J6`（Scalars） | 保持 |
+| 标签 | 文件名干（`meta.program_run` 实测 r1/r2 重复为 cycle_1，不可用） | 保持 |
+| 出处 | `/meta` TextLog（口径一句 + 每报告 provenance） | 保持 |
+
+**验收（2026-11-24）**：5 份报告入 `.rrd`（109KB）——RGXMOVE__HandlingPRO1_r1
+（FULL，117 样本 24.9s）、RGXMOVE2/4 各 r1/r2（6-7 样本）；viewer 实测截图
+（`roboguide-rust-data/golden/m0_replay_shot2.png`）：3D 视口幽灵线可见、
+J 序列数值与 golden 一致（RGXMOVE4 J3 10→5 等）、`t_ms` 时间轴可回放。
+一键复跑：`cargo run -p rgx-viz --bin rgx-replay -- <out.rrd> <golden.json>...`。
+
+**已知缺口（不隐瞒）**：RGXMOVE/3/5 无采样（采集侧空窗，attempt/ 亦全空）——
+回放面只有 3 程序 5 报告；viewer 自动布局的 3D 相机取景需手调（M1 蓝图预置
+Spatial3DView 解决）；防火墙弹窗不给权限不影响本地 .rrd 回放（实测）。
+
+**M0 顺手沉淀**：crates.io 直连在国内网络会挂起（cargo add 实测），本机
+`~/.cargo/config.toml` 已配 rsproxy 稀疏镜像；rerun 0.43 API 位移实录
+（`log_timeless`→`log_static`，`set_time_sequence` 保留）。

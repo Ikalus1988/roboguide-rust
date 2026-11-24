@@ -7,3 +7,5 @@ repository.workspace = true
 description = "Visualization: wgpu viewport, trajectory ghost trail, collision highlighting (P2)"
 
 [dependencies]
+rerun = "0.43.2"
+rgx-drive = { path = "../rgx-drive" }
