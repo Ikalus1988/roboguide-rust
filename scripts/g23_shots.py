@@ -63,7 +63,17 @@ def pick_samples(corpus: Path):
     return items
 
 
-def wait_window(pid: int, timeout_s: float = 20.0) -> int:
+WINDOW_TITLE = "rgx workbench"
+
+
+def wait_window(pid: int, timeout_s: float = 30.0) -> int:
+    """Wait for the *titled* workbench window, not just any visible window.
+
+    Winit puts up an untitled 'Winit Thread Event Target' within ~0.2s while the
+    real window only appears after Bevy init (~3-4s cold). Matching the first
+    visible window made capture fire at ~1.7s against no main window (race; the
+    2026-11-24 first batch only passed because the machine was warm).
+    """
     for _ in range(int(timeout_s * 10)):
         proc = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
@@ -72,14 +82,14 @@ def wait_window(pid: int, timeout_s: float = 20.0) -> int:
         )
         if str(pid) not in proc.stdout:
             sys.exit(f"process {pid} died before showing a window")
-        hwnd = _find_hwnd(pid)
+        hwnd = _find_hwnd(pid, WINDOW_TITLE)
         if hwnd:
             return hwnd
         time.sleep(0.1)
-    sys.exit(f"window for pid {pid} not found in {timeout_s}s")
+    sys.exit(f"titled window for pid {pid} not found in {timeout_s}s")
 
 
-def _find_hwnd(pid: int) -> int:
+def _find_hwnd(pid: int, title_like: str = "") -> int:
     found = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_long)
@@ -87,6 +97,11 @@ def _find_hwnd(pid: int) -> int:
         wpid = ctypes.c_ulong()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
         if wpid.value == pid and user32.IsWindowVisible(hwnd):
+            if title_like:
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 256)
+                if title_like.lower() not in buf.value.lower():
+                    return True
             found.append(hwnd)
             return False
         return True
@@ -132,14 +147,15 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        hwnd = 0
         try:
             hwnd = wait_window(proc.pid)
             time.sleep(1.5)  # let the first frames render + fonts inject
             r = subprocess.run(
                 [
                     "pwsh", "-NoProfile", "-File", str(capture),
-                    "-TitleLike", "rgx workbench", "-ProcessId", str(proc.pid),
-                    "-Out", str(out / shot),
+                    "-TitleLike", WINDOW_TITLE, "-ProcessId", str(proc.pid),
+                    "-Hwnd", str(hwnd), "-Out", str(out / shot),
                 ],
                 capture_output=True,
                 text=True,
@@ -150,7 +166,8 @@ def main() -> None:
             it["rg_shot"] = None
             it["verdict"] = "pending"
         finally:
-            close_window(hwnd)
+            if hwnd:
+                close_window(hwnd)
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
