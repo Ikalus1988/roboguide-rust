@@ -1,0 +1,15 @@
+# 工具链单一真源：CLAUDE.md §门禁底线 / docs/agent-sop.md §4 只在这个版本上成立。
+#
+# 下限来源：crates/rgx-viz 锁 `rerun = "=0.43.2"`，该 crate 的 rust-version = 1.98，
+# 而 `replay` 是 rgx-viz 的 default feature —— 所以 `cargo test/clippy --workspace`
+# 任何一条门禁都会拉 rerun，工具链低于 1.98 会在**依赖解析阶段**直接失败
+# （报错形态：`rerun@0.43.2 requires rustc 1.98`，见 issue #1）。
+#
+# 升级流程（谁改谁负责三处一起改）：
+#   1. 本文件 channel + ../Cargo.toml 的 `rust-version` + 本节注释里的出处；
+#   2. 各机 `rustup update`（或 `rustup toolchain install <channel>` 自动拉）；
+#   3. `cargo test --workspace` + `pwsh scripts/release-gate.ps1` 复跑，在挂载 issue 贴指纹。
+[toolchain]
+channel = "1.98.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

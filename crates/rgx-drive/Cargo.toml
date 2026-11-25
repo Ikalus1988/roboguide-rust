@@ -2,6 +2,7 @@
 name = "rgx-drive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Controller drive layer: CGTP / Telnet KCL / HTTP KCL / FTP clients and golden-oracle adapters (P1)"

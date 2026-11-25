@@ -12,7 +12,8 @@
 
 ## 红线（违者回滚）
 
-- **数据政策**：公网仓只放代码与合成夹具。产线备份、金标准、语料、workcell
+- **数据政策**：本仓按**公网对外**口径管（即便当前 GitHub 上是 private，也当公开面
+  对待，不许靠权限兜底）。只放代码与合成夹具。产线备份、金标准、语料、workcell
   二进制真源在 `D:\roboguide-rust-data\`（.gitignore 兜底），**永不入库**。
   合成夹具确需入库放 `tests/fixtures/` 并在提交说明中声明。
 - **未推历史不乱推**：push 前过一遍横扫（无数据文件/无密钥/无绝对路径泄漏
@@ -22,8 +23,16 @@
 
 ## 门禁底线（每次落卷全绿）
 
+- **工具链随仓走**：`rust-toolchain.toml` 是唯一真源，各机 `rustup update` 对齐；
+  低于该 channel 会在依赖解析阶段失败（rgx-viz 锁 rerun 0.43.2 = rustc 1.98，
+  见 issue #1）。改工具链 = 同时改 `rust-toolchain.toml` + `Cargo.toml` 的
+  `rust-version`。
 - `cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、
   全量测试套件绿；打包面 `release-gate.ps1` 9/9。
+- **9/9 有前提**：4 条 corpus 门（tpcheck / tpbytes / crosscheck / golden selfcheck）
+  需要 `RGX_CORPUS_DIR`（默认 `D:\roboguide-rust-data`）里有真源。无真源的机器上
+  脚本会打印 `PASSED (PARTIAL) - 5/9 gates ran, 4 SKIPPED`，**这不叫 9/9**，落卷必须
+  写清是「5 门绿 + 4 门 SKIP」；发版/签收必须在采集机上跑 `-RequireCorpus` 让 SKIP 判 FAIL。
 - **改 rgx-fmt** → 必跑 tpLs.js 对拍（G1.1 零丢失口径）。
 - **改运动学** → 必跑金标准差分（`rgx golden selfcheck` 基线在）。
 - 修 bug 先根因后改测试；不 hack 测试/夹具/mock 换绿。

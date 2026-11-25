@@ -26,7 +26,7 @@ docs/         计划、验收判据、边界协议
 
 ## 数据政策（重要）
 
-本仓库在**公网 GitHub**，只放代码与合成夹具。产线备份语料、INC 金标准、
+本仓库在 **GitHub（当前 private，一律按公网口径管）**，只放代码与合成夹具。产线备份语料、INC 金标准、
 workcell 二进制样本一律存本地真源 `D:\roboguide-rust-data\`，不入库（.gitignore
 已兜底）。合成夹具确需入库时放 `tests/fixtures/` 并在 PR 说明。
 
