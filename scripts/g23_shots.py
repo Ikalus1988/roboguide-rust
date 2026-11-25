@@ -139,6 +139,14 @@ def main() -> None:
     if len(items) != 10:
         print(f"WARN expected 10 items, got {len(items)} (corpus shape changed?)")
 
+    # preserve RG-side collection fields written by g23_state_capture.py
+    # (rg_shot/rg_j_deg/rg_state/verdict/note) - this tool only rewrites our_shot
+    prev: dict[str, dict] = {}
+    if manifest_path.exists():
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
+            e = json.loads(line)
+            prev[e["id"]] = e
+
     for it in items:
         shot = f"{it['id']}_ours.png"
         print(f"[{it['id']}] {it['report']} @ {it['t_ms']}ms -> {shot}")
@@ -151,20 +159,22 @@ def main() -> None:
         try:
             hwnd = wait_window(proc.pid)
             time.sleep(1.5)  # let the first frames render + fonts inject
+            # PrintWindow offscreen grab: CopyFromScreen captures whatever
+            # window happens to overlap ours (2026-11-25: a terminal covered
+            # the viewport in 5/10 shots), PrintWindow renders the window
+            # itself regardless of occlusion
             r = subprocess.run(
                 [
-                    "pwsh", "-NoProfile", "-File", str(capture),
-                    "-TitleLike", WINDOW_TITLE, "-ProcessId", str(proc.pid),
-                    "-Hwnd", str(hwnd), "-Out", str(out / shot),
+                    sys.executable, "-I", str(Path(__file__).parent / "capture_offscreen.py"),
+                    "--hwnd", str(hwnd), "--out", str(out / shot),
                 ],
                 capture_output=True,
                 text=True,
+                timeout=60,
             )
             if r.returncode != 0:
                 sys.exit(f"capture failed: {r.stdout} {r.stderr}")
             it["our_shot"] = shot
-            it["rg_shot"] = None
-            it["verdict"] = "pending"
         finally:
             if hwnd:
                 close_window(hwnd)
@@ -173,6 +183,16 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
         time.sleep(0.5)
+
+    for it in items:
+        old = prev.get(it["id"], {})
+        for k in ("rg_shot", "rg_j_deg", "rg_state", "verdict", "note"):
+            if k in old:
+                it[k] = old[k]
+            elif k == "verdict":
+                it[k] = "pending"
+            else:
+                it[k] = None
 
     with manifest_path.open("w", encoding="utf-8") as f:
         for it in items:
