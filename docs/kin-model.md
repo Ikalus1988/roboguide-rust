@@ -60,6 +60,19 @@ T_i = T_{i-1} · Z_{i-1}^-1 · Z_i · R(axis_i, ±θ_i)     T_{-1} = I
 ## 5. 复跑命令
 
 ```bash
+# 列机器人库里的机型（过滤串大小写不敏感），带关节数/平行连杆标记
+rgx kin models            # 全部 156 台
+rgx kin models m10ia_12   # 只看法子串匹配的
+
+# 一句话算 TCP（不给 --j 默认全零位；--json 便于脚本对拍）
+rgx kin fk M10iA_12
+rgx kin fk M10iA_12 --j 30,0,0,0,0,0 --json
+rgx kin fk "/mnt/c/.../M10iA_12-3d.def" --j 0,0,0,0,0,0
+
+# 金标准关节角序列 → TCP 序列（S4 对拍的前半段）
+rgx kin trace <golden.json>                       # robot_model 标签自动解析
+rgx kin trace <golden.json> --model M10iA_12 --out tcp.jsonl
+
 # 单测（不需要真源，合成夹具）
 cargo test -p rgx-kin
 
@@ -70,3 +83,10 @@ RGX_ROBOT_LIB="/mnt/c/ProgramData/FANUC/ROBOGUIDE/Robot Library" \
 
 冒烟判据：金标准机型 `M10iA_12` 必须解析 + FK 通过；全库解析率 ≥ 80% 且 6 轴本体
 占多数；零位自洽恒等式逐台核对；失败清单逐条打印（不静默）。
+
+**标签解析口径**（`kin trace` 不给 `--model` 时）：金标准 `robot_model` 是采集 CLI 标签，
+归一成「小写 + 只留 ASCII 字母数字」后与库文件名（去掉 `-3d`）比对，例如
+`M-10iA/12` → `m10ia12` ↔ `M10iA_12`。命中多台/零台都报错并列出候选，不猜。
+
+**未校准的机器化标记**：`kin fk --json` 与 `kin trace` 都带 `"calibrated": false`
++ `calibration_note`，S4 的差分脚本据此拒绝把输出当 G3.1 证据。

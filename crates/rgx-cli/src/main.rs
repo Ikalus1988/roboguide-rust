@@ -48,6 +48,9 @@ fn main() -> ExitCode {
         ["fmt", "tpbody", tp] => fmt_tpbody(Path::new(tp)),
         ["fmt", "tpbytes", jsonl] => fmt_tpbytes(Path::new(jsonl)),
         ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
+        ["kin", "models", rest @ ..] => kin_models(rest),
+        ["kin", "fk", model, rest @ ..] => kin_fk(model, rest),
+        ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
         _ => {
             print_usage();
             ExitCode::from(2)
@@ -57,7 +60,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]]"
     );
 }
 
@@ -1008,9 +1011,396 @@ fn fmt_svcheck(sv_path: &Path, txt_path: &Path) -> ExitCode {
     }
 }
 
+// ---------- kin：运动学模型与 FK（P3 线，挂载点 issue #2） ----------
+//
+// 口径真源：docs/kin-model.md。关节轴向与平行连杆尚未与 ROBOGUIDE 采样校准，
+// 所以这里每条结果都带「未校准」字样；`--json` 里带 `"calibrated": false`，
+// 便于 S4 的差分脚本程序化识别，而不是靠人读输出。
+
+/// `kin models [filter]` — 列 ROBOGUIDE 机器人库里的 `*-3d.def` 及关节数。
+fn kin_models(args: &[&str]) -> ExitCode {
+    let dir = rgx_kin::model::robot_library_dir();
+    let filter = args.first().map(|s| s.to_lowercase());
+    let mut entries: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("-3d.def"))
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("cannot read robot library {} ({e})", dir.display());
+            eprintln!("  set RGX_ROBOT_LIB to the ROBOGUIDE 'Robot Library' dir");
+            return ExitCode::FAILURE;
+        }
+    };
+    entries.sort();
+    let total = entries.len();
+    let mut shown = 0usize;
+    for path in &entries {
+        let stem = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<bad-name>")
+            .to_string();
+        if let Some(needle) = &filter
+            && !stem.to_lowercase().contains(needle)
+        {
+            continue;
+        }
+        shown += 1;
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| rgx_kin::model::parse_robot_def(&t).map_err(|e| e.to_string()))
+        {
+            Ok(m) => println!(
+                "{stem:<26} joints={} parallel_link={}",
+                m.joint_count(),
+                if m.has_parallel_link() { "yes" } else { "no" }
+            ),
+            Err(e) => println!("{stem:<26} ! {e}"),
+        }
+    }
+    println!("{shown}/{total} defs shown (library: {})", dir.display());
+    if shown == 0 {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// `kin fk <model|def-path> [--j j1,j2,...,j6] [--json]` — 算一次 TCP。
+fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
+    let mut joints_spec: Option<&str> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--json" => json = true,
+            "--j" | "-j" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("--j needs a value like 0,0,0,0,0,0");
+                    return ExitCode::from(2);
+                };
+                joints_spec = Some(value);
+            }
+            other => {
+                eprintln!("unknown flag {other}");
+                eprintln!("usage: rgx kin fk <model|def-path> [--j j1,..,j6] [--json]");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let loaded = if model_arg.ends_with(".def") || Path::new(model_arg).is_file() {
+        std::fs::read_to_string(model_arg)
+            .map_err(|e| format!("read {model_arg}: {e}"))
+            .and_then(|t| rgx_kin::model::parse_robot_def(&t).map_err(|e| e.to_string()))
+    } else {
+        rgx_kin::model::load_robot_def(model_arg).map_err(|e| e.to_string())
+    };
+    let model = match loaded {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("INVALID {model_arg}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let joints = match joints_spec {
+        Some(spec) => match parse_joint_list(spec) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => vec![0.0; model.joint_count()],
+    };
+
+    let chain = match rgx_kin::fk::forward(&model, &joints) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("FK FAILED {}: {e}", model.name);
+            return ExitCode::FAILURE;
+        }
+    };
+    let tcp = chain.tcp_pose();
+
+    if json {
+        let out = serde_json::json!({
+            "model": model.name,
+            "cad_file": model.cad_file,
+            "joints": model.joint_count(),
+            "parallel_link": model.has_parallel_link(),
+            "j_deg": joints,
+            "tcp": {
+                "x": tcp.x, "y": tcp.y, "z": tcp.z,
+                "w": tcp.w, "p": tcp.p, "r": tcp.r,
+            },
+            "unmodeled": chain.unmodeled,
+            "calibrated": false,
+            "calibration_note": "joint axis and parallel link not yet validated against ROBOGUIDE (issue #2 S4)",
+        });
+        println!("{out}");
+    } else {
+        println!(
+            "model : {}  ({}, {} links, {} joints, parallel_link={})",
+            model.name,
+            model.cad_file,
+            model.links.len(),
+            model.joint_count(),
+            if model.has_parallel_link() {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+        let joints_text: Vec<String> = joints.iter().map(|v| format!("{v:.3}")).collect();
+        println!("joints: [{}] deg", joints_text.join(", "));
+        println!(
+            "tcp   : X={:.3} Y={:.3} Z={:.3}  W={:.3} P={:.3} R={:.3}",
+            tcp.x, tcp.y, tcp.z, tcp.w, tcp.p, tcp.r
+        );
+        println!("note  : kinematics NOT calibrated against ROBOGUIDE yet (issue #2 S4)");
+        for item in &chain.unmodeled {
+            println!("unmodeled: {item}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// 解析 `--j` 的逗号分隔关节角（度）。
+fn parse_joint_list(spec: &str) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        out.push(
+            part.parse::<f64>()
+                .map_err(|_| format!("bad joint angle '{part}' in --j {spec}"))?,
+        );
+    }
+    if out.is_empty() {
+        return Err(format!("--j {spec} has no numbers"));
+    }
+    Ok(out)
+}
+
+// ---------- kin trace：金标准关节角 → TCP 序列（S4 对拍的前半段） ----------
+
+/// `kin trace <golden.json> [--model <label|def-path>] [--out file]`
+///
+/// 把金标准的关节角时间序列过一遍 FK，吐 JSONL（每行 `{t_ms, tcp{x,y,z,w,p,r}}`）。
+/// 做完这步，S4 只剩「RG 侧 TCP 采样 + G3.1 比较」——那需要控制器时段。
+fn kin_trace(golden_path: &Path, args: &[&str]) -> ExitCode {
+    let mut model_spec: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--model" | "-m" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--model needs a value (golden robot_model label or a .def path)");
+                    return ExitCode::from(2);
+                };
+                model_spec = Some(v);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--out needs a file path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(v);
+            }
+            other => {
+                eprintln!("unknown flag {other}");
+                eprintln!(
+                    "usage: rgx kin trace <golden.json> [--model <label|def-path>] [--out <file>]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = match load_report(golden_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("INVALID {}: {e}", golden_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (model, resolved_from) = match model_spec {
+        Some(spec) => match resolve_model(spec) {
+            Ok(m) => (m, spec.to_string()),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => match resolve_model_by_label(&report.robot_model) {
+            Ok((m, source)) => (m, source),
+            Err(e) => {
+                eprintln!(
+                    "cannot resolve robot_model '{}' from the golden report: {e}",
+                    report.robot_model
+                );
+                eprintln!("  pass --model <label|def-path> explicitly (see: rgx kin models)");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let mut lines = String::new();
+    let mut first: Option<rgx_kin::pose::Pose> = None;
+    let mut last: Option<rgx_kin::pose::Pose> = None;
+    for sample in &report.samples {
+        let chain = match rgx_kin::fk::forward(&model, &sample.j_deg) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("FK FAILED at t_ms={}: {e}", sample.t_ms);
+                return ExitCode::FAILURE;
+            }
+        };
+        let tcp = chain.tcp_pose();
+        if first.is_none() {
+            first = Some(tcp);
+        }
+        last = Some(tcp);
+        let row = serde_json::json!({
+            "t_ms": sample.t_ms,
+            "tcp": {
+                "x": tcp.x, "y": tcp.y, "z": tcp.z,
+                "w": tcp.w, "p": tcp.p, "r": tcp.r,
+            },
+        });
+        lines.push_str(&row.to_string());
+        lines.push('\n');
+    }
+
+    match out_path {
+        Some(path) => {
+            if let Err(e) = std::fs::write(path, &lines) {
+                eprintln!("cannot write {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+            eprintln!("wrote {} samples to {path}", report.samples.len());
+        }
+        None => print!("{lines}"),
+    }
+
+    if let (Some(a), Some(b)) = (first, last) {
+        eprintln!(
+            "kin trace: program={} model={} ({resolved_from}) samples={} \
+             tcp_first=({:.1}, {:.1}, {:.1}) tcp_last=({:.1}, {:.1}, {:.1})",
+            report.program,
+            model.name,
+            report.samples.len(),
+            a.x,
+            a.y,
+            a.z,
+            b.x,
+            b.y,
+            b.z
+        );
+    }
+    eprintln!(
+        "note: kinematics NOT calibrated against ROBOGUIDE yet (issue #2 S4) — do not read as G3.1 evidence"
+    );
+    ExitCode::SUCCESS
+}
+
+/// `<name|path>` → 模型（名字走机器人库，`.def` 路径直接读）。
+fn resolve_model(spec: &str) -> Result<rgx_kin::model::RobotModel, String> {
+    if spec.ends_with(".def") || Path::new(spec).is_file() {
+        return std::fs::read_to_string(spec)
+            .map_err(|e| format!("read {spec}: {e}"))
+            .and_then(|t| rgx_kin::model::parse_robot_def(&t).map_err(|e| e.to_string()));
+    }
+    rgx_kin::model::load_robot_def(spec).map_err(|e| e.to_string())
+}
+
+/// 金标准 `robot_model` 是采集 CLI 标签（`M-10iA/12`），按「只留字母数字」归一后
+/// 在机器人库里找唯一匹配的 `*-3d.def`。
+fn resolve_model_by_label(label: &str) -> Result<(rgx_kin::model::RobotModel, String), String> {
+    let dir = rgx_kin::model::robot_library_dir();
+    let key = normalize_label(label);
+    let mut matches: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| {
+            format!(
+                "cannot read robot library {} ({e}); set RGX_ROBOT_LIB",
+                dir.display()
+            )
+        })?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("-3d.def"))
+        })
+        .filter(|p| {
+            let stem = p
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .trim_end_matches("-3d")
+                .to_string();
+            normalize_label(&stem) == key
+        })
+        .collect();
+    matches.sort();
+    match matches.as_slice() {
+        [] => Err(format!("no def matches '{label}' in {}", dir.display())),
+        [path] => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let model = rgx_kin::model::parse_robot_def(&text).map_err(|e| e.to_string())?;
+            Ok((model, path.display().to_string()))
+        }
+        many => Err(format!(
+            "'{label}' is ambiguous ({} candidates: {}); pass --model explicitly",
+            many.len(),
+            many.iter()
+                .filter_map(|p| p.file_stem().and_then(|n| n.to_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// 标签归一：小写 + 只留 ASCII 字母数字（`M-10iA/12` → `m10ia12`）。
+fn normalize_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_joint_list_takes_degrees_and_rejects_garbage() {
+        assert_eq!(
+            parse_joint_list("0, 30,-45.5 ,60,90,180").expect("valid list"),
+            vec![0.0, 30.0, -45.5, 60.0, 90.0, 180.0]
+        );
+        assert!(parse_joint_list("  ").is_err());
+        assert!(parse_joint_list("0,eighty,0").is_err());
+    }
 
     #[test]
     fn strip_quotes_handles_console_dragdrop_paste() {

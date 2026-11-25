@@ -1,0 +1,23 @@
+{
+  "schema_version": "rgx-golden/v0.1",
+  "program": "SYNTH_MOVE",
+  "robot_model": "M-10iA/12",
+  "source": {
+    "tool": "synthetic",
+    "version": "0.0",
+    "collected_by": "cindy-fixture"
+  },
+  "collected_at": "2026-11-26T00:00:00Z",
+  "samples": [
+    { "t_ms": 0, "j_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+    { "t_ms": 500, "j_deg": [30.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+    { "t_ms": 1000, "j_deg": [30.0, -20.0, 10.0, 15.0, -25.0, 5.0] }
+  ],
+  "profiler": {
+    "total_s": 1.0,
+    "motion_s": 0.9,
+    "io_wait_s": 0.1,
+    "segments": [ { "line": 1, "label": "J P[1]", "t_s": 0.5 } ]
+  },
+  "meta": { "collector": "synthetic", "program_run": "fixture" }
+}
