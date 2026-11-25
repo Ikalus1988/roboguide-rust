@@ -26,10 +26,18 @@ RGXMOVE4 r1/r2），`max_joint_dev=0.000000`，SELFCHECK OK。
 |---|---|---|---|
 | RGXMOVE2 r1↔r2 | 转移带末点 J2 差 ~10.5° | 轨迹签名全同：首动值 J2=13.74 三跑一致（r1.a1/r1.a3/r2.a3），平台 15.0 一致；r2 canonical 采样窗 1500ms 终止**没盖住回程**；r2.a3 长窗版证明回程存在但采样各落在转移带不同相位（1780ms J2=6.3 vs 1797ms J2=3.4） | 窗口截断 + 转移带相位 |
 | RGXMOVE4 r1↔r2 | 运动中段快照差 3.29° | 静态段 5 采样全同 [50,-10,10]；两侧中段快照与静态点的位移矢量 (-8.29,8.29,-8.29) 与 (-5,5,-5) **共线**（方向 (1,-1,1)，比例 1.658 = 同一路径上的进度差） | 转移带相位 |
-| RGXMOVE/3/5 | 无数据 | golden_raw 与 attempt/ 全部空采样（死亡钟风暴窗口，采集侧事故在案） | 采集空窗 |
+| RGXMOVE/3/5 | 无数据 | golden_raw 与 attempt/ 的 samples 采集全空（死亡钟风暴窗口，采集侧事故在案）；RGXMOVE5 另有 stray 部分记录，见下注 | 采集空窗 |
 
 共线性判据：同路径两次采样的关节位移矢量叉积≈0 ⇒ 相位差，不是路径差。
 RGXMOVE4 实测叉积为 0（严格共线）。
+
+> **RGXMOVE5 stray 整编定案（2026-11-26）**：`D:\roboguide-rust-data\golden_raw\
+> RGXMOVE5_HandlingPRO1.stray-report.json` = 采集器首版（collect_golden.py 合并报告）
+> 落进 golden/ 点文件的**唯一** RGXMOVE5 样本记录：11 点（t=718–3155ms，J1 20→16.62→0，
+> J2–J6 全零退化），profiler 3.234s 与 r1/r2（3.218/3.235）同量级；canonical
+> r1/r2.samples.json 为空（首版写歪，样本已不可追）。**去留 = 留证不入基线**：
+> 样本退化（J1 单轴）不足以支撑任何门禁，G1.5 reports=5 口径不变；FK 线如需
+> RGXMOVE5 姿态真值走 .ls 教点，不走此件。
 
 ## 三、天花板定义（可比面纪律，同 G1.1/G1.2 口径）
 
