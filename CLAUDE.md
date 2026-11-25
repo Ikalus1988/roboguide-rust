@@ -1,0 +1,43 @@
+# rgx 仓库规则（agent 必读入口）
+
+> 多 agent / 多会话协作细则见 **[docs/agent-sop.md](docs/agent-sop.md)**（SOP 手册）。
+> 本文件只放硬规则；细则、流程、速查表都在 SOP 里。
+
+## 动手前必读（顺序固定）
+
+1. [docs/plan.md](docs/plan.md) —— P0-P3 时间线与里程碑
+2. [docs/acceptance-gates.md](docs/acceptance-gates.md) —— 门禁判据（G0-G3）真源
+3. [docs/repo-boundaries.md](docs/repo-boundaries.md) —— 边界协议（真源唯一）：
+   pc2kl3 / tp_sm / tpLs.js 均为**引用不合并**，各有归属仓库
+
+## 红线（违者回滚）
+
+- **数据政策**：公网仓只放代码与合成夹具。产线备份、金标准、语料、workcell
+  二进制真源在 `D:\roboguide-rust-data\`（.gitignore 兜底），**永不入库**。
+  合成夹具确需入库放 `tests/fixtures/` 并在提交说明中声明。
+- **未推历史不乱推**：push 前过一遍横扫（无数据文件/无密钥/无绝对路径泄漏
+  到不该去的地方），外发动作（push/Release）按 SOP §6 拍板口径。
+- **不许悬空**：验收项不一致必须归因归档（采集口径 or 实现 bug），不许留
+  「待观察」。
+
+## 门禁底线（每次落卷全绿）
+
+- `cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、
+  全量测试套件绿；打包面 `release-gate.ps1` 9/9。
+- **改 rgx-fmt** → 必跑 tpLs.js 对拍（G1.1 零丢失口径）。
+- **改运动学** → 必跑金标准差分（`rgx golden selfcheck` 基线在）。
+- 修 bug 先根因后改测试；不 hack 测试/夹具/mock 换绿。
+
+## 多 agent 协作（细则在 SOP）
+
+- 软件轴按 crate 分线并行；**控制器/GUI 远征永远单线程专场**。
+- 用 ROBOGUIDE/控制器前：跨会话发消息申请时段（一问一答），并扫
+  各工位 `services.txt` mtime 确认无人在写。
+- 每条工作线挂一个 issue 编号当挂载点；战报挂 issue，handoff 留结论。
+- 交接/落卷写 `docs/handoff-YYYY-MM-DD.md`（三段式：战报+判据+待办）。
+
+## 命名与口径
+
+- 金标准 robot_model 字段是采集 CLI 标签（非真机名），对拍口径以
+  `docs/g23-sampling.md` 一类协议文档为准。
+- 节拍输出一律标注估算口径与误差带（不与 FANUC 争 cycle time 权威性）。
