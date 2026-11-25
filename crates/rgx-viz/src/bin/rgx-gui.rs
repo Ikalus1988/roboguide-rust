@@ -85,6 +85,11 @@ struct Framing {
 #[derive(Component)]
 struct CursorMarker;
 
+/// 取景余量：相机到取景中心距离 ≈ 2.53r、垂直半视场 ≈ 1.05r（fov 45°），而
+/// 游标球在包围盒角点还要再外扩 5% 半径——零余量时贴角采样点的球被视锥裁掉
+/// （G23-01/02 实测：竖直轨迹顶角缺球）。
+const FRAMING_MARGIN: f32 = 1.25;
+
 /// 轨迹包围盒取景（防轨迹小尺度时全缩在球后不可见）。
 fn framing(track: &Track) -> (Vec3, f32) {
     let mut lo = Vec3::splat(f32::MAX);
@@ -95,7 +100,7 @@ fn framing(track: &Track) -> (Vec3, f32) {
         hi = hi.max(p);
     }
     let center = (lo + hi) * 0.5;
-    let radius = ((hi - lo).length() * 0.5).max(1.0);
+    let radius = (((hi - lo).length() * 0.5) * FRAMING_MARGIN).max(1.0);
     (center, radius)
 }
 
