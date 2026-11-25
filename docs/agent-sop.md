@@ -119,8 +119,14 @@
   - Bevy 进程消失先落 stderr 看 wgpu 校验，退出码 0 不可信（11-25）
   - CopyFromScreen 抓图会把遮挡窗口拍进来，用 `capture_offscreen.py`（11-25）
   - COM 对象跨线程必须 CoInitialize + 自建连接；vtable-only 方法 memid 直调（11-25）
+  - memid 直调的 lcid 是**字面量 0**，`pythoncom.LCID` 不存在——传错则 Run 无声
+    不发射，别怀疑运动层（11-26，经验库 5816）
   - ROBOGUIDE 虚拟控制器：KAREL DELAY 不返回、零位移 MOVE 挂起、
     运动指令风暴式被吞（重试锤+一站一命，11-25）
+  - KAREL 姿态程序**勿用 DELAY 驻留**（挂死任务占运动组→后程序 MOVE TO 报
+    INTP-313）；发射前置链 `ABORT+DELETE MD:+COPY+Run`（11-26，经验库 5814/5816）
+  - **重开采集战役前 TaskStop 旧战役**——双脚本对轰同一控制器=自造运动风暴
+    打死控制器（11-26）
   - 工位身份看目录名+services.txt mtime，窗口标题全是同壳（11-25）
 
 ## 附：一页速查
