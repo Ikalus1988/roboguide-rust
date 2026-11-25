@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""S4 kinematic calibration sampling (issue #2, G3.1 前置).
+
+Cindy 线的 rgx-kin FK 只有「零位不变量」一条真判据；docs/kin-model.md 里
+PxyzRxyzIndex / NegDirection / PreMul·PostMul 语义全是未校准假设。本脚本
+产出标定数据集：把 VRC 摆到已知关节状态，回读 (关节角, 笛卡尔回读 XYZWPR)
+配对 —— 每个样本锚一节符号/轴向。J2/J3 联动点补平行连杆耦合项。
+
+配方 = 11-25 G2.3 已验证链（handoff §七）：FRRobot.FRCRobot COM
+ConnectEx('localhost')、Run(-1,1,0) memid 直调、同码重发重试锤、
+KAREL 单姿态程序无 DELAY 返回依赖（程序挂住不影响回读）。
+坑（全部绕开）：零位移 MOVE 挂起 → 目标间强制 ≥20° 跳变；
+运动指令风暴式被吞 → 重试锤 + --only 一站一命；COM 跨线程 → 每次
+fire 自建连接（CoInitialize）。
+
+数据真源 D:\\roboguide-rust-data\\kin_calib\\（语料，永不入库）。
+
+Usage:
+  python scripts/kin_calib_sample.py --gen          # write pose .kl -> build/kincalib/
+  python scripts/kin_calib_sample.py --compile      # ktrans -> .pc
+  python scripts/kin_calib_sample.py --smoke        # connect + readback only (no motion)
+  python scripts/kin_calib_sample.py --run          # fire every pose + readback -> JSONL
+  python scripts/kin_calib_sample.py --run --only KC03
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+KTRANS = Path(r"D:\program\roboguide\WinOLPC\bin\ktrans.exe")
+OUT_DIR = Path(r"D:\roboguide-rust-data\kin_calib")
+BUILD_DIR = Path(r"D:\roboguide-rust\build\kincalib")
+
+# 目标取自 Cindy 的标定规格（issue #2 评论）：零位 + 单轴 ±30/±60 +
+# J2/J3 联动点。相邻目标位移全部 >=20°（零位移死区 >=0.01°，G23 教训
+# 用 >=10°，这里余量加倍）。顺序即执行顺序，勿重排到出现小跳变。
+POSES = [
+    ("KC01", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),          # 零位
+    ("KC02", [30.0, 0.0, 0.0, 0.0, 0.0, 0.0]),          # J1 +30
+    ("KC03", [-30.0, 0.0, 0.0, 0.0, 0.0, 0.0]),         # J1 -30
+    ("KC04", [60.0, 0.0, 0.0, 0.0, 0.0, 0.0]),          # J1 +60
+    ("KC05", [-60.0, 0.0, 0.0, 0.0, 0.0, 0.0]),         # J1 -60
+    ("KC06", [0.0, 60.0, 0.0, 0.0, 0.0, 0.0]),          # J2 +60
+    ("KC07", [0.0, -60.0, 0.0, 0.0, 0.0, 0.0]),         # J2 -60
+    ("KC08", [0.0, 30.0, 0.0, 0.0, 0.0, 0.0]),          # J2 +30
+    ("KC09", [0.0, -30.0, 0.0, 0.0, 0.0, 0.0]),         # J2 -30
+    ("KC10", [0.0, -30.0, 30.0, 0.0, 0.0, 0.0]),        # J3 +30（带 J2 位移防小跳）
+    ("KC11", [0.0, 0.0, -30.0, 0.0, 0.0, 0.0]),         # J3 -30
+    ("KC12", [0.0, 30.0, 60.0, 0.0, 0.0, 0.0]),         # J3 +60
+    ("KC13", [0.0, 0.0, -60.0, 0.0, 0.0, 0.0]),         # J3 -60
+    ("KC14", [0.0, 0.0, -60.0, 30.0, 0.0, 0.0]),        # J4 +30
+    ("KC15", [0.0, 0.0, 0.0, -30.0, 0.0, 0.0]),         # J4 -30
+    ("KC16", [0.0, 0.0, 30.0, 60.0, 0.0, 0.0]),         # J4 +60
+    ("KC17", [0.0, 0.0, 0.0, -60.0, 0.0, 0.0]),         # J4 -60
+    ("KC18", [0.0, 0.0, -30.0, 0.0, 30.0, 0.0]),        # J5 +30
+    ("KC19", [0.0, 0.0, 0.0, 0.0, -30.0, 0.0]),         # J5 -30
+    ("KC20", [0.0, 0.0, 30.0, 0.0, 60.0, 0.0]),         # J5 +60
+    ("KC21", [0.0, 0.0, 0.0, 0.0, -60.0, 0.0]),         # J5 -60
+    ("KC22", [0.0, 0.0, -30.0, 0.0, 0.0, 30.0]),        # J6 +30
+    ("KC23", [0.0, 0.0, 0.0, 0.0, 0.0, -30.0]),         # J6 -30
+    ("KC24", [0.0, 0.0, 30.0, 0.0, 0.0, 60.0]),         # J6 +60
+    ("KC25", [0.0, 0.0, 0.0, 0.0, 0.0, -60.0]),         # J6 -60
+    ("KC26", [0.0, 20.0, 20.0, 0.0, 0.0, 0.0]),         # 平行连杆 J2+J3+
+    ("KC27", [0.0, -20.0, -20.0, 0.0, 0.0, 0.0]),       # 平行连杆 J2-J3-
+    ("KC28", [0.0, 20.0, -20.0, 0.0, 0.0, 0.0]),        # 平行连杆 J2+J3-
+    ("KC29", [0.0, -20.0, 20.0, 0.0, 0.0, 0.0]),        # 平行连杆 J2-J3+
+]
+
+TEMPLATE = """PROGRAM {name}
+%COMMENT = 'S4 kin calib {name} -> [{j1}, {j2}, {j3}, {j4}, {j5}, {j6}]'
+%NOBUSYLAMP
+%NOLOCKGROUP
+%NOPAUSE = COMMAND + TPENABLE + ERROR
+%NOABORT = ERROR + COMMAND
+%ENVIRONMENT uif
+VAR
+  jp : JOINTPOS
+  ra : ARRAY[9] OF REAL
+  st : INTEGER
+BEGIN
+  jp = CURJPOS(0, 0)
+  CNV_JPOS_REL(jp, ra, st)
+  ra[1] = {j1}
+  ra[2] = {j2}
+  ra[3] = {j3}
+  ra[4] = {j4}
+  ra[5] = {j5}
+  ra[6] = {j6}
+  CNV_REL_JPOS(ra, jp, st)
+  MOVE TO jp
+  WRITE('{name}-AT-POSE', CR)
+  DELAY 3600
+END {name}
+"""
+
+
+def fmt(v: float) -> str:
+    return f"{v:.2f}"
+
+
+def invoke_method(obj, name, *args):
+    """vtable-only 方法（IProgram.Run）按 memid 直调（handoff §七.2）。"""
+    import pythoncom
+    tinfo = obj._oleobj_.GetTypeInfo()
+    count = tinfo.GetTypeAttr().cFuncs
+    for i in range(count):
+        fdesc = tinfo.GetFuncDesc(i)
+        names = tinfo.GetNames(fdesc.memid)
+        if names and names[0] == name:
+            # lcid 是字面量 0 —— pythoncom.LCID 并不存在（2026-11-26 实测
+            # AttributeError，害整场 Run 从未发射；g23 配方原样用 0）。
+            return obj._oleobj_.Invoke(fdesc.memid, 0, pythoncom.DISPATCH_METHOD, *args)
+    raise AttributeError(f"{name} not found in typelib")
+
+
+def gen(out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    for name, j in POSES:
+        src = out / f"{name}.KL"
+        src.write_text(
+            TEMPLATE.format(
+                name=name,
+                j1=fmt(j[0]), j2=fmt(j[1]), j3=fmt(j[2]),
+                j4=fmt(j[3]), j5=fmt(j[4]), j6=fmt(j[5]),
+            ),
+            encoding="ascii",
+        )
+        print(f"wrote {src}")
+
+
+def compile_all(out: Path) -> int:
+    if not KTRANS.exists():
+        print(f"FAIL ktrans not found: {KTRANS}", file=sys.stderr)
+        return 1
+    for name, _ in POSES:
+        kl = out / f"{name}.KL"
+        r = subprocess.run([str(KTRANS), str(kl)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60, cwd=out)
+        pc = out / f"{name.lower()}.pc"
+        ok = pc.exists() and r.returncode == 0 and "successful" in r.stdout.lower()
+        print(f"ktrans {name}: rc={r.returncode} pc={'OK' if pc.exists() else 'MISSING'}")
+        if not ok:
+            print(r.stdout[-400:], r.stderr[-400:], file=sys.stderr)
+            return 1
+    return 0
+
+
+def readback(r) -> dict:
+    """关节 + 两种笛卡尔口径全记（Formats(2/6) 具体语义差异留给差分侧）。"""
+    g = r.CurPosition.Group(1, 0)
+    try:
+        g.Refresh()
+    except Exception:  # noqa: BLE001
+        pass
+    out: dict = {}
+    # 关节：IJoint 下标容器 Item(1..6)。
+    f = g.Formats(9)
+    out["j_deg"] = [float(f.Item(i)) for i in range(1, 7)]
+    # 笛卡尔：Formats(2/6) 返回 IXyzWpr —— 是属性对象（X/Y/Z/W/P/R + Config），
+    # 没有 .Item（2026-11-26 实测 AttributeError；别再猜下标容器）。
+    for tag, fid in (("xyzwpr_f2", 2), ("xyzwpr_f6", 6)):
+        try:
+            c = g.Formats(fid)
+            out[tag] = [float(getattr(c, a)) for a in ("X", "Y", "Z", "W", "P", "R")]
+            out[tag + "_config"] = str(c.Config)
+        except Exception as e:  # noqa: BLE001
+            out[tag] = None
+            out[tag + "_err"] = str(e)[:80]
+    return out
+
+
+def fire_run(prog_name: str, log: list[str]) -> None:
+    """fresh COM connection per attempt (main-thread object is apartment-bound)."""
+    import pythoncom
+    pythoncom.CoInitialize()
+    try:
+        r2 = __import__("win32com.client", fromlist=["Dispatch"]).Dispatch("FRRobot.FRCRobot")
+        r2.ConnectEx("localhost", False, 5, 2.0)
+        for cmd in (f"COPY UD1:{prog_name.lower()}.pc MD: OVERWRITE",
+                    "SET VAR $RMT_MASTER=1"):
+            try:
+                r2.KCL(cmd, 3.0)
+                log.append(f"KCL {cmd!r} ok")
+            except Exception as e:  # noqa: BLE001
+                log.append(f"KCL {cmd!r} note {str(e)[:60]}")
+        try:
+            invoke_method(r2.Programs.Item(prog_name), "Run", -1, 1, 0)
+            log.append(f"Run {prog_name} fired")
+        except Exception as e:  # noqa: BLE001
+            log.append(f"Run {prog_name} FAIL {str(e)[:80]}")
+    except Exception as e:  # noqa: BLE001
+        log.append(f"fire FAIL {type(e).__name__} {str(e)[:80]}")
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def smoke(r) -> int:
+    rb = readback(r)
+    print(json.dumps(rb, indent=2))
+    ok = len(rb.get("j_deg", [])) == 6 and (
+        rb.get("xyzwpr_f2") or rb.get("xyzwpr_f6"))
+    print("SMOKE", "OK" if ok else "INCOMPLETE")
+    return 0 if ok else 1
+
+
+def run_all(r, only: str | None) -> int:
+    import win32com.client  # noqa: F401  (parent already imported via Dispatch)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    dataset = OUT_DIR / "kin_calib.jsonl"
+    results: dict[str, dict] = {}
+
+    only_set = {s.strip() for s in only.split(",")} if only else None
+    for prog_name, target in POSES:
+        if only_set and prog_name not in only_set:
+            continue
+        arrived, rb = False, None
+        for attempt in range(1, 5):
+            log: list[str] = []
+            th = threading.Thread(target=fire_run, args=(prog_name, log), daemon=True)
+            th.start()
+            th.join(timeout=30)
+            for ln in log:
+                print("  ", ln, flush=True)
+            t0 = time.time()
+            while time.time() - t0 < 10:
+                try:
+                    rb = readback(r)
+                except Exception:  # noqa: BLE001
+                    rb = None
+                if rb and rb.get("j_deg") and all(
+                        abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
+                    arrived = True
+                    break
+                time.sleep(1.0)
+            print(f"[{prog_name}] attempt {attempt}: arrived={arrived} "
+                  f"j={rb.get('j_deg') if rb else None} ({time.time()-t0:.1f}s)", flush=True)
+            if arrived:
+                break
+
+        if rb:
+            rec = {
+                "id": prog_name,
+                "target_j_deg": target,
+                "j_deg": rb.get("j_deg"),
+                "xyzwpr_f2": rb.get("xyzwpr_f2"),
+                "xyzwpr_f6": rb.get("xyzwpr_f6"),
+                "arrived": arrived,
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "source": "FRRobot.FRCRobot COM CurPosition.Group(1)",
+            }
+            results[prog_name] = rec
+            print(f"  {prog_name} -> j={rec['j_deg']} "
+                  f"f2={rec['xyzwpr_f2']} f6={rec['xyzwpr_f6']}", flush=True)
+
+        # 增量落盘：控制器随时会死（ESET 死亡钟），一姿一写不丢已采。
+        old: dict[str, dict] = {}
+        if dataset.exists():
+            for ln in dataset.read_text(encoding="utf-8").splitlines():
+                try:
+                    it = json.loads(ln)
+                    old.setdefault(it["id"], it)
+                except Exception:  # noqa: BLE001
+                    pass
+        merged = {**old, **results}
+        dataset.write_text(
+            "\n".join(json.dumps(merged[k], ensure_ascii=False) for k in sorted(merged)) + "\n",
+            encoding="utf-8")
+
+    # 合并进数据集（已有 id 保留旧记录，append-only 另存本次）
+    old: dict[str, dict] = {}
+    if dataset.exists():
+        for ln in dataset.read_text(encoding="utf-8").splitlines():
+            try:
+                it = json.loads(ln)
+                old.setdefault(it["id"], it)
+            except Exception:  # noqa: BLE001
+                pass
+    run_log = OUT_DIR / f"kin_calib_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+    run_log.write_text(
+        "\n".join(json.dumps(v, ensure_ascii=False) for v in results.values()) + "\n",
+        encoding="utf-8")
+    merged = {**old, **results}
+    dataset.write_text(
+        "\n".join(json.dumps(merged[k], ensure_ascii=False) for k in sorted(merged)) + "\n",
+        encoding="utf-8")
+
+    ok = sum(1 for v in results.values() if v.get("arrived"))
+    print(f"\ndataset: {dataset}  merged={len(merged)}  "
+          f"this-run={len(results)}  arrival-verified={ok}")
+    return 0 if (results and ok == len(results)) else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--gen", action="store_true")
+    ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--run", action="store_true")
+    ap.add_argument("--only", default=None, help="pose id(s), comma-separated: KC03 or KC01,KC02")
+    args = ap.parse_args()
+
+    if args.gen:
+        gen(BUILD_DIR)
+    if args.compile:
+        if compile_all(BUILD_DIR) != 0:
+            return 1
+    if args.smoke or args.run:
+        import win32com.client
+        r = win32com.client.Dispatch("FRRobot.FRCRobot")
+        r.ConnectEx("localhost", False, 5, 2.0)
+        print("connected:", bool(r.IsConnected), flush=True)
+        if args.smoke:
+            return smoke(r)
+        return run_all(r, args.only)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
