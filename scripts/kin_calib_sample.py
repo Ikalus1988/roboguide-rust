@@ -11,7 +11,9 @@ ConnectEx('localhost')、Run(-1,1,0) memid 直调、同码重发重试锤、
 KAREL 单姿态程序无 DELAY 返回依赖（程序挂住不影响回读）。
 坑（全部绕开）：零位移 MOVE 挂起 → 目标间强制 ≥20° 跳变；
 运动指令风暴式被吞 → 重试锤 + --only 一站一命；COM 跨线程 → 每次
-fire 自建连接（CoInitialize）。
+fire 自建连接（CoInitialize）；**KAREL DELAY 永不返回且挂死任务会占住
+运动组**（后续程序 MOVE TO 报 INTP-313 Motion statement failed，2026-11-26
+实测 KC01 一站后 28 站全灭）→ 姿态程序**无 DELAY，WRITE 完即 END**。
 
 数据真源 D:\\roboguide-rust-data\\kin_calib\\（语料，永不入库）。
 
@@ -94,7 +96,6 @@ BEGIN
   CNV_REL_JPOS(ra, jp, st)
   MOVE TO jp
   WRITE('{name}-AT-POSE', CR)
-  DELAY 3600
 END {name}
 """
 
@@ -174,15 +175,25 @@ def readback(r) -> dict:
     return out
 
 
-def fire_run(prog_name: str, log: list[str]) -> None:
-    """fresh COM connection per attempt (main-thread object is apartment-bound)."""
+def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> None:
+    """fresh COM connection per attempt (main-thread object is apartment-bound).
+
+    配方 = g23_com_run.py 原方：ABORT 前任务（不杀则占运动组 → 后续 MOVE TO
+    报 INTP-313）→ DELETE MD: 旧件 → COPY → Run。"Task is not found" 是
+    ABORT 的常态回包，不是错误。
+    """
     import pythoncom
     pythoncom.CoInitialize()
     try:
         r2 = __import__("win32com.client", fromlist=["Dispatch"]).Dispatch("FRRobot.FRCRobot")
         r2.ConnectEx("localhost", False, 5, 2.0)
-        for cmd in (f"COPY UD1:{prog_name.lower()}.pc MD: OVERWRITE",
-                    "SET VAR $RMT_MASTER=1"):
+        cmds = [f"ABORT {prog_name}"]
+        if prev_prog and prev_prog != prog_name:
+            cmds.append(f"ABORT {prev_prog}")
+        cmds += [f"DELETE MD:{prog_name.lower()}.pc",
+                 f"COPY UD1:{prog_name.lower()}.pc MD: OVERWRITE",
+                 "SET VAR $RMT_MASTER=1"]
+        for cmd in cmds:
             try:
                 r2.KCL(cmd, 3.0)
                 log.append(f"KCL {cmd!r} ok")
@@ -215,13 +226,14 @@ def run_all(r, only: str | None) -> int:
     results: dict[str, dict] = {}
 
     only_set = {s.strip() for s in only.split(",")} if only else None
+    prev_prog: str | None = None
     for prog_name, target in POSES:
         if only_set and prog_name not in only_set:
             continue
         arrived, rb = False, None
         for attempt in range(1, 5):
             log: list[str] = []
-            th = threading.Thread(target=fire_run, args=(prog_name, log), daemon=True)
+            th = threading.Thread(target=fire_run, args=(prog_name, log, prev_prog), daemon=True)
             th.start()
             th.join(timeout=30)
             for ln in log:
@@ -266,10 +278,15 @@ def run_all(r, only: str | None) -> int:
                     old.setdefault(it["id"], it)
                 except Exception:  # noqa: BLE001
                     pass
-        merged = {**old, **results}
+        # 到点记录优先：后写的失败记录不冲掉先前 arrived 记录。
+        merged = dict(old)
+        for k, v in results.items():
+            if v.get("arrived") or k not in merged or not merged[k].get("arrived"):
+                merged[k] = v
         dataset.write_text(
             "\n".join(json.dumps(merged[k], ensure_ascii=False) for k in sorted(merged)) + "\n",
             encoding="utf-8")
+        prev_prog = prog_name
 
     # 合并进数据集（已有 id 保留旧记录，append-only 另存本次）
     old: dict[str, dict] = {}
@@ -284,7 +301,10 @@ def run_all(r, only: str | None) -> int:
     run_log.write_text(
         "\n".join(json.dumps(v, ensure_ascii=False) for v in results.values()) + "\n",
         encoding="utf-8")
-    merged = {**old, **results}
+    merged = dict(old)
+    for k, v in results.items():
+        if v.get("arrived") or k not in merged or not merged[k].get("arrived"):
+            merged[k] = v
     dataset.write_text(
         "\n".join(json.dumps(merged[k], ensure_ascii=False) for k in sorted(merged)) + "\n",
         encoding="utf-8")
