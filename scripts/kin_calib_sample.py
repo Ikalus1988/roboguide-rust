@@ -71,6 +71,20 @@ POSES = [
     ("KC27", [0.0, -20.0, -20.0, 0.0, 0.0, 0.0]),       # 平行连杆 J2-J3-
     ("KC28", [0.0, 20.0, -20.0, 0.0, 0.0, 0.0]),        # 平行连杆 J2+J3-
     ("KC29", [0.0, -20.0, 20.0, 0.0, 0.0, 0.0]),        # 平行连杆 J2-J3+
+    # ---- 批次 2（S4 增量规格：|P|>90 WPR 分支 + J2×J3 网格 + 零位回环）----
+    ("KC30", [0.0, 0.0, -30.0, 0.0, 60.0, 0.0]),        # J3/J5 复合推 |P|>90（KC18 同族）
+    ("KC31", [0.0, 0.0, 30.0, 0.0, -60.0, 0.0]),        # 反号 |P|>90
+    ("KC32", [0.0, 0.0, 0.0, 0.0, 110.0, 0.0]),         # J5 大角 WPR 分支
+    ("KC33", [0.0, 0.0, 0.0, 0.0, -110.0, 0.0]),        # J5 大角反号
+    ("KC34", [0.0, 30.0, -30.0, 0.0, 0.0, 0.0]),        # J2×J3 网格蛇形起点
+    ("KC35", [0.0, 30.0, 0.0, 0.0, 0.0, 0.0]),
+    ("KC36", [0.0, 30.0, 30.0, 0.0, 0.0, 0.0]),
+    ("KC37", [0.0, 0.0, 30.0, 0.0, 0.0, 0.0]),
+    ("KC38", [0.0, -30.0, 30.0, 0.0, 0.0, 0.0]),
+    ("KC39", [0.0, -30.0, 0.0, 0.0, 0.0, 0.0]),
+    ("KC40", [0.0, -30.0, -30.0, 0.0, 0.0, 0.0]),
+    ("KC41", [0.0, 0.0, -30.0, 0.0, 0.0, 0.0]),
+    ("KC42", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),           # 零位回环（与 KC01 对撞测漂移）
 ]
 
 TEMPLATE = """PROGRAM {name}
@@ -172,6 +186,16 @@ def readback(r) -> dict:
         except Exception as e:  # noqa: BLE001
             out[tag] = None
             out[tag + "_err"] = str(e)[:80]
+    # 帧上下文 best-effort（$UTOOL/$MNUFRAME 读通道在 VRC 有盲区前科，
+    # COM 属性名以实测为准；读不到就记 None，不造假）。
+    fx: dict = {}
+    for obj_name, obj in (("group", g), ("robot", r)):
+        for attr in ("UToolNum", "UFrameNum", "ToolNum", "FrameNum"):
+            try:
+                fx[f"{obj_name}.{attr}"] = int(getattr(obj, attr))
+            except Exception:  # noqa: BLE001
+                pass
+    out["frame_ctx"] = fx or None
     return out
 
 
@@ -260,8 +284,11 @@ def run_all(r, only: str | None) -> int:
                 "target_j_deg": target,
                 "j_deg": rb.get("j_deg"),
                 "xyzwpr_f2": rb.get("xyzwpr_f2"),
+                "xyzwpr_f2_config": rb.get("xyzwpr_f2_config"),
                 "xyzwpr_f6": rb.get("xyzwpr_f6"),
+                "xyzwpr_f6_config": rb.get("xyzwpr_f6_config"),
                 "arrived": arrived,
+                "frame_ctx": rb.get("frame_ctx"),
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "source": "FRRobot.FRCRobot COM CurPosition.Group(1)",
             }
