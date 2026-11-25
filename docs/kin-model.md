@@ -1,0 +1,72 @@
+# 运动学模型口径（rgx-kin）
+
+> 判据真源 [acceptance-gates.md](acceptance-gates.md)（G3.1–G3.3）；挂载点 issue #2。
+> 本文只写**口径与复跑命令**，不写进度。
+
+## 1. 真源：ROBOGUIDE 机器人库（厂商数据，不入库）
+
+```
+%ProgramData%\FANUC\ROBOGUIDE\Robot Library\   # Windows 默认
+  <MODEL>-3d.def    # 连杆链定义（XML，本模块读的就是它）
+  <MODEL>-3d.csb    # 对应 3D 实体（自定义二进制，暂不读）
+```
+
+- 覆盖：本机实测 **156 个** `*-3d.def`，其中 117 个是 6 轴本体。
+- 覆盖口径：环境变量 `RGX_ROBOT_LIB` 优先，否则 `%ProgramData%\FANUC\ROBOGUIDE\Robot Library`。
+- **数据政策**：`.def` / `.csb` 是厂商数据，`.gitignore` 已兜底（`*-3d.def`、`*.csb`），
+  仓库只放解析器与合成夹具。
+
+金标准里 `robot_model` 是**采集 CLI 标签**（非真机名），文件名对照按
+[g23-sampling.md](g23-sampling.md) 一类协议文档；当前金标准用 `M-10iA/12`
+↔ `M10iA_12-3d.def`。
+
+## 2. 字段语义（实测）
+
+| XML 字段 | 含义 | 备注 |
+|---|---|---|
+| `RobotCadFile/@Name` | 机型显示名（如 `M-10iA 12`） | 多 `RobotCadFile` 的 def 只取**第一个**（RH/LH 变体另议） |
+| `UnitLink/@JointAxisIndex` | 驱动本节的轴号（0 基），`-1` = 固定节 | `FacePlate` 恒为 `-1` |
+| `UnitLink/@NegDirection` | 该轴正转是否对应关节角减小 | `True` ⇒ 关节角取负 |
+| `UnitLink/@PxyzRxyzIndex` | 关节旋转轴口径 | 本体机型实测恒为 `5`；`1` 见于 `M20iA_*MT`、`M-710iC_50T` 的 Axis1，**未校准** |
+| `PxyzRxyzToZeroMul` | 该节**基座系零位放置**（mm/deg） | 不是相对父节偏移，见下节 |
+| `PxyzRxyzByPreMul` / `ByPostMul` | 同上的前置/后置附加变换 | 固定节（FacePlate）用 `ByPostMul` |
+| `ParallelLink` | 平行连杆耦合（`JointAxisIndex` + `OffsetAngle`） | M-10iA 系列 J3↔J2 耦合，**未建模** |
+
+## 3. 零位放置是「绝对」不是「相对」（实测归因）
+
+按相对偏移连乘会在 M-10iA/12 上给出物理不可能的零位 TCP（`y = -3880 mm`，臂展只有
+1.42 m）。按**绝对零位放置 + 相对化**读法：
+
+```
+Z_i = 第 i 节零位放置
+T_i = T_{i-1} · Z_{i-1}^-1 · Z_i · R(axis_i, ±θ_i)     T_{-1} = I
+```
+
+- 恒等式：`θ = 0 ⇒ T_i = Z_i`（零位自洽），全库 117 台 6 轴模型均满足；
+- M-10iA/12 零位 TCP = `(890.000, 0.000, 1250.000)`，`WPR = (180, -90, 0)`，
+  到基座原点 **1534.5 mm** —— 与 1.42 m 级臂展 + 法兰偏置同量级（合理性弱校验）。
+
+## 4. 未校准清单（S4 目标，需控制器时段）
+
+1. **关节轴向**：`PxyzRxyzIndex = 5` 按「绕该节 Z 轴」实现；`1` 等取值一律
+   `FkError::UnsupportedRotationIndex`，不猜。
+2. **平行连杆**：`ParallelLink` 只在 `Chain::unmodeled` 里点名，未进合成。
+3. **姿态分支**：`Pose::from_mat4` 现按 `|P| ≤ 90` 分支出 `WPR`，`|P| > 90` 的另一支
+   是否与 RG 显示口径一致未验。
+
+校准方法（S4）：在 ROBOGUIDE 里给若干「零位 + 单轴 ±30°/±60°」样本，读 `$SCR_GRP`
+关节角与 TCP `XYZWPR`，对 `rgx kin fk` 输出做 G3.1 判据（位置 ≤0.05 mm、姿态 ≤0.01°）。
+
+## 5. 复跑命令
+
+```bash
+# 单测（不需要真源，合成夹具）
+cargo test -p rgx-kin
+
+# 真机库冒烟（需真源；默认 #[ignore]，不静默跳过）
+RGX_ROBOT_LIB="/mnt/c/ProgramData/FANUC/ROBOGUIDE/Robot Library" \
+  cargo test -p rgx-kin --test robot_library -- --include-ignored --nocapture
+```
+
+冒烟判据：金标准机型 `M10iA_12` 必须解析 + FK 通过；全库解析率 ≥ 80% 且 6 轴本体
+占多数；零位自洽恒等式逐台核对；失败清单逐条打印（不静默）。

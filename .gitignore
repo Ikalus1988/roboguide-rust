@@ -15,3 +15,6 @@ golden/
 *.frw
 
 __pycache__/
+# FANUC 机器人定义/实体（ROBOGUIDE Robot Library，真源在安装目录，永不入库）
+*-3d.def
+*.csb

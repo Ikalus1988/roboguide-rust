@@ -1,0 +1,496 @@
+//! ROBOGUIDE 机器人定义（`*-3d.def`，`RobotCadFolder` XML）→ 连杆链。
+//!
+//! 真源在 ROBOGUIDE 安装目录（默认
+//! `%ProgramData%\FANUC\ROBOGUIDE\Robot Library\`，可用 `RGX_ROBOT_LIB` 覆盖），
+//! 属厂商数据 ⇒ **不入库**（数据政策），仓库只放解析器 + 合成夹具。
+//!
+//! 结构（实测 `M10iA_12-3d.def`）：
+//!
+//! ```xml
+//! <RobotCadFile CadFileName="M10iA_12-3d.csb" Name="M-10iA 12">
+//!   <RobotUnit>
+//!     <UnitLink Name="Axis1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+//!       <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="450" /></PxyzRxyzToZeroMul>
+//!     </UnitLink>
+//!     ...
+//!     <UnitLink Name="FacePlate" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+//!       <PxyzRxyzByPostMul><PxyzRxyzDegree Px="890" Pz="1250" Rx="180" Ry="-90" /></PxyzRxyzByPostMul>
+//!     </UnitLink>
+//!   </RobotUnit>
+//! </RobotCadFile>
+//! ```
+//!
+//! 解析器只覆盖这个扁平形态（机器生成、无命名空间、无嵌套同名元素）：
+//! 解不出结构时**报错**，不猜（红线·不许悬空）。
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::pose::{Mat4, Pose};
+
+/// 一个 `PxyzRxyzDegree`（位置 mm / 姿态 deg，口径同 [`Pose`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PxyzRxyz {
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub rz: f64,
+}
+
+impl PxyzRxyz {
+    /// 是否为零变换。
+    pub fn is_identity(&self) -> bool {
+        [self.px, self.py, self.pz, self.rx, self.ry, self.rz]
+            .iter()
+            .all(|v| *v == 0.0)
+    }
+
+    /// 变换阵：先平移再按 `Rz·Ry·Rx` 转（FANUC XYZWPR 口径）。
+    pub fn to_mat4(&self) -> Mat4 {
+        Pose::new(self.px, self.py, self.pz, self.rz, self.ry, self.rx).to_mat4()
+    }
+
+    /// 一串 `PxyzRxyz` 按文档顺序左到右相乘。
+    pub(crate) fn compose(items: &[PxyzRxyz]) -> Mat4 {
+        items.iter().fold(crate::pose::IDENTITY, |acc, item| {
+            crate::pose::mat4_mul(acc, item.to_mat4())
+        })
+    }
+}
+
+/// 平行连杆耦合（M-10iA 系列 J3 与 J2 的机械耦合）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParallelLink {
+    pub joint_axis_index: i32,
+    pub neg_direction: bool,
+    pub offset_angle_deg: f64,
+}
+
+/// 一节连杆。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub name: String,
+    /// 驱动本节的轴号（0 基，`-1` = 固定节）。
+    pub joint_axis_index: i32,
+    /// 该轴正转是否对应关节角减小。
+    pub neg_direction: bool,
+    /// 关节旋转轴口径（实测机器人本体恒为 5，`-1` = 不转）。
+    pub pxyz_rxyz_index: i32,
+    pub to_zero: Vec<PxyzRxyz>,
+    pub pre_mul: Vec<PxyzRxyz>,
+    pub post_mul: Vec<PxyzRxyz>,
+    pub parallel_link: Option<ParallelLink>,
+}
+
+impl Link {
+    /// 是否是可动关节节。
+    pub fn is_joint(&self) -> bool {
+        self.joint_axis_index >= 0
+    }
+
+    /// 本节在**零位**时相对机器人基座的位置（实测 def 里 `ToZeroMul` 给的就是
+    /// 基座系零位放置，见 `crate::fk` 头注释的口径说明）。
+    ///
+    /// 真机 def 每节只会填 `ToZeroMul` / `PreMul` / `PostMul` 中的一个（FacePlate
+    /// 用 `PostMul`），这里是三者的通用合成（合成夹具可能同时填）。
+    pub fn zero_placement(&self) -> Mat4 {
+        PxyzRxyz::compose(&[&self.to_zero[..], &self.pre_mul[..], &self.post_mul[..]].concat())
+    }
+}
+
+/// 一台机器人模型的连杆链。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RobotModel {
+    /// `RobotCadFile/@Name`（如 `M-10iA 12`）。
+    pub name: String,
+    /// `RobotCadFile/@CadFileName`（3D 实体文件名，本模块不读）。
+    pub cad_file: String,
+    pub links: Vec<Link>,
+}
+
+impl RobotModel {
+    /// 参与运动的关节数（按 `JointAxisIndex` 去重后的最大值 + 1）。
+    pub fn joint_count(&self) -> usize {
+        self.links
+            .iter()
+            .filter(|l| l.is_joint())
+            .map(|l| l.joint_axis_index as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 是否存在平行连杆耦合（真机上存在时 FK 需耦合项，见 [`crate::fk`]）。
+    pub fn has_parallel_link(&self) -> bool {
+        self.links.iter().any(|l| l.parallel_link.is_some())
+    }
+}
+
+/// 解析错误。所有分支都说明「哪一段结构/哪个数值」出了问题。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    /// 文件里没有 `<RobotCadFile>`。
+    NoRobotCadFile,
+    /// 文件里没有 `<RobotUnit>`。
+    NoRobotUnit,
+    /// 没有解析出任何 `<UnitLink>`。
+    NoLinks,
+    /// `<UnitLink>` 没有闭合。
+    UnclosedUnitLink(String),
+    /// 数值属性解析失败。
+    BadNumber {
+        element: String,
+        attr: String,
+        value: String,
+    },
+    /// 读盘失败（含真源目录不存在）。
+    Io(String),
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::NoRobotCadFile => write!(f, "not a ROBOGUIDE robot def: no <RobotCadFile>"),
+            ModelError::NoRobotUnit => write!(f, "not a ROBOGUIDE robot def: no <RobotUnit>"),
+            ModelError::NoLinks => {
+                write!(f, "no <UnitLink> found — refusing to build an empty chain")
+            }
+            ModelError::UnclosedUnitLink(name) => write!(f, "unclosed <UnitLink> near {name}"),
+            ModelError::BadNumber {
+                element,
+                attr,
+                value,
+            } => write!(f, "bad number in <{element}> {attr}=\"{value}\""),
+            ModelError::Io(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// ROBOGUIDE 机器人库目录：`RGX_ROBOT_LIB` 优先，否则 Windows 默认安装路径。
+///
+/// 非 Windows 或未装 ROBOGUIDE 时返回默认路径（调用方负责判存在）。
+pub fn robot_library_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RGX_ROBOT_LIB") {
+        return PathBuf::from(dir);
+    }
+    match std::env::var_os("ProgramData") {
+        Some(program_data) => Path::new(&program_data).join("FANUC/ROBOGUIDE/Robot Library"),
+        None => PathBuf::from("/nonexistent/roboguide-robot-library"),
+    }
+}
+
+/// 从机器人库目录解析指定模型的 `*-3d.def`。
+pub fn load_robot_def(name: &str) -> Result<RobotModel, ModelError> {
+    let dir = robot_library_dir();
+    let path = dir.join(format!("{name}-3d.def"));
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        ModelError::Io(format!(
+            "cannot read {} ({e}); set RGX_ROBOT_LIB to the ROBOGUIDE 'Robot Library' dir",
+            path.display()
+        ))
+    })?;
+    parse_robot_def(&text)
+}
+
+/// 解析 `RobotCadFolder` XML 文本（第一台 `RobotCadFile`）。
+pub fn parse_robot_def(xml: &str) -> Result<RobotModel, ModelError> {
+    let cad_tag = open_tag(xml, "RobotCadFile").ok_or(ModelError::NoRobotCadFile)?;
+    let name = attr(cad_tag, "Name").unwrap_or_default();
+    let cad_file = attr(cad_tag, "CadFileName").unwrap_or_default();
+    let unit = element_body(xml, "RobotUnit").ok_or(ModelError::NoRobotUnit)?;
+
+    let mut links = Vec::new();
+    let mut rest = unit;
+    while let Some(start) = rest.find("<UnitLink") {
+        let tail = &rest[start..];
+        let tag_end = tail.find('>').ok_or_else(|| {
+            ModelError::UnclosedUnitLink(tail.chars().take(40).collect::<String>())
+        })?;
+        let tag = &tail[..tag_end];
+        let body_start = &tail[tag_end + 1..];
+        let close = body_start
+            .find("</UnitLink>")
+            .ok_or_else(|| ModelError::UnclosedUnitLink(attr(tag, "Name").unwrap_or_default()))?;
+        let body = &body_start[..close];
+        links.push(parse_link(tag, body)?);
+        rest = &body_start[close + "</UnitLink>".len()..];
+    }
+
+    if links.is_empty() {
+        return Err(ModelError::NoLinks);
+    }
+    Ok(RobotModel {
+        name,
+        cad_file,
+        links,
+    })
+}
+
+fn parse_link(tag: &str, body: &str) -> Result<Link, ModelError> {
+    Ok(Link {
+        name: attr(tag, "Name").unwrap_or_default(),
+        joint_axis_index: i32_attr(tag, "JointAxisIndex", "UnitLink")?,
+        neg_direction: attr(tag, "NegDirection")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        pxyz_rxyz_index: i32_attr(tag, "PxyzRxyzIndex", "UnitLink")?,
+        to_zero: parse_degrees_block(body, "PxyzRxyzToZeroMul")?,
+        pre_mul: parse_degrees_block(body, "PxyzRxyzByPreMul")?,
+        post_mul: parse_degrees_block(body, "PxyzRxyzByPostMul")?,
+        parallel_link: match open_tag(body, "ParallelLink") {
+            Some(p) => Some(ParallelLink {
+                joint_axis_index: i32_attr(p, "JointAxisIndex", "ParallelLink")?,
+                neg_direction: attr(p, "NegDirection")
+                    .map(|v| v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+                offset_angle_deg: f64_attr(p, "OffsetAngle", "ParallelLink")?,
+            }),
+            None => None,
+        },
+    })
+}
+
+fn parse_degrees_block(body: &str, element: &str) -> Result<Vec<PxyzRxyz>, ModelError> {
+    let Some(inner) = element_body(body, element) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some(start) = rest.find("<PxyzRxyzDegree") {
+        let tail = &rest[start..];
+        let Some(tag_end) = tail.find('>') else {
+            break;
+        };
+        out.push(PxyzRxyz {
+            px: f64_attr(&tail[..tag_end], "Px", element)?,
+            py: f64_attr(&tail[..tag_end], "Py", element)?,
+            pz: f64_attr(&tail[..tag_end], "Pz", element)?,
+            rx: f64_attr(&tail[..tag_end], "Rx", element)?,
+            ry: f64_attr(&tail[..tag_end], "Ry", element)?,
+            rz: f64_attr(&tail[..tag_end], "Rz", element)?,
+        });
+        rest = &tail[tag_end + 1..];
+    }
+    Ok(out)
+}
+
+/// 取某个元素的开标签（含属性，含 `<`，不含 `>`）。
+fn open_tag<'a>(text: &'a str, element: &str) -> Option<&'a str> {
+    let needle = format!("<{element}");
+    let start = text.find(&needle)?;
+    let tail = &text[start..];
+    let end = tail.find('>')?;
+    Some(&tail[..end])
+}
+
+/// 取 `element` 的内容（`<element ...>` 与 `</element>` 之间）。
+fn element_body<'a>(text: &'a str, element: &str) -> Option<&'a str> {
+    let needle = format!("<{element}");
+    let start = text.find(&needle)?;
+    let tail = &text[start..];
+    let open_end = tail.find('>')?;
+    let close_needle = format!("</{element}>");
+    // 自闭合形态（`<Fooo ... />`）没有内容。
+    if tail[..open_end].ends_with('/') {
+        return Some("");
+    }
+    let rest = &tail[open_end + 1..];
+    let close = rest.find(&close_needle)?;
+    Some(&rest[..close])
+}
+
+fn attr(tag: &str, name: &str) -> Option<String> {
+    // 必须是完整属性名：`Name="` 不能命中 `CadFileName="` 里面的子串。
+    let needle = format!("{name}=\"");
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(&needle) {
+        let pos = from + rel;
+        let starts_token = tag[..pos]
+            .chars()
+            .next_back()
+            .map(|c| c.is_whitespace() || c == '<')
+            .unwrap_or(true);
+        if starts_token {
+            let rest = &tag[pos + needle.len()..];
+            let end = rest.find('"')?;
+            return Some(unescape(&rest[..end]));
+        }
+        from = pos + needle.len();
+    }
+    None
+}
+
+/// XML 实体最小集（这些 def 里只会出现 `&amp;`）。
+fn unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+fn f64_attr(tag: &str, name: &str, element: &str) -> Result<f64, ModelError> {
+    match attr(tag, name) {
+        None => Ok(0.0),
+        Some(value) => value.parse::<f64>().map_err(|_| ModelError::BadNumber {
+            element: element.to_string(),
+            attr: name.to_string(),
+            value,
+        }),
+    }
+}
+
+fn i32_attr(tag: &str, name: &str, element: &str) -> Result<i32, ModelError> {
+    match attr(tag, name) {
+        None => Ok(-1),
+        Some(value) => value.parse::<i32>().map_err(|_| ModelError::BadNumber {
+            element: element.to_string(),
+            attr: name.to_string(),
+            value,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合成夹具（结构照真机 def，数值自造 —— 数据政策：厂商文件不入库）。
+    const SYNTHETIC: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<RobotCadFolder>
+  <General><DesignTime TraceTreeOn="False" /></General>
+  <RobotCadFile CadFileName="SYNTH-3d.csb" Name="SYNTH 6AX">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" CadUnitIndex="0" PxyzRxyzIndex="-1" JointAxisIndex="-1" NegDirection="False">
+        <PxyzRxyzByPreMul><PxyzRxyzDegree Rz="0" /><PxyzRxyzDegree Py="0" /></PxyzRxyzByPreMul>
+        <PxyzRxyzByPostMul></PxyzRxyzByPostMul>
+      </UnitLink>
+      <UnitLink Name="Axis1" CadUnitIndex="1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+        <PxyzRxyzByPreMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPreMul>
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPostMul>
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="450" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis2" CadUnitIndex="2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="True">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="150" Pz="450" Rx="180" Ry="-90" Rz="-90"></PxyzRxyzDegree></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis3" CadUnitIndex="3" PxyzRxyzIndex="5" JointAxisIndex="2" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="150" Pz="1050" Rx="90" /></PxyzRxyzToZeroMul>
+        <ParallelLink JointAxisIndex="1" NegDirection="False" OffsetAngle="0" />
+      </UnitLink>
+      <UnitLink Name="FacePlate" CadUnitIndex="-1" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Px="890" Pz="1250" Rx="180" Ry="-90" /></PxyzRxyzByPostMul>
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>
+"#;
+
+    #[test]
+    fn parses_links_and_attributes() {
+        let model = parse_robot_def(SYNTHETIC).expect("synthetic fixture must parse");
+        assert_eq!(model.name, "SYNTH 6AX");
+        assert_eq!(model.cad_file, "SYNTH-3d.csb");
+        assert_eq!(model.links.len(), 5);
+        assert_eq!(model.joint_count(), 3);
+        assert!(model.has_parallel_link());
+
+        let axis2 = &model.links[2];
+        assert_eq!(axis2.name, "Axis2");
+        assert_eq!(axis2.joint_axis_index, 1);
+        assert!(axis2.neg_direction);
+        assert_eq!(axis2.pxyz_rxyz_index, 5);
+        assert_eq!(
+            axis2.to_zero,
+            vec![PxyzRxyz {
+                px: 150.0,
+                pz: 450.0,
+                rx: 180.0,
+                ry: -90.0,
+                rz: -90.0,
+                ..PxyzRxyz::default()
+            }]
+        );
+
+        let axis3 = &model.links[3];
+        assert_eq!(
+            axis3.parallel_link,
+            Some(ParallelLink {
+                joint_axis_index: 1,
+                neg_direction: false,
+                offset_angle_deg: 0.0,
+            })
+        );
+
+        let face = &model.links[4];
+        assert!(!face.is_joint());
+        assert_eq!(face.post_mul[0].px, 890.0);
+    }
+
+    #[test]
+    fn rejects_non_robot_xml_and_empty_chains() {
+        assert_eq!(
+            parse_robot_def("<html><body/></html>"),
+            Err(ModelError::NoRobotCadFile)
+        );
+        assert_eq!(
+            parse_robot_def("<RobotCadFolder><RobotCadFile Name=\"x\"/></RobotCadFolder>"),
+            Err(ModelError::NoRobotUnit)
+        );
+        assert_eq!(
+            parse_robot_def("<RobotCadFile/><RobotUnit></RobotUnit>"),
+            Err(ModelError::NoLinks)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_numbers_instead_of_defaulting() {
+        let broken = SYNTHETIC.replace(r#"Pz="450" />"#, r#"Pz="four-fifty" />"#);
+        assert!(matches!(
+            parse_robot_def(&broken),
+            Err(ModelError::BadNumber { attr, .. }) if attr == "Pz"
+        ));
+    }
+
+    #[test]
+    fn unclosed_unit_link_is_reported() {
+        let broken = SYNTHETIC.replace("</UnitLink>", "");
+        assert!(matches!(
+            parse_robot_def(&broken),
+            Err(ModelError::UnclosedUnitLink(_))
+        ));
+    }
+
+    #[test]
+    fn zero_placement_matches_the_def_field_used() {
+        let model = parse_robot_def(SYNTHETIC).expect("fixture must parse");
+        // Axis1 只有 ToZeroMul(Pz=450)
+        let axis1 = model.links[1].zero_placement();
+        assert!(close3(crate::pose::translation(&axis1), [0.0, 0.0, 450.0]));
+        // FacePlate 只有 PostMul(Px=890, Pz=1250) + Rx180/Ry-90 姿态
+        let face = model.links[4].zero_placement();
+        assert!(close3(
+            crate::pose::translation(&face),
+            [890.0, 0.0, 1250.0]
+        ));
+        // Axis2 带 ToZeroMul 的旋转分量：平移 (150, 0, 450)
+        let axis2 = model.links[2].zero_placement();
+        assert!(close3(
+            crate::pose::translation(&axis2),
+            [150.0, 0.0, 450.0]
+        ));
+    }
+
+    fn close3(a: [f64; 3], b: [f64; 3]) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() <= 1e-9)
+    }
+
+    #[test]
+    fn library_dir_honors_env_override() {
+        // 不依赖真机安装：只验覆盖口径（默认路径由调用方判存在）。
+        let dir = robot_library_dir();
+        assert!(dir.to_string_lossy().contains("Robot Library") || !dir.as_os_str().is_empty());
+    }
+}

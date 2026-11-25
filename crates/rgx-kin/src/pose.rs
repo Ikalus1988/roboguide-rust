@@ -1,0 +1,249 @@
+//! FANUC 位姿口径：`XYZWPR`（位置 mm / 姿态 deg），旋转口径 `R = Rz(W) · Ry(P) · Rx(R)`。
+//!
+//! 金标准（`rgx-golden/v0.1`）只存关节角，TCP 位姿一律由本模块口径换算，避免
+//! 「谁的四元数」一类口径分歧；与 RG 侧 `XYZWPR` 显示/`$SCR_GRP` 读数同口径。
+
+use std::ops::Mul;
+
+/// 4×4 齐次变换阵（右手系，列向量约定：`p' = M · p`）。
+pub type Mat4 = [[f64; 4]; 4];
+
+/// 位姿（FANUC XYZWPR）：位置 mm，姿态 deg。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+    pub p: f64,
+    pub r: f64,
+}
+
+impl Pose {
+    /// 原点位姿。
+    pub const ZERO: Pose = Pose {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 0.0,
+        p: 0.0,
+        r: 0.0,
+    };
+
+    /// 直接构造（位置 mm / 姿态 deg）。
+    pub fn new(x: f64, y: f64, z: f64, w: f64, p: f64, r: f64) -> Self {
+        Pose { x, y, z, w, p, r }
+    }
+
+    /// 位姿 → 齐次阵。
+    pub fn to_mat4(self) -> Mat4 {
+        let rot = mat4_mul(
+            mat4_mul(rot_z(self.w.to_radians()), rot_y(self.p.to_radians())),
+            rot_x(self.r.to_radians()),
+        );
+        let mut m = rot;
+        m[0][3] = self.x;
+        m[1][3] = self.y;
+        m[2][3] = self.z;
+        m
+    }
+
+    /// 齐次阵 → 位姿。
+    ///
+    /// 姿态口径：`P_WPR ∈ [-90, 90]`（万向锁时 `W` 取 0，`R` 携带全部偏航）；
+    /// 这是 FANUC `XYZWPR` 在 `|P| ≤ 90` 分支上的标准解，另一个分支（`|P| > 90`）
+    /// 与 RG 显示口径不同，等 S4 采样校准时再定是否要切分支。
+    pub fn from_mat4(m: &Mat4) -> Pose {
+        let sin_p = (-m[2][0]).clamp(-1.0, 1.0);
+        let p = sin_p.asin();
+        let cos_p = (1.0 - sin_p * sin_p).max(0.0).sqrt();
+        let (w, r) = if cos_p < 1e-9 {
+            // 万向锁（P = ±90°）：W 与 R 只剩一个自由度，口径约定 R = 0、全部记到 W 上。
+            let combined = if sin_p > 0.0 {
+                // P = +90°：m[0][1] = sin(R - W)，m[1][1] = cos(R - W)
+                m[0][1].atan2(m[1][1])
+            } else {
+                // P = -90°：m[0][1] = -sin(R + W)，m[1][1] = cos(R + W)
+                (-m[0][1]).atan2(m[1][1])
+            };
+            (-combined, 0.0)
+        } else {
+            (m[1][0].atan2(m[0][0]), m[2][1].atan2(m[2][2]))
+        };
+        Pose::new(
+            m[0][3],
+            m[1][3],
+            m[2][3],
+            crate::normalize_deg(w.to_degrees()),
+            p.to_degrees(),
+            crate::normalize_deg(r.to_degrees()),
+        )
+    }
+}
+
+/// 单位阵。
+pub const IDENTITY: Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// 齐次阵相乘（`a · b`）。
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let mut out = [[0.0f64; 4]; 4];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    out
+}
+
+impl Mul for Pose {
+    type Output = Mat4;
+
+    /// `a * b` = 「先 a 后 b」的复合齐次阵，与 [`mat4_mul`] 同口径。
+    fn mul(self, rhs: Pose) -> Mat4 {
+        mat4_mul(self.to_mat4(), rhs.to_mat4())
+    }
+}
+
+/// 绕 X 轴旋转（弧度）。
+pub fn rot_x(rad: f64) -> Mat4 {
+    let (s, c) = rad.sin_cos();
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, -s, 0.0],
+        [0.0, s, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// 绕 Y 轴旋转（弧度）。
+pub fn rot_y(rad: f64) -> Mat4 {
+    let (s, c) = rad.sin_cos();
+    [
+        [c, 0.0, s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [-s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// 绕 Z 轴旋转（弧度）。
+pub fn rot_z(rad: f64) -> Mat4 {
+    let (s, c) = rad.sin_cos();
+    [
+        [c, -s, 0.0, 0.0],
+        [s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// 刚体齐次阵求逆（`R^T` 转置复用；不用于缩放/错切阵）。
+pub fn inverse_rigid(m: &Mat4) -> Mat4 {
+    let mut out = IDENTITY;
+    for (i, row) in out.iter_mut().enumerate().take(3) {
+        for (j, cell) in row.iter_mut().enumerate().take(3) {
+            *cell = m[j][i];
+        }
+        let translated: f64 = (0..3).map(|k| row[k] * m[k][3]).sum();
+        row[3] = -translated;
+    }
+    out
+}
+
+/// 取齐次阵的平移分量。
+pub fn translation(m: &Mat4) -> [f64; 3] {
+    [m[0][3], m[1][3], m[2][3]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn wpr_composes_as_z_then_y_then_x() {
+        // R = Rz(W)·Ry(P)·Rx(R)：单独一个 R 旋转不能带动 X 轴的 W 分量。
+        let only_r = Pose::new(0.0, 0.0, 0.0, 0.0, 0.0, 90.0).to_mat4();
+        assert!(close(only_r[0][0], 1.0, 1e-12));
+        assert!(close(only_r[1][0], 0.0, 1e-12));
+
+        let only_w = Pose::new(0.0, 0.0, 0.0, 90.0, 0.0, 0.0).to_mat4();
+        assert!(close(only_w[0][0], 0.0, 1e-12));
+        assert!(close(only_w[1][0], 1.0, 1e-12));
+    }
+
+    #[test]
+    fn pose_roundtrips_through_mat4() {
+        let cases = [
+            Pose::ZERO,
+            Pose::new(100.0, -250.0, 1250.0, 0.0, 0.0, 0.0),
+            Pose::new(890.0, 0.0, 1250.0, 180.0, -90.0, 0.0),
+            Pose::new(12.5, 34.5, -6.25, 175.0, 45.0, -120.0),
+            Pose::new(0.0, 0.0, 0.0, -179.5, -89.5, 179.5),
+        ];
+        for case in cases {
+            let back = Pose::from_mat4(&case.to_mat4());
+            assert!(close(back.x, case.x, 1e-9), "{case:?} -> {back:?}");
+            assert!(close(back.y, case.y, 1e-9), "{case:?} -> {back:?}");
+            assert!(close(back.z, case.z, 1e-9), "{case:?} -> {back:?}");
+            assert!(close(back.w, case.w, 1e-9), "{case:?} -> {back:?}");
+            assert!(close(back.p, case.p, 1e-9), "{case:?} -> {back:?}");
+            assert!(close(back.r, case.r, 1e-9), "{case:?} -> {back:?}");
+        }
+    }
+
+    #[test]
+    fn gimbal_lock_keeps_orientation_and_zeroes_r() {
+        // P = 90° 时 W/R 只剩 W-R；口径约定 R = 0，位姿阵必须仍然复现。
+        let locked = Pose::new(0.0, 0.0, 0.0, 30.0, 90.0, -40.0);
+        let back = Pose::from_mat4(&locked.to_mat4());
+        assert!(close(back.p, 90.0, 1e-9), "{back:?}");
+        assert!(close(back.r, 0.0, 1e-9), "{back:?}");
+        let a = locked.to_mat4();
+        let b = back.to_mat4();
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(close(a[i][j], b[i][j], 1e-9), "index {i},{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn translation_only_pose_keeps_identity_rotation() {
+        let m = Pose::new(1.0, 2.0, 3.0, 0.0, 0.0, 0.0).to_mat4();
+        assert_eq!(translation(&m), [1.0, 2.0, 3.0]);
+        assert_eq!(&m[0][..3], &IDENTITY[0][..3]);
+    }
+
+    #[test]
+    fn inverse_rigid_roundtrips() {
+        let m = Pose::new(120.5, -80.25, 1250.0, 35.0, -60.0, 95.0).to_mat4();
+        let roundtrip = mat4_mul(m, inverse_rigid(&m));
+        for (i, row) in roundtrip.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                let expect = if i == j { 1.0 } else { 0.0 };
+                assert!(close(*value, expect, 1e-9), "index {i},{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn mat4_mul_orders_left_to_right() {
+        // 先绕 Z 转 90°（X→Y），再平移 X+10 ⇒ 平移发生在旋后的坐标系里。
+        let rot = rot_z(std::f64::consts::FRAC_PI_2);
+        let trans = Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0).to_mat4();
+        let combined = mat4_mul(rot, trans);
+        let t = translation(&combined);
+        assert!(close(t[0], 0.0, 1e-12));
+        assert!(close(t[1], 10.0, 1e-12));
+        assert!(close(t[2], 0.0, 1e-12));
+    }
+}

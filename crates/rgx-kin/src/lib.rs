@@ -1,8 +1,27 @@
 //! rgx-kin — 运动学内核（B3 / M2a，P3 渐进替换）。
 //!
-//! P3 交付物：主力机型 DH 参数库、FK/IK（rs-opw + k）、关节/直线/圆弧插补、
-//! FINE/CNT 混合估算模型、节拍估算器（输出必须带误差带，不与 ROBOGUIDE 争权威）。
-//! 门 3 判据见 docs/acceptance-gates.md（G3.1–G3.5）。
+//! P3 交付物：主力机型 DH 参数库、FK/IK、关节/直线/圆弧插补、FINE/CNT 混合估算模型、
+//! 节拍估算器（输出必须带误差带，不与 ROBOGUIDE 争权威）。门 3 判据见
+//! `docs/acceptance-gates.md`（G3.1–G3.5），挂载点 issue #2（FK 先行切片 S1–S5）。
+//!
+//! ## 结构
+//!
+//! - [`pose`] 位姿口径（FANUC `XYZWPR`，`R = Rz(W)·Ry(P)·Rx(R)`）↔ 4×4 齐次阵；
+//! - [`model`] ROBOGUIDE 机器人定义（`*-3d.def`）→ 连杆链。真源在 ROBOGUIDE 安装
+//!   目录（`RGX_ROBOT_LIB` 可覆盖），属厂商数据 ⇒ **不入库**（数据政策）；
+//! - [`fk`] 链式正运动学。合成顺序与轴口径尚未经 ROBOGUIDE 采样校准，
+//!   未校准处一律报错或点名（`Chain::unmodeled`），不静默近似。
+//!
+//! ## 已知口径缺口（S4 待办）
+//!
+//! - `PxyzRxyzIndex` 只校准了 `5`（= 绕 Z），其它取值 [`fk::FkError::UnsupportedRotationIndex`]；
+//! - 平行连杆（M-10iA 系列 J3↔J2 耦合）按未建模处理并在 [`fk::Chain::unmodeled`] 里点名；
+//! - 金标准里 `robot_model` 是采集 CLI 标签（非真机名），模型文件名对照见
+//!   `docs/g23-sampling.md` 一类协议文档。
+
+pub mod fk;
+pub mod model;
+pub mod pose;
 
 /// 把角度归一化到 `(-180, 180]` 度区间。
 ///

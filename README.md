@@ -21,7 +21,7 @@ crates/
   rgx-drive/  驱动层：CGTP / Telnet KCL / HTTP KCL / FTP 客户端        (P1)
   rgx-viz/    可视化：wgpu 视口 / 轨迹幽灵线 / 碰撞高亮               (P2)
   rgx-cli/    命令行入口：门禁复跑 / 差分对拍 / 工具链                (P0 起)
-docs/         计划、验收判据、边界协议
+docs/         计划、验收判据、边界协议、运动学模型口径（kin-model.md）
 ```
 
 ## 数据政策（重要）
