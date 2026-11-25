@@ -9,6 +9,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 - 启动：2026-11-17（P0）
 - 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
+- 仓库规则（agent 入口）：[CLAUDE.md](CLAUDE.md) · 多 agent 协作 SOP：[docs/agent-sop.md](docs/agent-sop.md)
 
 ## 仓库结构
 
