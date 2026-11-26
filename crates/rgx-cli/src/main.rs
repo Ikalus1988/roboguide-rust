@@ -51,6 +51,7 @@ fn main() -> ExitCode {
         ["kin", "models", rest @ ..] => kin_models(rest),
         ["kin", "fk", model, rest @ ..] => kin_fk(model, rest),
         ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
+        ["kin", "traj", spec, rest @ ..] => kin_traj(Path::new(spec), rest),
         _ => {
             print_usage();
             ExitCode::from(2)
@@ -60,7 +61,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject]]"
     );
 }
 
@@ -1386,6 +1387,282 @@ fn normalize_label(label: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+// ---------- kin traj：把运动指令列表采样成轨迹（P3 轨迹层 CLI） ----------
+
+/// `kin traj <moves.json> [--dt ms] [--model <label|def>] [--out file] [--cnt stop|reject]`
+///
+/// 指令列表格式（合成夹具 `tests/fixtures/moves_synth.json` 即示例）：
+/// `{"moves":[{"kind":"J","from":[..6],"to":[..6],"seconds":1.0,"term":"FINE"},
+///            {"kind":"L","from":{xyz,wpr},"to":{...},"mm_per_s":100,"term":"FINE"},
+///            {"kind":"C","from":{...},"via":{...},"to":{...},"mm_per_s":50,"term":"FINE"}]}`
+fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
+    use rgx_kin::traj::CntPolicy;
+
+    let mut dt_ms = 16.0_f64;
+    let mut model_spec: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut cnt = CntPolicy::Reject;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--dt" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("--dt needs milliseconds, e.g. --dt 16");
+                    return ExitCode::from(2);
+                };
+                dt_ms = v;
+            }
+            "--model" | "-m" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--model needs a value (label or .def path)");
+                    return ExitCode::from(2);
+                };
+                model_spec = Some(v);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--out needs a file path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(v);
+            }
+            "--cnt" => {
+                i += 1;
+                match args.get(i).copied() {
+                    Some("stop") => cnt = CntPolicy::StopAtTarget,
+                    Some("reject") => cnt = CntPolicy::Reject,
+                    _ => {
+                        eprintln!("--cnt takes 'stop' (按 FINE 采样并标记) or 'reject' (默认)");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other => {
+                eprintln!("unknown flag {other}");
+                eprintln!(
+                    "usage: rgx kin traj <moves.json> [--dt ms] [--model <label|def>] \
+                     [--out <file>] [--cnt stop|reject]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let text = match std::fs::read_to_string(spec) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", spec.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let doc: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("INVALID {}: {e}", spec.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let moves = match parse_moves(&doc) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("INVALID {}: {e}", spec.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let model = match model_spec {
+        Some(spec) => match kin_resolve_model(spec) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let dt_s = dt_ms / 1000.0;
+    let mut lines = String::new();
+    let mut total_s = 0.0;
+    let mut total_samples = 0usize;
+    for (idx, mv) in moves.iter().enumerate() {
+        let samples = match mv.sample_with(model.as_ref(), dt_s, cnt) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("move {idx}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let dur = mv.duration_s().unwrap_or(0.0);
+        total_s += dur;
+        total_samples += samples.len();
+        println!(
+            "move {idx}: {} samples={} duration={:.3}s blend_ignored={}",
+            move_label(mv),
+            samples.len(),
+            dur,
+            samples.first().is_some_and(|s| s.blend_ignored)
+        );
+        if let (Some(a), Some(b)) = (
+            samples.first().and_then(|s| s.tcp),
+            samples.last().and_then(|s| s.tcp),
+        ) {
+            println!(
+                "  tcp_from=({:.2}, {:.2}, {:.2}) tcp_to=({:.2}, {:.2}, {:.2})",
+                a.x, a.y, a.z, b.x, b.y, b.z
+            );
+        }
+        for s in &samples {
+            let row = serde_json::json!({
+                "move": idx,
+                "t_s": s.t_s,
+                "s": s.s,
+                "tcp": s.tcp.map(|p| serde_json::json!({
+                    "x": p.x, "y": p.y, "z": p.z, "w": p.w, "p": p.p, "r": p.r
+                })),
+                "joints": s.joints,
+                "blend_ignored": s.blend_ignored,
+            });
+            lines.push_str(&row.to_string());
+            lines.push('\n');
+        }
+    }
+
+    match out_path {
+        Some(path) => match std::fs::write(path, &lines) {
+            Ok(()) => eprintln!("wrote {total_samples} samples to {path}"),
+            Err(e) => {
+                eprintln!("cannot write {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => print!("{lines}"),
+    }
+    println!(
+        "traj: moves={} samples={} total={:.3}s dt={:.0}ms",
+        moves.len(),
+        total_samples,
+        total_s,
+        dt_ms
+    );
+    if model.is_some() {
+        println!("note: J 运动的 TCP 由 FK 推出，运动学尚未与 ROBOGUIDE 校准（issue #2 S4）");
+    }
+    ExitCode::SUCCESS
+}
+
+fn move_label(mv: &rgx_kin::traj::Move) -> &'static str {
+    match mv.segment {
+        rgx_kin::traj::Segment::Joint { .. } => "J",
+        rgx_kin::traj::Segment::Linear { .. } => "L",
+        rgx_kin::traj::Segment::Circular { .. } => "C",
+    }
+}
+
+fn parse_pose(v: &serde_json::Value) -> Result<rgx_kin::pose::Pose, String> {
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_f64())
+            .ok_or_else(|| format!("missing '{k}'"))
+    };
+    Ok(rgx_kin::pose::Pose::new(
+        get("x")?,
+        get("y")?,
+        get("z")?,
+        get("w").unwrap_or(0.0),
+        get("p").unwrap_or(0.0),
+        get("r").unwrap_or(0.0),
+    ))
+}
+
+fn parse_joints(v: &serde_json::Value) -> Result<[f64; 6], String> {
+    let arr = v.as_array().ok_or("joints must be an array of 6 numbers")?;
+    if arr.len() != 6 {
+        return Err(format!("joints needs 6 values, got {}", arr.len()));
+    }
+    let mut out = [0.0; 6];
+    for (i, x) in arr.iter().enumerate() {
+        out[i] = x.as_f64().ok_or("joint value must be a number")?;
+    }
+    Ok(out)
+}
+
+fn parse_moves(doc: &serde_json::Value) -> Result<Vec<rgx_kin::traj::Move>, String> {
+    use rgx_kin::traj::{Move, Segment, Speed, Termination};
+
+    let list = doc
+        .get("moves")
+        .and_then(|m| m.as_array())
+        .ok_or("missing 'moves' array")?;
+    let mut out = Vec::with_capacity(list.len());
+    for (idx, m) in list.iter().enumerate() {
+        let kind = m
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .ok_or("move needs 'kind'")?;
+        let term = match m.get("term").and_then(|t| t.as_str()).unwrap_or("FINE") {
+            "FINE" | "fine" => Termination::Fine,
+            other if other.len() > 3 && other.starts_with("CNT") => Termination::Cnt(
+                other[3..]
+                    .parse::<u8>()
+                    .map_err(|_| format!("bad CNT value '{other}'"))?,
+            ),
+            other => return Err(format!("move {idx}: unknown term '{other}'")),
+        };
+        let speed = match (
+            m.get("seconds").and_then(|s| s.as_f64()),
+            m.get("mm_per_s").and_then(|s| s.as_f64()),
+        ) {
+            (Some(d), None) => Speed::Seconds(d),
+            (None, Some(v)) => Speed::MmPerSec(v),
+            _ => {
+                return Err(format!(
+                    "move {idx}: need exactly one of 'seconds' / 'mm_per_s'"
+                ));
+            }
+        };
+        let segment = match kind {
+            "J" => Segment::Joint {
+                from: parse_joints(m.get("from").ok_or("J move needs 'from'")?)?,
+                to: parse_joints(m.get("to").ok_or("J move needs 'to'")?)?,
+            },
+            "L" => Segment::Linear {
+                from: parse_pose(m.get("from").ok_or("L move needs 'from'")?)?,
+                to: parse_pose(m.get("to").ok_or("L move needs 'to'")?)?,
+            },
+            "C" => Segment::Circular {
+                from: parse_pose(m.get("from").ok_or("C move needs 'from'")?)?,
+                via: parse_pose(m.get("via").ok_or("C move needs 'via'")?)?,
+                to: parse_pose(m.get("to").ok_or("C move needs 'to'")?)?,
+            },
+            other => return Err(format!("move {idx}: unknown kind '{other}'")),
+        };
+        out.push(Move {
+            segment,
+            speed,
+            termination: term,
+        });
+    }
+    if out.is_empty() {
+        return Err("'moves' is empty".to_string());
+    }
+    Ok(out)
+}
+
+/// 模型解析：`<label|def-path>`（与 `kin fk` 同口径）。
+fn kin_resolve_model(spec: &str) -> Result<rgx_kin::model::RobotModel, String> {
+    if spec.ends_with(".def") || Path::new(spec).is_file() {
+        return std::fs::read_to_string(spec)
+            .map_err(|e| format!("read {spec}: {e}"))
+            .and_then(|t| rgx_kin::model::parse_robot_def(&t).map_err(|e| e.to_string()));
+    }
+    rgx_kin::model::load_robot_def(spec).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

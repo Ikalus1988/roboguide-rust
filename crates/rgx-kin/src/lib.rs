@@ -10,7 +10,8 @@
 //! - [`model`] ROBOGUIDE 机器人定义（`*-3d.def`）→ 连杆链。真源在 ROBOGUIDE 安装
 //!   目录（`RGX_ROBOT_LIB` 可覆盖），属厂商数据 ⇒ **不入库**（数据政策）；
 //! - [`fk`] 链式正运动学。合成顺序与轴口径尚未经 ROBOGUIDE 采样校准，
-//!   未校准处一律报错或点名（`Chain::unmodeled`），不静默近似。
+//!   未校准处一律报错或点名（`Chain::unmodeled`），不静默近似；
+//! - [`traj`] 轨迹层：关节 / 直线 / 圆弧插补与采样（`CNT` 转角混合未建模，默认报错）。
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
@@ -22,6 +23,7 @@
 pub mod fk;
 pub mod model;
 pub mod pose;
+pub mod traj;
 
 /// 把角度归一化到 `(-180, 180]` 度区间。
 ///

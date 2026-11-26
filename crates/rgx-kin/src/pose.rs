@@ -142,6 +142,71 @@ pub fn rot_z(rad: f64) -> Mat4 {
     ]
 }
 
+/// 位姿插值：位置线性、姿态沿测地线（相对旋转的轴角按比例缩放）。
+///
+/// `s` 不夹紧到 `[0, 1]`（外插由调用方负责）；两端 `s = 0 / 1` 必须精确等于 `a / b`。
+pub fn slerp_pose(a: &Pose, b: &Pose, s: f64) -> Pose {
+    let ra = a.to_mat4();
+    let rb = b.to_mat4();
+    let rel = mat4_mul(inverse_rigid(&ra), rb); // 身体系相对旋转
+    if s == 0.0 {
+        return *a;
+    }
+    if s == 1.0 {
+        return *b;
+    }
+    let rot = rotate_about_axis(&rel, s); // 相对旋转缩放到 s
+    let m = mat4_mul(ra, rot);
+    let mut interp = Pose::from_mat4(&m);
+    interp.x = a.x + (b.x - a.x) * s;
+    interp.y = a.y + (b.y - a.y) * s;
+    interp.z = a.z + (b.z - a.z) * s;
+    interp
+}
+
+/// 把旋转阵的转角缩放到 `s` 倍（轴不变）。
+fn rotate_about_axis(m: &Mat4, s: f64) -> Mat4 {
+    let tr = (m[0][0] + m[1][1] + m[2][2]).clamp(-1.0, 3.0);
+    let ang = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    if ang < 1e-12 {
+        return IDENTITY;
+    }
+    let sin_ang = ang.sin();
+    if sin_ang.abs() < 1e-12 {
+        return IDENTITY; // 180° 退化：轴不唯一，按不转处理（调用方需避免）
+    }
+    let ax = [
+        (m[2][1] - m[1][2]) / (2.0 * sin_ang),
+        (m[0][2] - m[2][0]) / (2.0 * sin_ang),
+        (m[1][0] - m[0][1]) / (2.0 * sin_ang),
+    ];
+    let th = ang * s;
+    let (st, ct) = th.sin_cos();
+    let (x, y, z) = (ax[0], ax[1], ax[2]);
+    // Rodrigues
+    [
+        [
+            ct + x * x * (1.0 - ct),
+            x * y * (1.0 - ct) - z * st,
+            x * z * (1.0 - ct) + y * st,
+            0.0,
+        ],
+        [
+            y * x * (1.0 - ct) + z * st,
+            ct + y * y * (1.0 - ct),
+            y * z * (1.0 - ct) - x * st,
+            0.0,
+        ],
+        [
+            z * x * (1.0 - ct) - y * st,
+            z * y * (1.0 - ct) + x * st,
+            ct + z * z * (1.0 - ct),
+            0.0,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
 /// 刚体齐次阵求逆（`R^T` 转置复用；不用于缩放/错切阵）。
 pub fn inverse_rigid(m: &Mat4) -> Mat4 {
     let mut out = IDENTITY;
