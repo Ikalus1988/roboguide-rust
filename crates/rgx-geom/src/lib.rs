@@ -2,32 +2,103 @@
 //!
 //! 交付物：连杆网格库（主力机型 ≥10 款）、BVH 碰撞、双模式——
 //! 实时接触（交互反馈）与穷举+间隙体（部署前验证）。门 2 判据见 G2.1/G2.2。
+//!
+//! # 本 crate 当前切片：碰撞内核 v0（G2.1，挂载 issue #5）
+//!
+//! - [`TriMesh`]：三角形网格（`Vec<[f64;3]>` 顶点 + 三角形索引），构造时全量校验，
+//!   退化输入（零面积三角形/重复索引/非有限坐标）直接报 [`GeomError`]，绝不静默吞掉。
+//! - [`Transform`]：刚体变换（旋转 3×3 行主序 + 平移），f64，与 rgx-kin 位姿口径一致；
+//!   本 round 不引 workspace 依赖，类型就地定义。
+//! - [`Bvh`]：三角形级 BVH 宽相（median-split，见 [`bvh`] 模块文档）。
+//!   宽相**保守**：绝不剪掉真碰撞对。
+//! - 窄相：三角形-三角形求交（Möller 1997 区间重叠法，共面分支 2D SAT）
+//!   + 最小距离（点-面 / 边-边最近元，见 [`tri_tri`]）。
+//!
+//! # 双模式（G2.1「穷举模式 20/20；实时模式无漏报」）
+//!
+//! - 穷举 [`collide::colliding_pairs_exhaustive`]：全对窄相，测试基准（ground truth）。
+//! - 实时 [`collide::colliding_pairs_realtime`]：BVH 宽相加速路径。判据是
+//!   **无漏报**（realtime ⊇ exhaustive），速度次要；测试套件对全部构造用例
+//!   断言该包含关系。
+//!
+//! # 间隙（gap）语义与 1mm 边界裁定
+//!
+//! `gap = g`（`g > 0`）时：**碰撞 ⇔ 最小距离 < g**（严格小于）。
+//! 间隙是「最小可接受净空」：恰好等于 gap 视为**满足**净空要求、不算碰撞。
+//! `gap = 0` 退化为接触/穿透判定（含点/边相触）。
+//! 1mm 边界用例按此裁定：0.999mm → 碰撞；恰好 1.0mm → 不碰撞；1.001mm → 不碰撞。
+//!
+//! # 单位
+//!
+//! 本库单位无关（输入什么单位输出什么单位）；测试夹具以**毫米**为构造单位，
+//! 「1mm 间隙边界」即 `gap = 1.0`。
 
-/// 轴对齐包围盒（P0 骨架类型，后续 BVH 叶节点使用）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Aabb {
-    pub min: [f64; 3],
-    pub max: [f64; 3],
+pub mod aabb;
+pub mod bvh;
+pub mod collide;
+pub mod mesh;
+pub mod transform;
+pub mod tri_tri;
+
+pub use aabb::Aabb;
+pub use bvh::Bvh;
+pub use collide::{PlacedMesh, colliding_pairs_exhaustive, colliding_pairs_realtime};
+pub use mesh::TriMesh;
+pub use transform::Transform;
+
+/// 三角形：三个顶点。
+pub type Triangle = [[f64; 3]; 3];
+
+/// 几何输入错误。退化/非法输入一律显式报错，不做静默 fallback。
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeomError {
+    /// 网格不含任何三角形。
+    EmptyMesh,
+    /// 顶点坐标非有限（NaN/±Inf）。
+    NonFiniteCoordinate,
+    /// 三角形索引越界。
+    IndexOutOfRange {
+        triangle: usize,
+        vertex: u32,
+        vertex_count: usize,
+    },
+    /// 退化三角形（重复顶点索引，或面积恰好为零——叉积模长恰好为 0）。
+    DegenerateTriangle {
+        triangle: usize,
+        reason: &'static str,
+    },
+    /// gap 为负。
+    NegativeGap(f64),
+    /// gap 非有限（NaN/±Inf）。
+    NonFiniteGap,
+    /// 变换含非有限分量。
+    NonFiniteTransform,
+    /// 轴角参数化退化（旋转轴为零向量）。
+    DegenerateAxis,
 }
 
-impl Aabb {
-    /// 点是否在盒内（含边界）。
-    pub fn contains(&self, p: [f64; 3]) -> bool {
-        (0..3).all(|i| p[i] >= self.min[i] && p[i] <= self.max[i])
+impl std::fmt::Display for GeomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GeomError::EmptyMesh => write!(f, "mesh has no triangles"),
+            GeomError::NonFiniteCoordinate => write!(f, "vertex coordinate is not finite"),
+            GeomError::IndexOutOfRange {
+                triangle,
+                vertex,
+                vertex_count,
+            } => write!(
+                f,
+                "triangle {triangle} references vertex {vertex} but mesh has {vertex_count} vertices"
+            ),
+            GeomError::DegenerateTriangle { triangle, reason } => {
+                write!(f, "triangle {triangle} is degenerate: {reason}")
+            }
+            GeomError::NegativeGap(g) => write!(f, "gap must be >= 0.0, got {g}"),
+            GeomError::NonFiniteGap => write!(f, "gap is not finite"),
+            GeomError::NonFiniteTransform => write!(f, "transform contains non-finite components"),
+            GeomError::DegenerateAxis => write!(f, "rotation axis is a zero vector"),
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn contains_boundary_points() {
-        let b = Aabb {
-            min: [0.0, 0.0, 0.0],
-            max: [1.0, 2.0, 3.0],
-        };
-        assert!(b.contains([0.0, 2.0, 3.0]));
-        assert!(!b.contains([1.5, 0.0, 0.0]));
-    }
-}
+impl std::error::Error for GeomError {}

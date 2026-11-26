@@ -1,0 +1,256 @@
+//! 三角形级 BVH 宽相。
+//!
+//! 构建：**median-split**（每次沿质心包围盒最长轴取中位数切分，叶节点 ≤
+//! [`MAX_LEAF_TRIS`] 个三角形）。选 median-split 而非 SAH：确定性（同输入
+//! 同输出，比较键为 (质心坐标, 三角形序号) 全序）、O(n log² n) 构建、实现
+//! 简单；G2.1 判据是正确性（保守、无漏报）而非宽相质量，SAH 留作后续优化。
+//!
+//! **保守性**：查询 [`candidate_pairs`] 绝不剪掉真碰撞对——
+//! 节点盒用 8 角点变换外加浮点安全余量（[`Aabb::transformed`]），
+//! gap 剪枝用盒分离距离（内容距离下界）。
+
+use crate::aabb::Aabb;
+use crate::mesh::TriMesh;
+use crate::transform::Transform;
+
+/// 叶节点最多三角形数。
+const MAX_LEAF_TRIS: usize = 4;
+
+#[derive(Debug, Clone)]
+enum Node {
+    Leaf {
+        aabb: Aabb,
+        start: u32,
+        count: u32,
+    },
+    Internal {
+        aabb: Aabb,
+        left: u32,
+        right: u32,
+    },
+}
+
+impl Node {
+    fn aabb(&self) -> &Aabb {
+        match self {
+            Node::Leaf { aabb, .. } | Node::Internal { aabb, .. } => aabb,
+        }
+    }
+}
+
+/// 三角形 BVH（构建于网格本地坐标系）。
+#[derive(Debug, Clone)]
+pub struct Bvh {
+    nodes: Vec<Node>,
+    /// 叶节点连续区间索引 → 网格三角形序号。
+    prim_indices: Vec<u32>,
+    /// 根节点在 `nodes` 中的下标（内部节点后序入表，根不一定为 0）。
+    root: u32,
+}
+
+/// 构建用中间项。
+struct Prim {
+    idx: u32,
+    centroid: [f64; 3],
+    aabb: Aabb,
+}
+
+impl Bvh {
+    /// 在网格三角形上构建 BVH。
+    pub fn build(mesh: &TriMesh) -> Bvh {
+        let prims: Vec<Prim> = (0..mesh.triangle_count())
+            .map(|i| {
+                let tri = mesh.triangle_vertices(i);
+                let aabb = Aabb::from_points(&tri).expect("non-degenerate triangle has points");
+                let centroid = [
+                    (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
+                    (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
+                    (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0,
+                ];
+                Prim {
+                    idx: i as u32,
+                    centroid,
+                    aabb,
+                }
+            })
+            .collect();
+        let mut bvh = Bvh {
+            nodes: Vec::new(),
+            prim_indices: Vec::new(),
+            root: 0,
+        };
+        let mut order: Vec<usize> = (0..prims.len()).collect();
+        bvh.root = bvh.build_recursive(&prims, &mut order);
+        bvh
+    }
+
+    fn build_recursive(&mut self, prims: &[Prim], order: &mut [usize]) -> u32 {
+        let aabb = order
+            .iter()
+            .map(|&k| prims[k].aabb)
+            .reduce(|mut acc, b| {
+                for i in 0..3 {
+                    acc.min[i] = acc.min[i].min(b.min[i]);
+                    acc.max[i] = acc.max[i].max(b.max[i]);
+                }
+                acc
+            })
+            .expect("non-empty node");
+        if order.len() <= MAX_LEAF_TRIS {
+            let start = self.prim_indices.len() as u32;
+            for &k in order.iter() {
+                self.prim_indices.push(prims[k].idx);
+            }
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(Node::Leaf {
+                aabb,
+                start,
+                count: order.len() as u32,
+            });
+            return idx;
+        }
+        // 质心包围盒最长轴；三轴全零（质心重合）时退化为轴 0 + 按序号中位切分
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        for &k in order.iter() {
+            for i in 0..3 {
+                cmin[i] = cmin[i].min(prims[k].centroid[i]);
+                cmax[i] = cmax[i].max(prims[k].centroid[i]);
+            }
+        }
+        let mut axis = 0;
+        let mut best = -1.0;
+        for i in 0..3 {
+            let e = cmax[i] - cmin[i];
+            if e > best {
+                best = e;
+                axis = i;
+            }
+        }
+        // 全序排序：(质心轴坐标, 三角形序号) → 确定性
+        order.sort_by(|&a, &b| {
+            let pa = (prims[a].centroid[axis], prims[a].idx);
+            let pb = (prims[b].centroid[axis], prims[b].idx);
+            pa.partial_cmp(&pb).expect("finite centroids")
+        });
+        let mid = order.len() / 2;
+        let (left_order, right_order) = order.split_at_mut(mid);
+        let left = self.build_recursive(prims, left_order);
+        let right = self.build_recursive(prims, right_order);
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(Node::Internal { aabb, left, right });
+        idx
+    }
+
+    /// 根节点包围盒（网格本地系）。
+    pub fn root_aabb(&self) -> Aabb {
+        *self.nodes[self.root as usize].aabb()
+    }
+}
+
+/// 双 BVH 候选三角形对查询（宽相）。
+///
+/// `b_to_a`：把 b 网格本地坐标映到 a 网格本地坐标（即
+/// `a.transform.inverse().compose(&b.transform)`）。返回 a、b 网格的
+/// 三角形序号对。`gap` 为间隙（0.0 = 接触模式）。
+///
+/// 剪枝条件（保守）：b 节点变换盒与 a 节点盒的分离距离 `sep`，
+/// 当 `sep > 0 && sep >= gap` 时剪掉——内容对最小距离 ≥ sep，
+/// 故被剪对不可能满足「相交或最小距离 < gap」。
+pub fn candidate_pairs(a: &Bvh, b: &Bvh, b_to_a: &Transform, gap: f64) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(u32, u32)> = vec![(a.root, b.root)];
+    while let Some((ia, ib)) = stack.pop() {
+        let na = &a.nodes[ia as usize];
+        let nb = &b.nodes[ib as usize];
+        let bb = nb.aabb().transformed(b_to_a);
+        let sep = na.aabb().separation(&bb);
+        if sep > 0.0 && sep >= gap {
+            continue;
+        }
+        match (na, nb) {
+            (
+                Node::Leaf {
+                    start: sa, count: ca, ..
+                },
+                Node::Leaf {
+                    start: sb, count: cb, ..
+                },
+            ) => {
+                for i in 0..*ca {
+                    for j in 0..*cb {
+                        out.push((
+                            a.prim_indices[*sa as usize + i as usize],
+                            b.prim_indices[*sb as usize + j as usize],
+                        ));
+                    }
+                }
+            }
+            (Node::Internal { left, right, .. }, _) => {
+                stack.push((*left, ib));
+                stack.push((*right, ib));
+            }
+            (_, Node::Internal { left, right, .. }) => {
+                stack.push((ia, *left));
+                stack.push((ia, *right));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2×2 平面网格（8 个三角形，覆盖面广一点）。
+    fn grid_mesh() -> TriMesh {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        let n = 3; // 3×3 顶点 → 2×2 方格 → 8 三角形
+        for iy in 0..n {
+            for ix in 0..n {
+                vertices.push([ix as f64, iy as f64, 0.0]);
+            }
+        }
+        for iy in 0..n - 1 {
+            for ix in 0..n - 1 {
+                let a = (iy * n + ix) as u32;
+                let b = a + 1;
+                let c = a + n as u32;
+                let d = c + 1;
+                triangles.push([a, b, d]);
+                triangles.push([a, d, c]);
+            }
+        }
+        TriMesh::new(vertices, triangles).unwrap()
+    }
+
+    #[test]
+    fn build_partitions_all_prims() {
+        let m = grid_mesh();
+        let bvh = Bvh::build(&m);
+        assert_eq!(bvh.prim_indices.len(), 8);
+        let mut sorted = bvh.prim_indices.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..8).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn candidate_pairs_conservative() {
+        // 自查询（单位位姿）：所有盒对相触（sep=0），保守宽相必须给出全部 8×8 对
+        let m = grid_mesh();
+        let bv = Bvh::build(&m);
+        let cands = candidate_pairs(&bv, &bv, &Transform::identity(), 0.0);
+        assert_eq!(cands.len(), 64);
+    }
+
+    #[test]
+    fn far_apart_prims_all_culled() {
+        let m = grid_mesh();
+        let bv = Bvh::build(&m);
+        let t = Transform::from_translation([1000.0, 0.0, 0.0]).unwrap();
+        let cands = candidate_pairs(&bv, &bv, &t, 0.0);
+        assert!(cands.is_empty());
+    }
+}
