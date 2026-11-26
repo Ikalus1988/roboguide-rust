@@ -61,7 +61,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject]]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]]"
     );
 }
 
@@ -1404,6 +1404,7 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
     let mut model_spec: Option<&str> = None;
     let mut out_path: Option<&str> = None;
     let mut cnt = CntPolicy::Reject;
+    let mut assume_seconds: Option<f64> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i] {
@@ -1431,6 +1432,14 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
                 };
                 out_path = Some(v);
             }
+            "--assume-seconds" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("--assume-seconds needs a number (seconds per move)");
+                    return ExitCode::from(2);
+                };
+                assume_seconds = Some(v);
+            }
             "--cnt" => {
                 i += 1;
                 match args.get(i).copied() {
@@ -1454,25 +1463,57 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
         i += 1;
     }
 
-    let text = match std::fs::read_to_string(spec) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("cannot read {}: {e}", spec.display());
-            return ExitCode::FAILURE;
+    let is_ls = spec
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
+    let moves = if is_ls {
+        let raw = match std::fs::read(spec) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("cannot read {}: {e}", spec.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let ls = match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("INVALID {}: {e}", spec.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        match moves_from_ls(&ls, assume_seconds) {
+            Ok(conv) => {
+                for note in &conv.notes {
+                    println!("note: {note}");
+                }
+                conv.moves
+            }
+            Err(e) => {
+                eprintln!("INVALID {}: {e}", spec.display());
+                return ExitCode::FAILURE;
+            }
         }
-    };
-    let doc: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("INVALID {}: {e}", spec.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let moves = match parse_moves(&doc) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("INVALID {}: {e}", spec.display());
-            return ExitCode::FAILURE;
+    } else {
+        let text = match std::fs::read_to_string(spec) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("cannot read {}: {e}", spec.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let doc: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("INVALID {}: {e}", spec.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        match parse_moves(&doc) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("INVALID {}: {e}", spec.display());
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -1665,9 +1706,391 @@ fn kin_resolve_model(spec: &str) -> Result<rgx_kin::model::RobotModel, String> {
     rgx_kin::model::load_robot_def(spec).map_err(|e| e.to_string())
 }
 
+// ---------- `.ls` 程序 → 轨迹指令（P3「指令层」胶水） ----------
+//
+// rgx-fmt 已经把 `/MN` 的运动语句（类型/位置引用/速度/终止）与 `/POS` 的位置记录
+// 都解析出来了；rgx-kin::traj 已经能吃运动指令。这里只做映射，不重复解析。
+//
+// 口径（不猜）：
+// - 关节表示的位置 → J 运动；XYZWPR 表示 → L/C 运动。跨形态（J 到 XYZWPR、
+//   L 到关节）需要 IK/FK 互转，**当前直接报错**，不编一个换算。
+// - FANUC 的 `%` 速度与 `deg/sec` 需要速度包络（G3.3），默认报错；
+//   真要跑通采样就显式给 `--assume-seconds <d>`（会在输出里写明是假设）。
+// - 程序不来记录起点位姿：第一条运动的 `from` 取它自己的目标（零长度），并记一条说明。
+
+/// `.ls` → 运动指令的转换结果（含必须让用户看见的口径说明）。
+#[derive(Debug)]
+struct LsMoves {
+    moves: Vec<rgx_kin::traj::Move>,
+    notes: Vec<String>,
+}
+
+/// 前一条运动留下的末端状态。
+#[derive(Clone, Copy)]
+enum EndState {
+    Joints([f64; 6]),
+    Pose(rgx_kin::pose::Pose),
+}
+
+fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Result<LsMoves, String> {
+    use rgx_fmt::ls::{MotionType, StatementKind};
+    use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
+
+    let mut by_index: std::collections::BTreeMap<u32, &rgx_fmt::ls::PosRecord> =
+        std::collections::BTreeMap::new();
+    for p in &ls.positions {
+        by_index.insert(p.index, p);
+    }
+
+    let mut moves = Vec::new();
+    let mut notes = Vec::new();
+    let mut prev: Option<EndState> = None;
+    let mut pending_via: Option<rgx_fmt::ls::PosRef> = None;
+    let mut assumed = 0usize;
+
+    for st in &ls.statements {
+        let StatementKind::Motion(m) = &st.kind else {
+            continue;
+        };
+        // FANUC 的圆弧写成两行：`C P[3]` + `C P[4] speed term ;`。
+        // 单独的 `C P[n]`（无速度）是 via 的续行，不是一条能采样的运动。
+        let is_circle_continuation = matches!(m.motion, MotionType::Circle | MotionType::Arc)
+            && m.pos_refs.len() == 1
+            && matches!(&m.speed, rgx_fmt::ls::Speed::Other(s) if s.trim().is_empty());
+        if is_circle_continuation {
+            pending_via = Some(m.pos_refs[0]);
+            continue;
+        }
+
+        // 速度口径
+        let speed = match (&m.speed, m.motion) {
+            (rgx_fmt::ls::Speed::Sec(d), _) => MoveSpeed::Seconds(*d),
+            (
+                rgx_fmt::ls::Speed::MmPerSec(v),
+                MotionType::Linear | MotionType::Circle | MotionType::Arc,
+            ) => MoveSpeed::MmPerSec(*v),
+            (rgx_fmt::ls::Speed::MmPerSec(_), MotionType::Joint) => {
+                return Err(format!(
+                    "J 运动不接受 mm/sec（FANUC 侧是 % 口径）：{}",
+                    st.raw.trim()
+                ));
+            }
+            (other, _) => match assume_seconds {
+                Some(d) => {
+                    assumed += 1;
+                    let _ = other;
+                    MoveSpeed::Seconds(d)
+                }
+                None => {
+                    return Err(format!(
+                        "速度 {:?} 需要速度包络（G3.3）才能换算成时长；显示给 --assume-seconds <d> 可按每段固定时长采样（会在输出里标注是假设）：{}",
+                        other,
+                        st.raw.trim()
+                    ));
+                }
+            },
+        };
+
+        // 终止类型
+        let termination = match &m.termination {
+            rgx_fmt::ls::Termination::Fine => MoveTerm::Fine,
+            rgx_fmt::ls::Termination::Cnt(pct) => MoveTerm::Cnt(*pct),
+            rgx_fmt::ls::Termination::Other(t) => {
+                return Err(format!("未识别的终止类型 '{t}'：{}", st.raw.trim()));
+            }
+        };
+
+        // 目标引用：普通运动取第 1 个引用；圆弧取 (via, to)，via 可能来自续行
+        let (via_ref, to_ref) = match m.motion {
+            MotionType::Circle | MotionType::Arc => {
+                if let Some(v) = pending_via.take() {
+                    let to = *m
+                        .pos_refs
+                        .first()
+                        .ok_or_else(|| format!("圆弧语句缺少终点引用：{}", st.raw.trim()))?;
+                    (Some(v), to)
+                } else if m.pos_refs.len() >= 2 {
+                    (Some(m.pos_refs[0]), m.pos_refs[1])
+                } else {
+                    return Err(format!(
+                        "圆弧需要 (经由点, 终点) 两个引用，当前只有 1 个：{}",
+                        st.raw.trim()
+                    ));
+                }
+            }
+            _ => (
+                None,
+                *m.pos_refs
+                    .first()
+                    .ok_or_else(|| format!("运动语句缺少目标位置引用：{}", st.raw.trim()))?,
+            ),
+        };
+        let record_of = |r: rgx_fmt::ls::PosRef| -> Result<&rgx_fmt::ls::PosRecord, String> {
+            by_index.get(&r.index).copied().ok_or_else(|| {
+                format!(
+                    "位置 P[{}] 在 /POS 段里找不到（{}）",
+                    r.index,
+                    st.raw.trim()
+                )
+            })
+        };
+        let to_rec = record_of(to_ref)?;
+
+        let segment = match m.motion {
+            MotionType::Joint => {
+                let to = to_rec.joints.ok_or_else(|| {
+                    format!(
+                        "J 运动的目标 P[{}] 是 XYZWPR 表示，转关节需要 IK（未实现）：{}",
+                        to_rec.index,
+                        st.raw.trim()
+                    )
+                })?;
+                let from = match prev {
+                    Some(EndState::Joints(j)) => j,
+                    Some(EndState::Pose(_)) => {
+                        return Err(format!(
+                            "前一段停在笛卡尔位姿，J 运动需要起点关节角（FK/IK 未接通）：{}",
+                            st.raw.trim()
+                        ));
+                    }
+                    None => {
+                        notes.push(format!(
+                            "第一条运动 {} 没有起点记录，按零长度处理（from = 目标）",
+                            to_rec.index
+                        ));
+                        to
+                    }
+                };
+                Segment::Joint { from, to }
+            }
+            MotionType::Linear => {
+                let to = to_rec.xyzwpr.ok_or_else(|| {
+                    format!(
+                        "L 运动的目标 P[{}] 是关节表示，转笛卡尔需要 FK（未接通）：{}",
+                        to_rec.index,
+                        st.raw.trim()
+                    )
+                })?;
+                let to = pose_of(&to);
+                let from = match prev {
+                    Some(EndState::Pose(p)) => p,
+                    Some(EndState::Joints(_)) => {
+                        return Err(format!(
+                            "前一段停在关节表示，L 运动需要起点位姿：{}",
+                            st.raw.trim()
+                        ));
+                    }
+                    None => {
+                        notes.push(format!(
+                            "第一条运动 P[{}] 没有起点记录，按零长度处理",
+                            to_rec.index
+                        ));
+                        to
+                    }
+                };
+                Segment::Linear { from, to }
+            }
+            MotionType::Circle | MotionType::Arc => {
+                let via_ref =
+                    via_ref.ok_or_else(|| format!("圆弧缺少经由点引用：{}", st.raw.trim()))?;
+                let via_rec = record_of(via_ref)?;
+                let via = via_rec.xyzwpr.ok_or_else(|| {
+                    format!(
+                        "圆弧经由点 P[{}] 是关节表示，转笛卡尔需要 FK",
+                        via_rec.index
+                    )
+                })?;
+                let to = to_rec
+                    .xyzwpr
+                    .ok_or_else(|| format!("圆弧终点 P[{}] 是关节表示", to_rec.index))?;
+                let via = pose_of(&via);
+                let to = pose_of(&to);
+                let from = match prev {
+                    Some(EndState::Pose(p)) => p,
+                    Some(EndState::Joints(_)) => {
+                        return Err(format!(
+                            "前一段停在关节表示，圆弧需要起点位姿：{}",
+                            st.raw.trim()
+                        ));
+                    }
+                    None => {
+                        notes.push(format!(
+                            "第一条运动（圆弧到 P[{}]）没有起点记录",
+                            to_rec.index
+                        ));
+                        via
+                    }
+                };
+                Segment::Circular { from, via, to }
+            }
+        };
+
+        // 记末端状态（供下一条用）
+        prev = Some(if let Some(j) = to_rec.joints {
+            EndState::Joints(j)
+        } else if let Some(p) = to_rec.xyzwpr {
+            EndState::Pose(pose_of(&p))
+        } else {
+            return Err(format!("位置 P[{}] 既无关节也无 XYZWPR", to_rec.index));
+        });
+
+        moves.push(Move {
+            segment,
+            speed,
+            termination,
+        });
+    }
+
+    if moves.is_empty() {
+        return Err(format!(
+            "程序 {} 的 /MN 里没有可采样的运动语句（J/L/C）",
+            ls.program_name
+        ));
+    }
+    if assumed > 0 {
+        notes.push(format!(
+            "{assumed} 条运动的速度用 --assume-seconds 假设成固定时长（不是控制器真实速度）"
+        ));
+    }
+    Ok(LsMoves { moves, notes })
+}
+
+fn pose_of(xyzwpr: &[f64; 6]) -> rgx_kin::pose::Pose {
+    rgx_kin::pose::Pose::new(
+        xyzwpr[0], xyzwpr[1], xyzwpr[2], xyzwpr[3], xyzwpr[4], xyzwpr[5],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synth_ls(body_pos: &str, mn: &str) -> String {
+        format!(
+            "/PROG SYNTH
+/ATTR
+/MN
+{mn}/POS
+{body_pos}/END
+"
+        )
+    }
+
+    const JOINT_POS: &str = "P[1]{
+   GP1:
+	UF : 0, UT : 1,
+	J1= 10.000 deg, J2= 0.000 deg, J3= 0.000 deg,
+	J4= 0.000 deg, J5= 0.000 deg, J6= 0.000 deg
+};
+";
+    const JOINT_POS2: &str = "P[2]{
+   GP1:
+	UF : 0, UT : 1,
+	J1= 40.000 deg, J2= 0.000 deg, J3= 0.000 deg,
+	J4= 0.000 deg, J5= 0.000 deg, J6= 0.000 deg
+};
+";
+    const CART_POS: &str = "P[3]{
+   GP1:
+   UF : 0, UT : 1,
+   X = 465.000, Y = 0.000, Z = 365.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+";
+    const CART_POS2: &str = "P[4]{
+   GP1:
+   UF : 0, UT : 1,
+   X = 565.000, Y = 0.000, Z = 365.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+";
+
+    #[test]
+    fn ls_joint_program_maps_to_joint_moves() {
+        let src = synth_ls(
+            &format!("{JOINT_POS}{JOINT_POS2}"),
+            "   1:  J P[1] 0.5sec FINE    ;
+   2:  J P[2] 0.5sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
+        let conv = moves_from_ls(&ls, None).expect("joint program must convert");
+        assert_eq!(conv.moves.len(), 2);
+        match &conv.moves[1].segment {
+            rgx_kin::traj::Segment::Joint { from, to } => {
+                assert!((from[0] - 10.0).abs() < 1e-9);
+                assert!((to[0] - 40.0).abs() < 1e-9);
+            }
+            other => panic!("expected joint segment, got {other:?}"),
+        }
+        assert!(conv.notes.iter().any(|n| n.contains("零长度")));
+    }
+
+    #[test]
+    fn ls_cartesian_program_maps_to_linear_and_circular() {
+        let src = synth_ls(
+            &format!("{CART_POS}{CART_POS2}"),
+            "   1:  L P[3] 200mm/sec FINE    ;
+   2:  C P[4] P[3] 100mm/sec CNT50    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
+        let conv = moves_from_ls(&ls, None).expect("cartesian program must convert");
+        assert_eq!(conv.moves.len(), 2);
+        assert!(matches!(
+            conv.moves[0].segment,
+            rgx_kin::traj::Segment::Linear { .. }
+        ));
+        assert!(matches!(
+            conv.moves[1].segment,
+            rgx_kin::traj::Segment::Circular { .. }
+        ));
+        assert_eq!(
+            conv.moves[1].termination,
+            rgx_kin::traj::Termination::Cnt(50)
+        );
+    }
+
+    #[test]
+    fn ls_percent_speed_needs_envelope_or_explicit_assumption() {
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L P[3] 100% FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
+        let err = moves_from_ls(&ls, None).expect_err("percent speed must not be guessed");
+        assert!(err.contains("速度包络"), "{err}");
+        let conv = moves_from_ls(&ls, Some(1.5)).expect("explicit assumption is allowed");
+        assert_eq!(conv.moves[0].speed, rgx_kin::traj::Speed::Seconds(1.5));
+        assert!(conv.notes.iter().any(|n| n.contains("assume-seconds")));
+    }
+
+    #[test]
+    fn ls_joint_move_to_cartesian_position_needs_ik() {
+        let src = synth_ls(
+            CART_POS,
+            "   1:  J P[3] 0.5sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
+        let err = moves_from_ls(&ls, None).expect_err("J to XYZWPR needs IK");
+        assert!(err.contains("IK"), "{err}");
+    }
+
+    #[test]
+    fn ls_mixed_representations_are_rejected_not_guessed() {
+        // 真实程序 J/L 混用：跨形态需要 FK/IK 互转，当前必须报错而不是编一个换算。
+        let src = synth_ls(
+            &format!("{JOINT_POS}{CART_POS}"),
+            "   1:  J P[1] 0.5sec FINE    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
+        let err = moves_from_ls(&ls, None).expect_err("mixed representations must error");
+        assert!(err.contains("需要起点位姿") || err.contains("FK"), "{err}");
+    }
 
     #[test]
     fn parse_joint_list_takes_degrees_and_rejects_garbage() {
