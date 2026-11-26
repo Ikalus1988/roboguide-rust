@@ -18,16 +18,8 @@ const MAX_LEAF_TRIS: usize = 4;
 
 #[derive(Debug, Clone)]
 enum Node {
-    Leaf {
-        aabb: Aabb,
-        start: u32,
-        count: u32,
-    },
-    Internal {
-        aabb: Aabb,
-        left: u32,
-        right: u32,
-    },
+    Leaf { aabb: Aabb, start: u32, count: u32 },
+    Internal { aabb: Aabb, left: u32, right: u32 },
 }
 
 impl Node {
@@ -171,10 +163,14 @@ pub fn candidate_pairs(a: &Bvh, b: &Bvh, b_to_a: &Transform, gap: f64) -> Vec<(u
         match (na, nb) {
             (
                 Node::Leaf {
-                    start: sa, count: ca, ..
+                    start: sa,
+                    count: ca,
+                    ..
                 },
                 Node::Leaf {
-                    start: sb, count: cb, ..
+                    start: sb,
+                    count: cb,
+                    ..
                 },
             ) => {
                 for i in 0..*ca {

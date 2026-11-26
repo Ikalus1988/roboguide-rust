@@ -113,12 +113,7 @@ pub fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64;
 }
 
 /// 线段-线段最小距离（Ericson RTCD ch. 5.1.9）。输入线段长度非零。
-pub fn segment_segment_distance(
-    p1: [f64; 3],
-    q1: [f64; 3],
-    p2: [f64; 3],
-    q2: [f64; 3],
-) -> f64 {
+pub fn segment_segment_distance(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> f64 {
     let d1 = sub(q1, p1);
     let d2 = sub(q2, p2);
     let r = sub(p1, p2);
@@ -247,11 +242,11 @@ fn coplanar_intersect(a: &Triangle, b: &Triangle, n: &[f64; 3]) -> bool {
 
 fn project_2d(t: &Triangle, drop: usize) -> [[f64; 2]; 3] {
     let mut out = [[0.0; 2]; 3];
-    for (i, v) in t.iter().enumerate() {
+    for (src, dst) in t.iter().zip(out.iter_mut()) {
         let mut k = 0;
-        for ax in 0..3 {
+        for (ax, &c) in src.iter().enumerate() {
             if ax != drop {
-                out[i][k] = v[ax];
+                dst[k] = c;
                 k += 1;
             }
         }
@@ -302,7 +297,11 @@ mod tests {
     }
 
     fn offset(t: &Triangle, dz: f64) -> Triangle {
-        [[t[0][0], t[0][1], t[0][2] + dz], [t[1][0], t[1][1], t[1][2] + dz], [t[2][0], t[2][1], t[2][2] + dz]]
+        [
+            [t[0][0], t[0][1], t[0][2] + dz],
+            [t[1][0], t[1][1], t[1][2] + dz],
+            [t[2][0], t[2][1], t[2][2] + dz],
+        ]
     }
 
     #[test]
@@ -335,7 +334,10 @@ mod tests {
     fn point_triangle_regions() {
         let t = flat();
         // 顶点区域
-        assert_eq!(closest_point_on_triangle([-1.0, -1.0, 0.0], t[0], t[1], t[2]), t[0]);
+        assert_eq!(
+            closest_point_on_triangle([-1.0, -1.0, 0.0], t[0], t[1], t[2]),
+            t[0]
+        );
         // 内部区域（投影落在内部）
         let q = closest_point_on_triangle([2.0, 2.0, 5.0], t[0], t[1], t[2]);
         assert_eq!(q, [2.0, 2.0, 0.0]);

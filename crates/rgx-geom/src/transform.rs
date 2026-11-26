@@ -39,7 +39,7 @@ impl Transform {
     /// 绕 `axis`（右手，任意非零长度）旋转 `angle_rad` 的纯旋转。
     pub fn from_axis_angle(axis: [f64; 3], angle_rad: f64) -> Result<Transform, GeomError> {
         let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-        if !(n > 0.0) || !n.is_finite() || !angle_rad.is_finite() {
+        if n <= 0.0 || !n.is_finite() || !angle_rad.is_finite() {
             return Err(GeomError::DegenerateAxis);
         }
         let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
@@ -81,7 +81,11 @@ impl Transform {
     /// 逆变换（前提：`rotation` 正交——刚体）。R⁻¹ = Rᵀ，t⁻¹ = -Rᵀ t。
     pub fn inverse(&self) -> Transform {
         let r = &self.rotation;
-        let rotation = [[r[0][0], r[1][0], r[2][0]], [r[0][1], r[1][1], r[2][1]], [r[0][2], r[1][2], r[2][2]]];
+        let rotation = [
+            [r[0][0], r[1][0], r[2][0]],
+            [r[0][1], r[1][1], r[2][1]],
+            [r[0][2], r[1][2], r[2][2]],
+        ];
         let t = self.translation;
         let translation = [
             -(rotation[0][0] * t[0] + rotation[0][1] * t[1] + rotation[0][2] * t[2]),
@@ -159,7 +163,12 @@ mod tests {
         let p = [1.0, 2.0, 3.0];
         let q = x.inverse().apply_point(x.apply_point(p));
         for i in 0..3 {
-            assert!((q[i] - p[i]).abs() < 1e-12, "axis {i}: {} vs {}", q[i], p[i]);
+            assert!(
+                (q[i] - p[i]).abs() < 1e-12,
+                "axis {i}: {} vs {}",
+                q[i],
+                p[i]
+            );
         }
     }
 

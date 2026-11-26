@@ -37,9 +37,9 @@ impl Aabb {
 
     /// 扩容以包含该点。
     pub fn extend_point(&mut self, p: [f64; 3]) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(p[i]);
-            self.max[i] = self.max[i].max(p[i]);
+        for ((mn, mx), v) in self.min.iter_mut().zip(self.max.iter_mut()).zip(p) {
+            *mn = mn.min(v);
+            *mx = mx.max(v);
         }
     }
 

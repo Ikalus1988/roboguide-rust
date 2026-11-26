@@ -21,10 +21,7 @@ pub struct TriMesh {
 
 impl TriMesh {
     /// 构造并全量校验。
-    pub fn new(
-        vertices: Vec<[f64; 3]>,
-        triangles: Vec<[u32; 3]>,
-    ) -> Result<TriMesh, GeomError> {
+    pub fn new(vertices: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Result<TriMesh, GeomError> {
         if triangles.is_empty() {
             return Err(GeomError::EmptyMesh);
         }
@@ -108,7 +105,12 @@ mod tests {
 
     fn unit_square_mesh() -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
         (
-            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
             vec![[0, 1, 2], [0, 2, 3]],
         )
     }
@@ -118,7 +120,10 @@ mod tests {
         let (v, t) = unit_square_mesh();
         let m = TriMesh::new(v, t).unwrap();
         assert_eq!(m.triangle_count(), 2);
-        assert_eq!(m.triangle_vertices(0), [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]);
+        assert_eq!(
+            m.triangle_vertices(0),
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]
+        );
     }
 
     #[test]
@@ -143,7 +148,10 @@ mod tests {
     #[test]
     fn index_out_of_range_err() {
         assert_eq!(
-            TriMesh::new(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[0, 1, 3]]),
+            TriMesh::new(
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                vec![[0, 1, 3]]
+            ),
             Err(GeomError::IndexOutOfRange {
                 triangle: 0,
                 vertex: 3,
@@ -155,7 +163,10 @@ mod tests {
     #[test]
     fn repeated_indices_err() {
         assert_eq!(
-            TriMesh::new(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[0, 1, 1]]),
+            TriMesh::new(
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                vec![[0, 1, 1]]
+            ),
             Err(GeomError::DegenerateTriangle {
                 triangle: 0,
                 reason: "repeated vertex indices",

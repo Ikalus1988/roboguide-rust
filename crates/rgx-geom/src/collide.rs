@@ -10,8 +10,8 @@
 
 use crate::bvh::{self, Bvh};
 use crate::mesh::TriMesh;
-use crate::tri_tri;
 use crate::transform::Transform;
+use crate::tri_tri;
 use crate::{GeomError, Triangle};
 
 /// 放置好的网格：网格 + 其 BVH + 刚体位姿（本地 → 世界）。
