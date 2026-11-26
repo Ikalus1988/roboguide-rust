@@ -145,6 +145,7 @@ mod tests {
     fn link(name: &str, joint: i32, neg: bool, zero: PxyzRxyz) -> Link {
         Link {
             name: name.to_string(),
+            parent: None,
             joint_axis_index: joint,
             neg_direction: neg,
             pxyz_rxyz_index: if joint >= 0 { 5 } else { -1 },
@@ -173,6 +174,7 @@ mod tests {
         RobotModel {
             name: "PLANAR".to_string(),
             cad_file: "planar-3d.csb".to_string(),
+            rods: vec![],
             links: vec![
                 link("LinkBase", -1, false, PxyzRxyz::default()),
                 link("Axis1", 0, false, PxyzRxyz::default()),

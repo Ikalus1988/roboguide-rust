@@ -72,6 +72,9 @@ pub struct ParallelLink {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub name: String,
+    /// `ParentName`：非空表示这是**挂在父节上的连杆/推杆**（平行连杆机构），
+    /// 不参与串联腱链，见 [`RobotModel::rods`]。
+    pub parent: Option<String>,
     /// 驱动本节的轴号（0 基，`-1` = 固定节）。
     pub joint_axis_index: i32,
     /// 该轴正转是否对应关节角减小。
@@ -107,7 +110,14 @@ pub struct RobotModel {
     pub name: String,
     /// `RobotCadFile/@CadFileName`（3D 实体文件名，本模块不读）。
     pub cad_file: String,
+    /// **串联链**：`ParentName` 为空的节，按文档顺序（Base → Axis1..6 → FacePlate）。
     pub links: Vec<Link>,
+    /// **平行连杆/推杆**：带 `ParentName` 的节（如 M-900iB 的 `PLink1` / `PLink1x2`）。
+    ///
+    /// 它们挂在父节上、与主轴构成闭链，**不是串联腱链的末节**。早期版本把它们
+    /// 追加进 `links`，导致 M-900iB/330L 的零位 TCP 变成推杆位置 `(70, 0, 850)`
+    /// 而不是法兰 `(2435, 0, 2100)`（issue #2）。
+    pub rods: Vec<Link>,
 }
 
 impl RobotModel {
@@ -222,16 +232,24 @@ pub fn parse_robot_def(xml: &str) -> Result<RobotModel, ModelError> {
     if links.is_empty() {
         return Err(ModelError::NoLinks);
     }
+    // 串联链 vs 平行连杆：`ParentName` 非空的是挂在父节上的杆件（闭链），
+    // 追加到串联链里会让零位 TCP 落到杆件端点上（issue #2）。
+    let (rods, links): (Vec<Link>, Vec<Link>) = links.into_iter().partition(|l| l.parent.is_some());
+    if links.is_empty() {
+        return Err(ModelError::NoLinks);
+    }
     Ok(RobotModel {
         name,
         cad_file,
         links,
+        rods,
     })
 }
 
 fn parse_link(tag: &str, body: &str) -> Result<Link, ModelError> {
     Ok(Link {
         name: attr(tag, "Name").unwrap_or_default(),
+        parent: attr(tag, "ParentName"),
         joint_axis_index: i32_attr(tag, "JointAxisIndex", "UnitLink")?,
         neg_direction: attr(tag, "NegDirection")
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -357,6 +375,7 @@ fn i32_attr(tag: &str, name: &str, element: &str) -> Result<i32, ModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pose;
 
     /// 合成夹具（结构照真机 def，数值自造 —— 数据政策：厂商文件不入库）。
     const SYNTHETIC: &str = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -461,6 +480,52 @@ mod tests {
             parse_robot_def(&broken),
             Err(ModelError::UnclosedUnitLink(_))
         ));
+    }
+
+    /// 平行连杆形态（M-900iB 的 PLink1/PLink1x2 同构）：推杆挂父节，不得进串联链。
+    const WITH_RODS: &str = r#"<RobotCadFolder>
+  <RobotCadFile CadFileName="R-3d.csb" Name="ROD SYNTH">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" PxyzRxyzIndex="-1" JointAxisIndex="-1"><PxyzRxyzByPreMul></PxyzRxyzByPreMul></UnitLink>
+      <UnitLink Name="Axis1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="850" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="True">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="470" Pz="850" Rx="180" Ry="-90" Rz="-90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="FacePlate" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Px="2435" Pz="2100" Rx="180" Ry="-90" /></PxyzRxyzByPostMul>
+      </UnitLink>
+      <UnitLink Name="PLink1" PxyzRxyzIndex="5" JointAxisIndex="2" ParentName="Axis1">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="470" Pz="850" Rx="180" Ry="-90" Rz="-90" /></PxyzRxyzToZeroMul>
+        <ParallelLink JointAxisIndex="-1" NegDirection="False" OffsetAngle="0" />
+      </UnitLink>
+      <UnitLink Name="PLink1x2" PxyzRxyzIndex="5" JointAxisIndex="1" ParentName="PLink1">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="70" Pz="850" Rx="90" /></PxyzRxyzToZeroMul>
+        <ParallelLink JointAxisIndex="2" NegDirection="True" OffsetAngle="0" />
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>"#;
+
+    #[test]
+    fn rods_with_parent_name_stay_out_of_the_serial_chain() {
+        let model = parse_robot_def(WITH_RODS).expect("rod fixture must parse");
+        let chain: Vec<&str> = model.links.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(chain, vec!["LinkBase", "Axis1", "Axis2", "FacePlate"]);
+        let rods: Vec<(&str, Option<&str>)> = model
+            .rods
+            .iter()
+            .map(|l| (l.name.as_str(), l.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            rods,
+            vec![("PLink1", Some("Axis1")), ("PLink1x2", Some("PLink1"))]
+        );
+        // 零位 TCP = 法兰的 CAD 放置，而不是推杆端点 (70, 850)。
+        let flange = pose::translation(&model.links[model.links.len() - 1].zero_placement());
+        assert!(close3(flange, [2435.0, 0.0, 2100.0]), "{flange:?}");
+        assert_eq!(model.joint_count(), 2);
     }
 
     #[test]

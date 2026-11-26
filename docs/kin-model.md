@@ -31,6 +31,10 @@
 | `PxyzRxyzToZeroMul` | 该节**基座系零位放置**（mm/deg） | 不是相对父节偏移，见下节 |
 | `PxyzRxyzByPreMul` / `ByPostMul` | 同上的前置/后置附加变换 | 固定节（FacePlate）用 `ByPostMul` |
 | `ParallelLink` | 平行连杆耦合（`JointAxisIndex` + `OffsetAngle`） | M-10iA 系列 J3↔J2 耦合，**未建模** |
+| `UnitLink/@ParentName` | 该节挂在父节上（推杆/连杆，**闭链**） | M-900iB 的 `PLink1`(parent=Axis1) / `PLink1x2`(parent=PLink1)：**不进串联链**，见 `RobotModel::rods` |
+
+> **修正（11-26）**：早期版本把 `ParentName` 节也追加进串联链，导致 M-900iB/330L 的零位
+> TCP 变成推杆端点 `(70, 0, 850)`；修好后是法兰 `(2435, 0, 2100)`。
 
 ## 3. 零位放置是「绝对」不是「相对」（实测归因）
 
@@ -45,6 +49,24 @@ T_i = T_{i-1} · Z_{i-1}^-1 · Z_i · R(axis_i, ±θ_i)     T_{-1} = I
 - 恒等式：`θ = 0 ⇒ T_i = Z_i`（零位自洽），全库 117 台 6 轴模型均满足；
 - M-10iA/12 零位 TCP = `(890.000, 0.000, 1250.000)`，`WPR = (180, -90, 0)`，
   到基座原点 **1534.5 mm** —— 与 1.42 m 级臂展 + 法兰偏置同量级（合理性弱校验）。
+
+## 3.5 「def 是 CAD 模型，不是运动学真源」（M-900iB/330L 实测反证）
+
+M-900iB/330L 的标定读数（S4，42 姿）把这条钉死了：
+
+| 事实 | 数据 | 与 def 的冲突 |
+|---|---|---|
+| J4/J6 轴穿过 TCP | `KC15/KC17`（J4=∓30/60）、`KC23/KC25`（J6）TCP 逐位不变 `(465, 0, 365)` | def 里 Axis4 在 `x=470`、Axis5/Axis6 在 `x=2175`：**相距 1705mm**，刚体不可能既如此又都穿过同一点 |
+| J5 轴离 TCP 只有 80mm | `KC19/KC21` 拟合圆 r=79.96mm，圆心 (385.04, 364.96) | def 把它排在 Axis4 后面 1705mm 处 |
+| J2 是「姿态不变、位置走圆」 | 4 个 J2 单轴姿态：姿态变化恒 **0°**，TCP 圆 r=330.02mm、圆心 (465, 35) | 任何刚性串联链的 J2 都会同时改姿态；这是平行连杆/四杆的运动 |
+| J3/J5 位置与姿态旋转**方向相反** | 位置按 `+30°` 走圆、姿态按 `−30°` 旋转（差恰为 2×关节角） | 同一刚体不可能；先核 WPR 口径与读回来源 |
+
+结论：**M-900iB 的「组合规则」不是符号/顺序问题，def 本身给不出运动学**。要么把 4-bar 机构
+按杆件几何建出来（需要 rod 铰点，def 只给 CAD 摆放），要么用标定数据反解一台等效模型
+（`scripts/kin_probe.py` 已把单轴事实量出来：J1 r=465.0、J2 r=330.0 中心 (465,35)、
+J3 r=416.4 中心 (50.05,329.98)、J5 r=80.0，J4/J6 过 TCP）。
+
+数据自洽前，`g31_diff.py` 的 FAIL 不代表 FK 错，也不代表机器人错——先钉读数口径。
 
 ## 4. 未校准清单（S4 目标，需控制器时段）
 
@@ -80,6 +102,15 @@ cargo test -p rgx-kin
 RGX_ROBOT_LIB="/mnt/c/ProgramData/FANUC/ROBOGUIDE/Robot Library" \
   cargo test -p rgx-kin --test robot_library -- --include-ignored --nocapture
 ```
+
+标定数据探针（数据不入库，只读路径）：
+
+```bash
+python scripts/kin_probe.py --data <kin_calib.jsonl>            # 全量
+python scripts/kin_probe.py --data <kin_calib.jsonl> --ids KC01,KC15,KC19,KC06,KC36
+```
+
+输出：单轴事实表（回转中心/半径/每度姿态比/类型）、过 TCP 的轴对、单轴自洽性、姿态依赖一致性。
 
 冒烟判据：金标准机型 `M10iA_12` 必须解析 + FK 通过；全库解析率 ≥ 80% 且 6 轴本体
 占多数；零位自洽恒等式逐台核对；失败清单逐条打印（不静默）。
