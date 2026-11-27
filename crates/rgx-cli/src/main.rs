@@ -2297,6 +2297,7 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
     let mut cnt = CntPolicy::Reject;
     let mut assume_seconds: Option<f64> = None;
     let mut json = false;
+    let mut strict_origin = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i] {
@@ -2368,12 +2369,13 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                 }
             }
             "--json" => json = true,
+            "--strict-origin" => strict_origin = true,
             other => {
                 eprintln!("unknown flag {other}");
                 eprintln!(
                     "usage: rgx plan <program.ls|moves.json> [--dt ms] [--model <label|def>] \
                      [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] \
-                     [--cnt stop|reject] [--assume-seconds d] [--json]"
+                     [--cnt stop|reject] [--assume-seconds d] [--strict-origin] [--json]"
                 );
                 return ExitCode::from(2);
             }
@@ -2401,6 +2403,22 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
     };
     for note in &notes {
         println!("note: {note}");
+    }
+    if strict_origin {
+        // 对拍/CI：起点语义必须钉死，不许用「零长度」默认糊过去（hp-30 互评提示）。
+        let loose: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.contains("没有起点记录"))
+            .collect();
+        if !loose.is_empty() {
+            for n in loose {
+                eprintln!("STRICT ORIGIN VIOLATION: {n}");
+            }
+            eprintln!(
+                "--strict-origin: 程序缺少起点记录时不许按零长度采样（对拍口径必须一致）；去掉该开关或补起点位置"
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     let obstacle = match obstacle_path {
