@@ -63,14 +63,20 @@ fn main() {
                 cfg.scene = match need("--scene").as_str() {
                     "heightfield" => SceneKind::Heightfield,
                     "links" => SceneKind::Links,
-                    other => die(&format!("FAIL --scene unknown {other} (heightfield|links)")),
+                    "gltf-arm" => SceneKind::GltfArm,
+                    other => die(&format!(
+                        "FAIL --scene unknown {other} (heightfield|links|gltf-arm)"
+                    )),
                 };
+            }
+            "--gltf" => {
+                cfg.gltf = Some(need("--gltf").into());
             }
             "--no-vsync" => cfg.vsync = false,
             "--json" => json_out = Some(need("--json")),
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: rgx-bench [--tris N] [--scene heightfield|links] [--warmup S] \
+                    "usage: rgx-bench [--tris N] [--scene heightfield|links|gltf-arm] [--gltf <path>] [--warmup S] \
                      [--seconds S] [--size WxH] [--gate FPS] [--no-vsync] [--json OUT.jsonl]"
                 );
                 std::process::exit(2);
@@ -81,6 +87,15 @@ fn main() {
 
     if cfg.tris == 0 || cfg.measure_s <= 0.0 || cfg.warmup_s < 0.0 {
         die("FAIL --tris/--seconds must be positive, --warmup non-negative");
+    }
+    if cfg.scene == SceneKind::GltfArm {
+        match &cfg.gltf {
+            None => die(
+                "FAIL --scene gltf-arm 需要 --gltf <path>（合成夹具：tests/fixtures/synth_arm.glb）",
+            ),
+            Some(p) if !p.exists() => die(&format!("FAIL --gltf 文件不存在: {}", p.display())),
+            _ => {}
+        }
     }
 
     // 机型指纹（防「两机两数」）：cpu 走环境变量；gpu 以 Bevy 实际适配器为准

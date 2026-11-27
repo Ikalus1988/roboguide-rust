@@ -67,6 +67,10 @@ pub enum SceneKind {
     /// 管件链：7 节密铺圆柱沿弧排布——**连杆形态的合成代理**（M2 同口径复测的
     /// 第二类场景；真工位 STL 三角汤落地后第三组数并排）。
     Links,
+    /// glTF 合成连杆臂（M2 glTF 管线复测）：`synth_arm.glb`（7 节单位圆柱臂，
+    /// 1 mesh × 7 nodes）按目标三角形数实例化 N 份——走 Bevy **真实 glTF 装载**
+    /// 管线（解析→资产→GPU），不是内存里手搓 Mesh。
+    GltfArm,
 }
 
 impl SceneKind {
@@ -74,8 +78,20 @@ impl SceneKind {
         match self {
             SceneKind::Heightfield => "heightfield",
             SceneKind::Links => "links",
+            SceneKind::GltfArm => "gltf-arm",
         }
     }
+}
+
+/// 合成臂夹具的每臂三角形数（= 240/mesh × 7 nodes，scripts/gen_synth_arm_gltf.py 生成）。
+pub const SYNTH_ARM_TRIS: usize = 1680;
+
+/// 合成臂夹具的每臂顶点数（= 127/节 × 7 nodes，同上生成器）。
+pub const SYNTH_ARM_VERTS: usize = 889;
+
+/// 按目标三角形数算实例份数（实际 = 份数 × [`SYNTH_ARM_TRIS`] ≥ 目标）。
+pub fn copies_for_tris(tris: usize) -> usize {
+    tris.div_ceil(SYNTH_ARM_TRIS).max(1)
 }
 
 /// 管件链场景：7 节圆柱（RADIAL=64 固定，高度段数按目标三角形数反推）。
@@ -244,6 +260,8 @@ pub struct BenchConfig {
     pub tris: usize,
     /// 场景类别（见 [`SceneKind`]）。
     pub scene: SceneKind,
+    /// glTF 场景文件路径（`GltfArm` 用）。
+    pub gltf: Option<std::path::PathBuf>,
     pub warmup_s: f64,
     pub measure_s: f64,
     pub width: u32,
@@ -258,6 +276,7 @@ impl Default for BenchConfig {
         Self {
             tris: BENCH_TRIS_DEFAULT,
             scene: SceneKind::Heightfield,
+            gltf: None,
             warmup_s: 3.0,
             measure_s: 10.0,
             width: 1200,
@@ -304,6 +323,11 @@ struct BenchState {
     frames: Vec<f64>,
     measured_ms: f64,
     done: bool,
+    /// glTF 场景句柄（GltfArm）；None = 网格场景（即时就绪）。
+    scene_handle: Option<Handle<bevy::world_serialization::WorldAsset>>,
+    /// 场景资产就绪后才开始计 warmup（glTF 装载时间不许污染统计）。
+    ready: bool,
+    load_waited_ms: f64,
 }
 
 /// 跑一趟 bench：开窗渲染合成场景，warmup 后测稳态段，返回结果。
@@ -311,33 +335,71 @@ struct BenchState {
 /// 退出路径：测满即发 `AppExit::Success`（窗口自然关闭），结果经
 /// [`BenchShared`] 回传主线程。
 pub fn run_app(cfg: BenchConfig) -> Option<BenchOutcome> {
-    let (pos, nrm, idx) = match cfg.scene {
-        SceneKind::Heightfield => heightfield(cells_for_tris(cfg.tris)),
-        SceneKind::Links => link_soup(cfg.tris),
+    // 网格场景即时生成；glTF 场景走 AssetServer 真装载（M2 管线）。
+    let mut mesh_data = match cfg.scene {
+        SceneKind::Heightfield => Some(heightfield(cells_for_tris(cfg.tris))),
+        SceneKind::Links => Some(link_soup(cfg.tris)),
+        SceneKind::GltfArm => None,
     };
-    let tris = idx.len() / 3;
-    let verts = pos.len();
-    // 网格数据交给 Startup 闭包（Option 包一层以满足 FnMut，见闭包处注释）
-    let mut mesh_data = Some((pos, nrm, idx));
+    let (tris, verts) = match cfg.scene {
+        SceneKind::GltfArm => {
+            let copies = copies_for_tris(cfg.tris);
+            (copies * SYNTH_ARM_TRIS, copies * SYNTH_ARM_VERTS)
+        }
+        _ => {
+            let (pos, _, idx) = mesh_data.as_ref().expect("mesh scenes carry data");
+            (idx.len() / 3, pos.len())
+        }
+    };
+    // Bevy AssetServer 以 asset 根解析相对路径（默认 assets/）——把根钉到 glb
+    // 所在目录、按文件名装载；路径不存在在启动前就 panic（不进假测量）。
+    let mut gltf_path = cfg.gltf.clone();
+    let mut gltf_asset_root = gltf_path.as_ref().map(|p| {
+        let abs = p
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("gltf 路径不可解析 {}: {e}", p.display()));
+        let name = abs
+            .file_name()
+            .expect("gltf 路径须含文件名")
+            .to_string_lossy()
+            .to_string();
+        let dir = abs
+            .parent()
+            .expect("gltf 路径须含目录")
+            .to_string_lossy()
+            .to_string();
+        (dir, name)
+    });
+    let copies = copies_for_tris(cfg.tris);
 
     let shared = BenchShared::default();
     let gpu_slot = GpuNameSlot::default();
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: format!("rgx viz bench — {tris} tris (G2.3 后半)"),
-            resolution: (cfg.width, cfg.height).into(),
-            // vsync 开 = Fifo（用户实际体验口径）；关 = 立即呈现（Raw 吞吐口径）。
-            // 两者都记进报告，判据默认按 vsync 开（见 docs/g23-bench.md）。
-            present_mode: if cfg.vsync {
-                PresentMode::Fifo
-            } else {
-                PresentMode::Immediate
-            },
-            ..default()
-        }),
-        ..default()
-    }))
+    app.add_plugins(
+        DefaultPlugins
+            .set(AssetPlugin {
+                file_path: gltf_asset_root
+                    .as_ref()
+                    .map(|(dir, _)| dir.clone())
+                    .unwrap_or_else(|| "assets".to_string()),
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: format!("rgx viz bench — {tris} tris (G2.3 后半)"),
+                    resolution: (cfg.width, cfg.height).into(),
+                    // vsync 开 = Fifo（用户实际体验口径）；关 = 立即呈现（Raw 吞吐口径）。
+                    // 两者都记进报告，判据默认按 vsync 开（见 docs/g23-bench.md）。
+                    present_mode: if cfg.vsync {
+                        PresentMode::Fifo
+                    } else {
+                        PresentMode::Immediate
+                    },
+                    ..default()
+                }),
+                ..default()
+            }),
+    )
     .insert_resource(shared.clone())
     .insert_resource(gpu_slot.clone())
     .insert_resource(BenchState {
@@ -348,15 +410,24 @@ pub fn run_app(cfg: BenchConfig) -> Option<BenchOutcome> {
         frames: Vec::new(),
         measured_ms: 0.0,
         done: false,
+        scene_handle: None,
+        ready: cfg.scene != SceneKind::GltfArm,
+        load_waited_ms: 0.0,
     })
     .add_systems(
         Startup,
         move |commands: Commands,
               meshes: ResMut<Assets<Mesh>>,
-              materials: ResMut<Assets<StandardMaterial>>| {
+              materials: ResMut<Assets<StandardMaterial>>,
+              asset_server: Res<AssetServer>,
+              mut state: ResMut<BenchState>| {
             // Option::take：系统须 FnMut，不能把 Vec move 出捕获环境
             if let Some((pos, nrm, idx)) = mesh_data.take() {
                 setup(commands, meshes, materials, pos, nrm, idx);
+            } else {
+                let _ = gltf_path.take();
+                let (_, name) = gltf_asset_root.take().expect("GltfArm 需要 --gltf <path>");
+                setup_gltf(commands, asset_server, &mut state, name, copies);
             }
         },
     )
@@ -418,6 +489,62 @@ fn setup(
     ));
 }
 
+/// glTF 场景装配：真装载（AssetServer → glTF 解析 → SceneRoot 实例化 N 份）。
+fn setup_gltf(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    state: &mut BenchState,
+    asset_name: String,
+    copies: usize,
+) {
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 12_000.0,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(6.0, 12.0, 6.0).looking_at(Vec3::new(5.0, 0.0, 5.0), Vec3::Y),
+    ));
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(5.0, 7.0, 18.0).looking_at(Vec3::new(5.0, 0.0, 5.0), Vec3::Y),
+    ));
+    let handle: Handle<bevy::world_serialization::WorldAsset> =
+        asset_server.load(bevy::gltf::GltfAssetLabel::Scene(0).from_asset(asset_name));
+    // 立方网格铺开，取景与其余场景同框（中心 (5,0,5) 附近）
+    let cols = (copies as f64).cbrt().ceil() as usize;
+    let spacing = 2.2f32;
+    let origin = Vec3::new(5.0, 0.0, 5.0)
+        - Vec3::new(
+            cols as f32 * spacing * 0.5,
+            0.0,
+            cols as f32 * spacing * 0.5,
+        );
+    let mut i = 0usize;
+    for y in 0..cols {
+        for z in 0..cols {
+            for x in 0..cols {
+                if i >= copies {
+                    break;
+                }
+                commands.spawn((
+                    bevy::world_serialization::WorldAssetRoot(handle.clone()),
+                    Transform::from_translation(
+                        origin
+                            + Vec3::new(
+                                x as f32 * spacing,
+                                y as f32 * spacing * 0.8,
+                                z as f32 * spacing,
+                            ),
+                    ),
+                ));
+                i += 1;
+            }
+        }
+    }
+    state.scene_handle = Some(handle);
+}
+
 /// 相机绕场慢旋：静止构图会被剔除/缓存美化数字，动起来才是回放工作台的真实负载。
 fn orbit_camera(time: Res<Time>, mut q: Query<&mut Transform, With<Camera3d>>) {
     let t = time.elapsed_secs_f64();
@@ -438,12 +565,32 @@ fn tick_measure(
     time: Res<Time>,
     mut state: ResMut<BenchState>,
     shared: Res<BenchShared>,
+    scenes: Res<Assets<bevy::world_serialization::WorldAsset>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if state.done {
         return;
     }
     let dt_ms = time.delta_secs_f64() * 1000.0;
+    if !state.ready {
+        // glTF 装载等待：装载完成才开 warmup（装载时间不许污染统计）；
+        // 超时如实失败（不测空场景——空场景的高 fps 是假绿）。
+        state.load_waited_ms += dt_ms;
+        let loaded = state
+            .scene_handle
+            .as_ref()
+            .map(|h| scenes.get(h).is_some())
+            .unwrap_or(true);
+        if loaded {
+            state.ready = true;
+        } else {
+            if state.load_waited_ms > 20_000.0 {
+                state.done = true;
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+    }
     if state.warmup_ms_left > 0.0 {
         state.warmup_ms_left -= dt_ms;
         return;
