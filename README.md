@@ -11,6 +11,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
 - 仓库规则（agent 入口）：[CLAUDE.md](CLAUDE.md) · 多 agent 协作 SOP：[docs/agent-sop.md](docs/agent-sop.md)
 - 架构决策（执行后端/MCP 入口/viz 范围）：[docs/architecture-decisions.md](docs/architecture-decisions.md)
+- 误差带与已知偏差（G3.5 草稿）：[docs/error-bands.md](docs/error-bands.md)
 
 ## 仓库结构
 
