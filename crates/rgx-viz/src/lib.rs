@@ -9,6 +9,10 @@ pub const TARGET_FPS: u32 = 30;
 #[cfg(feature = "replay")]
 pub mod replay;
 
+/// G2.3 后半判据工具（issue #6）：50 万三角形 ≥30fps 测量与判定。
+#[cfg(feature = "workbench")]
+pub mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;

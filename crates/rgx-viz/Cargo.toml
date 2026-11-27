@@ -31,3 +31,8 @@ required-features = ["replay"]
 name = "rgx-gui"
 path = "src/bin/rgx-gui.rs"
 required-features = ["workbench"]
+
+[[bin]]
+name = "rgx-bench"
+path = "src/bin/rgx-bench.rs"
+required-features = ["workbench"]
