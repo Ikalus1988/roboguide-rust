@@ -137,10 +137,11 @@ pub fn solve(
     let mut best = (f64::INFINITY, f64::INFINITY);
 
     for seed in &seeds {
-        if let Some(sol) = solve_from(model, target, seed, options)? {
-            if sol.pos_err_mm < best.0 {
-                best = (sol.pos_err_mm, sol.ori_err_deg);
-            }
+        let (maybe, residual) = solve_from_with_residual(model, target, seed, options)?;
+        if residual.0 < best.0 {
+            best = residual;
+        }
+        if let Some(sol) = maybe {
             let near = solutions
                 .iter()
                 .any(|s| joint_distance_deg(&s.joints, &sol.joints) < options.dedupe_deg);
@@ -171,24 +172,40 @@ pub fn solve(
 }
 
 /// 从指定种子做一次阻尼最小二乘迭代；收敛返回解，否则 `None`。
+///
+/// 不收敛时**不丢弃信息**：调用 [`solve_from_with_residual`] 可以拿到这次尝试达到的
+/// 最好残差（`Unreachable` 的「差一点 / 差很远」判断就靠它）。
 pub fn solve_from(
     model: &RobotModel,
     target: &Pose,
     seed: &[f64; 6],
     options: &IkOptions,
 ) -> Result<Option<IkSolution>, IkError> {
+    solve_from_with_residual(model, target, seed, options).map(|(sol, _)| sol)
+}
+
+/// 同 [`solve_from`]，但额外回报这次尝试达到的最好残差 `(pos_mm, ori_deg)`。
+pub fn solve_from_with_residual(
+    model: &RobotModel,
+    target: &Pose,
+    seed: &[f64; 6],
+    options: &IkOptions,
+) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
     let mut q = *seed;
     let mut last = (f64::INFINITY, f64::INFINITY);
     for iteration in 0..options.max_iterations {
         let (r, pos_err, ori_err) = residual(model, target, &q, options)?;
         last = (pos_err, ori_err);
         if pos_err <= options.pos_tol_mm && ori_err <= options.ori_tol_deg {
-            return Ok(Some(IkSolution {
-                joints: q,
-                pos_err_mm: pos_err,
-                ori_err_deg: ori_err,
-                iterations: iteration,
-            }));
+            return Ok((
+                Some(IkSolution {
+                    joints: q,
+                    pos_err_mm: pos_err,
+                    ori_err_deg: ori_err,
+                    iterations: iteration,
+                }),
+                (pos_err, ori_err),
+            ));
         }
         // 数值雅可比：每根轴 0.01° 前向差分（6 列）。
         let h = 0.01;
@@ -228,7 +245,7 @@ pub fn solve_from(
     // 迭代用尽仍未进容差：区分「模型/奇异问题」与「真不可达」——这里只报残差，
     // 由 solve() 统一汇总成 Unreachable；单点调用（solve_from）给出明确原因。
     if last.0.is_finite() && last.0 > options.pos_tol_mm * 10.0 {
-        Ok(None)
+        Ok((None, last))
     } else {
         Err(IkError::NotConverged {
             iterations: options.max_iterations,

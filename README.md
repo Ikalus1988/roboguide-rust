@@ -13,6 +13,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 - 架构决策（执行后端/MCP 入口/viz 范围）：[docs/architecture-decisions.md](docs/architecture-decisions.md)
 - 误差带与已知偏差（G3.5 草稿）：[docs/error-bands.md](docs/error-bands.md)
 - 本体自碰撞口径：[docs/self-collision.md](docs/self-collision.md)
+- 可达性检查：[docs/reach.md](docs/reach.md)
 
 ## 仓库结构
 
@@ -49,6 +50,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 rgx mcp                             # MCP 工具服务（stdio；Agent 与人类共用同一内核）
 rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀尖碰撞（CLEAR/COLLIDING）
 rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰撞（CONTINUOUS / 干涉对）
+rgx reach <program.ls> --model <M>              # 可达性（OK / WARN 多圈解 / FAIL 不可达）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
 rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）

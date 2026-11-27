@@ -1,0 +1,285 @@
+//! 可达性（G2.2 的自研侧）：把「能不能到」与「到了会不会撞」分开回答。
+//!
+//! ## 判据
+//!
+//! - 输入：一串目标位姿（通常来自程序里教出来的点）+ 模型 + [`ReachOptions`]。
+//! - 逐点 IK：**收敛即可达**（容差与 [`crate::ik::IkOptions`] 一致）。
+//! - 可选关节限位：给了限位就按限位解（限位内不可达 = 不可达，不拿界外解充数）。
+//! - 结果逐点分类：`Reachable { solutions }` / `Unreachable { best residual }`。
+//!
+//! ## 与 G2.2 的关系
+//!
+//! G2.2 的判据是「与 ROBOGUIDE reach 检查 ≥100 随机点位、一致率 ≥98%」。这里只做
+//! **我方侧**的那一半：给定点位 → 可达/不可达 + 解。与 RG 的一致率对比需要控制器侧
+//! 数据（hp-7x lane），所以那部分留到数据到货后再补——**不先写一个只有自己说话的 98%**。
+
+use std::fmt;
+
+use crate::ik::{IkError, IkOptions, IkSolution, solve};
+use crate::model::RobotModel;
+use crate::pose::Pose;
+
+/// 可达性检查选项。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReachOptions {
+    pub ik: IkOptions,
+    /// 最多保留几个解（1 = 只要残差最小的那个，省时间）。
+    pub keep_solutions: usize,
+}
+
+impl Default for ReachOptions {
+    fn default() -> Self {
+        ReachOptions {
+            ik: IkOptions::default(),
+            keep_solutions: 1,
+        }
+    }
+}
+
+/// 单点结论。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReachVerdict {
+    /// 可达：给出解（按残差升序，已按 `keep_solutions` 截断）。
+    Reachable { solutions: Vec<IkSolution> },
+    /// 不可达：带最好残差（区分「差一点」与「差很远」）。
+    Unreachable { best_pos_mm: f64, best_ori_deg: f64 },
+}
+
+/// 一个点的检查记录。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReachPoint {
+    /// 调用方给的标签（点位名/行号），原样带回。
+    pub label: String,
+    pub target: Pose,
+    pub verdict: ReachVerdict,
+}
+
+impl ReachPoint {
+    /// 是否可达。
+    pub fn is_reachable(&self) -> bool {
+        matches!(self.verdict, ReachVerdict::Reachable { .. })
+    }
+
+    /// 可达时的首选解（残差最小）。
+    pub fn best_joints(&self) -> Option<[f64; 6]> {
+        match &self.verdict {
+            ReachVerdict::Reachable { solutions } => solutions.first().map(|s| s.joints),
+            ReachVerdict::Unreachable { .. } => None,
+        }
+    }
+}
+
+/// 汇总。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReachReport {
+    pub points: Vec<ReachPoint>,
+}
+
+impl ReachReport {
+    /// 可达点数。
+    pub fn reachable(&self) -> usize {
+        self.points.iter().filter(|p| p.is_reachable()).count()
+    }
+
+    /// 不可达点数。
+    pub fn unreachable(&self) -> usize {
+        self.points.len() - self.reachable()
+    }
+
+    /// 可达率 `[0, 1]`；空集返回 `None`（不假装 100%）。
+    pub fn ratio(&self) -> Option<f64> {
+        if self.points.is_empty() {
+            None
+        } else {
+            Some(self.reachable() as f64 / self.points.len() as f64)
+        }
+    }
+}
+
+impl fmt::Display for ReachReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ratio() {
+            Some(r) => write!(
+                f,
+                "{}/{} reachable ({:.1}%)",
+                self.reachable(),
+                self.points.len(),
+                r * 100.0
+            ),
+            None => write!(f, "no points checked"),
+        }
+    }
+}
+
+/// 检查一串点位。单点 IK 失败不会被吞：`Unreachable` 分支带着最好残差。
+pub fn check_points(
+    model: &RobotModel,
+    points: &[(String, Pose)],
+    options: &ReachOptions,
+) -> ReachReport {
+    let mut out = Vec::with_capacity(points.len());
+    for (label, target) in points {
+        let verdict = match solve(model, target, &options.ik) {
+            Ok(mut sols) => {
+                if options.keep_solutions > 0 {
+                    sols.truncate(options.keep_solutions);
+                }
+                ReachVerdict::Reachable { solutions: sols }
+            }
+            Err(IkError::Unreachable {
+                best_pos_mm,
+                best_ori_deg,
+                ..
+            }) => ReachVerdict::Unreachable {
+                best_pos_mm,
+                best_ori_deg,
+            },
+            Err(IkError::NotConverged {
+                pos_err_mm,
+                ori_err_deg,
+                ..
+            }) => ReachVerdict::Unreachable {
+                best_pos_mm: pos_err_mm,
+                best_ori_deg: ori_err_deg,
+            },
+            // FK 本身失败（机型未校准）不是「不可达」：用无穷残差标记，
+            // CLI 层据此提示「这是模型问题，不是几何问题」。
+            Err(IkError::Kinematics(_)) => ReachVerdict::Unreachable {
+                best_pos_mm: f64::INFINITY,
+                best_ori_deg: f64::INFINITY,
+            },
+        };
+        out.push(ReachPoint {
+            label: label.clone(),
+            target: *target,
+            verdict,
+        });
+    }
+    ReachReport { points: out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Link, PxyzRxyz};
+
+    fn synth6() -> RobotModel {
+        let mk = |name: &str, joint: i32, zero: PxyzRxyz| Link {
+            name: name.to_string(),
+            parent: None,
+            joint_axis_index: joint,
+            neg_direction: false,
+            pxyz_rxyz_index: if joint >= 0 { 5 } else { -1 },
+            to_zero: if zero.is_identity() {
+                vec![]
+            } else {
+                vec![zero]
+            },
+            pre_mul: vec![],
+            post_mul: vec![],
+            parallel_link: None,
+        };
+        let at = |px: f64, pz: f64| PxyzRxyz {
+            px,
+            pz,
+            ..PxyzRxyz::default()
+        };
+        RobotModel {
+            name: "REACH6".into(),
+            cad_file: "reach6-3d.csb".into(),
+            links: vec![
+                mk("LinkBase", -1, PxyzRxyz::default()),
+                mk("Axis1", 0, PxyzRxyz::default()),
+                mk("Axis2", 1, at(300.0, 0.0)),
+                mk("Axis3", 2, at(600.0, 200.0)),
+                mk("Axis4", 3, at(900.0, 200.0)),
+                mk(
+                    "Axis5",
+                    4,
+                    PxyzRxyz {
+                        px: 900.0,
+                        pz: 200.0,
+                        rx: 90.0,
+                        ..PxyzRxyz::default()
+                    },
+                ),
+                mk(
+                    "Axis6",
+                    5,
+                    PxyzRxyz {
+                        px: 900.0,
+                        pz: 200.0,
+                        rx: 90.0,
+                        rz: 90.0,
+                        ..PxyzRxyz::default()
+                    },
+                ),
+            ],
+            rods: vec![],
+        }
+    }
+
+    #[test]
+    fn reachable_points_come_back_with_joints() {
+        let model = synth6();
+        let j = [5.0, 8.0, -4.0, 3.0, -6.0, 10.0];
+        let pose = crate::fk::forward(&model, &j).expect("fk").tcp_pose();
+        let report = check_points(
+            &model,
+            &[("P[1]".to_string(), pose)],
+            &ReachOptions::default(),
+        );
+        assert_eq!(report.reachable(), 1);
+        assert_eq!(report.unreachable(), 0);
+        assert!((report.ratio().unwrap() - 1.0).abs() < 1e-12);
+        let joints = report.points[0].best_joints().expect("joints");
+        let back = crate::fk::forward(&model, &joints).expect("fk").tcp_pose();
+        assert!((back.x - pose.x).abs() < 1e-2);
+        assert!((back.y - pose.y).abs() < 1e-2);
+    }
+
+    #[test]
+    fn unreachable_points_carry_the_best_residual() {
+        let model = synth6();
+        let far = Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let report = check_points(
+            &model,
+            &[("far".to_string(), far)],
+            &ReachOptions::default(),
+        );
+        assert_eq!(report.unreachable(), 1);
+        assert!(report.points[0].best_joints().is_none());
+        match &report.points[0].verdict {
+            ReachVerdict::Unreachable { best_pos_mm, .. } => assert!(*best_pos_mm > 100.0),
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_input_reports_none_not_full_marks() {
+        let report = check_points(&synth6(), &[], &ReachOptions::default());
+        assert_eq!(report.ratio(), None);
+        assert_eq!(format!("{report}"), "no points checked");
+    }
+
+    #[test]
+    fn mixed_points_ratio_is_exact() {
+        let model = synth6();
+        let good = crate::fk::forward(&model, &[0.0; 6])
+            .expect("fk")
+            .tcp_pose();
+        let far = Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let report = check_points(
+            &model,
+            &[
+                ("a".to_string(), good),
+                ("b".to_string(), far),
+                ("c".to_string(), far),
+            ],
+            &ReachOptions::default(),
+        );
+        assert_eq!(report.reachable(), 1);
+        assert_eq!(report.unreachable(), 2);
+        assert!((report.ratio().unwrap() - 1.0 / 3.0).abs() < 1e-12);
+    }
+}
