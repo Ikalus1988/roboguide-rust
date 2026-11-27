@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RobotCadFolder>
+  <General><DesignTime TraceTreeOn="False" /></General>
+  <RobotCadFile CadFileName="SYNTH6-3d.csb" Name="SYNTH 6AX">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" CadUnitIndex="0" PxyzRxyzIndex="-1" JointAxisIndex="-1" NegDirection="False">
+        <PxyzRxyzByPreMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPreMul>
+      </UnitLink>
+      <UnitLink Name="Axis1" CadUnitIndex="1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="250" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis2" CadUnitIndex="2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="250" Ry="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis3" CadUnitIndex="3" PxyzRxyzIndex="5" JointAxisIndex="2" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="300" Pz="250" Rx="-90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis4" CadUnitIndex="4" PxyzRxyzIndex="5" JointAxisIndex="3" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="300" Py="150" Pz="250" Ry="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis5" CadUnitIndex="5" PxyzRxyzIndex="5" JointAxisIndex="4" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="600" Py="150" Pz="250" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis6" CadUnitIndex="6" PxyzRxyzIndex="5" JointAxisIndex="5" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="600" Py="150" Pz="400" Rx="-90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="FacePlate" CadUnitIndex="-1" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Px="600" Py="150" Pz="500" /></PxyzRxyzByPostMul>
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>

@@ -19,3 +19,7 @@ __pycache__/
 # FANUC 机器人定义/实体（ROBOGUIDE Robot Library，真源在安装目录，永不入库）
 *-3d.def
 *.csb
+# 例外：合成夹具按第 6 行政策入库——上面的 glob 曾把 tests/fixtures/synth6-3d.def
+# 连坐吞掉（2026-11-27）：测试只在夹具作者本机绿，main 全红。此例外只覆盖
+# tests/fixtures/ 下自造数值的夹具，厂商 .def 仍永不入库。
+!tests/fixtures/*-3d.def
