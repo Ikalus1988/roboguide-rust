@@ -1,5 +1,10 @@
 name: CI
 
+# 门禁口径与 scripts/release-gate.ps1 的 5 条固定门一致（corpus 4 门需数据真源，CI 不跑）：
+#   cargo fmt --all -- --check
+#   cargo clippy --workspace --all-targets -- -D warnings
+#   cargo test --workspace
+# 外加一条 `rgx mcp` stdio 冒烟（解析层能否对外说话）。
 on:
   push:
     branches: [main]
@@ -8,17 +13,63 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-test:
+    name: fmt / clippy / test / mcp smoke
     runs-on: ubuntu-latest
+    # 首次拉 rerun（rgx-viz 默认 feature）编译很慢，留足余量。
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 工具链版本号唯一真源是仓根 rust-toolchain.toml（channel + rustfmt/clippy
+      # components 都在那里），本文件**不重复声明版本**，交给 action 自动读取。
+      - name: Setup Rust (from rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          components: rustfmt, clippy
+          # 缓存统一交给 Swatinem/rust-cache，避免双写同一 target 目录。
+          cache: false
+
+      - name: Cache cargo (registry + target)
+        uses: Swatinem/rust-cache@v2
+
       - name: Format check
         run: cargo fmt --all -- --check
+
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Tests
         run: cargo test --workspace
+
+      - name: MCP smoke test (rgx mcp stdio)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p rgx-cli
+          bin=./target/debug/rgx
+          test -x "$bin" || { echo "::error::missing $bin after build"; exit 1; }
+
+          out="$(
+            printf '%s\n%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+              | "$bin" mcp
+          )" || { echo "::error::'rgx mcp' exited non-zero"; exit 1; }
+
+          echo "--- rgx mcp output ---"
+          echo "$out"
+          echo "----------------------"
+
+          for needle in protocolVersion parse_ls; do
+            if ! grep -q "$needle" <<<"$out"; then
+              echo "::error::MCP smoke test failed: '$needle' not found in rgx mcp output"
+              exit 1
+            fi
+          done
+          echo "MCP smoke test OK (protocolVersion + parse_ls present)"
