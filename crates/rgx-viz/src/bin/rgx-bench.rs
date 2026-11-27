@@ -11,7 +11,7 @@
 //! 构建：`cargo run -p rgx-viz --features workbench --bin rgx-bench --`
 //! （workbench feature 显式启用，门禁快层不拉 Bevy）。
 
-use rgx_viz::bench::{self, BenchConfig};
+use rgx_viz::bench::{self, BenchConfig, SceneKind};
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -59,12 +59,19 @@ fn main() {
                     .parse()
                     .unwrap_or_else(|_| die("FAIL --gate needs fps"));
             }
+            "--scene" => {
+                cfg.scene = match need("--scene").as_str() {
+                    "heightfield" => SceneKind::Heightfield,
+                    "links" => SceneKind::Links,
+                    other => die(&format!("FAIL --scene unknown {other} (heightfield|links)")),
+                };
+            }
             "--no-vsync" => cfg.vsync = false,
             "--json" => json_out = Some(need("--json")),
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: rgx-bench [--tris N] [--warmup S] [--seconds S] [--size WxH] \
-                     [--gate FPS] [--no-vsync] [--json OUT.jsonl]"
+                    "usage: rgx-bench [--tris N] [--scene heightfield|links] [--warmup S] \
+                     [--seconds S] [--size WxH] [--gate FPS] [--no-vsync] [--json OUT.jsonl]"
                 );
                 std::process::exit(2);
             }
@@ -85,7 +92,8 @@ fn main() {
         cfg.tris, cfg.gate_fps as u32
     );
     println!(
-        "  测量口径：warmup {}s 剔除 + 稳态 {}s，{}x{}，vsync={} ({})",
+        "  测量口径：场景={}，warmup {}s 剔除 + 稳态 {}s，{}x{}，vsync={} ({})",
+        cfg.scene.as_str(),
         cfg.warmup_s,
         cfg.measure_s,
         cfg.width,

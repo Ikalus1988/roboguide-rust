@@ -59,6 +59,146 @@ fn height(x: f32, z: f32) -> f32 {
     0.6 * (0.8 * x).sin() * (0.7 * z).cos() + 0.25 * (1.9 * x + 1.3 * z).sin()
 }
 
+/// 场景类别（口径见 `docs/g23-bench.md` §二「场景」行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneKind {
+    /// 平滑高度场（首切片基线场景）。
+    Heightfield,
+    /// 管件链：7 节密铺圆柱沿弧排布——**连杆形态的合成代理**（M2 同口径复测的
+    /// 第二类场景；真工位 STL 三角汤落地后第三组数并排）。
+    Links,
+}
+
+impl SceneKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SceneKind::Heightfield => "heightfield",
+            SceneKind::Links => "links",
+        }
+    }
+}
+
+/// 管件链场景：7 节圆柱（RADIAL=64 固定，高度段数按目标三角形数反推）。
+/// 确定性：无 RNG，两次生成逐位同。每节三角形 = `2·RADIAL·H + 2·RADIAL`（侧+端盖）。
+pub fn link_soup(tris: usize) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+    const LINKS: usize = 7;
+    const RADIAL: usize = 64;
+    let per = tris.div_ceil(LINKS).max(2 * RADIAL + 2);
+    let hseg = (per - 2 * RADIAL).div_ceil(2 * RADIAL).max(1);
+    let mut pos = Vec::new();
+    let mut nrm = Vec::new();
+    let mut idx = Vec::new();
+    // 弧形臂：轴从 +Y 起，每节绕 Z 转 28° 前进（美学无所谓，确定性才有所谓）
+    let mut origin = [0.0f32, 0.0, 0.0];
+    let mut axis = [0.0f32, 1.0, 0.0];
+    for k in 0..LINKS {
+        let radius = 0.35 + 0.02 * k as f32;
+        push_cylinder(
+            &mut pos, &mut nrm, &mut idx, origin, axis, radius, 1.6, RADIAL, hseg,
+        );
+        let (s, c) = (28.0f32.to_radians().sin(), 28.0f32.to_radians().cos());
+        let na = [
+            axis[0] * c - axis[1] * s,
+            axis[0] * s + axis[1] * c,
+            axis[2],
+        ];
+        origin = [
+            origin[0] + axis[0] * 1.6,
+            origin[1] + axis[1] * 1.6,
+            origin[2] + axis[2] * 1.6,
+        ];
+        axis = na;
+    }
+    (pos, nrm, idx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cylinder(
+    pos: &mut Vec<[f32; 3]>,
+    nrm: &mut Vec<[f32; 3]>,
+    idx: &mut Vec<u32>,
+    origin: [f32; 3],
+    axis: [f32; 3],
+    radius: f32,
+    length: f32,
+    radial: usize,
+    hseg: usize,
+) {
+    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let a = [axis[0] / len, axis[1] / len, axis[2] / len];
+    let refv = if a[1].abs() < 0.9 {
+        [0.0f32, 1.0, 0.0]
+    } else {
+        [1.0f32, 0.0, 0.0]
+    };
+    let u = {
+        let c = [
+            a[1] * refv[2] - a[2] * refv[1],
+            a[2] * refv[0] - a[0] * refv[2],
+            a[0] * refv[1] - a[1] * refv[0],
+        ];
+        let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        [c[0] / l, c[1] / l, c[2] / l]
+    };
+    let v = [
+        a[1] * u[2] - a[2] * u[1],
+        a[2] * u[0] - a[0] * u[2],
+        a[0] * u[1] - a[1] * u[0],
+    ];
+    let base = pos.len() as u32;
+    for i in 0..=hseg {
+        let t = i as f32 / hseg as f32;
+        for j in 0..=radial {
+            let th = (j as f32 / radial as f32) * std::f32::consts::TAU;
+            let (c, s) = (th.cos(), th.sin());
+            let dir = [
+                u[0] * c + v[0] * s,
+                u[1] * c + v[1] * s,
+                u[2] * c + v[2] * s,
+            ];
+            pos.push([
+                origin[0] + a[0] * length * t + dir[0] * radius,
+                origin[1] + a[1] * length * t + dir[1] * radius,
+                origin[2] + a[2] * length * t + dir[2] * radius,
+            ]);
+            nrm.push(dir);
+        }
+    }
+    let stride = radial as u32 + 1;
+    for i in 0..hseg as u32 {
+        for j in 0..radial as u32 {
+            let x0 = base + i * stride + j;
+            idx.extend_from_slice(&[
+                x0,
+                x0 + stride,
+                x0 + 1,
+                x0 + 1,
+                x0 + stride,
+                x0 + stride + 1,
+            ]);
+        }
+    }
+    // 两端端盖（fan），法线 = ±轴向
+    for (ring_i, sign) in [(0u32, -1.0f32), (hseg as u32, 1.0f32)] {
+        let t = ring_i as f32 / hseg as f32;
+        let ci = pos.len() as u32;
+        pos.push([
+            origin[0] + a[0] * length * t,
+            origin[1] + a[1] * length * t,
+            origin[2] + a[2] * length * t,
+        ]);
+        nrm.push([a[0] * sign, a[1] * sign, a[2] * sign]);
+        let ring = base + ring_i * stride;
+        for j in 0..radial as u32 {
+            if sign > 0.0 {
+                idx.extend_from_slice(&[ci, ring + j, ring + j + 1]);
+            } else {
+                idx.extend_from_slice(&[ci, ring + j + 1, ring + j]);
+            }
+        }
+    }
+}
+
 /// 由目标三角形数反推 cells（实际数取 `2·cells²`，≥ 目标）。
 pub fn cells_for_tris(tris: usize) -> usize {
     ((tris as f64 / 2.0).sqrt().ceil() as usize).max(1)
@@ -100,8 +240,10 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 /// bench 配置（bin 层解析 CLI 后填入）。
 #[derive(Debug, Clone)]
 pub struct BenchConfig {
-    /// 目标三角形数（实际 `2·cells²` ≥ 目标，见 [`cells_for_tris`]）。
+    /// 目标三角形数（实际 ≥ 目标：高度场 `2·cells²`，管件链逐节反推）。
     pub tris: usize,
+    /// 场景类别（见 [`SceneKind`]）。
+    pub scene: SceneKind,
     pub warmup_s: f64,
     pub measure_s: f64,
     pub width: u32,
@@ -115,6 +257,7 @@ impl Default for BenchConfig {
     fn default() -> Self {
         Self {
             tris: BENCH_TRIS_DEFAULT,
+            scene: SceneKind::Heightfield,
             warmup_s: 3.0,
             measure_s: 10.0,
             width: 1200,
@@ -168,8 +311,10 @@ struct BenchState {
 /// 退出路径：测满即发 `AppExit::Success`（窗口自然关闭），结果经
 /// [`BenchShared`] 回传主线程。
 pub fn run_app(cfg: BenchConfig) -> Option<BenchOutcome> {
-    let cells = cells_for_tris(cfg.tris);
-    let (pos, nrm, idx) = heightfield(cells);
+    let (pos, nrm, idx) = match cfg.scene {
+        SceneKind::Heightfield => heightfield(cells_for_tris(cfg.tris)),
+        SceneKind::Links => link_soup(cfg.tris),
+    };
     let tris = idx.len() / 3;
     let verts = pos.len();
     // 网格数据交给 Startup 闭包（Option 包一层以满足 FnMut，见闭包处注释）
@@ -331,7 +476,7 @@ pub fn report_jsonl(out: &BenchOutcome, cpu: &str) -> String {
     format!(
         concat!(
             "{{\"schema\":\"rgx/viz-bench/v0.1\",\"ts\":\"{ts}\",",
-            "\"tris\":{tris},\"verts\":{verts},\"frames\":{frames},",
+            "\"scene\":\"{scene}\",\"tris\":{tris},\"verts\":{verts},\"frames\":{frames},",
             "\"warmup_s\":{warmup:.1},\"measure_s\":{measure:.1},",
             "\"fps_mean\":{fps:.2},\"frame_ms_p50\":{p50:.2},\"frame_ms_p95\":{p95:.2},",
             "\"frame_ms_max\":{max:.2},\"gate_fps\":{gate:.0},\"verdict\":\"{verdict}\",",
@@ -339,6 +484,7 @@ pub fn report_jsonl(out: &BenchOutcome, cpu: &str) -> String {
             "\"gpu\":\"{gpu}\",\"cpu\":\"{cpu}\",\"os\":\"{os}\"}}"
         ),
         ts = chrono_like_ts(),
+        scene = out.cfg.scene.as_str(),
         tris = out.tris,
         verts = out.verts,
         frames = out.stats.frames,
@@ -416,6 +562,21 @@ mod tests {
         assert!(idx.len() / 3 >= BENCH_TRIS_DEFAULT, "实际数必须 ≥ 判据目标");
         assert_eq!(pos.len(), (cells + 1) * (cells + 1));
         assert_eq!(nrm.len(), pos.len());
+    }
+
+    #[test]
+    fn link_soup_hits_target_and_is_deterministic() {
+        let (p1, n1, i1) = link_soup(500_000);
+        let (p2, n2, i2) = link_soup(500_000);
+        assert_eq!(p1, p2, "两次生成必须逐位相同（确定性场景）");
+        assert_eq!(n1, n2);
+        assert_eq!(i1, i2);
+        assert!(i1.len() / 3 >= 500_000, "实际三角形数必须 ≥ 目标");
+        assert_eq!(p1.len(), n1.len());
+        for n in n1.iter().step_by(97) {
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((l - 1.0).abs() < 1e-4, "法线必须单位长，got {l}");
+        }
     }
 
     #[test]
