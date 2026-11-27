@@ -196,29 +196,87 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// 推导构型所需的**机型约定**（全部显式，不给就报错）。
+/// 一个字母（F/N、U/D、T/B）的判定规则。
 ///
-/// 形状是**数据拟合出来的**（2026-11-27 用 S4 的 42 姿实测数据反解）：每个字母
-/// （F/N、U/D、T/B）由**某个关节轴的值**决定——值 > 阈值 ⇒ 正支（F/U/T），否则反支
-/// （N/D/B）。**决定字母的轴不固定**：有的机器 F/N 跟 J1 走，有的跟 J5 走（实测那台
-/// 就是 J5），所以「轴号 + 阈值」都是参数。
+/// 形状是**数据拟合出来的**（2026-11-27 用 S4 的 51 姿实测数据反解）：
+/// `gain·j[axis] (+ gain2·j[axis2]) > threshold` ⇒ 正支（F/U/T），否则反支（N/D/B）。
+///
+/// - **决定字母的轴不固定**：实测那台的 F/N 跟 **J5** 走（不是 J1）。
+/// - **可能要两个轴一起看**：实测那台的 U/D 是 `j2 + j3 ≥ 90 ⇒ D`——平行连杆机器人的
+///   J3 不等于肘角，U/D 是「有效肘角」的复合量，单轴规则解释不了（KC48 的 J3=0 却是 D）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LetterRule {
+    /// 主项轴（0 = J1 … 5 = J6）。
+    pub axis: usize,
+    /// 主项增益（默认 1.0；−1 表示取负号）。
+    pub gain: f64,
+    /// 第二项轴（可选）。
+    pub axis2: Option<usize>,
+    /// 第二项增益。
+    pub gain2: f64,
+    /// 阈值：左端 > 阈值 ⇒ 正支。
+    pub threshold: f64,
+}
+
+impl LetterRule {
+    /// 单轴规则（`j[axis] > threshold`）。
+    pub fn new(axis: usize, threshold: f64) -> LetterRule {
+        LetterRule {
+            axis,
+            gain: 1.0,
+            axis2: None,
+            gain2: 0.0,
+            threshold,
+        }
+    }
+
+    /// 规则的左端值。
+    pub fn value(&self, joints: &[f64; 6]) -> f64 {
+        let mut v = self.gain * joints.get(self.axis).copied().unwrap_or(0.0);
+        if let Some(a2) = self.axis2 {
+            v += self.gain2 * joints.get(a2).copied().unwrap_or(0.0);
+        }
+        v
+    }
+
+    /// 这组关节角落在正支（F/U/T）吗？
+    pub fn is_positive(&self, joints: &[f64; 6]) -> bool {
+        self.value(joints) > self.threshold
+    }
+
+    /// 人读描述：`J5 > 0` / `(+ J2 + J3) > 90`。
+    pub fn describe(&self) -> String {
+        match self.axis2 {
+            None => format!("J{} > {}", self.axis + 1, self.threshold),
+            Some(a2) => {
+                let main = if self.gain >= 0.0 {
+                    format!("+ J{}", self.axis + 1)
+                } else {
+                    format!("- J{}", self.axis + 1)
+                };
+                let second = if self.gain2 >= 0.0 {
+                    format!("+ J{}", a2 + 1)
+                } else {
+                    format!("- J{}", a2 + 1)
+                };
+                format!("({} {}) > {}", main, second, self.threshold)
+            }
+        }
+    }
+}
+
+/// 推导构型所需的**机型约定**（全部显式，不给就报错）。
 ///
 /// 每一项都对应一个「必须与 ROBOGUIDE 对拍」的自由度。`synthetic_default` 只用于
 /// 合成夹具与单元测试。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConfigConvention {
-    /// F/N 由哪个轴决定（0 = J1 … 5 = J6）。
-    pub front_axis: usize,
-    /// F/N 的阈值：轴值 > 阈值 ⇒ F，否则 N。
-    pub front_threshold: f64,
-    /// U/D 由哪个轴决定。
-    pub up_axis: usize,
-    /// U/D 的阈值：轴值 > 阈值 ⇒ U，否则 D。
-    pub up_threshold: f64,
-    /// T/B 由哪个轴决定。
-    pub top_axis: usize,
-    /// T/B 的阈值：轴值 > 阈值 ⇒ T，否则 B。
-    pub top_threshold: f64,
+    /// F/N 的判定规则。
+    pub front: LetterRule,
+    /// U/D 的判定规则。
+    pub up: LetterRule,
+    /// T/B 的判定规则。
+    pub top: LetterRule,
     /// 每个关节角的 turn 零点（度）。
     pub turn_zero_deg: [f64; 6],
     /// turn 符号（FANUC 是右手系；这里显式给，避免和关节方向混在一起）。
@@ -232,12 +290,9 @@ impl ConfigConvention {
     /// 占位（**真实机型不一定是这个轴**——实测那台的 F/N 跟 J5 走，见拟合脚本）。
     pub fn synthetic_default() -> ConfigConvention {
         ConfigConvention {
-            front_axis: 0,
-            front_threshold: 0.0,
-            up_axis: 2,
-            up_threshold: 0.0,
-            top_axis: 4,
-            top_threshold: 0.0,
+            front: LetterRule::new(0, 0.0),
+            up: LetterRule::new(2, 0.0),
+            top: LetterRule::new(4, 0.0),
             turn_zero_deg: [0.0; 6],
             turn_sign: 1.0,
             synthetic: true,
@@ -246,24 +301,17 @@ impl ConfigConvention {
 
     /// 关节角 → 构型。`synthetic` 为真时调用方必须把 `calibrated: false` 一起往外带。
     pub fn derive(&self, joints: &[f64; 6]) -> RobotConfig {
-        let pick = |axis: usize, threshold: f64| -> bool {
-            let v = joints.get(axis).copied().unwrap_or(0.0);
-            v > threshold
-        };
-        let front = pick(self.front_axis, self.front_threshold);
-        let up = pick(self.up_axis, self.up_threshold);
-        let top = pick(self.top_axis, self.top_threshold);
         let turn = |axis: usize| -> i32 {
             let rel = joints[axis] - self.turn_zero_deg[axis];
             // 整圈数取**最近整数**：关节角已归一化到 (−180,180]，用 floor 会把 −30° 算成
-            // −1 圈（2026-11-27 用 S4 的 42 姿实测数据抓到：控制器对 −30° 给的 turn 是 0）。
+            // −1 圈（2026-11-27 用 S4 的实测数据抓到：控制器对 −30° 给的 turn 是 0）。
             let raw = (rel / 360.0).round() as i32;
             if self.turn_sign >= 0.0 { raw } else { -raw }
         };
         RobotConfig {
-            front,
-            up,
-            top,
+            front: self.front.is_positive(joints),
+            up: self.up.is_positive(joints),
+            top: self.top.is_positive(joints),
             turn_j1: turn(0),
             turn_j4: turn(3),
             turn_j6: turn(5),
@@ -293,28 +341,81 @@ impl ConfigConvention {
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|e| ConfigError::BadConvention(e.to_string()))?;
         let bad = |m: String| ConfigError::BadConvention(m);
-        // 每个字母一条规则：{"axis": <关节号 1..6>, "threshold": <数>}
-        let rule = |name: &str| -> Result<(usize, f64), ConfigError> {
+        // 每个字母一条规则。两种写法：
+        //   扁平： {"axis": 5, "threshold": 0.0, "gain": 1.0, "axis2": 3, "gain2": 1.0}
+        //   复合： {"terms": [[5, 1], [3, 1]], "threshold": 90.0}
+        let rule = |name: &str| -> Result<LetterRule, ConfigError> {
             let obj = doc
                 .get(name)
                 .ok_or_else(|| bad(format!("missing '{name}' rule")))?;
+            let threshold = obj
+                .get("threshold")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| bad(format!("'{name}.threshold' must be a number")))?;
+            let check_axis = |axis: usize| -> Result<usize, ConfigError> {
+                if !(1..=6).contains(&axis) {
+                    return Err(bad(format!("'{name}' axis must be 1..6, got {axis}")));
+                }
+                Ok(axis - 1)
+            };
+            if let Some(terms) = obj.get("terms").and_then(|v| v.as_array()) {
+                if terms.is_empty() || terms.len() > 2 {
+                    return Err(bad(format!(
+                        "'{name}.terms' must have 1 or 2 [axis, gain] pairs"
+                    )));
+                }
+                let mut parsed: Vec<(usize, f64)> = Vec::new();
+                for t in terms {
+                    let pair = t.as_array().ok_or_else(|| {
+                        bad(format!("'{name}.terms' entries must be [axis, gain]"))
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(bad(format!("'{name}.terms' entries must be [axis, gain]")));
+                    }
+                    let axis = pair[0]
+                        .as_u64()
+                        .ok_or_else(|| bad(format!("'{name}.terms' axis must be 1..6")))?
+                        as usize;
+                    let gain = pair[1]
+                        .as_f64()
+                        .ok_or_else(|| bad(format!("'{name}.terms' gain must be a number")))?;
+                    parsed.push((check_axis(axis)?, gain));
+                }
+                let (axis, gain) = parsed[0];
+                let (axis2, gain2) = parsed.get(1).copied().unwrap_or((0, 0.0));
+                return Ok(LetterRule {
+                    axis,
+                    gain,
+                    axis2: if parsed.len() > 1 { Some(axis2) } else { None },
+                    gain2,
+                    threshold,
+                });
+            }
             let axis = obj
                 .get("axis")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| bad(format!("'{name}.axis' must be a joint number 1..6")))?
                 as usize;
-            if !(1..=6).contains(&axis) {
-                return Err(bad(format!("'{name}.axis' must be 1..6, got {axis}")));
-            }
-            let threshold = obj
-                .get("threshold")
-                .and_then(|v| v.as_f64())
-                .ok_or_else(|| bad(format!("'{name}.threshold' must be a number")))?;
-            Ok((axis - 1, threshold))
+            let gain = obj.get("gain").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let axis2 = obj
+                .get("axis2")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let gain2 = obj.get("gain2").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            Ok(LetterRule {
+                axis: check_axis(axis)?,
+                gain,
+                axis2: match axis2 {
+                    Some(a) => Some(check_axis(a)?),
+                    None => None,
+                },
+                gain2,
+                threshold,
+            })
         };
-        let (front_axis, front_threshold) = rule("front")?;
-        let (up_axis, up_threshold) = rule("up")?;
-        let (top_axis, top_threshold) = rule("top")?;
+        let front = rule("front")?;
+        let up = rule("up")?;
+        let top = rule("top")?;
         let zeros = doc
             .get("turn_zero_deg")
             .and_then(|v| v.as_array())
@@ -335,12 +436,9 @@ impl ConfigConvention {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         Ok(ConfigConvention {
-            front_axis,
-            front_threshold,
-            up_axis,
-            up_threshold,
-            top_axis,
-            top_threshold,
+            front,
+            up,
+            top,
             turn_zero_deg,
             turn_sign,
             synthetic: !calibrated,
@@ -350,13 +448,10 @@ impl ConfigConvention {
     /// 人读一行（CLI 与日志用）：`F/N ← J5 > 0` 这种。
     pub fn describe(&self) -> String {
         format!(
-            "F/N ← J{} > {}；U/D ← J{} > {}；T/B ← J{} > {}",
-            self.front_axis + 1,
-            self.front_threshold,
-            self.up_axis + 1,
-            self.up_threshold,
-            self.top_axis + 1,
-            self.top_threshold
+            "F/N ← {}；U/D ← {}；T/B ← {}",
+            self.front.describe(),
+            self.up.describe(),
+            self.top.describe()
         )
     }
 }
@@ -518,17 +613,59 @@ mod tests {
         let j = [30.0, 0.0, 5.0, 0.0, 5.0, 0.0];
         assert!(conv.derive(&j).front);
         // 把阈值挪到 50：同一个角度就该变成 N
-        conv.front_threshold = 50.0;
+        conv.front = LetterRule::new(0, 50.0);
         assert!(!conv.derive(&j).front);
         // 换轴：F/N 改由 J5 决定（实测那台机器就是这样）
-        conv.front_axis = 4;
-        conv.front_threshold = 0.0;
+        conv.front = LetterRule::new(4, 0.0);
         assert!(conv.derive(&j).front, "J5=5 > 0 ⇒ F");
         // 反向阈值
-        conv.up_threshold = 10.0;
-        conv.top_threshold = 10.0;
+        conv.up = LetterRule::new(2, 10.0);
+        conv.top = LetterRule::new(4, 10.0);
         let c = conv.derive(&j);
         assert!(!c.up && !c.top, "{c}");
+    }
+
+    #[test]
+    fn two_axis_rules_capture_composite_letters() {
+        // 实测那台的 U/D：j2 + j3 ≥ 90 ⇒ D ⇒ 「U」这一支是 -(j2+j3) > -90
+        let mut conv = ConfigConvention::synthetic_default();
+        conv.up = LetterRule {
+            axis: 1,
+            gain: -1.0,
+            axis2: Some(2),
+            gain2: -1.0,
+            threshold: -90.0,
+        };
+        // j2=+30, j3=+60 ⇒ 90 ⇒ D
+        let c = conv.derive(&[0.0, 30.0, 60.0, 0.0, 0.0, 0.0]);
+        assert!(!c.up, "{c}");
+        // j2=+30, j3=+30 ⇒ 60 ⇒ U
+        let c = conv.derive(&[0.0, 30.0, 30.0, 0.0, 0.0, 0.0]);
+        assert!(c.up, "{c}");
+        // j2=+145, j3=0 ⇒ 145 ⇒ D（单轴 j3 规则会判成 U）
+        let c = conv.derive(&[0.0, 145.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(!c.up, "{c}");
+    }
+
+    #[test]
+    fn convention_json_accepts_the_terms_form() {
+        // 拟合脚本对「两轴带符号和」的输出形态：{"terms": [[axis, gain], ...], "threshold": t}
+        let json = r#"{
+            "front": {"axis": 5, "threshold": 0.0},
+            "up": {"terms": [[2, -1], [3, -1]], "threshold": -90.0},
+            "top": {"axis": 5, "threshold": 0.0},
+            "turn_zero_deg": [0,0,0,0,0,0],
+            "turn_sign": 1.0
+        }"#;
+        let conv = ConfigConvention::from_json(json).expect("parse");
+        assert_eq!(conv.up.axis, 1);
+        assert_eq!(conv.up.gain, -1.0);
+        assert_eq!(conv.up.axis2, Some(2));
+        assert_eq!(conv.up.gain2, -1.0);
+        // j2=+30, j3=+60 ⇒ -(90) > -90 为假 ⇒ D
+        assert!(!conv.derive(&[0.0, 30.0, 60.0, 0.0, 0.0, 0.0]).up);
+        // j2=+30, j3=+30 ⇒ -(60) > -90 ⇒ U
+        assert!(conv.derive(&[0.0, 30.0, 30.0, 0.0, 0.0, 0.0]).up);
     }
 
     fn sol(joints: [f64; 6], pos_err: f64) -> IkSolution {
@@ -590,8 +727,8 @@ mod tests {
         let conv = ConfigConvention::from_json(json).expect("parse");
         assert!(conv.synthetic, "没写 calibrated ⇒ 仍然是未对拍");
         // axis 是**关节号**（1..6）：5 ⇒ J5
-        assert_eq!(conv.front_axis, 4);
-        assert_eq!(conv.up_axis, 2);
+        assert_eq!(conv.front.axis, 4);
+        assert_eq!(conv.up.axis, 2);
         assert!(
             conv.describe().contains("F/N ← J5 > 0"),
             "{}",
