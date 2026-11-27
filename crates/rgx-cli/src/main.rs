@@ -83,7 +83,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>']|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|check <program.ls|moves.json> --model <label|def> [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--config '<cfg>'] [--convention <json>] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>']|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|check <program.ls|moves.json> --model <label|def> [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--json]|mcp]"
     );
 }
 
@@ -2588,6 +2588,8 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
     let mut pose_arg: Option<&str> = None;
     let mut seed_arg: Option<&str> = None;
     let mut max_seeds: Option<usize> = None;
+    let mut config_arg: Option<&str> = None;
+    let mut convention_path: Option<&str> = None;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2622,12 +2624,32 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => config_arg = Some(v),
+                    None => {
+                        eprintln!("--config needs a config string, e.g. 'N U T, 0, 0, 0'");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--convention" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => convention_path = Some(v),
+                    None => {
+                        eprintln!("--convention needs a JSON path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--json" => json = true,
             other => {
                 eprintln!("unknown flag {other}");
                 eprintln!(
                     "usage: rgx kin ik <model|def-path> --pose x,y,z,w,p,r [--seed j1..j6] \
-                     [--max-seeds n] [--json]"
+                     [--max-seeds n] [--config '<cfg>'] [--convention <json>] [--json]"
                 );
                 return ExitCode::from(2);
             }
@@ -2635,7 +2657,10 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
         i += 1;
     }
     let Some(pose_spec) = pose_arg else {
-        eprintln!("usage: rgx kin ik <model|def-path> --pose x,y,z,w,p,r [--seed j1..j6] [--json]");
+        eprintln!(
+            "usage: rgx kin ik <model|def-path> --pose x,y,z,w,p,r [--seed j1..j6] \
+             [--config '<cfg>'] [--convention <json>] [--json]"
+        );
         return ExitCode::from(2);
     };
     let nums = match parse_joint_list(pose_spec) {
@@ -2661,6 +2686,133 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
     let mut opts = rgx_kin::ik::IkOptions::default();
     if let Some(n) = max_seeds {
         opts.max_seeds = n;
+    }
+    // ---- 按构型（解支）选解：服务 G3.1「IK 选解一致率」 ----
+    if let Some(cfg_spec) = config_arg {
+        if seed_arg.is_some() {
+            eprintln!("--seed 与 --config 不能同时用：选支需要全部解，不是一颗种子");
+            return ExitCode::from(2);
+        }
+        let requested = match rgx_kin::config::RobotConfig::parse(cfg_spec) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("INVALID config '{cfg_spec}': {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let (conv, conv_src) = match convention_path {
+            Some(p) => {
+                let text = match std::fs::read_to_string(p) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("cannot read {p}: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+                match rgx_kin::config::ConfigConvention::from_json(&text) {
+                    Ok(c) => (c, p.to_string()),
+                    Err(e) => {
+                        eprintln!("INVALID {p}: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            None => (
+                rgx_kin::config::ConfigConvention::synthetic_default(),
+                "synthetic_default".to_string(),
+            ),
+        };
+        let sols = match rgx_kin::ik::solve(&model, &target, &opts) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("IK FAILED: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let sel = rgx_kin::config::select_by_branch(&sols, &requested, &conv);
+        if json {
+            let out = serde_json::json!({
+                "model": model.name,
+                "target": {"x": target.x, "y": target.y, "z": target.z,
+                           "w": target.w, "p": target.p, "r": target.r},
+                "requested_config": requested.to_string_canonical(),
+                "found": sel.found(),
+                "selected_joints": sel.selected().map(|s| s.joints),
+                "selected_config": sel.selected().map(|s| conv.derive(&s.joints).to_string_canonical()),
+                "in_branch": sel.in_branch.iter().map(|s| serde_json::json!({
+                    "joints": s.joints,
+                    "config": conv.derive(&s.joints).to_string_canonical(),
+                    "pos_err_mm": s.pos_err_mm,
+                    "ori_err_deg": s.ori_err_deg,
+                })).collect::<Vec<_>>(),
+                "other_branches": sel.other_branches.iter().map(|(s, c)| serde_json::json!({
+                    "joints": s.joints,
+                    "config": c.to_string_canonical(),
+                    "pos_err_mm": s.pos_err_mm,
+                })).collect::<Vec<_>>(),
+                "solutions_total": sols.len(),
+                "convention_source": conv_src,
+                "convention_synthetic": conv.synthetic,
+                "calibrated": false,
+                "config_mapping": "branch only (F/N U/D T/B); turn labels are not compared",
+            });
+            println!("{out}");
+        } else {
+            println!(
+                "IK by config branch: model={} requested={}",
+                model.name, requested
+            );
+            match sel.selected() {
+                Some(sol) => {
+                    let cfg = conv.derive(&sol.joints);
+                    println!(
+                        "  selected joints=[{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}] config={} pos_err={:.6}mm ori_err={:.6}deg iter={}",
+                        sol.joints[0],
+                        sol.joints[1],
+                        sol.joints[2],
+                        sol.joints[3],
+                        sol.joints[4],
+                        sol.joints[5],
+                        cfg,
+                        sol.pos_err_mm,
+                        sol.ori_err_deg,
+                        sol.iterations
+                    );
+                    println!("  同支解 {}/{} 个", sel.in_branch.len(), sols.len());
+                }
+                None => {
+                    println!(
+                        "  NO SOLUTION IN REQUESTED BRANCH：求解到 {} 个解，全在别的支：",
+                        sols.len()
+                    );
+                    for (s, c) in &sel.other_branches {
+                        println!(
+                            "    joints=[{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}] → {}",
+                            s.joints[0],
+                            s.joints[1],
+                            s.joints[2],
+                            s.joints[3],
+                            s.joints[4],
+                            s.joints[5],
+                            c
+                        );
+                    }
+                }
+            }
+            if conv.synthetic {
+                println!(
+                    "note: 构型约定来源={conv_src}（合成值，未与 ROBOGUIDE 对拍）⇒ 选支结论只在本约定下成立"
+                );
+            } else {
+                println!("note: 构型约定来源={conv_src}（标记 calibrated）——仍需用 S4 数据复核");
+            }
+            println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）");
+        }
+        return if sel.found() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
     if let Some(spec) = seed_arg {
         match parse_joint_list(spec) {

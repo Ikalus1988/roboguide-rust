@@ -88,13 +88,15 @@ fn tool_specs() -> Value {
         },
         {
             "name": "ik",
-            "description": "逆解：目标 TCP 位姿 → 关节角（数值多解，返回全部收敛解；构型 N/F·U/D·T/B 未映射）。",
+            "description": "逆解：目标 TCP 位姿 → 关节角（数值多解，返回全部收敛解）。给 'config' 可按解支（F/N·U/D·T/B）选解——需要一份显式约定，未对拍时结果自带标记。",
             "inputSchema": {"type": "object", "properties": {
                 "model": {"type": "string"},
                 "pose": {"type": "object", "description": "x/y/z/w/p/r，缺省 w/p/r 视为 0"},
                 "max_seeds": {"type": "integer", "minimum": 1, "default": 8},
                 "seed": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
-                         "description": "可选：只从这一颗种子解（便于复现）"}
+                         "description": "可选：只从这一颗种子解（便于复现）"},
+                "config": {"type": "string", "description": "可选：想要的构型串，如 'N U T, 0, 0, 0'；给了就按解支筛解并报出被滤掉的解"},
+                "convention": {"type": "string", "description": "可选：约定 JSON 路径（front_j1_range/up_j3_sign/top_j5_sign/turn_zero_deg/turn_sign/calibrated）；不给就用合成约定（未对拍）"}
             }, "required": ["model", "pose"]}
         },
         {
@@ -282,6 +284,47 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
     let mut opts = rgx_kin::ik::IkOptions::default();
     if let Some(n) = args.get("max_seeds").and_then(|v| v.as_u64()) {
         opts.max_seeds = n.max(1) as usize;
+    }
+    // 按构型选解（可选）：与 CLI 的 `rgx kin ik --config` 同一套口径。
+    if let Some(cfg_spec) = args.get("config").and_then(|v| v.as_str()) {
+        let requested = rgx_kin::config::RobotConfig::parse(cfg_spec)
+            .map_err(|e| format!("bad config '{cfg_spec}': {e}"))?;
+        let (conv, conv_src) = match args.get("convention").and_then(|v| v.as_str()) {
+            Some(p) => {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?;
+                let c = rgx_kin::config::ConfigConvention::from_json(&text)
+                    .map_err(|e| format!("bad convention {p}: {e}"))?;
+                (c, p.to_string())
+            }
+            None => (
+                rgx_kin::config::ConfigConvention::synthetic_default(),
+                "synthetic_default".to_string(),
+            ),
+        };
+        let sols =
+            rgx_kin::ik::solve(&model, &target, &opts).map_err(|e| format!("IK failed: {e}"))?;
+        let sel = rgx_kin::config::select_by_branch(&sols, &requested, &conv);
+        return Ok(json!({
+            "model": model.name,
+            "requested_config": requested.to_string_canonical(),
+            "found": sel.found(),
+            "selected_joints": sel.selected().map(|s| s.joints),
+            "selected_config": sel.selected().map(|s| conv.derive(&s.joints).to_string_canonical()),
+            "in_branch": sel.in_branch.iter().map(|s| json!({
+                "joints": s.joints,
+                "config": conv.derive(&s.joints).to_string_canonical(),
+                "pos_err_mm": s.pos_err_mm, "ori_err_deg": s.ori_err_deg,
+            })).collect::<Vec<_>>(),
+            "other_branches": sel.other_branches.iter().map(|(s, c)| json!({
+                "joints": s.joints, "config": c.to_string_canonical(), "pos_err_mm": s.pos_err_mm,
+            })).collect::<Vec<_>>(),
+            "solutions_total": sols.len(),
+            "convention_source": conv_src,
+            "convention_synthetic": conv.synthetic,
+            "calibrated": false,
+            "config_mapping": "branch only (F/N U/D T/B); turn labels are not compared",
+        }));
     }
     if let Some(seed) = args.get("seed") {
         let v: Vec<f64> = seed
@@ -644,5 +687,46 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
         assert!(text.contains("read no/such.ls"), "{text}");
+    }
+
+    #[test]
+    fn ik_can_select_by_config_branch_and_marks_the_convention() {
+        let resp = call(
+            7,
+            "tools/call",
+            json!({"name": "ik", "arguments": {
+                "model": fixture("synth6-3d.def"),
+                "pose": {"x": 465.0, "y": 0.0, "z": 365.0, "w": 180.0, "p": -90.0, "r": 0.0},
+                "config": "F D B, 0, 0, 0",
+            }}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().expect("text");
+        let v: Value = serde_json::from_str(text).expect("payload json");
+        assert_eq!(v["found"], true, "{v}");
+        assert!(v["selected_joints"].is_array(), "{v}");
+        assert_eq!(v["convention_synthetic"], true, "{v}");
+        assert_eq!(v["calibrated"], false, "{v}");
+        assert!(
+            v["selected_config"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("F D B"),
+            "{v}"
+        );
+
+        // 非法构型串 ⇒ isError + 原因，不静默
+        let bad = call(
+            8,
+            "tools/call",
+            json!({"name": "ik", "arguments": {
+                "model": fixture("synth6-3d.def"),
+                "pose": {"x": 465.0, "y": 0.0, "z": 365.0},
+                "config": "X U T, 0, 0, 0",
+            }}),
+        );
+        assert_eq!(bad["result"]["isError"], true, "{bad}");
+        let text = bad["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("bad config"), "{text}");
     }
 }
