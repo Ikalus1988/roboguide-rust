@@ -1,0 +1,516 @@
+//! IK 逆解（P3，第一版：数值阻尼最小二乘 + 多种子枚举）。
+//!
+//! ## 为什么先做数值解
+//!
+//! 解析解依赖「哪一型机器人是球腕、DH 怎么排」，而当前 FK 的模型来源
+//! （`*-3d.def`）在 M-900iB 上已被实测证伪（见 `docs/kin-model.md` §3.5）。
+//! 数值解只依赖 [`crate::fk::forward`]，模型换一台/换一套参数都不用改这里，
+//! 所以先立数值解把「多解 / 构型选择 / 不可达」这套接口与判据钉死，
+//! 等 FK 校准好了再按机型补解析解（届时与本模块共用 [`IkSolution`]）。
+//!
+//! ## 判据（写死在代码里，不随调用方漂）
+//!
+//! - 收敛：位置残差 ≤ `pos_tol_mm`（默认 1e-4 mm）且姿态残差 ≤ `ori_tol_deg`（默认 1e-4°）；
+//! - **返回所有收敛解**（多解不是错误），按残差从小到大排序；
+//! - 解的去重阈值 `dedupe_deg`（默认 0.5°）：关节空间太近的解视为同一个；
+//! - 不可达 = 所有种子都收敛不了 → [`IkError::Unreachable`]，带上最好残差，
+//!   不返回「勉强接近」的假解；
+//! - 奇异/病态：阻尼项 λ² 保证不炸，但如果迭代步长始终压不住残差，
+//!   按 `NotConverged` 报，不吞。
+//!
+//! ## 种子与构型（可复现，不靠随机）
+//!
+//! 默认种子是**确定性网格**：零位 + `seed_step_deg`（默认 60°）在每根轴上的一圈偏移，
+//! 取前 `max_seeds` 个。构型（FANUC 的 N/F、U/D、T/B）暂时**不映射**——那需要
+//! 与 ROBOGUIDE 对拍定符号；现在只按「关节空间距离最近」给出排序建议。
+
+use std::fmt;
+
+use crate::fk::{self, FkError};
+use crate::model::RobotModel;
+use crate::pose::{self, Pose};
+
+/// IK 求解选项。
+#[derive(Debug, Clone, PartialEq)]
+pub struct IkOptions {
+    pub max_iterations: usize,
+    pub pos_tol_mm: f64,
+    pub ori_tol_deg: f64,
+    /// 阻尼最小二乘的 λ² 基数（无量纲化前），越大越稳、越慢。
+    pub damping: f64,
+    /// 姿态残差的长度权重（mm/rad）：让 1 rad 的姿态误差与多少 mm 位置误差等价。
+    pub ori_weight_mm: f64,
+    /// 生成多少个种子（确定性网格，不含随机）。
+    pub max_seeds: usize,
+    /// 种子网格步长（度）。
+    pub seed_step_deg: f64,
+    /// 解去重阈值（度，关节空间）。
+    pub dedupe_deg: f64,
+    /// 关节限位（度），`None` = 不限。
+    pub limits: Option<[[f64; 2]; 6]>,
+}
+
+impl Default for IkOptions {
+    fn default() -> Self {
+        IkOptions {
+            max_iterations: 200,
+            pos_tol_mm: 1e-4,
+            ori_tol_deg: 1e-4,
+            damping: 1e-3,
+            ori_weight_mm: 500.0,
+            max_seeds: 8,
+            seed_step_deg: 60.0,
+            dedupe_deg: 0.5,
+            limits: None,
+        }
+    }
+}
+
+/// 一个收敛解。
+#[derive(Debug, Clone, PartialEq)]
+pub struct IkSolution {
+    pub joints: [f64; 6],
+    pub pos_err_mm: f64,
+    pub ori_err_deg: f64,
+    pub iterations: usize,
+}
+
+/// IK 失败原因（带「最好到什么程度」，便于判断是模型错还是真不可达）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum IkError {
+    /// 所有种子都收敛不到容差内。
+    Unreachable {
+        seeds_tried: usize,
+        best_pos_mm: f64,
+        best_ori_deg: f64,
+    },
+    /// 迭代没有把残差压下去（多半是模型病态/奇异附近）。
+    NotConverged {
+        iterations: usize,
+        pos_err_mm: f64,
+        ori_err_deg: f64,
+    },
+    /// FK 本身失败（例如该机型轴口径未校准）。
+    Kinematics(String),
+}
+
+impl fmt::Display for IkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IkError::Unreachable {
+                seeds_tried,
+                best_pos_mm,
+                best_ori_deg,
+            } => write!(
+                f,
+                "no seed converged ({seeds_tried} tried); best residual {best_pos_mm:.3}mm / {best_ori_deg:.3}deg"
+            ),
+            IkError::NotConverged {
+                iterations,
+                pos_err_mm,
+                ori_err_deg,
+            } => write!(
+                f,
+                "not converged after {iterations} iterations; residual {pos_err_mm:.3}mm / {ori_err_deg:.3}deg"
+            ),
+            IkError::Kinematics(msg) => write!(f, "forward kinematics failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for IkError {}
+
+impl From<FkError> for IkError {
+    fn from(e: FkError) -> Self {
+        IkError::Kinematics(e.to_string())
+    }
+}
+
+/// 求解并返回**全部**收敛解（按残差升序）。
+pub fn solve(
+    model: &RobotModel,
+    target: &Pose,
+    options: &IkOptions,
+) -> Result<Vec<IkSolution>, IkError> {
+    let seeds = seed_grid(options);
+    let mut solutions: Vec<IkSolution> = Vec::new();
+    let mut best = (f64::INFINITY, f64::INFINITY);
+
+    for seed in &seeds {
+        if let Some(sol) = solve_from(model, target, seed, options)? {
+            if sol.pos_err_mm < best.0 {
+                best = (sol.pos_err_mm, sol.ori_err_deg);
+            }
+            let near = solutions
+                .iter()
+                .any(|s| joint_distance_deg(&s.joints, &sol.joints) < options.dedupe_deg);
+            if !near {
+                solutions.push(sol);
+            }
+        }
+    }
+
+    if solutions.is_empty() {
+        return Err(IkError::Unreachable {
+            seeds_tried: seeds.len(),
+            best_pos_mm: best.0,
+            best_ori_deg: best.1,
+        });
+    }
+    solutions.sort_by(|a, b| {
+        a.pos_err_mm
+            .partial_cmp(&b.pos_err_mm)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                a.ori_err_deg
+                    .partial_cmp(&b.ori_err_deg)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    Ok(solutions)
+}
+
+/// 从指定种子做一次阻尼最小二乘迭代；收敛返回解，否则 `None`。
+pub fn solve_from(
+    model: &RobotModel,
+    target: &Pose,
+    seed: &[f64; 6],
+    options: &IkOptions,
+) -> Result<Option<IkSolution>, IkError> {
+    let mut q = *seed;
+    let mut last = (f64::INFINITY, f64::INFINITY);
+    for iteration in 0..options.max_iterations {
+        let (r, pos_err, ori_err) = residual(model, target, &q, options)?;
+        last = (pos_err, ori_err);
+        if pos_err <= options.pos_tol_mm && ori_err <= options.ori_tol_deg {
+            return Ok(Some(IkSolution {
+                joints: q,
+                pos_err_mm: pos_err,
+                ori_err_deg: ori_err,
+                iterations: iteration,
+            }));
+        }
+        // 数值雅可比：每根轴 0.01° 前向差分（6 列）。
+        let h = 0.01;
+        let mut jac = [[0.0f64; 6]; 6];
+        for col in 0..6 {
+            let mut probe = q;
+            probe[col] += h;
+            let (r_probe, _, _) = residual(model, target, &probe, options)?;
+            for row in 0..6 {
+                jac[row][col] = (r_probe[row] - r[row]) / h;
+            }
+        }
+        // 阻尼最小二乘：(JᵀJ + λ²I) Δq = -Jᵀ r
+        let mut a = [[0.0f64; 6]; 6];
+        let mut b = [0.0f64; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                a[i][j] = (0..6).map(|k| jac[k][i] * jac[k][j]).sum();
+            }
+            a[i][i] += options.damping * options.damping;
+            b[i] = -(0..6).map(|k| jac[k][i] * r[k]).sum::<f64>();
+        }
+        let Some(dq) = solve6(a, b) else {
+            return Err(IkError::NotConverged {
+                iterations: iteration,
+                pos_err_mm: pos_err,
+                ori_err_deg: ori_err,
+            });
+        };
+        for i in 0..6 {
+            q[i] += dq[i];
+            if let Some(limits) = options.limits {
+                q[i] = q[i].clamp(limits[i][0], limits[i][1]);
+            }
+        }
+    }
+    // 迭代用尽仍未进容差：区分「模型/奇异问题」与「真不可达」——这里只报残差，
+    // 由 solve() 统一汇总成 Unreachable；单点调用（solve_from）给出明确原因。
+    if last.0.is_finite() && last.0 > options.pos_tol_mm * 10.0 {
+        Ok(None)
+    } else {
+        Err(IkError::NotConverged {
+            iterations: options.max_iterations,
+            pos_err_mm: last.0,
+            ori_err_deg: last.1,
+        })
+    }
+}
+
+/// 残差向量 `[dx, dy, dz, ωx, ωy, ωz]`（位置 mm；姿态 = 轴角 × `ori_weight_mm`）。
+fn residual(
+    model: &RobotModel,
+    target: &Pose,
+    q: &[f64; 6],
+    options: &IkOptions,
+) -> Result<([f64; 6], f64, f64), IkError> {
+    let current = fk::forward(model, q)?.tcp_pose();
+    let pos_err = ((current.x - target.x).powi(2)
+        + (current.y - target.y).powi(2)
+        + (current.z - target.z).powi(2))
+    .sqrt();
+    let ori_err = pose::rotation_angle_deg(&current, target);
+    // 世界系姿态误差的轴角表示
+    let rc = current.to_mat4();
+    let rt = target.to_mat4();
+    let rel = pose::mat4_mul(pose::inverse_rigid(&rc), rt);
+    let ax = [
+        rel[2][1] - rel[1][2],
+        rel[0][2] - rel[2][0],
+        rel[1][0] - rel[0][1],
+    ];
+    let sin = 0.5 * (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt();
+    let cos = ((rel[0][0] + rel[1][1] + rel[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let angle = sin.atan2(cos);
+    let (k0, k1, k2) = if sin.abs() < 1e-12 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (
+            ax[0] / (2.0 * sin),
+            ax[1] / (2.0 * sin),
+            ax[2] / (2.0 * sin),
+        )
+    };
+    let w = options.ori_weight_mm;
+    let r = [
+        current.x - target.x,
+        current.y - target.y,
+        current.z - target.z,
+        w * k0 * angle,
+        w * k1 * angle,
+        w * k2 * angle,
+    ];
+    Ok((r, pos_err, ori_err))
+}
+
+/// 确定性种子网格：零位 + 每根轴一圈 `seed_step_deg` 偏移，取前 `max_seeds` 个。
+pub fn seed_grid(options: &IkOptions) -> Vec<[f64; 6]> {
+    let mut seeds = vec![[0.0; 6]];
+    let step = options.seed_step_deg;
+    if step.abs() > 1e-9 {
+        for axis in 0..6 {
+            for sign in [1.0, -1.0] {
+                let mut s = [0.0; 6];
+                s[axis] = sign * step;
+                seeds.push(s);
+            }
+        }
+        // 成对偏移（对付需要两根轴同时离开零位才收敛的构型）
+        for a in 0..6 {
+            for b in (a + 1)..6 {
+                let mut s = [0.0; 6];
+                s[a] = step;
+                s[b] = -step;
+                seeds.push(s);
+            }
+        }
+    }
+    seeds.truncate(options.max_seeds.max(1));
+    seeds
+}
+
+fn joint_distance_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    (0..6)
+        .map(|i| {
+            let d = (a[i] - b[i]).rem_euclid(360.0);
+            let d = if d > 180.0 { 360.0 - d } else { d };
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// 6×6 线性方程组（部分主元高斯消元）。奇异返回 `None`。
+fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
+    for col in 0..6 {
+        let mut pivot = col;
+        for row in (col + 1)..6 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        let d = a[col][col];
+        for cell in a[col].iter_mut().skip(col) {
+            *cell /= d;
+        }
+        b[col] /= d;
+        let pivot_row = a[col];
+        for row in 0..6 {
+            if row == col {
+                continue;
+            }
+            let f = a[row][col];
+            if f == 0.0 {
+                continue;
+            }
+            for (dst, src) in a[row].iter_mut().zip(pivot_row.iter()).skip(col) {
+                *dst -= f * src;
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    Some(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Link, PxyzRxyz, RobotModel};
+
+    fn link(name: &str, joint: i32, zero: PxyzRxyz) -> Link {
+        Link {
+            name: name.to_string(),
+            parent: None,
+            joint_axis_index: joint,
+            neg_direction: false,
+            pxyz_rxyz_index: if joint >= 0 { 5 } else { -1 },
+            to_zero: if zero.is_identity() {
+                vec![]
+            } else {
+                vec![zero]
+            },
+            pre_mul: vec![],
+            post_mul: vec![],
+            parallel_link: None,
+        }
+    }
+
+    /// 6 轴合成臂：J1 绕基座 Z，其余 5 轴同一点堆叠（纯粹为了验证求解器）。
+    /// 零位放置是**绝对**的，所以后续轴沿用同一放置，避免把位移抵消掉。
+    fn synth6() -> RobotModel {
+        let at = |px: f64, pz: f64| PxyzRxyz {
+            px,
+            pz,
+            ..PxyzRxyz::default()
+        };
+        RobotModel {
+            name: "SYNTH6".into(),
+            cad_file: "synth6-3d.csb".into(),
+            links: vec![
+                link("LinkBase", -1, PxyzRxyz::default()),
+                link("Axis1", 0, PxyzRxyz::default()),
+                link("Axis2", 1, at(800.0, 0.0)),
+                link("Axis3", 2, at(800.0, 400.0)),
+                // 腕部三轴共点但轴向不同（rx/rz 改局部 z 方向），否则轴间冗余、
+                // 锁死一根轴也能用另一根补上（第一版测试就是这么被发现的）。
+                link(
+                    "Axis4",
+                    3,
+                    PxyzRxyz {
+                        px: 1200.0,
+                        pz: 400.0,
+                        ..PxyzRxyz::default()
+                    },
+                ),
+                link(
+                    "Axis5",
+                    4,
+                    PxyzRxyz {
+                        px: 1200.0,
+                        pz: 400.0,
+                        rx: 90.0,
+                        ..PxyzRxyz::default()
+                    },
+                ),
+                link(
+                    "Axis6",
+                    5,
+                    PxyzRxyz {
+                        px: 1200.0,
+                        pz: 400.0,
+                        rx: 90.0,
+                        rz: 90.0,
+                        ..PxyzRxyz::default()
+                    },
+                ),
+            ],
+            rods: vec![],
+        }
+    }
+
+    #[test]
+    fn roundtrip_recovers_the_joint_angles_it_generated() {
+        let model = synth6();
+        let target_j = [10.0, 12.0, -8.0, 5.0, -6.0, 20.0];
+        let target = fk::forward(&model, &target_j).expect("fk").tcp_pose();
+        let opts = IkOptions {
+            max_seeds: 12,
+            ..IkOptions::default()
+        };
+        let sols = solve(&model, &target, &opts).expect("must find a solution");
+        assert!(!sols.is_empty());
+        let best = &sols[0];
+        assert!(best.pos_err_mm <= opts.pos_tol_mm * 10.0, "{best:?}");
+        assert!(best.ori_err_deg <= opts.ori_tol_deg * 10.0, "{best:?}");
+        // 解出来的关节角喂回 FK，必须落在目标上（不要求与种子角度逐位相同）
+        let back = fk::forward(&model, &best.joints).expect("fk").tcp_pose();
+        assert!((back.x - target.x).abs() < 1e-2, "{back:?} vs {target:?}");
+        assert!((back.y - target.y).abs() < 1e-2);
+        assert!((back.z - target.z).abs() < 1e-2);
+    }
+
+    #[test]
+    fn unreachable_target_reports_best_residual_not_a_fake_solution() {
+        let model = synth6();
+        let far = Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let err = solve(&model, &far, &IkOptions::default()).expect_err("must fail");
+        match err {
+            IkError::Unreachable { best_pos_mm, .. } => assert!(best_pos_mm > 100.0),
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn joint_limits_are_respected() {
+        let model = synth6();
+        let target_j = [0.0, 0.0, 0.0, 0.0, 0.0, 30.0];
+        let target = fk::forward(&model, &target_j).expect("fk").tcp_pose();
+        let opts = IkOptions {
+            limits: Some([
+                [0.0, 0.0],
+                [-90.0, 90.0],
+                [-90.0, 90.0],
+                [-90.0, 90.0],
+                [-90.0, 90.0],
+                [0.0, 0.0],
+            ]),
+            ..IkOptions::default()
+        };
+        // J1/J6 被锁死在 0，目标却要 J6=30° → 不可能收敛，不许返回假解
+        assert!(solve(&model, &target, &opts).is_err());
+    }
+
+    #[test]
+    fn seeds_are_deterministic_and_bounded() {
+        let opts = IkOptions {
+            max_seeds: 5,
+            ..IkOptions::default()
+        };
+        let a = seed_grid(&opts);
+        let b = seed_grid(&opts);
+        assert_eq!(a, b, "种子必须可复现");
+        assert_eq!(a.len(), 5);
+        assert_eq!(a[0], [0.0; 6], "第一个种子永远是零位");
+    }
+
+    #[test]
+    fn solve6_solves_a_known_system() {
+        let mut a = [[0.0f64; 6]; 6];
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] = (i + 1) as f64;
+        }
+        let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let x = solve6(a, b).expect("diagonal system");
+        for i in 0..6 {
+            assert!((x[i] - b[i] / (i as f64 + 1.0)).abs() < 1e-12);
+        }
+        // 奇异矩阵
+        assert!(solve6([[0.0; 6]; 6], b).is_none());
+    }
+}

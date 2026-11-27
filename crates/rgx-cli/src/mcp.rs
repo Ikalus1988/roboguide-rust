@@ -87,6 +87,17 @@ fn tool_specs() -> Value {
             }, "required": ["model", "joints"]}
         },
         {
+            "name": "ik",
+            "description": "逆解：目标 TCP 位姿 → 关节角（数值多解，返回全部收敛解；构型 N/F·U/D·T/B 未映射）。",
+            "inputSchema": {"type": "object", "properties": {
+                "model": {"type": "string"},
+                "pose": {"type": "object", "description": "x/y/z/w/p/r，缺省 w/p/r 视为 0"},
+                "max_seeds": {"type": "integer", "minimum": 1, "default": 8},
+                "seed": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
+                         "description": "可选：只从这一颗种子解（便于复现）"}
+            }, "required": ["model", "pose"]}
+        },
+        {
             "name": "parse_ls",
             "description": "解析 .ls 程序：语句统计 + 运动语句（类型/速度/终止/位置引用）+ 位置记录数 + 静默丢失检查。",
             "inputSchema": {"type": "object", "properties": {
@@ -142,6 +153,7 @@ fn call_tool(req: &Value) -> Result<Value, (i64, String)> {
     let result = match name {
         "list_models" => tool_list_models(args),
         "fk" => tool_fk(args),
+        "ik" => tool_ik(args),
         "parse_ls" => tool_parse_ls(args),
         "sample_program" => tool_sample_program(args),
         "check_collision" => tool_check_collision(args),
@@ -249,6 +261,73 @@ fn tool_fk(args: &Value) -> Result<Value, String> {
         "calibrated": false,
         "calibration_note": "joint axis and parallel link not validated against ROBOGUIDE yet (issue #2 S4)",
     }))
+}
+
+fn tool_ik(args: &Value) -> Result<Value, String> {
+    let model_spec = arg_str(args, "model")?;
+    let pose = args.get("pose").ok_or("missing 'pose' ({x,y,z,w,p,r})")?;
+    let get = |k: &str| pose.get(k).and_then(|v| v.as_f64());
+    let (Some(x), Some(y), Some(z)) = (get("x"), get("y"), get("z")) else {
+        return Err("pose needs at least x/y/z".into());
+    };
+    let target = rgx_kin::pose::Pose::new(
+        x,
+        y,
+        z,
+        get("w").unwrap_or(0.0),
+        get("p").unwrap_or(0.0),
+        get("r").unwrap_or(0.0),
+    );
+    let model = crate::kin_resolve_model(&model_spec)?;
+    let mut opts = rgx_kin::ik::IkOptions::default();
+    if let Some(n) = args.get("max_seeds").and_then(|v| v.as_u64()) {
+        opts.max_seeds = n.max(1) as usize;
+    }
+    if let Some(seed) = args.get("seed") {
+        let v: Vec<f64> = seed
+            .as_array()
+            .ok_or("seed must be an array of 6 numbers")?
+            .iter()
+            .map(|x| x.as_f64().ok_or("seed value must be a number"))
+            .collect::<Result<_, _>>()?;
+        if v.len() != 6 {
+            return Err(format!("seed needs 6 values, got {}", v.len()));
+        }
+        let seed = [v[0], v[1], v[2], v[3], v[4], v[5]];
+        return match rgx_kin::ik::solve_from(&model, &target, &seed, &opts) {
+            Ok(Some(sol)) => Ok(json!({
+                "model": model.name,
+                "solutions": [{"joints": sol.joints, "pos_err_mm": sol.pos_err_mm,
+                               "ori_err_deg": sol.ori_err_deg, "iterations": sol.iterations}],
+                "calibrated": false,
+            })),
+            Ok(None) => Ok(json!({
+                "model": model.name,
+                "solutions": [],
+                "converged": false,
+                "note": "the given seed did not converge",
+            })),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    match rgx_kin::ik::solve(&model, &target, &opts) {
+        Ok(sols) => Ok(json!({
+            "model": model.name,
+            "count": sols.len(),
+            "solutions": sols.iter().map(|s| json!({
+                "joints": s.joints, "pos_err_mm": s.pos_err_mm,
+                "ori_err_deg": s.ori_err_deg, "iterations": s.iterations,
+            })).collect::<Vec<_>>(),
+            "calibrated": false,
+            "config_mapping": "not implemented (needs ROBOGUIDE calibration)",
+        })),
+        Err(e) => Ok(json!({
+            "model": model.name,
+            "count": 0,
+            "error": e.to_string(),
+            "converged": false,
+        })),
+    }
 }
 
 fn tool_parse_ls(args: &Value) -> Result<Value, String> {
@@ -510,6 +589,7 @@ mod tests {
         assert!(names.contains(&"parse_ls"), "{names:?}");
         assert!(names.contains(&"check_collision"), "{names:?}");
         assert!(names.contains(&"diff_golden"), "{names:?}");
+        assert!(names.contains(&"ik"), "{names:?}");
         for t in tools {
             assert!(t["inputSchema"]["type"] == "object", "{t}");
         }

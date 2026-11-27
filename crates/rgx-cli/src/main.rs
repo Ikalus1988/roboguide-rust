@@ -54,6 +54,7 @@ fn main() -> ExitCode {
         ["kin", "fk", model, rest @ ..] => kin_fk(model, rest),
         ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
         ["kin", "traj", spec, rest @ ..] => kin_traj(Path::new(spec), rest),
+        ["kin", "ik", model, rest @ ..] => kin_ik(model, rest),
         ["plan", spec, rest @ ..] => kin_plan(Path::new(spec), rest),
         ["mcp"] => ExitCode::from(mcp::serve() as u8),
         _ => {
@@ -65,7 +66,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
     );
 }
 
@@ -2448,6 +2449,180 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+// ---------- kin ik：逆解（数值多解 + 构型未映射） ----------
+
+/// `kin ik <model> --pose x,y,z,w,p,r [--seed j1..j6] [--max-seeds n] [--json]`
+fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
+    let mut pose_arg: Option<&str> = None;
+    let mut seed_arg: Option<&str> = None;
+    let mut max_seeds: Option<usize> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--pose" | "-p" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => pose_arg = Some(v),
+                    None => {
+                        eprintln!("--pose needs 6 comma-separated numbers: x,y,z,w,p,r");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--seed" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => seed_arg = Some(v),
+                    None => {
+                        eprintln!("--seed needs 6 comma-separated joint degrees");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--max-seeds" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    Some(v) => max_seeds = Some(v),
+                    None => {
+                        eprintln!("--max-seeds needs a positive integer");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--json" => json = true,
+            other => {
+                eprintln!("unknown flag {other}");
+                eprintln!(
+                    "usage: rgx kin ik <model|def-path> --pose x,y,z,w,p,r [--seed j1..j6] \
+                     [--max-seeds n] [--json]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(pose_spec) = pose_arg else {
+        eprintln!("usage: rgx kin ik <model|def-path> --pose x,y,z,w,p,r [--seed j1..j6] [--json]");
+        return ExitCode::from(2);
+    };
+    let nums = match parse_joint_list(pose_spec) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    if nums.len() != 6 {
+        eprintln!("--pose needs 6 numbers (x,y,z,w,p,r), got {}", nums.len());
+        return ExitCode::from(2);
+    }
+    let target = rgx_kin::pose::Pose::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]);
+
+    let model = match kin_resolve_model(model_arg) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut opts = rgx_kin::ik::IkOptions::default();
+    if let Some(n) = max_seeds {
+        opts.max_seeds = n;
+    }
+    if let Some(spec) = seed_arg {
+        match parse_joint_list(spec) {
+            Ok(v) if v.len() == 6 => {
+                // 显式种子优先：只跑这一颗（便于复现与单点调试）
+                let seed = [v[0], v[1], v[2], v[3], v[4], v[5]];
+                match rgx_kin::ik::solve_from(&model, &target, &seed, &opts) {
+                    Ok(Some(sol)) => {
+                        println!(
+                            "IK OK model={} joints=[{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}] pos_err={:.6}mm ori_err={:.6}deg iter={}",
+                            model.name,
+                            sol.joints[0],
+                            sol.joints[1],
+                            sol.joints[2],
+                            sol.joints[3],
+                            sol.joints[4],
+                            sol.joints[5],
+                            sol.pos_err_mm,
+                            sol.ori_err_deg,
+                            sol.iterations
+                        );
+                        println!(
+                            "note: 构型（N/F·U/D·T/B）未映射；FK 未与 ROBOGUIDE 校准（issue #2 S4）"
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Ok(None) => {
+                        eprintln!("IK FAILED from the given seed (no convergence)");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("IK FAILED: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Ok(v) => {
+                eprintln!("--seed needs 6 numbers, got {}", v.len());
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    match rgx_kin::ik::solve(&model, &target, &opts) {
+        Ok(sols) => {
+            if json {
+                let out = serde_json::json!({
+                    "model": model.name,
+                    "target": {"x": target.x, "y": target.y, "z": target.z,
+                               "w": target.w, "p": target.p, "r": target.r},
+                    "solutions": sols.iter().map(|s| serde_json::json!({
+                        "joints": s.joints, "pos_err_mm": s.pos_err_mm,
+                        "ori_err_deg": s.ori_err_deg, "iterations": s.iterations,
+                    })).collect::<Vec<_>>(),
+                    "calibrated": false,
+                    "config_mapping": "not implemented (needs ROBOGUIDE calibration)",
+                });
+                println!("{out}");
+            } else {
+                println!(
+                    "IK model={} solutions={} (按残差升序)",
+                    model.name,
+                    sols.len()
+                );
+                for (k, s) in sols.iter().enumerate() {
+                    println!(
+                        "  #{} joints=[{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}] pos_err={:.6}mm ori_err={:.6}deg iter={}",
+                        k,
+                        s.joints[0],
+                        s.joints[1],
+                        s.joints[2],
+                        s.joints[3],
+                        s.joints[4],
+                        s.joints[5],
+                        s.pos_err_mm,
+                        s.ori_err_deg,
+                        s.iterations
+                    );
+                }
+                println!("note: 构型（N/F·U/D·T/B）未映射；FK 未与 ROBOGUIDE 校准（issue #2 S4）");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("IK FAILED: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
