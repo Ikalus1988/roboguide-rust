@@ -16,6 +16,7 @@
 //!   构型（N/F·U/D·T/B）暂不映射（需与 ROBOGUIDE 对拍）。
 //! - [`reach`] 可达性（G2.2 我方侧）：点位 → 可达/不可达 + 解；与 RG 的一致率待数据。
 //! - [`limits`] 机型关节限位表（机制在仓库，**数据在手册**，不内置猜的数值）。
+//! - [`config`] FANUC 构型串（`N U T, 0, 0, 0`）：解析/比较是确定的，**推导**走显式约定参数。
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
@@ -24,6 +25,7 @@
 //! - 金标准里 `robot_model` 是采集 CLI 标签（非真机名），模型文件名对照见
 //!   `docs/g23-sampling.md` 一类协议文档。
 
+pub mod config;
 pub mod fk;
 pub mod ik;
 pub mod limits;
