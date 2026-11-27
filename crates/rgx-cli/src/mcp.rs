@@ -388,11 +388,12 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
         Some(Value::Null) | None => None,
         Some(v) => Some(v.as_f64().ok_or("assume_seconds must be a number")?),
     };
-    let (moves, notes) = crate::load_moves(std::path::Path::new(&path), assume)?;
+    // 模型先解析：跨形态转换（J 到 XYZWPR / L 到关节表示）要用它做 FK/IK。
     let model = match args.get("model").and_then(|v| v.as_str()) {
         Some(m) => Some(crate::kin_resolve_model(m)?),
         None => None,
     };
+    let (moves, notes) = crate::load_moves(std::path::Path::new(&path), assume, model.as_ref())?;
     let cnt = match args.get("cnt").and_then(|v| v.as_str()).unwrap_or("reject") {
         "stop" => rgx_kin::traj::CntPolicy::StopAtTarget,
         "reject" => rgx_kin::traj::CntPolicy::Reject,

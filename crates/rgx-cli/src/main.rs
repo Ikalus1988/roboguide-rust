@@ -1539,17 +1539,6 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
         i += 1;
     }
 
-    let (moves, notes) = match load_moves(spec, assume_seconds) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    for note in &notes {
-        println!("note: {note}");
-    }
-
     let model = match model_spec {
         Some(spec) => match kin_resolve_model(spec) {
             Ok(m) => Some(m),
@@ -1560,6 +1549,16 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
         },
         None => None,
     };
+    let (moves, notes) = match load_moves(spec, assume_seconds, model.as_ref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for note in &notes {
+        println!("note: {note}");
+    }
 
     let dt_s = dt_ms / 1000.0;
     let mut lines = String::new();
@@ -1765,7 +1764,11 @@ enum EndState {
     Pose(rgx_kin::pose::Pose),
 }
 
-fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Result<LsMoves, String> {
+fn moves_from_ls(
+    ls: &rgx_fmt::ls::LsFile,
+    assume_seconds: Option<f64>,
+    model: Option<&rgx_kin::model::RobotModel>,
+) -> Result<LsMoves, String> {
     use rgx_fmt::ls::{MotionType, StatementKind};
     use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
 
@@ -1779,6 +1782,7 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
     // UTOOL_NUM/UFRAME_NUM（帧切换，帧定义在控制器）、PR（位置寄存器值不在 .ls）。
     let mut calls = 0usize;
     let mut frame_switches = 0usize;
+    let mut conversions = 0usize; // FK/IK 跨形态转换次数（写进 notes）
     for st in &ls.statements {
         if let StatementKind::Other = st.kind {
             let raw_line = st.raw.to_ascii_uppercase();
@@ -1908,20 +1912,26 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
 
         let segment = match m.motion {
             MotionType::Joint => {
-                let to = to_rec.joints.ok_or_else(|| {
-                    format!(
-                        "J 运动的目标 P[{}] 是 XYZWPR 表示，转关节需要 IK（未实现）：{}",
-                        to_rec.index,
-                        st.raw.trim()
-                    )
-                })?;
+                // 目标关节：位置记录自带关节就直接用；只有 XYZWPR 时用 IK 转（目标位姿）。
+                let to = match (to_rec.joints, to_rec.xyzwpr) {
+                    (Some(j), _) => j,
+                    (None, Some(p)) => {
+                        let m = require_model(model, st.raw.trim(), "IK")?;
+                        conversions += 1;
+                        ik_joints_near(m, &pose_of(&p), prev_hint(prev, [0.0; 6]))?
+                    }
+                    (None, None) => {
+                        return Err(format!("位置 P[{}] 既无关节也无 XYZWPR", to_rec.index));
+                    }
+                };
+                // 起点关节：上一段是关节就直接用；停在笛卡尔就用 IK 反解（种子取本段目标，
+                // 保证连续、不跳关节）。
                 let from = match prev {
                     Some(EndState::Joints(j)) => j,
-                    Some(EndState::Pose(_)) => {
-                        return Err(format!(
-                            "前一段停在笛卡尔位姿，J 运动需要起点关节角（FK/IK 未接通）：{}",
-                            st.raw.trim()
-                        ));
+                    Some(EndState::Pose(p)) => {
+                        let m = require_model(model, st.raw.trim(), "IK")?;
+                        conversions += 1;
+                        ik_joints_near(m, &p, to)?
                     }
                     None => {
                         notes.push(format!(
@@ -1934,21 +1944,23 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
                 Segment::Joint { from, to }
             }
             MotionType::Linear => {
-                let to = to_rec.xyzwpr.ok_or_else(|| {
-                    format!(
-                        "L 运动的目标 P[{}] 是关节表示，转笛卡尔需要 FK（未接通）：{}",
-                        to_rec.index,
-                        st.raw.trim()
-                    )
-                })?;
-                let to = pose_of(&to);
+                let to = match (to_rec.xyzwpr, to_rec.joints) {
+                    (Some(p), _) => pose_of(&p),
+                    (None, Some(j)) => {
+                        let m = require_model(model, st.raw.trim(), "FK")?;
+                        conversions += 1;
+                        fk_pose_of(m, &j, st.raw.trim())?
+                    }
+                    (None, None) => {
+                        return Err(format!("位置 P[{}] 既无关节也无 XYZWPR", to_rec.index));
+                    }
+                };
                 let from = match prev {
                     Some(EndState::Pose(p)) => p,
-                    Some(EndState::Joints(_)) => {
-                        return Err(format!(
-                            "前一段停在关节表示，L 运动需要起点位姿：{}",
-                            st.raw.trim()
-                        ));
+                    Some(EndState::Joints(j)) => {
+                        let m = require_model(model, st.raw.trim(), "FK")?;
+                        conversions += 1;
+                        fk_pose_of(m, &j, st.raw.trim())?
                     }
                     None => {
                         notes.push(format!(
@@ -1964,24 +1976,35 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
                 let via_ref =
                     via_ref.ok_or_else(|| format!("圆弧缺少经由点引用：{}", st.raw.trim()))?;
                 let via_rec = record_of(via_ref)?;
-                let via = via_rec.xyzwpr.ok_or_else(|| {
-                    format!(
-                        "圆弧经由点 P[{}] 是关节表示，转笛卡尔需要 FK",
-                        via_rec.index
-                    )
-                })?;
-                let to = to_rec
-                    .xyzwpr
-                    .ok_or_else(|| format!("圆弧终点 P[{}] 是关节表示", to_rec.index))?;
-                let via = pose_of(&via);
-                let to = pose_of(&to);
+                // 经由点/终点都可能是关节表示 → 用 FK 转（圆弧本身不需要 IK）。
+                let via = match (via_rec.xyzwpr, via_rec.joints) {
+                    (Some(p), _) => pose_of(&p),
+                    (None, Some(j)) => {
+                        let m = require_model(model, st.raw.trim(), "FK")?;
+                        conversions += 1;
+                        fk_pose_of(m, &j, st.raw.trim())?
+                    }
+                    (None, None) => {
+                        return Err(format!("经由点 P[{}] 既无关节也无 XYZWPR", via_rec.index));
+                    }
+                };
+                let to = match (to_rec.xyzwpr, to_rec.joints) {
+                    (Some(p), _) => pose_of(&p),
+                    (None, Some(j)) => {
+                        let m = require_model(model, st.raw.trim(), "FK")?;
+                        conversions += 1;
+                        fk_pose_of(m, &j, st.raw.trim())?
+                    }
+                    (None, None) => {
+                        return Err(format!("圆弧终点 P[{}] 既无关节也无 XYZWPR", to_rec.index));
+                    }
+                };
                 let from = match prev {
                     Some(EndState::Pose(p)) => p,
-                    Some(EndState::Joints(_)) => {
-                        return Err(format!(
-                            "前一段停在关节表示，圆弧需要起点位姿：{}",
-                            st.raw.trim()
-                        ));
+                    Some(EndState::Joints(j)) => {
+                        let m = require_model(model, st.raw.trim(), "FK")?;
+                        conversions += 1;
+                        fk_pose_of(m, &j, st.raw.trim())?
                     }
                     None => {
                         notes.push(format!(
@@ -2022,6 +2045,11 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
             "{assumed} 条运动的速度用 --assume-seconds 假设成固定时长（不是控制器真实速度）"
         ));
     }
+    if conversions > 0 {
+        notes.push(format!(
+            "{conversions} 处跨形态转换用 FK/IK 完成：解按「离上一段末端最近」选取（关节连续优先）；FANUC 构型串（N/F·U/D·T/B）尚未映射，FK 也未与 ROBOGUIDE 校准（issue #2 S4）"
+        ));
+    }
     if calls > 0 {
         notes.push(format!(
             "{calls} 条 CALL 子程序未展开（子程序在别的 .ls 里）⇒ 采样到的轨迹不完整"
@@ -2038,6 +2066,74 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
         ));
     }
     Ok(LsMoves { moves, notes })
+}
+
+/// 跨形态转换需要模型；没给就报错并指明怎么给。
+fn require_model<'a>(
+    model: Option<&'a rgx_kin::model::RobotModel>,
+    stmt: &str,
+    what: &str,
+) -> Result<&'a rgx_kin::model::RobotModel, String> {
+    model.ok_or_else(|| {
+        format!(
+            "这句需要 {what} 做跨形态转换，但没给机型：加 --model <机型|def>（{}）",
+            stmt.trim()
+        )
+    })
+}
+
+/// 关节连续性提示：上一段是关节就用它，否则用回退值。
+fn prev_hint(prev: Option<EndState>, fallback: [f64; 6]) -> [f64; 6] {
+    match prev {
+        Some(EndState::Joints(j)) => j,
+        _ => fallback,
+    }
+}
+
+/// IK：先以上一段末端为种子直接迭代（连续性最好），失败再走确定性多种子，
+/// 并在所有解里挑「关节空间离提示最近」的那个。
+fn ik_joints_near(
+    model: &rgx_kin::model::RobotModel,
+    target: &rgx_kin::pose::Pose,
+    hint: [f64; 6],
+) -> Result<[f64; 6], String> {
+    let opts = rgx_kin::ik::IkOptions::default();
+    if let Ok(Some(sol)) = rgx_kin::ik::solve_from(model, target, &hint, &opts) {
+        return Ok(sol.joints);
+    }
+    let sols = rgx_kin::ik::solve(model, target, &opts).map_err(|e| e.to_string())?;
+    let best = sols
+        .into_iter()
+        .min_by(|a, b| {
+            joint_gap_deg(&a.joints, &hint)
+                .partial_cmp(&joint_gap_deg(&b.joints, &hint))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .ok_or("IK returned no solutions")?;
+    Ok(best.joints)
+}
+
+/// 关节空间距离（度，按 360 周期取最短差，再取欧氏）。
+fn joint_gap_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    (0..6)
+        .map(|i| {
+            let d = (a[i] - b[i]).rem_euclid(360.0);
+            let d = if d > 180.0 { 360.0 - d } else { d };
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// FK：关节 → TCP 位姿（跨形态转换用）。
+fn fk_pose_of(
+    model: &rgx_kin::model::RobotModel,
+    joints: &[f64; 6],
+    stmt: &str,
+) -> Result<rgx_kin::pose::Pose, String> {
+    rgx_kin::fk::forward(model, joints)
+        .map(|c| c.tcp_pose())
+        .map_err(|e| format!("FK 失败（{}）：{e}", stmt.trim()))
 }
 
 fn pose_of(xyzwpr: &[f64; 6]) -> rgx_kin::pose::Pose {
@@ -2060,6 +2156,7 @@ fn pose_of(xyzwpr: &[f64; 6]) -> rgx_kin::pose::Pose {
 fn load_moves(
     spec: &Path,
     assume_seconds: Option<f64>,
+    model: Option<&rgx_kin::model::RobotModel>,
 ) -> Result<(Vec<rgx_kin::traj::Move>, Vec<String>), String> {
     let is_ls = spec
         .extension()
@@ -2069,7 +2166,7 @@ fn load_moves(
             std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
         let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
-        let conv = moves_from_ls(&ls, assume_seconds)
+        let conv = moves_from_ls(&ls, assume_seconds, model)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
         return Ok((conv.moves, conv.notes));
     }
@@ -2271,17 +2368,7 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
         i += 1;
     }
 
-    let (moves, notes) = match load_moves(spec, assume_seconds) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    for note in &notes {
-        println!("note: {note}");
-    }
-
+    // 模型先解析：跨形态转换（J 到 XYZWPR / L 到关节表示）要用它做 FK/IK。
     let model = match model_spec {
         Some(s) => match kin_resolve_model(s) {
             Ok(m) => Some(m),
@@ -2292,6 +2379,16 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
         },
         None => None,
     };
+    let (moves, notes) = match load_moves(spec, assume_seconds, model.as_ref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for note in &notes {
+        println!("note: {note}");
+    }
 
     let obstacle = match obstacle_path {
         Some(p) => match load_obstacle(Path::new(p)) {
@@ -2678,7 +2775,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let conv = moves_from_ls(&ls, None).expect("joint program must convert");
+        let conv = moves_from_ls(&ls, None, None).expect("joint program must convert");
         assert_eq!(conv.moves.len(), 2);
         match &conv.moves[1].segment {
             rgx_kin::traj::Segment::Joint { from, to } => {
@@ -2699,7 +2796,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let conv = moves_from_ls(&ls, None).expect("cartesian program must convert");
+        let conv = moves_from_ls(&ls, None, None).expect("cartesian program must convert");
         assert_eq!(conv.moves.len(), 2);
         assert!(matches!(
             conv.moves[0].segment,
@@ -2723,9 +2820,9 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None).expect_err("percent speed must not be guessed");
+        let err = moves_from_ls(&ls, None, None).expect_err("percent speed must not be guessed");
         assert!(err.contains("速度包络"), "{err}");
-        let conv = moves_from_ls(&ls, Some(1.5)).expect("explicit assumption is allowed");
+        let conv = moves_from_ls(&ls, Some(1.5), None).expect("explicit assumption is allowed");
         assert_eq!(conv.moves[0].speed, rgx_kin::traj::Speed::Seconds(1.5));
         assert!(conv.notes.iter().any(|n| n.contains("assume-seconds")));
     }
@@ -2738,8 +2835,89 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None).expect_err("J to XYZWPR needs IK");
+        let err = moves_from_ls(&ls, None, None).expect_err("J to XYZWPR needs IK");
         assert!(err.contains("IK"), "{err}");
+    }
+
+    /// 合成 6 轴机型（`tests/fixtures/synth6-3d.def`，无厂商数据）。
+    fn synth6_model() -> rgx_kin::model::RobotModel {
+        let path = format!(
+            "{}/../../tests/fixtures/synth6-3d.def",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).expect("read synth6 def");
+        rgx_kin::model::parse_robot_def(&text).expect("parse synth6 def")
+    }
+
+    #[test]
+    fn ls_joint_move_to_xyzwpr_position_converts_via_ik() {
+        // 目标位姿先由 FK 造出来（同一个模型），这样 IK 一定有解
+        let model = synth6_model();
+        let want_j = [5.0, 10.0, -6.0, 8.0, -4.0, 12.0];
+        let target = rgx_kin::fk::forward(&model, &want_j)
+            .expect("fk")
+            .tcp_pose();
+        let pose_line = format!(
+            "P[9]{{
+   GP1:
+   UF : 0, UT : 0,
+   X = {:.6}, Y = {:.6}, Z = {:.6},
+   W = {:.6}, P = {:.6}, R = {:.6}
+}};
+",
+            target.x, target.y, target.z, target.w, target.p, target.r
+        );
+        let src = synth_ls(
+            &pose_line,
+            "   1:  J P[9] 0.5sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+
+        // 不给模型：必须报错并指明 --model
+        let err = moves_from_ls(&ls, None, None).expect_err("needs a model for IK");
+        assert!(err.contains("--model"), "{err}");
+
+        let conv = moves_from_ls(&ls, None, Some(&model)).expect("IK conversion must work");
+        assert_eq!(conv.moves.len(), 1);
+        assert!(
+            conv.notes.iter().any(|n| n.contains("跨形态转换")),
+            "{:?}",
+            conv.notes
+        );
+        match &conv.moves[0].segment {
+            rgx_kin::traj::Segment::Joint { to, .. } => {
+                // 判据：解出来的关节角喂回 FK，必须回到目标位姿（≤1e-3mm）
+                let back = rgx_kin::fk::forward(&model, to).expect("fk").tcp_pose();
+                let d = ((back.x - target.x).powi(2)
+                    + (back.y - target.y).powi(2)
+                    + (back.z - target.z).powi(2))
+                .sqrt();
+                assert!(d <= 1e-3, "FK round-trip {d}mm > 1e-3mm; got {to:?}");
+            }
+            other => panic!("expected joint segment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ls_linear_move_from_joint_position_converts_via_fk() {
+        let model = synth6_model();
+        let src = synth_ls(
+            &format!("{JOINT_POS}{CART_POS}"),
+            "   1:  J P[1] 0.5sec FINE    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let err = moves_from_ls(&ls, None, None).expect_err("needs a model for FK");
+        assert!(err.contains("--model"), "{err}");
+
+        let conv = moves_from_ls(&ls, None, Some(&model)).expect("FK conversion must work");
+        assert_eq!(conv.moves.len(), 2);
+        assert!(matches!(
+            conv.moves[1].segment,
+            rgx_kin::traj::Segment::Linear { .. }
+        ));
     }
 
     #[test]
@@ -2750,7 +2928,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None).expect_err("PR target must be rejected");
+        let err = moves_from_ls(&ls, None, None).expect_err("PR target must be rejected");
         assert!(err.contains("PR[1]"), "{err}");
 
         let src = synth_ls(
@@ -2759,7 +2937,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None).expect_err("offset must be rejected");
+        let err = moves_from_ls(&ls, None, None).expect_err("offset must be rejected");
         assert!(err.contains("偏移"), "{err}");
     }
 
@@ -2772,7 +2950,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None).expect("call must not block sampling");
+        let conv = moves_from_ls(&ls, None, None).expect("call must not block sampling");
         assert!(
             conv.notes.iter().any(|n| n.contains("CALL")),
             "{:?}",
@@ -2818,7 +2996,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None).expect_err("mixed representations must error");
+        let err = moves_from_ls(&ls, None, None).expect_err("mixed representations must error");
         assert!(err.contains("需要起点位姿") || err.contains("FK"), "{err}");
     }
 
