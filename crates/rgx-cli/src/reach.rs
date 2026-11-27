@@ -15,10 +15,11 @@ use std::process::ExitCode;
 use rgx_kin::pose::Pose;
 use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points};
 
-/// `rgx reach <program.ls> [--model M] [--poses ...] [--keep-solutions n] [--json]`
+/// `rgx reach <program.ls> [--model M] [--poses ...] [--keep-solutions n] [--limits-file <json>] [--json]`
 pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
     let mut model_spec: Option<&str> = None;
     let mut poses_arg: Option<&str> = None;
+    let mut limits_path: Option<&str> = None;
     let mut keep = 1usize;
     let mut json = false;
     let mut i = 0usize;
@@ -54,12 +55,22 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--limits-file" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => limits_path = Some(v),
+                    None => {
+                        eprintln!("--limits-file needs a JSON path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--json" => json = true,
             other => {
                 eprintln!("unknown flag {other}");
                 eprintln!(
                     "usage: rgx reach <program.ls> [--model <label|def>] [--json]\n       \
-                     rgx reach --poses 'x,y,z,w,p,r;...' --model <label|def> [--keep-solutions n] [--json]"
+                     rgx reach --poses 'x,y,z,w,p,r;...' --model <label|def> [--keep-solutions n] [--limits-file <json>] [--json]"
                 );
                 return ExitCode::from(2);
             }
@@ -140,10 +151,43 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let options = ReachOptions {
+    let mut options = ReachOptions {
         keep_solutions: keep,
         ..ReachOptions::default()
     };
+    if let Some(path) = limits_path {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("cannot read {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let table = match rgx_kin::limits::LimitTable::from_json(&text) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("INVALID {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match table.get(&model.name) {
+            Ok(limits) => {
+                options.ik.limits = Some(limits.as_ik_limits());
+                let src = if limits.source.is_empty() {
+                    "无出处注记".to_string()
+                } else {
+                    limits.source.clone()
+                };
+                println!("limits: 机型 {} 用表内限位（{src}）", model.name);
+            }
+            Err(e) => {
+                // 明确失败，不回落成「不限位」——那会把「没查」说成「能到」
+                eprintln!("{e}");
+                eprintln!("  表内机型：{:?}", table.model_names());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let report = check_points(&model, &points, &options);
 
     if json {
@@ -160,6 +204,7 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
                     ReachVerdict::Unreachable { best_pos_mm, best_ori_deg } => {
                         (false, None, *best_pos_mm, *best_ori_deg)
                     }
+                    ReachVerdict::OutsideLimits { .. } => (false, None, f64::NAN, f64::NAN),
                 };
                 serde_json::json!({
                     "label": p.label,
@@ -175,6 +220,7 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
             "unreachable": report.unreachable(),
             "ratio": report.ratio(),
             "calibrated": false,
+            "limits_applied": options.ik.limits.is_some(),
         });
         println!("{out}");
     } else {
@@ -190,20 +236,16 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
                             v.join(",")
                         })
                         .unwrap_or_default();
-                    // 关节角超出 ±720° 说明求解器跑到多圈外：位姿确实到了，但这个解
-                    // 在真机上不可用（会撞线缆/超行程）。标出来，不当作干净的 OK。
-                    let wild = solutions
-                        .first()
-                        .map(|s| s.joints.iter().any(|v| v.abs() > 720.0))
-                        .unwrap_or(false);
-                    if wild {
-                        println!(
-                            "  WARN {:<8} joints=[{j}] ← 关节角超出 ±720°，位姿可达但解不实用",
-                            p.label
-                        );
-                    } else {
-                        println!("  OK   {:<8} joints=[{j}]", p.label);
-                    }
+                    // IK 输出已归一化到 (-180,180]（多圈解在真机上与单圈等价），
+                    // 所以这里不会出现「11858°」那类解；「够得着但解不合法」
+                    // 由 LIMIT 档（关节限位）承担。
+                    println!("  OK   {:<8} joints=[{j}]", p.label);
+                }
+                ReachVerdict::OutsideLimits { solutions_found } => {
+                    println!(
+                        "  LIMIT {:<7} 位姿够得着，但 {solutions_found} 个解都超出关节限位",
+                        p.label
+                    );
                 }
                 ReachVerdict::Unreachable {
                     best_pos_mm,

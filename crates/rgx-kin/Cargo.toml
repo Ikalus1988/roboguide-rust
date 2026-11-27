@@ -8,3 +8,4 @@ repository.workspace = true
 description = "Kinematics core: DH model library, FK/IK, interpolation, cycle-time estimator (P3, strangler-replaced)"
 
 [dependencies]
+serde_json = "1"

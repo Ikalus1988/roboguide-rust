@@ -12740,6 +12740,9 @@ version = "0.1.0-dev.20261124"
 [[package]]
 name = "rgx-kin"
 version = "0.1.0-dev.20261124"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "rgx-viz"

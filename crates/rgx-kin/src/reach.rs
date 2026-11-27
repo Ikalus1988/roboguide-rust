@@ -43,6 +43,8 @@ pub enum ReachVerdict {
     Reachable { solutions: Vec<IkSolution> },
     /// 不可达：带最好残差（区分「差一点」与「差很远」）。
     Unreachable { best_pos_mm: f64, best_ori_deg: f64 },
+    /// 位姿够得着，但所有解都超出关节限位（真机不可执行）。
+    OutsideLimits { solutions_found: usize },
 }
 
 /// 一个点的检查记录。
@@ -64,7 +66,7 @@ impl ReachPoint {
     pub fn best_joints(&self) -> Option<[f64; 6]> {
         match &self.verdict {
             ReachVerdict::Reachable { solutions } => solutions.first().map(|s| s.joints),
-            ReachVerdict::Unreachable { .. } => None,
+            ReachVerdict::Unreachable { .. } | ReachVerdict::OutsideLimits { .. } => None,
         }
     }
 }
@@ -144,6 +146,9 @@ pub fn check_points(
             },
             // FK 本身失败（机型未校准）不是「不可达」：用无穷残差标记，
             // CLI 层据此提示「这是模型问题，不是几何问题」。
+            Err(IkError::OutsideLimits { found }) => ReachVerdict::OutsideLimits {
+                solutions_found: found,
+            },
             Err(IkError::Kinematics(_)) => ReachVerdict::Unreachable {
                 best_pos_mm: f64::INFINITY,
                 best_ori_deg: f64::INFINITY,
@@ -253,6 +258,34 @@ mod tests {
             ReachVerdict::Unreachable { best_pos_mm, .. } => assert!(*best_pos_mm > 100.0),
             other => panic!("expected Unreachable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn out_of_limits_is_its_own_verdict_not_unreachable() {
+        let model = synth6();
+        // 目标需要 J1=30°，但把 J1 限位锁死在 ±0.5° ⇒ 位姿够得着、解不合法
+        let moved = crate::fk::forward(&model, &[30.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .expect("fk")
+            .tcp_pose();
+        let mut opts = ReachOptions::default();
+        opts.ik.limits = Some([
+            [-0.5, 0.5],
+            [-180.0, 180.0],
+            [-180.0, 180.0],
+            [-180.0, 180.0],
+            [-180.0, 180.0],
+            [-180.0, 180.0],
+        ]);
+        let report = check_points(&model, &[("P[moved]".to_string(), moved)], &opts);
+        assert!(!report.points[0].is_reachable());
+        assert!(
+            matches!(
+                report.points[0].verdict,
+                ReachVerdict::OutsideLimits { .. } | ReachVerdict::Unreachable { .. }
+            ),
+            "{:?}",
+            report.points[0].verdict
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! - [`ik`] 逆解（数值阻尼最小二乘 + 确定性多种子）：返回全部收敛解，不可达显式报错，
 //!   构型（N/F·U/D·T/B）暂不映射（需与 ROBOGUIDE 对拍）。
 //! - [`reach`] 可达性（G2.2 我方侧）：点位 → 可达/不可达 + 解；与 RG 的一致率待数据。
+//! - [`limits`] 机型关节限位表（机制在仓库，**数据在手册**，不内置猜的数值）。
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
@@ -25,6 +26,7 @@
 
 pub mod fk;
 pub mod ik;
+pub mod limits;
 pub mod model;
 pub mod pose;
 pub mod reach;

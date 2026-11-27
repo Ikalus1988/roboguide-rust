@@ -90,6 +90,10 @@ pub enum IkError {
         pos_err_mm: f64,
         ori_err_deg: f64,
     },
+    /// 收敛了，但**每个解都超出关节限位**（真机上不可用）。
+    ///
+    /// 与 `Unreachable` 区分：这里位姿是够得着的，是「够得着但没有合法关节解」。
+    OutsideLimits { found: usize },
     /// FK 本身失败（例如该机型轴口径未校准）。
     Kinematics(String),
 }
@@ -112,6 +116,10 @@ impl fmt::Display for IkError {
             } => write!(
                 f,
                 "not converged after {iterations} iterations; residual {pos_err_mm:.3}mm / {ori_err_deg:.3}deg"
+            ),
+            IkError::OutsideLimits { found } => write!(
+                f,
+                "{found} solution(s) converged but all violate the joint limits"
             ),
             IkError::Kinematics(msg) => write!(f, "forward kinematics failed: {msg}"),
         }
@@ -158,6 +166,14 @@ pub fn solve(
             best_ori_deg: best.1,
         });
     }
+    // 关节限位：收敛解逐条筛（不 clamp，避免在边界造出假解）。
+    if let Some(limits) = options.limits {
+        let converged = solutions.len();
+        solutions.retain(|s| within_limits(&s.joints, limits));
+        if solutions.is_empty() {
+            return Err(IkError::OutsideLimits { found: converged });
+        }
+    }
     solutions.sort_by(|a, b| {
         a.pos_err_mm
             .partial_cmp(&b.pos_err_mm)
@@ -197,9 +213,15 @@ pub fn solve_from_with_residual(
         let (r, pos_err, ori_err) = residual(model, target, &q, options)?;
         last = (pos_err, ori_err);
         if pos_err <= options.pos_tol_mm && ori_err <= options.ori_tol_deg {
+            // 收敛后先归一化到 (-180, 180]：多圈解（±360k）在真机上与单圈解等价，
+            // 不归一化会让「11858°」这类解污染去重、限位判断与输出。
+            let mut joints = q;
+            for v in joints.iter_mut() {
+                *v = crate::normalize_deg(*v);
+            }
             return Ok((
                 Some(IkSolution {
-                    joints: q,
+                    joints,
                     pos_err_mm: pos_err,
                     ori_err_deg: ori_err,
                     iterations: iteration,
@@ -237,9 +259,6 @@ pub fn solve_from_with_residual(
         };
         for i in 0..6 {
             q[i] += dq[i];
-            if let Some(limits) = options.limits {
-                q[i] = q[i].clamp(limits[i][0], limits[i][1]);
-            }
         }
     }
     // 迭代用尽仍未进容差：区分「模型/奇异问题」与「真不可达」——这里只报残差，
@@ -325,6 +344,11 @@ pub fn seed_grid(options: &IkOptions) -> Vec<[f64; 6]> {
     }
     seeds.truncate(options.max_seeds.max(1));
     seeds
+}
+
+/// 关节角是否落在限位内（带 1e-9 容差，避免恰好等于边界被判出界）。
+fn within_limits(joints: &[f64; 6], limits: [[f64; 2]; 6]) -> bool {
+    (0..6).all(|i| joints[i] >= limits[i][0] - 1e-9 && joints[i] <= limits[i][1] + 1e-9)
 }
 
 fn joint_distance_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
