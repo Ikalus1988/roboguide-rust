@@ -12716,6 +12716,7 @@ version = "0.1.0-dev.20261124"
 dependencies = [
  "rgx-drive",
  "rgx-fmt",
+ "rgx-geom",
  "rgx-kin",
  "serde_json",
 ]

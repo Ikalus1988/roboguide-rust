@@ -15,4 +15,5 @@ path = "src/main.rs"
 rgx-drive = { path = "../rgx-drive" }
 rgx-fmt = { path = "../rgx-fmt" }
 rgx-kin = { path = "../rgx-kin" }
+rgx-geom = { path = "../rgx-geom" }
 serde_json = "1"

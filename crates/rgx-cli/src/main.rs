@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 use rgx_drive::golden::{self, DiffTolerances};
 
+mod mcp;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -52,6 +54,8 @@ fn main() -> ExitCode {
         ["kin", "fk", model, rest @ ..] => kin_fk(model, rest),
         ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
         ["kin", "traj", spec, rest @ ..] => kin_traj(Path::new(spec), rest),
+        ["plan", spec, rest @ ..] => kin_plan(Path::new(spec), rest),
+        ["mcp"] => ExitCode::from(mcp::serve() as u8),
         _ => {
             print_usage();
             ExitCode::from(2)
@@ -61,7 +65,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
     );
 }
 
@@ -1463,59 +1467,16 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
         i += 1;
     }
 
-    let is_ls = spec
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
-    let moves = if is_ls {
-        let raw = match std::fs::read(spec) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("cannot read {}: {e}", spec.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        let ls = match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("INVALID {}: {e}", spec.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        match moves_from_ls(&ls, assume_seconds) {
-            Ok(conv) => {
-                for note in &conv.notes {
-                    println!("note: {note}");
-                }
-                conv.moves
-            }
-            Err(e) => {
-                eprintln!("INVALID {}: {e}", spec.display());
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        let text = match std::fs::read_to_string(spec) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("cannot read {}: {e}", spec.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        let doc: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("INVALID {}: {e}", spec.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        match parse_moves(&doc) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("INVALID {}: {e}", spec.display());
-                return ExitCode::FAILURE;
-            }
+    let (moves, notes) = match load_moves(spec, assume_seconds) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
         }
     };
+    for note in &notes {
+        println!("note: {note}");
+    }
 
     let model = match model_spec {
         Some(spec) => match kin_resolve_model(spec) {
@@ -1742,9 +1703,26 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
         by_index.insert(p.index, p);
     }
 
+    // 会影响位姿但 .ls 里给不出数值的语句：CALL（子程序在别的文件）、
+    // UTOOL_NUM/UFRAME_NUM（帧切换，帧定义在控制器）、PR（位置寄存器值不在 .ls）。
+    let mut calls = 0usize;
+    let mut frame_switches = 0usize;
+    for st in &ls.statements {
+        if let StatementKind::Other = st.kind {
+            let raw_line = st.raw.to_ascii_uppercase();
+            if raw_line.contains("CALL") {
+                calls += 1;
+            }
+            if raw_line.contains("UTOOL_NUM") || raw_line.contains("UFRAME_NUM") {
+                frame_switches += 1;
+            }
+        }
+    }
+
     let mut moves = Vec::new();
     let mut notes = Vec::new();
     let mut prev: Option<EndState> = None;
+    let mut framed_positions = 0usize;
     let mut pending_via: Option<rgx_fmt::ls::PosRef> = None;
     let mut assumed = 0usize;
 
@@ -1752,6 +1730,23 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
         let StatementKind::Motion(m) = &st.kind else {
             continue;
         };
+        // 位置寄存器：值在控制器（$PR），.ls 里没有 → 不猜
+        if let Some(pr) = m.pos_refs.iter().find(|r| r.reg) {
+            return Err(format!(
+                "位置寄存器 PR[{}] 的值不在 .ls 里（需要控制器读 $PR），无法定位目标：{}",
+                pr.index,
+                st.raw.trim()
+            ));
+        }
+        // 目标偏移（Tool_Offset/Offset 带 PR）会改位姿，偏移量同样拿不到
+        let tail = m.rest.to_ascii_uppercase();
+        if tail.contains("TOOL_OFFSET") || tail.contains("OFFSET") {
+            return Err(format!(
+                "运动语句带偏移（Tool_Offset/Offset，值来自 PR），无法定位目标：{}",
+                st.raw.trim()
+            ));
+        }
+
         // FANUC 的圆弧写成两行：`C P[3]` + `C P[4] speed term ;`。
         // 单独的 `C P[n]`（无速度）是 via 的续行，不是一条能采样的运动。
         let is_circle_continuation = matches!(m.motion, MotionType::Circle | MotionType::Arc)
@@ -1835,6 +1830,9 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
             })
         };
         let to_rec = record_of(to_ref)?;
+        if to_rec.uf != 0 || to_rec.ut != 0 {
+            framed_positions += 1;
+        }
 
         let segment = match m.motion {
             MotionType::Joint => {
@@ -1952,6 +1950,21 @@ fn moves_from_ls(ls: &rgx_fmt::ls::LsFile, assume_seconds: Option<f64>) -> Resul
             "{assumed} 条运动的速度用 --assume-seconds 假设成固定时长（不是控制器真实速度）"
         ));
     }
+    if calls > 0 {
+        notes.push(format!(
+            "{calls} 条 CALL 子程序未展开（子程序在别的 .ls 里）⇒ 采样到的轨迹不完整"
+        ));
+    }
+    if framed_positions > 0 {
+        notes.push(format!(
+            "{framed_positions} 个位置记录了非零 UF/UT：当前按原始 XYZWPR 采样，未应用用户/工具帧（需要 $MNUFRAME/$MNUTOOL 数据）"
+        ));
+    }
+    if frame_switches > 0 && framed_positions == 0 {
+        notes.push(format!(
+            "程序里有 {frame_switches} 处 UTOOL_NUM/UFRAME_NUM 切换，但位置记录都是 UF0/UT0"
+        ));
+    }
     Ok(LsMoves { moves, notes })
 }
 
@@ -1959,6 +1972,408 @@ fn pose_of(xyzwpr: &[f64; 6]) -> rgx_kin::pose::Pose {
     rgx_kin::pose::Pose::new(
         xyzwpr[0], xyzwpr[1], xyzwpr[2], xyzwpr[3], xyzwpr[4], xyzwpr[5],
     )
+}
+
+// ---------- 一条命令端到端：rgx plan ----------
+//
+// 程序（.ls / 指令 JSON）→ 运动指令 → 采样（含 FK）→ 可选「TCP 路径 vs 障碍物」
+// 三角网碰撞（rgx-geom 的真实 tri-tri 窄相，不是包围盒粗筛）→ traj.jsonl + 摘要。
+//
+// 口径（都写在输出里，不静默）：
+// - FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ J 段 TCP 只当结构验证；
+// - 碰撞对象是**TCP 点的一个八面体标记**（半径 --tcp-radius），不是机器人本体网格；
+//   本体网格（.csb）还没解析，这里说清楚「碰撞的是刀尖路径」。
+
+/// 程序/指令 JSON → 运动指令（`kin traj` 与 `kin plan` 共用）。
+fn load_moves(
+    spec: &Path,
+    assume_seconds: Option<f64>,
+) -> Result<(Vec<rgx_kin::traj::Move>, Vec<String>), String> {
+    let is_ls = spec
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
+    if is_ls {
+        let raw =
+            std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
+        let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
+            .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
+        let conv = moves_from_ls(&ls, assume_seconds)
+            .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
+        return Ok((conv.moves, conv.notes));
+    }
+    let text = std::fs::read_to_string(spec)
+        .map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
+    let moves = parse_moves(&doc).map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
+    Ok((moves, Vec::new()))
+}
+
+/// 障碍物网格：`{"vertices":[[x,y,z]...],"triangles":[[i,j,k]...]}` 或
+/// `{"triangle_soup":[[[x,y,z],[x,y,z],[x,y,z]],...]}`（单位 mm）。
+fn load_obstacle(path: &Path) -> Result<(rgx_geom::TriMesh, rgx_geom::Bvh), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("INVALID {}: {e}", path.display()))?;
+    let point = |v: &serde_json::Value| -> Result<[f64; 3], String> {
+        let a = v.as_array().ok_or("point must be [x,y,z]")?;
+        if a.len() != 3 {
+            return Err("point must have 3 numbers".into());
+        }
+        let mut p = [0.0; 3];
+        for i in 0..3 {
+            p[i] = a[i].as_f64().ok_or("point coordinate must be a number")?;
+        }
+        Ok(p)
+    };
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    if let Some(soup) = doc.get("triangle_soup").and_then(|s| s.as_array()) {
+        for tri in soup {
+            let t = tri
+                .as_array()
+                .ok_or("triangle_soup item must be 3 points")?;
+            if t.len() != 3 {
+                return Err("triangle_soup item must have 3 points".into());
+            }
+            let base = vertices.len() as u32;
+            for v in t {
+                vertices.push(point(v)?);
+            }
+            triangles.push([base, base + 1, base + 2]);
+        }
+    } else {
+        let vs = doc
+            .get("vertices")
+            .and_then(|v| v.as_array())
+            .ok_or("obstacle needs 'vertices' or 'triangle_soup'")?;
+        for v in vs {
+            vertices.push(point(v)?);
+        }
+        let ts = doc
+            .get("triangles")
+            .and_then(|t| t.as_array())
+            .ok_or("obstacle needs 'triangles' with 'vertices'")?;
+        for t in ts {
+            let a = t.as_array().ok_or("triangle must be [i,j,k]")?;
+            if a.len() != 3 {
+                return Err("triangle must have 3 indices".into());
+            }
+            let mut idx = [0u32; 3];
+            for i in 0..3 {
+                let v = a[i]
+                    .as_u64()
+                    .ok_or("triangle index must be a non-negative int")?;
+                idx[i] = v as u32;
+            }
+            triangles.push(idx);
+        }
+    }
+    let mesh = rgx_geom::TriMesh::new(vertices, triangles).map_err(|e| format!("bad mesh: {e}"))?;
+    let bvh = rgx_geom::Bvh::build(&mesh);
+    Ok((mesh, bvh))
+}
+
+/// TCP 标记（八面体，半径 `r`）：碰撞的是刀尖路径，不是机器人本体。
+fn tcp_marker(radius_mm: f64) -> Result<(rgx_geom::TriMesh, rgx_geom::Bvh), String> {
+    let r = radius_mm;
+    let verts = vec![
+        [r, 0.0, 0.0],
+        [-r, 0.0, 0.0],
+        [0.0, r, 0.0],
+        [0.0, -r, 0.0],
+        [0.0, 0.0, r],
+        [0.0, 0.0, -r],
+    ];
+    let tris = vec![
+        [0, 2, 4],
+        [2, 1, 4],
+        [1, 3, 4],
+        [3, 0, 4],
+        [2, 0, 5],
+        [1, 2, 5],
+        [3, 1, 5],
+        [0, 3, 5],
+    ];
+    let mesh = rgx_geom::TriMesh::new(verts, tris).map_err(|e| format!("bad marker: {e}"))?;
+    let bvh = rgx_geom::Bvh::build(&mesh);
+    Ok((mesh, bvh))
+}
+
+/// `plan <program.ls|moves.json> [--dt ms] [--model] [--out jsonl] [--obstacle mesh.json]
+///  [--tcp-radius mm] [--gap mm] [--cnt stop|reject] [--assume-seconds d] [--json]`
+fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
+    use rgx_kin::traj::CntPolicy;
+
+    let mut dt_ms = 50.0_f64;
+    let mut model_spec: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut obstacle_path: Option<&str> = None;
+    let mut tcp_radius = 20.0_f64;
+    let mut gap = 0.0_f64;
+    let mut cnt = CntPolicy::Reject;
+    let mut assume_seconds: Option<f64> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--dt" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("--dt needs milliseconds");
+                    return ExitCode::from(2);
+                };
+                dt_ms = v;
+            }
+            "--model" | "-m" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--model needs a value");
+                    return ExitCode::from(2);
+                };
+                model_spec = Some(v);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--out needs a file path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(v);
+            }
+            "--obstacle" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("--obstacle needs a mesh JSON path");
+                    return ExitCode::from(2);
+                };
+                obstacle_path = Some(v);
+            }
+            "--tcp-radius" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("--tcp-radius needs mm");
+                    return ExitCode::from(2);
+                };
+                tcp_radius = v;
+            }
+            "--gap" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("--gap needs mm");
+                    return ExitCode::from(2);
+                };
+                gap = v;
+            }
+            "--assume-seconds" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<f64>().ok()) else {
+                    eprintln!("--assume-seconds needs a number");
+                    return ExitCode::from(2);
+                };
+                assume_seconds = Some(v);
+            }
+            "--cnt" => {
+                i += 1;
+                match args.get(i).copied() {
+                    Some("stop") => cnt = CntPolicy::StopAtTarget,
+                    Some("reject") => cnt = CntPolicy::Reject,
+                    _ => {
+                        eprintln!("--cnt takes 'stop' or 'reject'");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--json" => json = true,
+            other => {
+                eprintln!("unknown flag {other}");
+                eprintln!(
+                    "usage: rgx plan <program.ls|moves.json> [--dt ms] [--model <label|def>] \
+                     [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] \
+                     [--cnt stop|reject] [--assume-seconds d] [--json]"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (moves, notes) = match load_moves(spec, assume_seconds) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for note in &notes {
+        println!("note: {note}");
+    }
+
+    let model = match model_spec {
+        Some(s) => match kin_resolve_model(s) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let obstacle = match obstacle_path {
+        Some(p) => match load_obstacle(Path::new(p)) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let marker = if obstacle.is_some() {
+        match tcp_marker(tcp_radius) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let dt_s = dt_ms / 1000.0;
+    let mut lines = String::new();
+    let mut total_s = 0.0;
+    let mut total_samples = 0usize;
+    let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY];
+    let mut bbox_max = [f64::NEG_INFINITY; 3];
+    let mut violations: Vec<(usize, usize, [f64; 3])> = Vec::new();
+
+    for (idx, mv) in moves.iter().enumerate() {
+        let samples = match mv.sample_with(model.as_ref(), dt_s, cnt) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("move {idx}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        total_s += mv.duration_s().unwrap_or(0.0);
+        total_samples += samples.len();
+        for (k, s) in samples.iter().enumerate() {
+            if let Some(p) = s.tcp {
+                for a in 0..3 {
+                    let v = [p.x, p.y, p.z][a];
+                    bbox[a] = bbox[a].min(v);
+                    bbox_max[a] = bbox_max[a].max(v);
+                }
+                if let (Some((obs_mesh, obs_bvh)), Some((mk_mesh, mk_bvh))) = (&obstacle, &marker) {
+                    let placed_marker = rgx_geom::PlacedMesh::new(
+                        mk_mesh,
+                        mk_bvh,
+                        rgx_geom::Transform::from_translation([p.x, p.y, p.z])
+                            .unwrap_or_else(|_| rgx_geom::Transform::identity()),
+                    );
+                    let placed_obs = rgx_geom::PlacedMesh::new(
+                        obs_mesh,
+                        obs_bvh,
+                        rgx_geom::Transform::identity(),
+                    );
+                    match rgx_geom::colliding_pairs_realtime(&placed_marker, &placed_obs, gap) {
+                        Ok(pairs) if !pairs.is_empty() => {
+                            violations.push((idx, k, [p.x, p.y, p.z]))
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("collision check failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                let row = serde_json::json!({
+                    "move": idx,
+                    "i": k,
+                    "t_s": s.t_s,
+                    "s": s.s,
+                    "tcp": {"x": p.x, "y": p.y, "z": p.z, "w": p.w, "p": p.p, "r": p.r},
+                    "joints": s.joints,
+                    "blend_ignored": s.blend_ignored,
+                });
+                lines.push_str(&row.to_string());
+                lines.push('\n');
+            }
+        }
+    }
+
+    if let Some(path) = out_path {
+        if let Err(e) = std::fs::write(path, &lines) {
+            eprintln!("cannot write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("wrote {total_samples} samples to {path}");
+    }
+
+    let has_obstacle = obstacle.is_some();
+    if json {
+        let manifest = serde_json::json!({
+            "program": spec.display().to_string(),
+            "moves": moves.len(),
+            "samples": total_samples,
+            "duration_s": total_s,
+            "dt_ms": dt_ms,
+            "fk_model": model.as_ref().map(|m| m.name.clone()),
+            "tcp_bbox": {"min": bbox, "max": bbox_max},
+            "collision": has_obstacle.then(|| serde_json::json!({
+                "tcp_radius_mm": tcp_radius,
+                "gap_mm": gap,
+                "check": "tcp marker (octahedron) vs obstacle mesh, tri-tri narrow phase",
+                "violations": violations.len(),
+                "first": violations.first().map(|(m, k, p)| serde_json::json!({
+                    "move": m, "sample": k, "tcp": p
+                })),
+            })),
+            "notes": notes,
+        });
+        println!("{manifest}");
+    } else {
+        println!(
+            "plan: moves={} samples={} duration={:.3}s dt={:.0}ms",
+            moves.len(),
+            total_samples,
+            total_s,
+            dt_ms
+        );
+        println!(
+            "  tcp bbox: min=({:.1}, {:.1}, {:.1}) max=({:.1}, {:.1}, {:.1})",
+            bbox[0], bbox[1], bbox[2], bbox_max[0], bbox_max[1], bbox_max[2]
+        );
+        if has_obstacle {
+            println!(
+                "  collision: tcp 标记 r={tcp_radius}mm vs 障碍物网格（tri-tri 窄相, gap={gap}mm）"
+            );
+            if violations.is_empty() {
+                println!("  CLEAR");
+            } else {
+                println!("  {} 个采样点碰撞（刀尖路径撞障碍物）", violations.len());
+                for (m, k, p) in violations.iter().take(5) {
+                    println!(
+                        "    move {m} sample {k} tcp=({:.1}, {:.1}, {:.1})",
+                        p[0], p[1], p[2]
+                    );
+                }
+            }
+        }
+        if model.is_some() {
+            println!("  note: J 段 TCP 由 FK 推出，运动学尚未与 ROBOGUIDE 校准（issue #2 S4）");
+        }
+        println!("  note: 碰撞对象是 TCP 标记，不是机器人本体网格（.csb 未解析）");
+    }
+
+    if !violations.is_empty() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -2076,6 +2491,72 @@ mod tests {
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
         let err = moves_from_ls(&ls, None).expect_err("J to XYZWPR needs IK");
         assert!(err.contains("IK"), "{err}");
+    }
+
+    #[test]
+    fn ls_position_register_and_offset_are_rejected() {
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L PR[1] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let err = moves_from_ls(&ls, None).expect_err("PR target must be rejected");
+        assert!(err.contains("PR[1]"), "{err}");
+
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L P[3] 200mm/sec FINE Tool_Offset,PR[2]    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let err = moves_from_ls(&ls, None).expect_err("offset must be rejected");
+        assert!(err.contains("偏移"), "{err}");
+    }
+
+    #[test]
+    fn ls_call_and_frames_are_reported_not_swallowed() {
+        let src = synth_ls(
+            CART_POS,
+            "   1:  CALL SUB1    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let conv = moves_from_ls(&ls, None).expect("call must not block sampling");
+        assert!(
+            conv.notes.iter().any(|n| n.contains("CALL")),
+            "{:?}",
+            conv.notes
+        );
+        // 夹具里 UF:0/UT:1 ⇒ 必须提示帧未应用
+        assert!(
+            conv.notes.iter().any(|n| n.contains("未应用用户/工具帧")),
+            "{:?}",
+            conv.notes
+        );
+    }
+
+    #[test]
+    fn tcp_marker_collides_only_where_the_box_is() {
+        use rgx_geom::{PlacedMesh, Transform, colliding_pairs_realtime};
+        // 夹具在仓库根 tests/fixtures/（crate 的 CWD 是 crates/rgx-cli）
+        let obstacle_path = format!(
+            "{}/../../tests/fixtures/obstacle_box_synth.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let (obs, obs_bvh) =
+            load_obstacle(Path::new(&obstacle_path)).expect("fixture obstacle must load");
+        let (mk, mk_bvh) = tcp_marker(20.0).expect("marker");
+        let hit = |p: [f64; 3]| {
+            let marker = PlacedMesh::new(&mk, &mk_bvh, Transform::from_translation(p).expect("t"));
+            let boxm = PlacedMesh::new(&obs, &obs_bvh, Transform::identity());
+            !colliding_pairs_realtime(&marker, &boxm, 0.0)
+                .expect("collide")
+                .is_empty()
+        };
+        assert!(hit([550.0, 0.0, 365.0]), "盒子内部的点必须判撞");
+        assert!(!hit([465.0, 0.0, 365.0]), "盒子外的点不应判撞");
     }
 
     #[test]
