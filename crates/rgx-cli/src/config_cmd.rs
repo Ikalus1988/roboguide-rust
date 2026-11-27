@@ -63,9 +63,9 @@ pub fn run(args: &[&str]) -> ExitCode {
         println!("joints=[{spec}]");
         println!("config = {cfg}");
         println!(
-            "note: 用 ConfigConvention::synthetic_default 推导（front 区间 {:?}、J3 符号 {}、J5 符号 {}）——\
+            "note: 用 ConfigConvention::synthetic_default 推导（{}）——\
              这套约定是**合成值，未与 ROBOGUIDE 对拍**；FANUC 口径需 S4 数据校准",
-            conv.front_j1_range, conv.up_j3_sign, conv.top_j5_sign
+            conv.describe()
         );
         return ExitCode::SUCCESS;
     }

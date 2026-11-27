@@ -96,7 +96,7 @@ fn tool_specs() -> Value {
                 "seed": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
                          "description": "可选：只从这一颗种子解（便于复现）"},
                 "config": {"type": "string", "description": "可选：想要的构型串，如 'N U T, 0, 0, 0'；给了就按解支筛解并报出被滤掉的解"},
-                "convention": {"type": "string", "description": "可选：约定 JSON 路径（front_j1_range/up_j3_sign/top_j5_sign/turn_zero_deg/turn_sign/calibrated）；不给就用合成约定（未对拍）"}
+                "convention": {"type": "string", "description": "可选：约定 JSON 路径（front/up/top 各 {axis, threshold} + turn_zero_deg/turn_sign/calibrated）；不给就用合成约定（未对拍）"}
             }, "required": ["model", "pose"]}
         },
         {

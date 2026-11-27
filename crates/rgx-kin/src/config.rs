@@ -198,17 +198,28 @@ impl std::error::Error for ConfigError {}
 
 /// 推导构型所需的**机型约定**（全部显式，不给就报错）。
 ///
+/// 形状是**数据拟合出来的**（2026-11-27 用 S4 的 42 姿实测数据反解）：每个字母
+/// （F/N、U/D、T/B）由**某个关节轴的值**决定——值 > 阈值 ⇒ 正支（F/U/T），否则反支
+/// （N/D/B）。**决定字母的轴不固定**：有的机器 F/N 跟 J1 走，有的跟 J5 走（实测那台
+/// 就是 J5），所以「轴号 + 阈值」都是参数。
+///
 /// 每一项都对应一个「必须与 ROBOGUIDE 对拍」的自由度。`synthetic_default` 只用于
 /// 合成夹具与单元测试。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConfigConvention {
-    /// J1 落在什么区间算 F（front）；落在补区间算 N。
-    pub front_j1_range: (f64, f64),
-    /// 肘部：J3 取什么符号算 U（`+1.0` = J3 ≥ 0 算 U）。
-    pub up_j3_sign: f64,
-    /// 腕部：J5 取什么符号算 T（`+1.0` = J5 ≥ 0 算 T）。
-    pub top_j5_sign: f64,
-    /// 每个关节角的 turn 零点（度）：`turn = floor((j - zero)/360)` 之后再按 `turn_sign` 取符号。
+    /// F/N 由哪个轴决定（0 = J1 … 5 = J6）。
+    pub front_axis: usize,
+    /// F/N 的阈值：轴值 > 阈值 ⇒ F，否则 N。
+    pub front_threshold: f64,
+    /// U/D 由哪个轴决定。
+    pub up_axis: usize,
+    /// U/D 的阈值：轴值 > 阈值 ⇒ U，否则 D。
+    pub up_threshold: f64,
+    /// T/B 由哪个轴决定。
+    pub top_axis: usize,
+    /// T/B 的阈值：轴值 > 阈值 ⇒ T，否则 B。
+    pub top_threshold: f64,
+    /// 每个关节角的 turn 零点（度）。
     pub turn_zero_deg: [f64; 6],
     /// turn 符号（FANUC 是右手系；这里显式给，避免和关节方向混在一起）。
     pub turn_sign: f64,
@@ -217,12 +228,16 @@ pub struct ConfigConvention {
 }
 
 impl ConfigConvention {
-    /// **只给合成夹具/单测用**：`synthetic = true`，界线随便划。
+    /// **只给合成夹具/单测用**：`synthetic = true`，三个字母各按「对应轴的正负」
+    /// 占位（**真实机型不一定是这个轴**——实测那台的 F/N 跟 J5 走，见拟合脚本）。
     pub fn synthetic_default() -> ConfigConvention {
         ConfigConvention {
-            front_j1_range: (-90.0, 90.0),
-            up_j3_sign: 1.0,
-            top_j5_sign: 1.0,
+            front_axis: 0,
+            front_threshold: 0.0,
+            up_axis: 2,
+            up_threshold: 0.0,
+            top_axis: 4,
+            top_threshold: 0.0,
             turn_zero_deg: [0.0; 6],
             turn_sign: 1.0,
             synthetic: true,
@@ -231,20 +246,18 @@ impl ConfigConvention {
 
     /// 关节角 → 构型。`synthetic` 为真时调用方必须把 `calibrated: false` 一起往外带。
     pub fn derive(&self, joints: &[f64; 6]) -> RobotConfig {
-        let front = self.front_j1_range.0 <= joints[0] && joints[0] <= self.front_j1_range.1;
-        let up = if self.up_j3_sign >= 0.0 {
-            joints[2] >= 0.0
-        } else {
-            joints[2] <= 0.0
+        let pick = |axis: usize, threshold: f64| -> bool {
+            let v = joints.get(axis).copied().unwrap_or(0.0);
+            v > threshold
         };
-        let top = if self.top_j5_sign >= 0.0 {
-            joints[4] >= 0.0
-        } else {
-            joints[4] <= 0.0
-        };
+        let front = pick(self.front_axis, self.front_threshold);
+        let up = pick(self.up_axis, self.up_threshold);
+        let top = pick(self.top_axis, self.top_threshold);
         let turn = |axis: usize| -> i32 {
             let rel = joints[axis] - self.turn_zero_deg[axis];
-            let raw = (rel / 360.0).floor() as i32;
+            // 整圈数取**最近整数**：关节角已归一化到 (−180,180]，用 floor 会把 −30° 算成
+            // −1 圈（2026-11-27 用 S4 的 42 姿实测数据抓到：控制器对 −30° 给的 turn 是 0）。
+            let raw = (rel / 360.0).round() as i32;
             if self.turn_sign >= 0.0 { raw } else { -raw }
         };
         RobotConfig {
@@ -257,18 +270,21 @@ impl ConfigConvention {
         }
     }
 
-    /// 从 JSON 载入约定（约定文件格式见 `docs/config.md` §4）。
+    /// 从 JSON 载入约定（约定文件格式见 `docs/config.md` §3）。
     ///
     /// ```json
     /// {
-    ///   "front_j1_range": [-90.0, 90.0],
-    ///   "up_j3_sign": 1.0,
-    ///   "top_j5_sign": 1.0,
+    ///   "front": {"axis": 5, "threshold": 0.0},
+    ///   "up":    {"axis": 3, "threshold": 0.0},
+    ///   "top":   {"axis": 5, "threshold": 0.0},
     ///   "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     ///   "turn_sign": 1.0,
     ///   "calibrated": false
     /// }
     /// ```
+    ///
+    /// - `axis` 是**关节号（1..6）**，不是下标（1 = J1）。
+    /// - 缺字段就报错并点名（不默默用默认值）。
     ///
     /// **缺 `calibrated` 或 `calibrated: false` ⇒ 载入的约定仍标记 synthetic**
     /// （未与 ROBOGUIDE 对拍）。只有显式写 `"calibrated": true` 才解除标记——
@@ -277,22 +293,28 @@ impl ConfigConvention {
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|e| ConfigError::BadConvention(e.to_string()))?;
         let bad = |m: String| ConfigError::BadConvention(m);
-        let num = |key: &str| -> Result<f64, ConfigError> {
-            doc.get(key)
+        // 每个字母一条规则：{"axis": <关节号 1..6>, "threshold": <数>}
+        let rule = |name: &str| -> Result<(usize, f64), ConfigError> {
+            let obj = doc
+                .get(name)
+                .ok_or_else(|| bad(format!("missing '{name}' rule")))?;
+            let axis = obj
+                .get("axis")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| bad(format!("'{name}.axis' must be a joint number 1..6")))?
+                as usize;
+            if !(1..=6).contains(&axis) {
+                return Err(bad(format!("'{name}.axis' must be 1..6, got {axis}")));
+            }
+            let threshold = obj
+                .get("threshold")
                 .and_then(|v| v.as_f64())
-                .ok_or_else(|| bad(format!("missing or non-numeric '{key}'")))
+                .ok_or_else(|| bad(format!("'{name}.threshold' must be a number")))?;
+            Ok((axis - 1, threshold))
         };
-        let front = doc
-            .get("front_j1_range")
-            .and_then(|v| v.as_array())
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| bad("'front_j1_range' must be [lo, hi]".to_string()))?;
-        let lo = front[0]
-            .as_f64()
-            .ok_or_else(|| bad("'front_j1_range[0]' must be a number".to_string()))?;
-        let hi = front[1]
-            .as_f64()
-            .ok_or_else(|| bad("'front_j1_range[1]' must be a number".to_string()))?;
+        let (front_axis, front_threshold) = rule("front")?;
+        let (up_axis, up_threshold) = rule("up")?;
+        let (top_axis, top_threshold) = rule("top")?;
         let zeros = doc
             .get("turn_zero_deg")
             .and_then(|v| v.as_array())
@@ -304,18 +326,38 @@ impl ConfigConvention {
                 .as_f64()
                 .ok_or_else(|| bad(format!("'turn_zero_deg[{i}]' must be a number")))?;
         }
+        let turn_sign = doc
+            .get("turn_sign")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| bad("'turn_sign' must be a number".to_string()))?;
         let calibrated = doc
             .get("calibrated")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         Ok(ConfigConvention {
-            front_j1_range: (lo, hi),
-            up_j3_sign: num("up_j3_sign")?,
-            top_j5_sign: num("top_j5_sign")?,
+            front_axis,
+            front_threshold,
+            up_axis,
+            up_threshold,
+            top_axis,
+            top_threshold,
             turn_zero_deg,
-            turn_sign: num("turn_sign")?,
+            turn_sign,
             synthetic: !calibrated,
         })
+    }
+
+    /// 人读一行（CLI 与日志用）：`F/N ← J5 > 0` 这种。
+    pub fn describe(&self) -> String {
+        format!(
+            "F/N ← J{} > {}；U/D ← J{} > {}；T/B ← J{} > {}",
+            self.front_axis + 1,
+            self.front_threshold,
+            self.up_axis + 1,
+            self.up_threshold,
+            self.top_axis + 1,
+            self.top_threshold
+        )
     }
 }
 
@@ -448,12 +490,12 @@ mod tests {
         let conv = ConfigConvention::synthetic_default();
         assert!(conv.synthetic, "默认约定必须自带「未校准」标记");
 
-        // J1=0（在 -90..90 内）⇒ F；J3≥0 ⇒ U；J5≥0 ⇒ T
-        let c = conv.derive(&[0.0, 0.0, 10.0, 0.0, 20.0, 0.0]);
+        // 合成占位：F/N ← J1>0；U/D ← J3>0；T/B ← J5>0
+        let c = conv.derive(&[10.0, 0.0, 10.0, 0.0, 20.0, 0.0]);
         assert!(c.front && c.up && c.top, "{c}");
 
-        // J1=120 ⇒ N；J3<0 ⇒ D；J5<0 ⇒ B
-        let c = conv.derive(&[120.0, 0.0, -10.0, 0.0, -20.0, 0.0]);
+        // J1=0 ⇒ N（阈值是「>」不是「>=」）；J3<0 ⇒ D；J5<0 ⇒ B
+        let c = conv.derive(&[0.0, 0.0, -10.0, 0.0, -20.0, 0.0]);
         assert!(!c.front && !c.up && !c.top, "{c}");
     }
 
@@ -462,9 +504,12 @@ mod tests {
         let conv = ConfigConvention::synthetic_default();
         let c = conv.derive(&[360.0, 0.0, 0.0, 720.0, 0.0, -360.0]);
         assert_eq!((c.turn_j1, c.turn_j4, c.turn_j6), (1, 2, -1));
-        // 负角度：floor 到更小的整数（-1° ⇒ turn -1）
+        // 负角度：取**最近整数**（−1° ⇒ turn 0，不是 floor 的 −1）
+        // （S4 的 42 姿实测：控制器对 −30° 给的 turn 就是 0，floor 会错报 −1）
         let c = conv.derive(&[-1.0, 0.0, 0.0, -1.0, 0.0, -1.0]);
-        assert_eq!((c.turn_j1, c.turn_j4, c.turn_j6), (-1, -1, -1));
+        assert_eq!((c.turn_j1, c.turn_j4, c.turn_j6), (0, 0, 0));
+        let c = conv.derive(&[-30.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(c.turn_j1, 0, "−30° 不是 −1 圈");
     }
 
     #[test]
@@ -472,12 +517,16 @@ mod tests {
         let mut conv = ConfigConvention::synthetic_default();
         let j = [30.0, 0.0, 5.0, 0.0, 5.0, 0.0];
         assert!(conv.derive(&j).front);
-        // 把「F 区间」挪到 (100, 200)，同一个角度就该变成 N
-        conv.front_j1_range = (100.0, 200.0);
+        // 把阈值挪到 50：同一个角度就该变成 N
+        conv.front_threshold = 50.0;
         assert!(!conv.derive(&j).front);
-        // 反向符号
-        conv.up_j3_sign = -1.0;
-        conv.top_j5_sign = -1.0;
+        // 换轴：F/N 改由 J5 决定（实测那台机器就是这样）
+        conv.front_axis = 4;
+        conv.front_threshold = 0.0;
+        assert!(conv.derive(&j).front, "J5=5 > 0 ⇒ F");
+        // 反向阈值
+        conv.up_threshold = 10.0;
+        conv.top_threshold = 10.0;
         let c = conv.derive(&j);
         assert!(!c.up && !c.top, "{c}");
     }
@@ -494,25 +543,25 @@ mod tests {
     #[test]
     fn select_by_branch_keeps_only_the_requested_branch() {
         let conv = ConfigConvention::synthetic_default();
-        // 合成约定下：J1=0/J3≥0/J5≥0 ⇒ F U T；J1=120/J3<0/J5<0 ⇒ N D B
-        let a = sol([0.0, 0.0, 10.0, 0.0, 20.0, 0.0], 0.5);
-        let b = sol([120.0, 0.0, -10.0, 0.0, -20.0, 0.0], 0.2);
+        // 合成约定下：J1>0 ⇒ F、J3>0 ⇒ U、J5>0 ⇒ T
+        let a = sol([0.0, 0.0, 10.0, 0.0, 20.0, 0.0], 0.5); // → N U T
+        let b = sol([120.0, 0.0, -10.0, 0.0, -20.0, 0.0], 0.2); // → F D B
         let sols = vec![a.clone(), b.clone()];
 
-        let want = RobotConfig::parse("F U T, 0, 0, 0").unwrap();
+        let want = RobotConfig::parse("N U T, 0, 0, 0").unwrap();
         let sel = select_by_branch(&sols, &want, &conv);
-        assert!(sel.found(), "F U T 支里应当有解");
+        assert!(sel.found(), "N U T 支里应当有解");
         assert_eq!(sel.in_branch.len(), 1);
         assert_eq!(sel.selected().unwrap().joints, a.joints);
         assert_eq!(sel.other_branches.len(), 1, "被过滤的解要一并报出来，不藏");
         assert_eq!(
             sel.other_branches[0].1,
-            RobotConfig::parse("N D B, 0, 0, 0").unwrap()
+            RobotConfig::parse("F D B, 0, 0, 0").unwrap()
         );
         assert!(sel.convention_synthetic, "合成约定必须自带未对拍标记");
 
         // 换一支：选中的应该是另一个解
-        let want2 = RobotConfig::parse("N D B, 0, 0, 0").unwrap();
+        let want2 = RobotConfig::parse("F D B, 0, 0, 0").unwrap();
         let sel2 = select_by_branch(&sols, &want2, &conv);
         assert_eq!(sel2.selected().unwrap().joints, b.joints);
     }
@@ -532,14 +581,22 @@ mod tests {
     #[test]
     fn convention_json_needs_explicit_calibration() {
         let json = r#"{
-            "front_j1_range": [-90.0, 90.0],
-            "up_j3_sign": 1.0,
-            "top_j5_sign": 1.0,
+            "front": {"axis": 5, "threshold": 0.0},
+            "up": {"axis": 3, "threshold": 0.0},
+            "top": {"axis": 5, "threshold": 0.0},
             "turn_zero_deg": [0,0,0,0,0,0],
             "turn_sign": 1.0
         }"#;
         let conv = ConfigConvention::from_json(json).expect("parse");
         assert!(conv.synthetic, "没写 calibrated ⇒ 仍然是未对拍");
+        // axis 是**关节号**（1..6）：5 ⇒ J5
+        assert_eq!(conv.front_axis, 4);
+        assert_eq!(conv.up_axis, 2);
+        assert!(
+            conv.describe().contains("F/N ← J5 > 0"),
+            "{}",
+            conv.describe()
+        );
 
         let calibrated = json.replace(
             "\"turn_sign\": 1.0",
@@ -549,11 +606,11 @@ mod tests {
         assert!(!conv2.synthetic, "显式 calibrated=true 才解除标记");
 
         // 缺字段必须点名，而不是默默用默认值
-        let broken = r#"{"front_j1_range": [-90, 90], "up_j3_sign": 1.0, "top_j5_sign": 1.0, "turn_zero_deg": [0,0,0,0,0,0], "turn_sign": 1.0}"#
-            .replace("\"top_j5_sign\": 1.0, ", "");
+        let broken = r#"{"front": {"axis": 5, "threshold": 0.0}, "up": {"axis": 3, "threshold": 0.0}, "top": {"axis": 5, "threshold": 0.0}, "turn_zero_deg": [0,0,0,0,0,0], "turn_sign": 1.0}"#
+            .replace("\"top\": {\"axis\": 5, \"threshold\": 0.0}, ", "");
         match ConfigConvention::from_json(&broken) {
             Err(ConfigError::BadConvention(msg)) => {
-                assert!(msg.contains("top_j5_sign"), "报错要点名缺哪个字段：{msg}")
+                assert!(msg.contains("'top'"), "报错要点名缺哪个字段：{msg}")
             }
             other => panic!("expected BadConvention, got {other:?}"),
         }

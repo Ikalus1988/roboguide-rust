@@ -51,6 +51,15 @@ fn json_bool(text: &str, key: &str) -> Option<bool> {
 
 const POSE: &str = "465,0,365,180,-90,0";
 
+/// 合成约定（与 `ConfigConvention::synthetic_default` 同形）：F/N ← J1>0，U/D ← J3>0，T/B ← J5>0。
+const CONVENTION_SYNTH: &str = r#"{
+    "front": {"axis": 1, "threshold": 0.0},
+    "up": {"axis": 3, "threshold": 0.0},
+    "top": {"axis": 5, "threshold": 0.0},
+    "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "turn_sign": 1.0
+}"#;
+
 #[test]
 fn selects_a_solution_from_the_requested_branch() {
     let (code, text) = rgx(&[
@@ -60,17 +69,16 @@ fn selects_a_solution_from_the_requested_branch() {
         "--pose",
         POSE,
         "--config",
-        "F D B, 0, 0, 0",
+        "N U T, 0, 0, 0",
         "--json",
     ]);
     assert_eq!(code, 0, "请求的支里有解时应成功：\n{text}");
     assert_eq!(json_bool(&text, "found"), Some(true));
     assert!(text.contains("\"selected_joints\":["), "{text}");
     assert!(
-        text.contains("\"selected_config\":\"F D B"),
+        text.contains("\"selected_config\":\"N U T"),
         "选中的解必须报出它落在哪一支：\n{text}"
     );
-    assert!(json_int(&text, "in_branch").is_none(), "in_branch 是数组");
     assert!(text.contains("\"in_branch\":[{"), "{text}");
     // 未对拍的东西必须自带标记
     assert_eq!(json_bool(&text, "convention_synthetic"), Some(true));
@@ -79,6 +87,7 @@ fn selects_a_solution_from_the_requested_branch() {
 
 #[test]
 fn reports_no_solution_in_branch_and_shows_the_filtered_ones() {
+    // 这个点位在合成约定下的解落在 N U T / F U B / F D B，F U T 这一支里没有解。
     let (code, text) = rgx(&[
         "kin",
         "ik",
@@ -86,7 +95,7 @@ fn reports_no_solution_in_branch_and_shows_the_filtered_ones() {
         "--pose",
         POSE,
         "--config",
-        "N U T, 0, 0, 0",
+        "F U T, 0, 0, 0",
         "--json",
     ]);
     assert_eq!(code, 1, "该支里没有解时应报失败（不是「不可达」）:\n{text}");
@@ -104,14 +113,10 @@ fn reports_no_solution_in_branch_and_shows_the_filtered_ones() {
 fn a_convention_file_must_opt_into_calibration() {
     // 约定文件里写 calibrated:true ⇒ 解除「未对拍」标记；不写就仍是合成值。
     let path = std::env::temp_dir().join("rgx_convention_test.json");
-    let calibrated = r#"{
-        "front_j1_range": [-90.0, 90.0],
-        "up_j3_sign": 1.0,
-        "top_j5_sign": 1.0,
-        "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "turn_sign": 1.0,
-        "calibrated": true
-    }"#;
+    let calibrated = CONVENTION_SYNTH.replace(
+        "\"turn_sign\": 1.0",
+        "\"turn_sign\": 1.0,\n    \"calibrated\": true",
+    );
     std::fs::write(&path, calibrated).expect("write convention");
     let (code, text) = rgx(&[
         "kin",
@@ -120,7 +125,7 @@ fn a_convention_file_must_opt_into_calibration() {
         "--pose",
         POSE,
         "--config",
-        "F D B, 0, 0, 0",
+        "N U T, 0, 0, 0",
         "--convention",
         &path.to_string_lossy(),
         "--json",
@@ -131,12 +136,7 @@ fn a_convention_file_must_opt_into_calibration() {
 
     // 缺 calibrated 字段 ⇒ 仍然标记 synthetic
     let path2 = std::env::temp_dir().join("rgx_convention_test_uncal.json");
-    std::fs::write(
-        &path2,
-        r#"{"front_j1_range": [-90.0, 90.0], "up_j3_sign": 1.0, "top_j5_sign": 1.0,
-            "turn_zero_deg": [0,0,0,0,0,0], "turn_sign": 1.0}"#,
-    )
-    .expect("write convention");
+    std::fs::write(&path2, CONVENTION_SYNTH).expect("write convention");
     let (code2, text2) = rgx(&[
         "kin",
         "ik",
@@ -144,7 +144,7 @@ fn a_convention_file_must_opt_into_calibration() {
         "--pose",
         POSE,
         "--config",
-        "F D B, 0, 0, 0",
+        "N U T, 0, 0, 0",
         "--convention",
         &path2.to_string_lossy(),
         "--json",
@@ -168,7 +168,7 @@ fn rejects_conflicting_or_malformed_arguments() {
         "--pose",
         POSE,
         "--config",
-        "F D B, 0, 0, 0",
+        "N U T, 0, 0, 0",
         "--seed",
         "0,0,0,0,0,0",
     ]);
@@ -187,4 +187,22 @@ fn rejects_conflicting_or_malformed_arguments() {
     ]);
     assert_eq!(code2, 2, "{text2}");
     assert!(text2.contains("INVALID config"), "{text2}");
+
+    // 约定文件缺字段 ⇒ 点名报错
+    let path = std::env::temp_dir().join("rgx_convention_broken.json");
+    std::fs::write(&path, r#"{"front": {"axis": 1, "threshold": 0.0}}"#).expect("write convention");
+    let (code3, text3) = rgx(&[
+        "kin",
+        "ik",
+        &fx("synth6-3d.def"),
+        "--pose",
+        POSE,
+        "--config",
+        "N U T, 0, 0, 0",
+        "--convention",
+        &path.to_string_lossy(),
+    ]);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(code3, 2, "{text3}");
+    assert!(text3.contains("up"), "报错要点名缺哪个字母：{text3}");
 }
