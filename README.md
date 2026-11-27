@@ -53,6 +53,7 @@ rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀
 rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰撞（CONTINUOUS / 干涉对）
 rgx kin cfg "N U T, 0, 0, 0"                     # 构型串解析/比较（推导走显式约定）
 rgx reach <program.ls> --model <M>              # 可达性（OK / WARN 多圈解 / FAIL 不可达）
+rgx kin ik <model> --pose x,y,z,w,p,r --config 'N U T, 0, 0, 0'   # 按解支选解（约定未对拍时自带标记）
 rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>]  # 程序体检一页结论（PASS/FAIL/INCOMPLETE）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
