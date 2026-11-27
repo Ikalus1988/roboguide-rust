@@ -70,23 +70,7 @@ fn load_rig(path: &Path) -> Result<Vec<RigSpec>, String> {
                 ));
             }
         };
-        let mut local = Transform::identity();
-        if let Some(t) = item
-            .get("local")
-            .and_then(|loc| loc.get("translate"))
-            .and_then(|v| v.as_array())
-        {
-            if t.len() != 3 {
-                return Err(format!("link {idx}: local.translate needs 3 numbers"));
-            }
-            let mut tr = [0.0f64; 3];
-            for (k, v) in t.iter().enumerate() {
-                tr[k] = v
-                    .as_f64()
-                    .ok_or_else(|| format!("link {idx}: local.translate must be numbers"))?;
-            }
-            local = Transform::from_translation(tr).map_err(|e| format!("link {idx}: {e}"))?;
-        }
+        let local = parse_local(item.get("local"), idx)?;
         out.push(RigSpec {
             link_index,
             mesh,
@@ -95,6 +79,50 @@ fn load_rig(path: &Path) -> Result<Vec<RigSpec>, String> {
     }
     if out.is_empty() {
         return Err(format!("{}: 'links' is empty", path.display()));
+    }
+    Ok(out)
+}
+
+/// 解析 `local`：`translate`（mm）、`wpr_deg`（FANUC XYZWPR 口径的旋转）、
+/// `scale`（等比例）。三者按 `T · R · S` 顺序复合——导出件常见的是「先缩放、再翻轴系、最后偏移」。
+fn parse_local(loc: Option<&serde_json::Value>, idx: usize) -> Result<Transform, String> {
+    let Some(loc) = loc else {
+        return Ok(Transform::identity());
+    };
+    let mut out = Transform::identity();
+    if let Some(s) = loc.get("scale").and_then(|v| v.as_f64()) {
+        if !s.is_finite() || s <= 0.0 {
+            return Err(format!("link {idx}: local.scale must be a positive number"));
+        }
+        out = Transform::from_parts([[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]], [0.0; 3])
+            .map_err(|e| format!("link {idx}: {e}"))?;
+    }
+    if let Some(w) = loc.get("wpr_deg").and_then(|v| v.as_array()) {
+        if w.len() != 3 {
+            return Err(format!("link {idx}: local.wpr_deg needs 3 numbers (W,P,R)"));
+        }
+        let mut a = [0.0f64; 3];
+        for (k, v) in w.iter().enumerate() {
+            a[k] = v
+                .as_f64()
+                .ok_or_else(|| format!("link {idx}: local.wpr_deg must be numbers"))?;
+        }
+        let rot =
+            Transform::from_wpr_deg(a[0], a[1], a[2]).map_err(|e| format!("link {idx}: {e}"))?;
+        out = out.compose(&rot);
+    }
+    if let Some(t) = loc.get("translate").and_then(|v| v.as_array()) {
+        if t.len() != 3 {
+            return Err(format!("link {idx}: local.translate needs 3 numbers"));
+        }
+        let mut tr = [0.0f64; 3];
+        for (k, v) in t.iter().enumerate() {
+            tr[k] = v
+                .as_f64()
+                .ok_or_else(|| format!("link {idx}: local.translate must be numbers"))?;
+        }
+        let trn = Transform::from_translation(tr).map_err(|e| format!("link {idx}: {e}"))?;
+        out = trn.compose(&out);
     }
     Ok(out)
 }
