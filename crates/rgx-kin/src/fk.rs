@@ -137,6 +137,68 @@ pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError>
     })
 }
 
+/// 两条关节序列在同一模型下的 TCP 偏差签名（G3.2 的 TCP 口径）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TcpDeviation {
+    pub samples: usize,
+    /// 最大位置偏差（mm）。
+    pub max_pos_mm: f64,
+    /// 位置偏差中位数（mm）。
+    pub median_pos_mm: f64,
+    /// 最大姿态偏差（度）。
+    pub max_ori_deg: f64,
+    /// 位置偏差最大的样本下标（便于回查原始数据）。
+    pub worst_index: usize,
+}
+
+/// 逐点比较两条关节序列的 TCP（位置 + 姿态）。
+///
+/// - 长度不齐时按较短的一段比较（`samples` 返回实际比较数），不报错——
+///   长度问题属于差分报告层（`rgx golden diff`）的判断；
+/// - 某点 FK 失败直接冒泡 [`FkError`]（例如机型轴口径未校准），不跳过、不填零。
+pub fn tcp_deviation(
+    model: &RobotModel,
+    a: &[[f64; 6]],
+    b: &[[f64; 6]],
+) -> Result<TcpDeviation, FkError> {
+    let n = a.len().min(b.len());
+    let mut pos = Vec::with_capacity(n);
+    let mut max_ori = 0.0_f64;
+    let mut worst_index = 0usize;
+    let mut max_pos = 0.0_f64;
+    for i in 0..n {
+        let ta = forward(model, &a[i])?.tcp_pose();
+        let tb = forward(model, &b[i])?.tcp_pose();
+        let dx = ta.x - tb.x;
+        let dy = ta.y - tb.y;
+        let dz = ta.z - tb.z;
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if d > max_pos {
+            max_pos = d;
+            worst_index = i;
+        }
+        pos.push(d);
+        let ori = crate::pose::rotation_angle_deg(&ta, &tb);
+        if ori > max_ori {
+            max_ori = ori;
+        }
+    }
+    let median = if pos.is_empty() {
+        0.0
+    } else {
+        let mut sorted = pos.clone();
+        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        sorted[sorted.len() / 2]
+    };
+    Ok(TcpDeviation {
+        samples: n,
+        max_pos_mm: max_pos,
+        median_pos_mm: median,
+        max_ori_deg: max_ori,
+        worst_index,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +333,59 @@ mod tests {
         assert_eq!(chain.unmodeled.len(), 1);
         assert!(chain.unmodeled[0].contains("Axis2"));
         assert!(chain.unmodeled[0].contains("parallel link"));
+    }
+
+    #[test]
+    fn tcp_deviation_is_zero_for_identical_joint_series() {
+        let model = planar_chain_6();
+        let a = vec![
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let d = tcp_deviation(&model, &a, &a).expect("same series must compare");
+        assert_eq!(d.samples, 2);
+        assert!(d.max_pos_mm < 1e-9);
+        assert!(d.max_ori_deg < 1e-9);
+    }
+
+    #[test]
+    fn tcp_deviation_grows_with_joint_error() {
+        let model = planar_chain_6();
+        let a = vec![[0.0; 6], [0.0; 6]];
+        // J1 差 1°：JK 位置差 ≈ 2·r·sin(0.5°) ≈ 17.45mm（r=1000）
+        let b = vec![[0.0; 6], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let d = tcp_deviation(&model, &a, &b).expect("compare");
+        assert_eq!(d.samples, 2);
+        assert!((d.max_pos_mm - 17.45).abs() < 0.05, "{d:?}");
+        assert_eq!(d.worst_index, 1);
+        assert!((d.max_ori_deg - 1.0).abs() < 1e-6, "{d:?}");
+    }
+
+    #[test]
+    fn tcp_deviation_uses_the_shorter_series() {
+        let model = planar_chain_6();
+        let a = vec![[0.0; 6]; 3];
+        let b = vec![[0.0; 6]; 1];
+        assert_eq!(tcp_deviation(&model, &a, &b).expect("ok").samples, 1);
+    }
+
+    /// 6 轴合成模型（tcp_deviation 按模型关节数校验）。
+    fn planar_chain_6() -> RobotModel {
+        let mut m = planar_chain();
+        // 零位放置是**绝对**的：后续轴若写 identity 会被当成「回到基座原点」，
+        // 把上一节的位移抵消掉（T_i = T_{i-1}·Z_{i-1}^-1·Z_i）。所以沿用同一放置。
+        for (i, name) in [(2, "Axis3"), (3, "Axis4"), (4, "Axis5"), (5, "Axis6")] {
+            m.links.push(link(
+                name,
+                i,
+                false,
+                PxyzRxyz {
+                    px: 1000.0,
+                    ..PxyzRxyz::default()
+                },
+            ));
+        }
+        m
     }
 
     #[test]

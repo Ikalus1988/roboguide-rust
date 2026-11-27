@@ -164,6 +164,21 @@ pub fn slerp_pose(a: &Pose, b: &Pose, s: f64) -> Pose {
     interp
 }
 
+/// 两个位姿之间的**姿态**夹角（度），位置不参与。
+///
+/// 口径：`acos((tr(Ra^T Rb) - 1)/2)`，与金标准差分的姿态测地角一致。
+pub fn rotation_angle_deg(a: &Pose, b: &Pose) -> f64 {
+    let ra = a.to_mat4();
+    let rb = b.to_mat4();
+    let mut tr = 0.0;
+    for i in 0..3 {
+        for k in 0..3 {
+            tr += ra[k][i] * rb[k][i];
+        }
+    }
+    ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
 /// 把旋转阵的转角缩放到 `s` 倍（轴不变）。
 fn rotate_about_axis(m: &Mat4, s: f64) -> Mat4 {
     let tr = (m[0][0] + m[1][1] + m[2][2]).clamp(-1.0, 3.0);

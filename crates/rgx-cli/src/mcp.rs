@@ -123,7 +123,8 @@ fn tool_specs() -> Value {
                 "a": {"type": "string"},
                 "b": {"type": "string"},
                 "joint_tol_deg": {"type": "number", "default": 0.1},
-                "cycle_tol_pct": {"type": "number", "default": 7.0}
+                "cycle_tol_pct": {"type": "number", "default": 7.0},
+                "model": {"type": "string", "description": "可选：给机型则追加 TCP 级对比（G3.2 口径）"}
             }, "required": ["a", "b"]}
         }
     ])
@@ -422,6 +423,29 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
     let ra = crate::load_report(std::path::Path::new(&a))?;
     let rb = crate::load_report(std::path::Path::new(&b))?;
     let rep = rgx_drive::golden::diff_aligned(&ra, &rb, tol);
+    // 可选 TCP 级对比（--model 等价物）：关节序列过同一 FK 比位置/姿态。
+    let tcp = match args.get("model").and_then(|v| v.as_str()) {
+        Some(spec) => match crate::kin_resolve_model(spec) {
+            Ok(model) => {
+                let ja: Vec<[f64; 6]> = ra.samples.iter().map(|s| s.j_deg).collect();
+                let jb: Vec<[f64; 6]> = rb.samples.iter().map(|s| s.j_deg).collect();
+                match rgx_kin::fk::tcp_deviation(&model, &ja, &jb) {
+                    Ok(d) => Some(json!({
+                        "model": model.name,
+                        "samples": d.samples,
+                        "max_pos_mm": d.max_pos_mm,
+                        "median_pos_mm": d.median_pos_mm,
+                        "max_ori_deg": d.max_ori_deg,
+                        "worst_index": d.worst_index,
+                        "calibrated": false,
+                    })),
+                    Err(e) => Some(json!({"error": e.to_string()})),
+                }
+            }
+            Err(e) => Some(json!({"error": e})),
+        },
+        None => None,
+    };
     Ok(json!({
         "a": ra.program,
         "b": rb.program,
@@ -431,6 +455,7 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
         "max_segment_delta_pct": rep.max_segment_delta_pct,
         "violations": rep.violations,
         "clean": rep.is_clean(),
+        "tcp": tcp,
     }))
 }
 

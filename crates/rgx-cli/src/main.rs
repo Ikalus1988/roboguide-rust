@@ -65,7 +65,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
     );
 }
 
@@ -418,10 +418,33 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
         cycle_pct: 15.0,
         max_gap_ms: 250,
     };
-    if let Some(v) = tol_args.first().and_then(|s| s.parse::<f64>().ok()) {
+    // 参数：前两个位置参数仍是 (joint_tol_deg, cycle_tol_pct)；`--model M` 开启
+    // TCP 级对比（G3.2 口径），`--tcp-gate` 才把 TCP 偏差计入判据。
+    let mut positional: Vec<&str> = Vec::new();
+    let mut model_spec: Option<&str> = None;
+    let mut tcp_gate = false;
+    let mut i = 0usize;
+    while i < tol_args.len() {
+        match tol_args[i] {
+            "--model" | "-m" => {
+                i += 1;
+                match tol_args.get(i) {
+                    Some(v) => model_spec = Some(v),
+                    None => {
+                        eprintln!("--model needs a value (label or .def path)");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--tcp-gate" => tcp_gate = true,
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    if let Some(v) = positional.first().and_then(|s| s.parse::<f64>().ok()) {
         tol.joint_deg = v;
     }
-    if let Some(v) = tol_args.get(1).and_then(|s| s.parse::<f64>().ok()) {
+    if let Some(v) = positional.get(1).and_then(|s| s.parse::<f64>().ok()) {
         tol.cycle_pct = v;
     }
     // 运动起始对齐：消除 RUN 派发延迟的相位差（幂等判据的前提）。
@@ -440,11 +463,59 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
     for v in &r.violations {
         println!("VIOLATION {v}");
     }
-    if r.is_clean() {
+
+    // TCP 级对比（可选）：把两份报告的关节序列过同一模型算 TCP，比位置/姿态。
+    // 口径写明：按样本下标配对（时间栅格的插值对齐仍以关节角那条为准）；
+    // FK 未与 ROBOGUIDE 校准，所以默认只报数，`--tcp-gate` 才计入判据。
+    let mut tcp_dirty = false;
+    if let Some(spec) = model_spec {
+        let model = match kin_resolve_model(spec) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ja: Vec<[f64; 6]> = a.samples.iter().map(|s| s.j_deg).collect();
+        let jb: Vec<[f64; 6]> = b.samples.iter().map(|s| s.j_deg).collect();
+        match rgx_kin::fk::tcp_deviation(&model, &ja, &jb) {
+            Ok(d) => {
+                println!(
+                    "tcp model={} samples={} max_pos={:.4}mm median_pos={:.4}mm max_ori={:.4}deg worst=#{} (gate 1mm/0.1deg, calibrated=false)",
+                    model.name,
+                    d.samples,
+                    d.max_pos_mm,
+                    d.median_pos_mm,
+                    d.max_ori_deg,
+                    d.worst_index
+                );
+                if tcp_gate && (d.max_pos_mm > 1.0 || d.max_ori_deg > 0.1) {
+                    println!(
+                        "TCP VIOLATION max_pos={:.4}mm (门 1.0) max_ori={:.4}deg (门 0.1)",
+                        d.max_pos_mm, d.max_ori_deg
+                    );
+                    tcp_dirty = true;
+                }
+                println!(
+                    "note: TCP 对比按样本下标配对；FK 未校准（issue #2 S4），不加 --tcp-gate 时不计入判据"
+                );
+            }
+            Err(e) => {
+                println!("tcp compare skipped: {e}");
+            }
+        }
+    }
+
+    if r.is_clean() && !tcp_dirty {
         println!("DIFF CLEAN");
         ExitCode::SUCCESS
     } else {
-        println!("DIFF DIRTY ({} violations)", r.violations.len());
+        let reason = if r.is_clean() {
+            "tcp violation".to_string()
+        } else {
+            format!("{} violations", r.violations.len())
+        };
+        println!("DIFF DIRTY ({reason})");
         ExitCode::FAILURE
     }
 }
