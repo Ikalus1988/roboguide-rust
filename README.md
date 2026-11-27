@@ -10,6 +10,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 - 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
 - 仓库规则（agent 入口）：[CLAUDE.md](CLAUDE.md) · 多 agent 协作 SOP：[docs/agent-sop.md](docs/agent-sop.md)
+- 架构决策（执行后端/MCP 入口/viz 范围）：[docs/architecture-decisions.md](docs/architecture-decisions.md)
 
 ## 仓库结构
 
@@ -18,7 +19,7 @@ crates/
   rgx-fmt/    文件格式层：.ls 读写 / .tp 解析 / .sv 六种 / 备份目录契约   (P1)
   rgx-kin/    运动学内核：DH 参数库 / FK / IK / 插补 / 节拍估算        (P3 渐进替换)
   rgx-geom/   几何与碰撞：连杆网格 / BVH / 接触+穷举双模式            (P2)
-  rgx-drive/  驱动层：CGTP / Telnet KCL / HTTP KCL / FTP 客户端        (P1)
+  rgx-drive/  golden schema + 差分（控制器通信**冻结**，走 roboguide-mcp） (P1)
   rgx-viz/    可视化：wgpu 视口 / 轨迹幽灵线 / 碰撞高亮               (P2)
   rgx-cli/    命令行入口：门禁复跑 / 差分对拍 / 工具链                (P0 起)
 docs/         计划、验收判据、边界协议、运动学模型口径（kin-model.md）
@@ -43,6 +44,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 常用命令：
 
 ```bash
+rgx mcp                             # MCP 工具服务（stdio；Agent 与人类共用同一内核）
+rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀尖碰撞（CLEAR/COLLIDING）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
 rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）
