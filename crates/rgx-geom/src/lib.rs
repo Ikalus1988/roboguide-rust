@@ -28,6 +28,13 @@
 //! `gap = 0` 退化为接触/穿透判定（含点/边相触）。
 //! 1mm 边界用例按此裁定：0.999mm → 碰撞；恰好 1.0mm → 不碰撞；1.001mm → 不碰撞。
 //!
+//! # 网格导入（STL / OBJ）
+//!
+//! 真实工位数据是 STL/OBJ（ROBOGUIDE 能直接导出连杆实体），见 [`import`]：
+//! 二进制/ASCII STL 自动判别 + 长度交叉校验，OBJ 支持 `v`/`f`（含 `v/vt/vn` 与多边形扇形
+//! 三角化）。退化三角形默认报错、显式 `drop_degenerate` 才丢并**如实报告丢弃数量**；
+//! 单位不做任何换算（调用方负责缩放）。
+//!
 //! # 单位
 //!
 //! 本库单位无关（输入什么单位输出什么单位）；测试夹具以**毫米**为构造单位，
@@ -36,6 +43,7 @@
 pub mod aabb;
 pub mod bvh;
 pub mod collide;
+pub mod import;
 pub mod mesh;
 pub mod transform;
 pub mod tri_tri;
@@ -46,6 +54,7 @@ pub use collide::{
     Interference, PlacedMesh, colliding_pairs_exhaustive, colliding_pairs_realtime, interference,
     point_inside,
 };
+pub use import::{ImportError, ImportOptions, Imported, import_obj, import_path, import_stl};
 pub use mesh::TriMesh;
 pub use transform::Transform;
 

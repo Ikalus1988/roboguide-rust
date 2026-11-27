@@ -66,7 +66,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
     );
 }
 
@@ -2181,6 +2181,19 @@ fn load_moves(
 /// 障碍物网格：`{"vertices":[[x,y,z]...],"triangles":[[i,j,k]...]}` 或
 /// `{"triangle_soup":[[[x,y,z],[x,y,z],[x,y,z]],...]}`（单位 mm）。
 fn load_obstacle(path: &Path) -> Result<(rgx_geom::TriMesh, rgx_geom::Bvh), String> {
+    // STL / OBJ 走 rgx-geom 的导入器（真实工位数据形态）；其它扩展名按本仓 JSON 网格。
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "stl" | "obj") {
+        let imported = rgx_geom::import_path(path, &rgx_geom::ImportOptions::default())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mesh = imported.mesh;
+        let bvh = rgx_geom::Bvh::build(&mesh);
+        return Ok((mesh, bvh));
+    }
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let doc: serde_json::Value =
@@ -2359,7 +2372,7 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                 eprintln!("unknown flag {other}");
                 eprintln!(
                     "usage: rgx plan <program.ls|moves.json> [--dt ms] [--model <label|def>] \
-                     [--out <jsonl>] [--obstacle <mesh.json>] [--tcp-radius mm] [--gap mm] \
+                     [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] \
                      [--cnt stop|reject] [--assume-seconds d] [--json]"
                 );
                 return ExitCode::from(2);
@@ -2962,6 +2975,108 @@ mod tests {
             "{:?}",
             conv.notes
         );
+    }
+
+    #[test]
+    fn obstacle_can_be_an_stl_file() {
+        // 合成 ASCII STL：包住整段路径的盒子（12 三角形，声明为合成夹具）
+        let corners: [[[f64; 3]; 3]; 12] = [
+            [
+                [440.0, -60.0, 320.0],
+                [700.0, -60.0, 320.0],
+                [700.0, 60.0, 320.0],
+            ],
+            [
+                [440.0, -60.0, 320.0],
+                [700.0, 60.0, 320.0],
+                [440.0, 60.0, 320.0],
+            ],
+            [
+                [440.0, -60.0, 420.0],
+                [700.0, 60.0, 420.0],
+                [700.0, -60.0, 420.0],
+            ],
+            [
+                [440.0, -60.0, 420.0],
+                [440.0, 60.0, 420.0],
+                [700.0, 60.0, 420.0],
+            ],
+            [
+                [440.0, -60.0, 320.0],
+                [440.0, -60.0, 420.0],
+                [700.0, -60.0, 420.0],
+            ],
+            [
+                [440.0, -60.0, 320.0],
+                [700.0, -60.0, 420.0],
+                [700.0, -60.0, 320.0],
+            ],
+            [
+                [440.0, 60.0, 320.0],
+                [700.0, 60.0, 420.0],
+                [440.0, 60.0, 420.0],
+            ],
+            [
+                [440.0, 60.0, 320.0],
+                [700.0, 60.0, 320.0],
+                [700.0, 60.0, 420.0],
+            ],
+            [
+                [700.0, -60.0, 320.0],
+                [700.0, 60.0, 420.0],
+                [700.0, 60.0, 320.0],
+            ],
+            [
+                [700.0, -60.0, 320.0],
+                [700.0, -60.0, 420.0],
+                [700.0, 60.0, 420.0],
+            ],
+            [
+                [440.0, -60.0, 320.0],
+                [440.0, 60.0, 320.0],
+                [440.0, 60.0, 420.0],
+            ],
+            [
+                [440.0, -60.0, 320.0],
+                [440.0, 60.0, 420.0],
+                [440.0, -60.0, 420.0],
+            ],
+        ];
+        let mut stl = String::from(
+            "solid box
+",
+        );
+        for t in corners {
+            stl.push_str(
+                "  facet normal 0 0 0
+    outer loop
+",
+            );
+            for v in t {
+                stl.push_str(&format!(
+                    "      vertex {} {} {}
+",
+                    v[0], v[1], v[2]
+                ));
+            }
+            stl.push_str(
+                "    endloop
+  endfacet
+",
+            );
+        }
+        stl.push_str(
+            "endsolid box
+",
+        );
+
+        let dir = std::env::temp_dir().join(format!("rgx-plan-stl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("box.stl");
+        std::fs::write(&path, stl).expect("write stl");
+        let (mesh, _bvh) = load_obstacle(&path).expect("STL obstacle must load");
+        assert_eq!(mesh.triangle_count(), 12);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

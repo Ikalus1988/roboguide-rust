@@ -1,0 +1,530 @@
+//! 网格导入：STL（二进制/ASCII）与 OBJ（`v` / `f`）。
+//!
+//! 为什么需要：碰撞检查目前只能吃本仓自造的 JSON 网格；真实工位数据是 STL/OBJ
+//! （ROBOGUIDE 可以直接导出连杆实体）。有了这一层，夹具/防护罩/连杆本体都能直接
+//! 进来，不必等 `.csb` 私有格式逆推。
+//!
+//! ## 纪律
+//!
+//! - **单位不改**（STL 无量纲、OBJ 亦然）：调用方负责在导入后缩放，我们要不自作主张。
+//! - 退化三角形（零面积/重复索引）**不静默丢**：默认报错；确需吞掉用
+//!   [`ImportOptions::drop_degenerate`]，此时返回被丢弃的数量，绝不无声无息。
+//! - 二进制 STL 的三角形数会与文件长度**交叉校验**；对不上就报错（避免把 ASCII 当二进制）。
+//! - 顶点合并（[`ImportOptions::weld_vertices`]）默认关闭：焊接会改变拓扑，
+//!   而 BVH/窄相对「同一顶点重复」没有要求；需要更小的网格时显式打开。
+
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::Triangle;
+use crate::mesh::TriMesh;
+
+/// 导入选项（默认不焊接、退化三角形报错）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ImportOptions {
+    /// 顶点合并容差（mm）；`None` = 不合并（每个三角形三个独立顶点）。
+    pub weld_tolerance: Option<f64>,
+    /// 扔掉退化三角形（零面积/重复索引），并返回丢弃数量。
+    pub drop_degenerate: bool,
+}
+
+/// 导入结果（含「被丢掉多少」这类必须让调用方看见的计数）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Imported {
+    pub mesh: TriMesh,
+    /// 丢弃的退化三角形数量（`drop_degenerate = false` 时恒为 0）。
+    pub dropped_degenerate: usize,
+    /// 源文件里的三角形总数（含被丢弃的）。
+    pub source_triangles: usize,
+}
+
+/// 导入错误。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportError {
+    /// 文件后缀不认识（只支持 stl / obj）。
+    UnsupportedFormat(String),
+    /// 文件内容为空。
+    Empty,
+    /// 二进制 STL 头部声明与实际长度不符。
+    BinaryStlSizeMismatch { declared: u32, bytes: usize },
+    /// 二进制 STL 的三角形数据不完整。
+    BinaryStlTruncated,
+    /// 文本格式里出现无法解析的行。
+    BadLine { line: usize, reason: String },
+    /// 面索引越界或面点数不足。
+    BadFace { line: usize, reason: String },
+    /// 网格校验失败（由 [`TriMesh::new`] 报的具体原因，转成字符串保留原文）。
+    Mesh(String),
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImportError::UnsupportedFormat(ext) => {
+                write!(f, "unsupported mesh format '{ext}' (supported: stl, obj)")
+            }
+            ImportError::Empty => write!(f, "mesh file contains no triangles"),
+            ImportError::BinaryStlSizeMismatch { declared, bytes } => write!(
+                f,
+                "binary STL declares {declared} triangles but file has {bytes} bytes \
+                 (expected {}); is this actually an ASCII STL?",
+                84 + 50 * *declared as usize
+            ),
+            ImportError::BinaryStlTruncated => write!(f, "binary STL is truncated"),
+            ImportError::BadLine { line, reason } => write!(f, "line {line}: {reason}"),
+            ImportError::BadFace { line, reason } => write!(f, "line {line}: {reason}"),
+            ImportError::Mesh(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+/// 按扩展名导入。
+pub fn import_path(
+    path: &std::path::Path,
+    options: &ImportOptions,
+) -> Result<Imported, ImportError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = std::fs::read(path).map_err(|_| ImportError::Empty)?;
+    match ext.as_str() {
+        "stl" => import_stl(&bytes, options),
+        "obj" => import_obj(
+            std::str::from_utf8(&bytes).map_err(|e| ImportError::BadLine {
+                line: 0,
+                reason: format!("OBJ is not UTF-8: {e}"),
+            })?,
+            options,
+        ),
+        other => Err(ImportError::UnsupportedFormat(other.to_string())),
+    }
+}
+
+/// STL：按内容自动判别 ASCII / 二进制（不信任扩展名之外的任何线索）。
+pub fn import_stl(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+    if bytes.is_empty() {
+        return Err(ImportError::Empty);
+    }
+    // 二进制 STL：84 字节头 + 50 字节/三角形；对角线校验优先。
+    if bytes.len() >= 84 {
+        let declared = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
+        let expected = 84 + 50 * declared as usize;
+        if declared > 0 && expected == bytes.len() {
+            return import_stl_binary(bytes, declared, options);
+        }
+        // 有明确 "solid" 前缀且能按 ASCII 解析时优先 ASCII（有的二进制文件也写 solid）
+        let looks_ascii = bytes
+            .iter()
+            .take(512)
+            .copied()
+            .map(|b| b as char)
+            .collect::<String>()
+            .trim_start()
+            .starts_with("solid");
+        if looks_ascii && let Ok(r) = import_stl_ascii(bytes, options) {
+            return Ok(r);
+        }
+        if declared > 0 && expected != bytes.len() {
+            return Err(ImportError::BinaryStlSizeMismatch {
+                declared,
+                bytes: bytes.len(),
+            });
+        }
+    }
+    import_stl_ascii(bytes, options)
+}
+
+fn import_stl_binary(
+    bytes: &[u8],
+    declared: u32,
+    options: &ImportOptions,
+) -> Result<Imported, ImportError> {
+    let mut triangles: Vec<Triangle> = Vec::with_capacity(declared as usize);
+    for i in 0..declared as usize {
+        let base = 84 + 50 * i;
+        if base + 50 > bytes.len() {
+            return Err(ImportError::BinaryStlTruncated);
+        }
+        let mut tri = [[0.0f64; 3]; 3];
+        for (k, v) in tri.iter_mut().enumerate() {
+            let off = base + 12 + 12 * k;
+            for (c, x) in v.iter_mut().enumerate() {
+                let o = off + 4 * c;
+                *x =
+                    f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]).into();
+            }
+        }
+        triangles.push(tri);
+    }
+    build_from_triangles(triangles, options)
+}
+
+fn import_stl_ascii(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut triangles: Vec<Triangle> = Vec::new();
+    let mut current: Vec<[f64; 3]> = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("vertex ") {
+            let nums: Vec<f64> = rest
+                .split_whitespace()
+                .map(|t| t.parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| ImportError::BadLine {
+                    line: idx + 1,
+                    reason: format!("vertex line is not 3 numbers: '{line}'"),
+                })?;
+            if nums.len() != 3 {
+                return Err(ImportError::BadLine {
+                    line: idx + 1,
+                    reason: format!("vertex needs 3 coordinates, got {}", nums.len()),
+                });
+            }
+            current.push([nums[0], nums[1], nums[2]]);
+        } else if line.starts_with("endloop") {
+            if current.len() != 3 {
+                return Err(ImportError::BadLine {
+                    line: idx + 1,
+                    reason: format!("facet has {} vertices (need 3)", current.len()),
+                });
+            }
+            triangles.push([current[0], current[1], current[2]]);
+            current.clear();
+        }
+    }
+    if triangles.is_empty() {
+        return Err(ImportError::Empty);
+    }
+    build_from_triangles(triangles, options)
+}
+
+/// OBJ：只用 `v` 与 `f`（`vn`/`vt`/`g`/`o`/`s`/`mtllib` 忽略；`f` 支持 `v`、`v/vt`、`v//vn`、
+/// `v/vt/vn` 四种写法，点数 >3 时按扇形三角化）。
+pub fn import_obj(text: &str, options: &ImportOptions) -> Result<Imported, ImportError> {
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("v") => {
+                let nums: Vec<f64> = parts
+                    .take(3)
+                    .map(|t| t.parse::<f64>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| ImportError::BadLine {
+                        line: idx + 1,
+                        reason: format!("vertex line is not 3 numbers: '{line}'"),
+                    })?;
+                if nums.len() < 3 {
+                    return Err(ImportError::BadLine {
+                        line: idx + 1,
+                        reason: format!("vertex needs 3 coordinates, got {}", nums.len()),
+                    });
+                }
+                vertices.push([nums[0], nums[1], nums[2]]);
+            }
+            Some("f") => {
+                let mut idxs: Vec<usize> = Vec::new();
+                for token in parts {
+                    let first = token.split('/').next().unwrap_or("");
+                    let n: isize = first.parse().map_err(|_| ImportError::BadFace {
+                        line: idx + 1,
+                        reason: format!("bad face vertex '{token}'"),
+                    })?;
+                    if n == 0 {
+                        return Err(ImportError::BadFace {
+                            line: idx + 1,
+                            reason: "OBJ indices are 1-based, 0 is invalid".into(),
+                        });
+                    }
+                    let resolved = if n > 0 {
+                        n as usize - 1
+                    } else {
+                        vertices.len().saturating_sub(n.unsigned_abs())
+                    };
+                    if resolved >= vertices.len() {
+                        return Err(ImportError::BadFace {
+                            line: idx + 1,
+                            reason: format!(
+                                "face references vertex {n} but only {} vertices seen so far",
+                                vertices.len()
+                            ),
+                        });
+                    }
+                    idxs.push(resolved);
+                }
+                if idxs.len() < 3 {
+                    return Err(ImportError::BadFace {
+                        line: idx + 1,
+                        reason: format!("face has {} vertices (need >= 3)", idxs.len()),
+                    });
+                }
+                for k in 1..idxs.len() - 1 {
+                    faces.push([idxs[0], idxs[k], idxs[k + 1]]);
+                }
+            }
+            _ => {}
+        }
+    }
+    if faces.is_empty() {
+        return Err(ImportError::Empty);
+    }
+    let triangles: Vec<Triangle> = faces
+        .iter()
+        .map(|f| [vertices[f[0]], vertices[f[1]], vertices[f[2]]])
+        .collect();
+    build_from_triangles(triangles, options)
+}
+
+/// 三角形汤 → 网格（可选焊接 + 可选丢退化），并统计丢弃数。
+fn build_from_triangles(
+    triangles: Vec<Triangle>,
+    options: &ImportOptions,
+) -> Result<Imported, ImportError> {
+    let source_triangles = triangles.len();
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::new();
+    let mut dropped = 0usize;
+    let mut weld: Option<HashMap<(i64, i64, i64), u32>> = options
+        .weld_tolerance
+        .filter(|tol| *tol > 0.0)
+        .map(|_| HashMap::new());
+    let quantize = |p: [f64; 3], tol: f64| -> (i64, i64, i64) {
+        (
+            (p[0] / tol).round() as i64,
+            (p[1] / tol).round() as i64,
+            (p[2] / tol).round() as i64,
+        )
+    };
+    for tri in triangles {
+        let degenerate = tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] || {
+            let u = [
+                tri[1][0] - tri[0][0],
+                tri[1][1] - tri[0][1],
+                tri[1][2] - tri[0][2],
+            ];
+            let v = [
+                tri[2][0] - tri[0][0],
+                tri[2][1] - tri[0][1],
+                tri[2][2] - tri[0][2],
+            ];
+            let c = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0
+        };
+        if degenerate {
+            if options.drop_degenerate {
+                dropped += 1;
+                continue;
+            }
+            return Err(ImportError::Mesh(format!(
+                "degenerate triangle (repeated vertex or zero area) among {source_triangles} triangles; \
+                 pass drop_degenerate to skip them"
+            )));
+        }
+        let mut idx = [0u32; 3];
+        for (k, p) in tri.iter().enumerate() {
+            idx[k] = match &mut weld {
+                Some(map) => {
+                    let key = quantize(*p, options.weld_tolerance.unwrap_or(1e-6));
+                    *map.entry(key).or_insert_with(|| {
+                        vertices.push(*p);
+                        (vertices.len() - 1) as u32
+                    })
+                }
+                None => {
+                    vertices.push(*p);
+                    (vertices.len() - 1) as u32
+                }
+            };
+        }
+        indices.push(idx);
+    }
+    if indices.is_empty() {
+        return Err(ImportError::Empty);
+    }
+    let mesh = TriMesh::new(vertices, indices).map_err(|e| ImportError::Mesh(e.to_string()))?;
+    Ok(Imported {
+        mesh,
+        dropped_degenerate: dropped,
+        source_triangles,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一个四面体（合成，4 三角形）。
+    const TETRA_ASCII_STL: &str = "solid tetra
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+      vertex 0 1 0
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 1 0
+      vertex 0 0 1
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 1
+      vertex 1 0 0
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 1 0 0
+      vertex 0 1 0
+      vertex 0 0 1
+    endloop
+  endfacet
+endsolid tetra
+";
+
+    fn binary_stl(tris: &[Triangle]) -> Vec<u8> {
+        let mut out = vec![0u8; 80];
+        out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+        for tri in tris {
+            out.extend_from_slice(&[0u8; 12]); // normal
+            for v in tri {
+                for x in v {
+                    out.extend_from_slice(&(*x as f32).to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&0u16.to_le_bytes()); // attribute
+        }
+        out
+    }
+
+    fn tetra() -> Vec<Triangle> {
+        vec![
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ]
+    }
+
+    #[test]
+    fn ascii_stl_imports_all_facets() {
+        let r = import_stl(TETRA_ASCII_STL.as_bytes(), &ImportOptions::default()).expect("ascii");
+        assert_eq!(r.mesh.triangle_count(), 4);
+        assert_eq!(r.source_triangles, 4);
+        assert_eq!(r.dropped_degenerate, 0);
+        assert_eq!(r.mesh.vertices().len(), 12, "默认不焊接：12 个独立顶点");
+    }
+
+    #[test]
+    fn binary_stl_imports_and_cross_checks_length() {
+        let bytes = binary_stl(&tetra());
+        let r = import_stl(&bytes, &ImportOptions::default()).expect("binary");
+        assert_eq!(r.mesh.triangle_count(), 4);
+
+        // 截断 10 字节：必须报错（不许把半个三角形当数据）
+        let mut broken = bytes.clone();
+        broken.truncate(bytes.len() - 10);
+        assert!(matches!(
+            import_stl(&broken, &ImportOptions::default()),
+            Err(ImportError::BinaryStlSizeMismatch { .. }) | Err(ImportError::BinaryStlTruncated)
+        ));
+    }
+
+    #[test]
+    fn welding_collapses_shared_vertices() {
+        let opts = ImportOptions {
+            weld_tolerance: Some(1e-6),
+            ..ImportOptions::default()
+        };
+        let r = import_stl(TETRA_ASCII_STL.as_bytes(), &opts).expect("ascii");
+        assert_eq!(r.mesh.triangle_count(), 4);
+        assert_eq!(r.mesh.vertices().len(), 4, "四面体焊接后应是 4 个顶点");
+    }
+
+    #[test]
+    fn degenerate_facet_errors_or_is_counted() {
+        // 直接在三角形汤层面构造退化（重复顶点索引），不玩字符串替换
+        let mut tris = tetra();
+        tris.push([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert!(matches!(
+            build_from_triangles(tris.clone(), &ImportOptions::default()),
+            Err(ImportError::Mesh(_))
+        ));
+        let opts = ImportOptions {
+            drop_degenerate: true,
+            ..ImportOptions::default()
+        };
+        let r = build_from_triangles(tris, &opts).expect("dropped");
+        assert_eq!(r.dropped_degenerate, 1);
+        assert_eq!(r.mesh.triangle_count(), 4);
+        assert_eq!(r.source_triangles, 5, "源三角形总数要如实报告");
+    }
+
+    #[test]
+    fn obj_handles_slash_forms_and_polygons() {
+        let obj = "\
+# quad + triangle, with vt/vn forms
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+v 0 0 1
+vn 0 0 1
+f 1/1/1 2/1/1 3/1/1 4/1/1
+f 1//1 4//1 5//1
+f -5 -4 -1
+";
+        let r = import_obj(obj, &ImportOptions::default()).expect("obj");
+        // 四边形扇形三角化 = 2，另两个三角形 = 2
+        assert_eq!(r.mesh.triangle_count(), 4);
+        assert_eq!(r.source_triangles, 4);
+    }
+
+    #[test]
+    fn obj_rejects_bad_faces_and_empty_files() {
+        assert!(matches!(
+            import_obj("v 0 0 0\nf 1 2 3\n", &ImportOptions::default()),
+            Err(ImportError::BadFace { .. })
+        ));
+        assert!(matches!(
+            import_obj("v 0 0 0\n", &ImportOptions::default()),
+            Err(ImportError::Empty)
+        ));
+        assert!(matches!(
+            import_obj(
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n",
+                &ImportOptions::default()
+            ),
+            Err(ImportError::BadFace { .. })
+        ));
+    }
+
+    #[test]
+    fn unsupported_extension_is_named() {
+        // 先写一个真实存在的文件，确保失败原因是「格式不支持」而不是「读不到」
+        let dir = std::env::temp_dir().join(format!("rgx-geom-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("mesh.gltf");
+        std::fs::write(&path, b"whatever").expect("write");
+        let err = import_path(&path, &ImportOptions::default()).expect_err("unsupported");
+        assert!(matches!(err, ImportError::UnsupportedFormat(ref e) if e == "gltf"));
+        let _ = std::fs::remove_file(&path);
+    }
+}
