@@ -1,0 +1,154 @@
+//! 程序口径共享件：`rgx plan` / `rgx selfcheck` / `rgx reach` / `rgx check` 共用同一份实现。
+//!
+//! 为什么要有这一层：四条命令读同一类程序（`.ls` 或 moves.json），各自写一遍
+//! 采样/取点逻辑的话，同一个程序就会跑出两个结论（这已经发生过：plan 与 selfcheck
+//! 的采样口径一旦分叉，碰撞结论就对不上账）。口径只留这一份，别的地方只调它。
+//!
+//! 口径（本模块是唯一真源）：
+//! - 采样步长由调用方给（`--dt` 毫秒）；L/C 段的关节角由 IK 补出，种子取上一段末端。
+//! - `CNT` 一律按 FINE 采样并标 `blend_ignored`（CNT 混合模型还没有，见 rgx-kin::traj）。
+//! - **采样失败即整体失败**：不静默跳过采样点——跳过会悄悄改掉碰撞结论。
+//! - 关节表示的点位由 FK 反算成位姿（等价于「这个点自身可达」）。
+
+use std::path::Path;
+
+use rgx_geom::{Bvh, PlacedMesh, Transform, TriMesh};
+use rgx_kin::model::RobotModel;
+use rgx_kin::pose::Pose;
+use rgx_kin::traj::{CntPolicy, Move, Sample, Segment};
+
+/// 一个程序的全部采样点（关节角已补齐）。
+#[derive(Debug, Clone)]
+pub struct ProgramSamples {
+    /// 按运动顺序排列的全部采样点。
+    pub samples: Vec<Sample>,
+    /// 关节角由 IK 补出的采样数（L/C 段）。
+    pub ik_filled: usize,
+}
+
+impl ProgramSamples {
+    /// 是否有采样点。
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+}
+
+/// 采样一个程序的所有运动段。
+///
+/// - `dt_s` = 步长（秒）。
+/// - L/C 段的关节角用 IK 补（种子取上一段末端），失败即整体失败。
+pub fn sample_program(
+    model: &RobotModel,
+    moves: &[Move],
+    dt_s: f64,
+) -> Result<ProgramSamples, String> {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return Err("--dt must be a positive number of milliseconds".to_string());
+    }
+    let mut all: Vec<Sample> = Vec::new();
+    let mut ik_filled = 0usize;
+    let mut seed = [0.0f64; 6];
+    for (idx, mv) in moves.iter().enumerate() {
+        let mut seg = mv
+            .sample_with(Some(model), dt_s, CntPolicy::StopAtTarget)
+            .map_err(|e| format!("move {idx}: {e}"))?;
+        match rgx_kin::traj::attach_joints(model, &mut seg, seed) {
+            Ok(n) => ik_filled += n,
+            Err((done, why)) => {
+                return Err(format!(
+                    "IK fill FAILED after {done} samples in move {idx}: {why}"
+                ));
+            }
+        }
+        for s in &seg {
+            if let Some(j) = s.joints {
+                seed = j;
+            }
+        }
+        all.extend_from_slice(&seg);
+    }
+    Ok(ProgramSamples {
+        samples: all,
+        ik_filled,
+    })
+}
+
+/// `.ls` 程序里教出来的全部点位（笛卡尔表示的直接取；关节表示的用 FK 反算）。
+///
+/// 与 `rgx reach` 的取点口径一致：一条位置记录最多算一个点（关节表示与笛卡尔表示
+/// 互斥，不会重复计入）。
+pub fn ls_targets(spec: &Path, model: &RobotModel) -> Result<Vec<(String, Pose)>, String> {
+    let raw = std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
+    let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
+        .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
+    let mut out = Vec::new();
+    for rec in &ls.positions {
+        if let Some(j) = rec.joints {
+            // 关节表示：用 FK 反算位姿当目标（等价于「这个点自身可达」）。
+            let chain = rgx_kin::fk::forward(model, &j)
+                .map_err(|e| format!("P[{}]: FK 失败（{e}）——机型轴口径可能未校准", rec.index))?;
+            out.push((format!("P[{}]", rec.index), chain.tcp_pose()));
+        }
+        if let Some(p) = rec.xyzwpr {
+            out.push((
+                format!("P[{}]", rec.index),
+                Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// 运动指令里的笛卡尔目标点（moves.json 输入时用；`.ls` 输入走 [`ls_targets`]）。
+///
+/// - L 段：起点 + 终点；C 段：起点 + 中间点 + 终点。
+/// - J 段：起止关节角经 FK 反算成位姿（FK 失败则跳过该点，不编造）。
+pub fn move_targets(moves: &[Move], model: &RobotModel) -> Vec<(String, Pose)> {
+    let mut out = Vec::new();
+    for (i, mv) in moves.iter().enumerate() {
+        match &mv.segment {
+            Segment::Joint { from, to } => {
+                for (tag, j) in [("from", from), ("to", to)] {
+                    if let Ok(chain) = rgx_kin::fk::forward(model, j) {
+                        out.push((format!("move {i} {tag}"), chain.tcp_pose()));
+                    }
+                }
+            }
+            Segment::Linear { from, to } => {
+                out.push((format!("move {i} from"), *from));
+                out.push((format!("move {i} to"), *to));
+            }
+            Segment::Circular { from, via, to } => {
+                out.push((format!("move {i} from"), *from));
+                out.push((format!("move {i} via"), *via));
+                out.push((format!("move {i} to"), *to));
+            }
+        }
+    }
+    out
+}
+
+/// 刀尖标记（八面体）vs 障碍物网格：撞上了返回 `Some(kind)`。
+///
+/// `kind`：`SURFACE` = 表面相交；`CONTAINED` = 标记被障碍物整个包住。
+pub fn tcp_collision(
+    tcp: &Pose,
+    marker: &TriMesh,
+    marker_bvh: &Bvh,
+    obstacle: &TriMesh,
+    obstacle_bvh: &Bvh,
+    gap: f64,
+) -> Result<Option<&'static str>, String> {
+    let placed_marker = PlacedMesh::new(
+        marker,
+        marker_bvh,
+        Transform::from_translation([tcp.x, tcp.y, tcp.z]).map_err(|e| e.to_string())?,
+    );
+    let placed_obstacle = PlacedMesh::new(obstacle, obstacle_bvh, Transform::identity());
+    match rgx_geom::interference(&placed_marker, &placed_obstacle, gap) {
+        Ok(rgx_geom::Interference::Surface(pairs)) if !pairs.is_empty() => Ok(Some("SURFACE")),
+        Ok(rgx_geom::Interference::Containment { .. }) => Ok(Some("CONTAINED")),
+        Ok(_) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}

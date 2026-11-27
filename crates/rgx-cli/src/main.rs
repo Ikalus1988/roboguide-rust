@@ -5,8 +5,10 @@ use std::process::ExitCode;
 
 use rgx_drive::golden::{self, DiffTolerances};
 
+mod check;
 mod config_cmd;
 mod mcp;
+mod program;
 mod reach;
 mod selfcheck;
 
@@ -71,6 +73,7 @@ fn main() -> ExitCode {
         }
         ["mcp"] => ExitCode::from(mcp::serve() as u8),
         ["selfcheck", spec, rest @ ..] => selfcheck::run(Path::new(spec), rest),
+        ["check", spec, rest @ ..] => check::run(Path::new(spec), rest),
         _ => {
             print_usage();
             ExitCode::from(2)
@@ -80,7 +83,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>']|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>']|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|check <program.ls|moves.json> --model <label|def> [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--json]|mcp]"
     );
 }
 
@@ -2483,25 +2486,10 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                     bbox_max[a] = bbox_max[a].max(v);
                 }
                 if let (Some((obs_mesh, obs_bvh)), Some((mk_mesh, mk_bvh))) = (&obstacle, &marker) {
-                    let placed_marker = rgx_geom::PlacedMesh::new(
-                        mk_mesh,
-                        mk_bvh,
-                        rgx_geom::Transform::from_translation([p.x, p.y, p.z])
-                            .unwrap_or_else(|_| rgx_geom::Transform::identity()),
-                    );
-                    let placed_obs = rgx_geom::PlacedMesh::new(
-                        obs_mesh,
-                        obs_bvh,
-                        rgx_geom::Transform::identity(),
-                    );
-                    match rgx_geom::interference(&placed_marker, &placed_obs, gap) {
-                        Ok(rgx_geom::Interference::Surface(pairs)) if !pairs.is_empty() => {
-                            violations.push((idx, k, [p.x, p.y, p.z], "SURFACE"))
-                        }
-                        Ok(rgx_geom::Interference::Containment { .. }) => {
-                            violations.push((idx, k, [p.x, p.y, p.z], "CONTAINED"))
-                        }
-                        Ok(_) => {}
+                    // 碰撞口径与 `rgx check` 共用（program::tcp_collision）。
+                    match program::tcp_collision(&p, mk_mesh, mk_bvh, obs_mesh, obs_bvh, gap) {
+                        Ok(Some(kind)) => violations.push((idx, k, [p.x, p.y, p.z], kind)),
+                        Ok(None) => {}
                         Err(e) => {
                             eprintln!("collision check failed: {e}");
                             return ExitCode::FAILURE;

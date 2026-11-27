@@ -12,8 +12,38 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
 use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points};
+
+/// 把限位表灌进检查选项。
+///
+/// 找不到机型时的失败是**硬失败**：不回落成「不限位」——那会把「没查」说成「能到」。
+/// 返回 `Ok(Some(source))` = 用上了表内限位（source 是表里的出处注记）。
+pub(crate) fn apply_limits(
+    options: &mut ReachOptions,
+    model: &RobotModel,
+    limits_path: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(path) = limits_path else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let table = rgx_kin::limits::LimitTable::from_json(&text)
+        .map_err(|e| format!("INVALID {path}: {e}"))?;
+    match table.get(&model.name) {
+        Ok(limits) => {
+            options.ik.limits = Some(limits.as_ik_limits());
+            let src = if limits.source.is_empty() {
+                "无出处注记".to_string()
+            } else {
+                limits.source.clone()
+            };
+            Ok(Some(src))
+        }
+        Err(e) => Err(format!("{e}\n  表内机型：{:?}", table.model_names())),
+    }
+}
 
 /// `rgx reach <program.ls> [--model M] [--poses ...] [--keep-solutions n] [--limits-file <json>] [--json]`
 pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
@@ -111,39 +141,14 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
         }
     }
     if let Some(path) = spec {
-        let raw = match std::fs::read(path) {
-            Ok(r) => r,
+        // 取点口径与 `rgx check` 共用（program::ls_targets）：关节表示的点用 FK 反算位姿
+        // 当目标（等价于「这个点自身可达」）。
+        match crate::program::ls_targets(path, &model) {
+            Ok(v) => points.extend(v),
             Err(e) => {
-                eprintln!("cannot read {}: {e}", path.display());
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
-        };
-        let ls = match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("INVALID {}: {e}", path.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        for rec in &ls.positions {
-            if let Some(j) = rec.joints {
-                // 关节表示：用 FK 反算位姿当目标（等价于「这个点自身可达」）
-                match rgx_kin::fk::forward(&model, &j) {
-                    Ok(chain) => points.push((format!("P[{}]", rec.index), chain.tcp_pose())),
-                    Err(e) => {
-                        eprintln!("P[{}]: FK 失败（{e}）——机型轴口径可能未校准", rec.index);
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            if let Some(p) = rec.xyzwpr {
-                points.push((
-                    format!("P[{}]", rec.index),
-                    Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]),
-                ));
-            }
-            // 关节表示的点：本来就给了关节 ⇒ 直接算「可达」，并且要把它喂回 FK 检查
-            // 是否与自己的 XYZWPR 一致（那是数据质量问题，不在这里判）。
         }
     }
     if points.is_empty() {
@@ -155,37 +160,15 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
         keep_solutions: keep,
         ..ReachOptions::default()
     };
-    if let Some(path) = limits_path {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("cannot read {path}: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let table = match rgx_kin::limits::LimitTable::from_json(&text) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("INVALID {path}: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        match table.get(&model.name) {
-            Ok(limits) => {
-                options.ik.limits = Some(limits.as_ik_limits());
-                let src = if limits.source.is_empty() {
-                    "无出处注记".to_string()
-                } else {
-                    limits.source.clone()
-                };
-                println!("limits: 机型 {} 用表内限位（{src}）", model.name);
-            }
-            Err(e) => {
-                // 明确失败，不回落成「不限位」——那会把「没查」说成「能到」
-                eprintln!("{e}");
-                eprintln!("  表内机型：{:?}", table.model_names());
-                return ExitCode::FAILURE;
-            }
+    match apply_limits(&mut options, &model, limits_path) {
+        Ok(Some(src)) => {
+            println!("limits: 机型 {} 用表内限位（{src}）", model.name);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            // 明确失败，不回落成「不限位」——那会把「没查」说成「能到」
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
         }
     }
     let report = check_points(&model, &points, &options);

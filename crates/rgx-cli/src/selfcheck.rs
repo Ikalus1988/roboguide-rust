@@ -21,14 +21,14 @@ use std::process::ExitCode;
 use rgx_geom::{LinkMesh, RobotMesh, SelfCollisionOptions, Transform, TriMesh};
 
 /// 一块连杆的规格。
-struct RigSpec {
-    link_index: usize,
-    mesh: TriMesh,
-    local: Transform,
+pub(crate) struct RigSpec {
+    pub(crate) link_index: usize,
+    pub(crate) mesh: TriMesh,
+    pub(crate) local: Transform,
 }
 
 /// 读 rig.json。
-fn load_rig(path: &Path) -> Result<Vec<RigSpec>, String> {
+pub(crate) fn load_rig(path: &Path) -> Result<Vec<RigSpec>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let doc: serde_json::Value =
@@ -264,39 +264,29 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
     }
 
     // 逐段采样，并保证每个采样都有 joints（L/C 段用 IK 补，种子取上一段末端）。
+    // 采样口径与 `rgx check` 共用（program::sample_program）——同一程序两条命令两个结论
+    // 的病根就是采样口径分叉。
     let dt_s = dt_ms / 1000.0;
     if !dt_s.is_finite() || dt_s <= 0.0 {
         eprintln!("--dt must be a positive number of milliseconds");
         return ExitCode::from(2);
     }
-    let mut chains: Vec<Vec<[[f64; 4]; 4]>> = Vec::new();
-    let mut ik_filled = 0usize;
-    let mut seed = [0.0f64; 6];
-    for (idx, mv) in moves.iter().enumerate() {
-        let mut samples =
-            match mv.sample_with(Some(&model), dt_s, rgx_kin::traj::CntPolicy::StopAtTarget) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("move {idx}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-        match rgx_kin::traj::attach_joints(&model, &mut samples, seed) {
-            Ok(n) => ik_filled += n,
-            Err((done, why)) => {
-                eprintln!("IK fill FAILED after {done} samples in move {idx}: {why}");
-                return ExitCode::FAILURE;
-            }
+    let sampled = match crate::program::sample_program(&model, &moves, dt_s) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
         }
-        for s in &samples {
-            if let Some(j) = s.joints {
-                seed = j;
-                match rgx_kin::fk::forward(&model, &j) {
-                    Ok(c) => chains.push(c.frames),
-                    Err(e) => {
-                        eprintln!("FK failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
+    };
+    let ik_filled = sampled.ik_filled;
+    let mut chains: Vec<Vec<[[f64; 4]; 4]>> = Vec::new();
+    for s in &sampled.samples {
+        if let Some(j) = s.joints {
+            match rgx_kin::fk::forward(&model, &j) {
+                Ok(c) => chains.push(c.frames),
+                Err(e) => {
+                    eprintln!("FK failed: {e}");
+                    return ExitCode::FAILURE;
                 }
             }
         }
@@ -393,7 +383,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
 }
 
 /// `TriMesh` 没有 Clone（借用式 API），按顶点/索引重建一份。
-fn clone_mesh(mesh: &TriMesh) -> TriMesh {
+pub(crate) fn clone_mesh(mesh: &TriMesh) -> TriMesh {
     TriMesh::new(mesh.vertices().to_vec(), mesh.triangles().to_vec())
         .expect("cloning a valid mesh cannot fail")
 }
