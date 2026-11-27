@@ -35,6 +35,12 @@
 //! 三角化）。退化三角形默认报错、显式 `drop_degenerate` 才丢并**如实报告丢弃数量**；
 //! 单位不做任何换算（调用方负责缩放）。
 //!
+//! # 本体自碰撞（连杆 ↔ 关节绑定）
+//!
+//! [`rig`] 把「一块网格属于哪一节」这件事显式化：`LinkMesh { link_index, mesh, local }`
+//! 挂在 `rgx-kin` 的 `Chain::frames[i]` 上，实现本体自碰撞（相邻节默认跳过、
+//! 缺失网格的节点名列在 `missing_links` 里）。
+//!
 //! # 单位
 //!
 //! 本库单位无关（输入什么单位输出什么单位）；测试夹具以**毫米**为构造单位，
@@ -45,6 +51,7 @@ pub mod bvh;
 pub mod collide;
 pub mod import;
 pub mod mesh;
+pub mod rig;
 pub mod transform;
 pub mod tri_tri;
 
@@ -56,6 +63,10 @@ pub use collide::{
 };
 pub use import::{ImportError, ImportOptions, Imported, import_obj, import_path, import_stl};
 pub use mesh::TriMesh;
+pub use rig::{
+    LinkMesh, RobotMesh, SelfCollisionOptions, SelfCollisionReport, frame_to_transform,
+    link_from_soup,
+};
 pub use transform::Transform;
 
 /// 三角形：三个顶点。

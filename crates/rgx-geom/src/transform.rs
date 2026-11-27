@@ -98,6 +98,24 @@ impl Transform {
         }
     }
 
+    /// 行列式口径（`rgx-kin` 的 4×4 行主序）→ 刚体变换；非有限分量报错。
+    ///
+    /// 只取旋转 3×3 与平移列，**不校验正交性**（`rgx-kin::fk` 的帧理论上是刚体，
+    /// 但这里不做额外算术以免掩盖上游 bug）。
+    pub fn from_parts(
+        rotation: [[f64; 3]; 3],
+        translation: [f64; 3],
+    ) -> Result<Transform, GeomError> {
+        let t = Transform {
+            rotation,
+            translation,
+        };
+        if !t.is_finite() {
+            return Err(GeomError::NonFiniteTransform);
+        }
+        Ok(t)
+    }
+
     /// 复合 `self ∘ other`（先施加 `other`，再施加 `self`）。
     pub fn compose(&self, other: &Transform) -> Transform {
         let (a, b) = (&self.rotation, &other.rotation);

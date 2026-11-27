@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use rgx_drive::golden::{self, DiffTolerances};
 
 mod mcp;
+mod selfcheck;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         ["kin", "ik", model, rest @ ..] => kin_ik(model, rest),
         ["plan", spec, rest @ ..] => kin_plan(Path::new(spec), rest),
         ["mcp"] => ExitCode::from(mcp::serve() as u8),
+        ["selfcheck", spec, rest @ ..] => selfcheck::run(Path::new(spec), rest),
         _ => {
             print_usage();
             ExitCode::from(2)
@@ -66,7 +68,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|mcp]"
     );
 }
 

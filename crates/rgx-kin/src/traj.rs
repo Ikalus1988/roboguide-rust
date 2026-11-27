@@ -376,6 +376,76 @@ fn wrap_pos(a: f64) -> f64 {
     x
 }
 
+/// 给笛卡尔采样（L/C 段）补关节角：逐点 IK，种子取上一点，保证关节连续。
+///
+/// - 返回值 = 补出关节角的采样数；已经有 `joints` 的直接沿用（J 段不会被改）。
+/// - **一点失败即整体失败**：返回 `(已补数量, 失败原因)`，调用方必须把它当失败处理
+///   （「部分补上」在轨迹里是没有意义的，跳过某点会静默改变碰撞结论）。
+/// - `seed` 是起始关节角（通常取上一段的末端）。
+pub fn attach_joints(
+    model: &RobotModel,
+    samples: &mut [Sample],
+    seed: [f64; 6],
+) -> Result<usize, (usize, String)> {
+    let mut prev = seed;
+    let mut filled = 0usize;
+    for (idx, s) in samples.iter_mut().enumerate() {
+        if let Some(j) = s.joints {
+            prev = j;
+            continue;
+        }
+        let Some(pose) = s.tcp else {
+            // 既无关节也无位姿：这不是「补不补」的问题，是采样本身坏了。
+            return Err((filled, format!("sample {idx} has neither joints nor tcp")));
+        };
+        let opts = crate::ik::IkOptions::default();
+        let joints = match crate::ik::solve_from(model, &pose, &prev, &opts) {
+            Ok(Some(sol)) => sol.joints,
+            _ => {
+                // 上一颗种子失败 ⇒ 退到确定性多种子，取关节空间最近
+                match crate::ik::solve(model, &pose, &opts) {
+                    Ok(sols) => {
+                        let best = sols
+                            .into_iter()
+                            .min_by(|a, bb| {
+                                joint_gap(&a.joints, &prev)
+                                    .partial_cmp(&joint_gap(&bb.joints, &prev))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|s| s.joints);
+                        match best {
+                            Some(j) => j,
+                            None => {
+                                return Err((
+                                    filled,
+                                    format!("sample {idx}: IK found no solution for this pose"),
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => return Err((filled, format!("sample {idx}: {e}"))),
+                }
+            }
+        };
+        s.joints = Some(joints);
+        prev = joints;
+        filled += 1;
+    }
+    Ok(filled)
+}
+
+/// 关节空间距离（度，360 周期取最短）。
+fn joint_gap(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    (0..6)
+        .map(|i| {
+            let d = (a[i] - b[i]).rem_euclid(360.0);
+            let d = if d > 180.0 { 360.0 - d } else { d };
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +453,42 @@ mod tests {
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
+    }
+
+    /// 供 attach_joints 用的 6 轴合成链（每节零位放置沿 x 递增）。
+    fn test_model() -> RobotModel {
+        let mk = |name: &str, joint: i32, px: f64| Link {
+            name: name.to_string(),
+            parent: None,
+            joint_axis_index: joint,
+            neg_direction: false,
+            pxyz_rxyz_index: if joint >= 0 { 5 } else { -1 },
+            to_zero: if px == 0.0 {
+                vec![]
+            } else {
+                vec![PxyzRxyz {
+                    px,
+                    ..PxyzRxyz::default()
+                }]
+            },
+            pre_mul: vec![],
+            post_mul: vec![],
+            parallel_link: None,
+        };
+        RobotModel {
+            name: "TRAJ6".into(),
+            cad_file: "traj6-3d.csb".into(),
+            links: vec![
+                mk("LinkBase", -1, 0.0),
+                mk("Axis1", 0, 0.0),
+                mk("Axis2", 1, 300.0),
+                mk("Axis3", 2, 600.0),
+                mk("Axis4", 3, 900.0),
+                mk("Axis5", 4, 1100.0),
+                mk("Axis6", 5, 1200.0),
+            ],
+            rods: vec![],
+        }
     }
 
     fn planar_model() -> RobotModel {
@@ -561,6 +667,70 @@ mod tests {
             .sample_with(None, 0.5, CntPolicy::StopAtTarget)
             .expect("explicit policy must sample");
         assert!(samples.iter().all(|s| s.blend_ignored));
+    }
+
+    #[test]
+    fn attach_joints_recovers_joints_from_reachable_poses() {
+        // 先由 J 运动造出「位姿一定可达」的采样（joints + tcp 都有），
+        // 再把 joints 抹掉，看 attach_joints 能不能用 IK 把它们补回来。
+        let model = test_model();
+        let mv = Move {
+            segment: Segment::Joint {
+                from: [0.0, 10.0, -5.0, 3.0, -2.0, 8.0],
+                to: [20.0, -10.0, 5.0, -3.0, 4.0, -8.0],
+            },
+            speed: Speed::Seconds(1.0),
+            termination: Termination::Fine,
+        };
+        let mut samples = mv.sample(Some(&model), 0.25).expect("sample");
+        let poses: Vec<Pose> = samples.iter().map(|s| s.tcp.expect("tcp")).collect();
+        for s in samples.iter_mut() {
+            s.joints = None;
+        }
+        let filled = attach_joints(&model, &mut samples, [0.0; 6]).expect("ik fill");
+        assert_eq!(filled, samples.len());
+        for (s, p) in samples.iter().zip(poses.iter()) {
+            let j = s.joints.expect("filled");
+            let back = crate::fk::forward(&model, &j).expect("fk").tcp_pose();
+            let d =
+                ((back.x - p.x).powi(2) + (back.y - p.y).powi(2) + (back.z - p.z).powi(2)).sqrt();
+            assert!(d < 1e-2, "sample residual {d}mm (pose {p:?}, joints {j:?})");
+        }
+    }
+
+    #[test]
+    fn attach_joints_reports_the_sample_index_when_ik_fails() {
+        let model = test_model();
+        // 远到不可达的位姿：必须带下标报错，不许静默留下 joints=None
+        let mut samples = vec![Sample {
+            t_s: 0.0,
+            s: 0.0,
+            tcp: Some(Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            joints: None,
+            blend_ignored: false,
+        }];
+        let err = attach_joints(&model, &mut samples, [0.0; 6]).expect_err("unreachable");
+        assert_eq!(err.0, 0);
+        assert!(err.1.contains("sample 0"), "{err:?}");
+    }
+
+    #[test]
+    fn attach_joints_keeps_joint_samples_untouched() {
+        let model = test_model();
+        let mv = Move {
+            segment: Segment::Joint {
+                from: [0.0; 6],
+                to: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            speed: Speed::Seconds(0.5),
+            termination: Termination::Fine,
+        };
+        let mut samples = mv.sample(Some(&model), 0.25).expect("sample");
+        let before: Vec<Option<[f64; 6]>> = samples.iter().map(|s| s.joints).collect();
+        let filled = attach_joints(&model, &mut samples, [0.0; 6]).expect("no-op");
+        assert_eq!(filled, 0, "J 段已有 joints，不该重算");
+        let after: Vec<Option<[f64; 6]>> = samples.iter().map(|s| s.joints).collect();
+        assert_eq!(before, after);
     }
 
     #[test]
