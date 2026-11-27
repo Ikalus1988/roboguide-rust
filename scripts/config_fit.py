@@ -134,40 +134,145 @@ def fit_letter(rows, letter_idx, pos_label, neg_label):
     }
 
 
+def fit_composite(rows, letter_idx):
+    """两个轴的带符号和：`g1·jA + g2·jB > threshold ⇒ 正支`。
+
+    单轴规则解释不了时用（实测那台的 U/D 就是这种：j2 与 j3 都要看）。
+    返回 (rule or None, report)
+    """
+    best = None
+    for a in range(6):
+        for b in range(a + 1, 6):
+            for g1 in (1.0, -1.0):
+                for g2 in (1.0, -1.0):
+                    values = sorted({g1 * r["j"][a] + g2 * r["j"][b] for r in rows})
+                    cands = set()
+                    for v in values:
+                        cands.update({v - 1e-3, v, v + 1e-3})
+                    for thr in sorted(cands):
+                        agree = 0
+                        for r in rows:
+                            s = g1 * r["j"][a] + g2 * r["j"][b]
+                            agree += 1 if (s > thr) == r["letters"][letter_idx] else 0
+                        if best is None or agree > best[0]:
+                            best = (agree, a, b, g1, g2, thr)
+    agree, a, b, g1, g2, thr = best
+    total = len(rows)
+    if agree != total:
+        return None, {"agreement": f"{agree}/{total}", "agree_count": agree}
+    # 可行阈值区间（给「余量」用）
+    lo = None
+    hi = None
+    for r in rows:
+        s = g1 * r["j"][a] + g2 * r["j"][b]
+        want = r["letters"][letter_idx]
+        if want:
+            lo = s if lo is None else min(lo, s)
+        else:
+            hi = s if hi is None else max(hi, s)
+    return (
+        {"terms": [[a + 1, g1], [b + 1, g2]], "threshold": thr},
+        {
+            "agreement": f"{agree}/{total}",
+            "agree_count": agree,
+            "positive_min": lo,
+            "negative_max": hi,
+            "margin_deg": (lo - hi) if (lo is not None and hi is not None) else None,
+            "pos_count": sum(1 for r in rows if r["letters"][letter_idx]),
+            "neg_count": sum(1 for r in rows if not r["letters"][letter_idx]),
+            "minority_count": min(
+                sum(1 for r in rows if r["letters"][letter_idx]),
+                sum(1 for r in rows if not r["letters"][letter_idx]),
+            ),
+            "minority_class": "反类",
+            "identifiable": True,
+            "degenerate": False,
+            "evidence": "strong",
+        },
+    )
+
+
+def fit_turn_order(rows):
+    """turn 三位数分别对应哪个轴？用 turn≠0 的样本排出来。
+
+    返回 (order or None, evidence)：order = (axis_for_slot1, axis_for_slot2, axis_for_slot3)
+    （0-based）。样本只含 turn=0 时无信息 ⇒ None。
+    """
+    axes = (0, 3, 5)  # J1 / J4 / J6 是仅有的三个带 turn 的轴
+    informative = [
+        r
+        for r in rows
+        if any(r["turns"][i] != 0 for i in range(3))
+    ]
+    if not informative:
+        return None, {"informative_samples": 0}
+    results = []
+    import itertools
+
+    for perm in itertools.permutations(axes):
+        ok = True
+        for r in informative:
+            for slot, axis in enumerate(perm):
+                expected = int(round(r["j"][axis] / 360.0))
+                if r["turns"][slot] != expected:
+                    ok = False
+                    break
+            if not ok:
+                break
+        results.append((ok, perm))
+    good = [p for ok, p in results if ok]
+    detail = {
+        "informative_samples": len(informative),
+        "candidates": {
+            "J1/J4/J6".replace("/", ","): [a + 1 for a in p] for ok, p in results
+        },
+    }
+    if not good:
+        return None, detail
+    if len(good) > 1:
+        detail["ambiguous"] = [[a + 1 for a in p] for p in good]
+    return good[0], detail
+
+
 def fit_turns(rows):
-    """turn_zero_deg / turn_sign：只有 |j| ≥ 360° 的样本才定得出来。"""
+    """turn_zero_deg / turn_sign：用 **turn≠0 的样本**定（不要求 |j| ≥ 360°）。
+
+    该机型限位内到不了 |J| ≥ 360°（虚拟 J4=±190 / J6=±360），所以 turn 标签只能靠
+    这些「小于一圈但 turn 非零」的观测钉住：turn = round((j - zero)/360) ⇒ zero 落在一个
+    可行区间里（报区间，不报单点）。
+    """
     axes = {0: 0, 3: 1, 5: 2}  # J1 → turns[0], J4 → turns[1], J6 → turns[2]
     zero = [0.0] * 6
+    feasible = {}
     determined = [False] * 6
     sign = 1.0
     sign_determined = False
-    evidence = {}
     for axis, t_idx in axes.items():
         lo = hi = None
         seen = 0
         for r in rows:
-            v = r["j"][axis]
-            if abs(v) < 360.0 - EPS:
-                continue
-            seen += 1
             t = r["turns"][t_idx]
-            a = v - 360.0 * (t + 1)
-            b = v - 360.0 * t
+            v = r["j"][axis]
+            if t == 0 and abs(v) < 180.0:
+                continue  # 不提供约束
+            seen += 1
+            # turn = round((v - zero)/360) = t ⇒ (v-zero)/360 ∈ [t-0.5, t+0.5)
+            a = v - 360.0 * (t + 0.5)
+            b = v - 360.0 * (t - 0.5)
             lo = a if lo is None else max(lo, a)
             hi = b if hi is None else min(hi, b)
-        evidence[f"J{axis + 1}"] = {"samples": seen}
+        feasible[axis] = (lo, hi, seen)
         if seen and lo is not None and lo <= hi:
-            zero[axis] = (lo + hi) / 2.0
+            # 可行区间里优先取 0（最简约定）；0 不在区间时取中点，并如实报区间
+            zero[axis] = 0.0 if lo < 0.0 <= hi else (lo + hi) / 2.0
             determined[axis] = True
-            sign_determined = True
-        elif seen:
-            evidence[f"J{axis + 1}"]["conflict"] = "no zero fits all samples"
+    # turn_sign：用 turn≠0 的样本反推
     for axis, t_idx in axes.items():
         for r in rows:
-            v = r["j"][axis]
-            if abs(v) < 360.0 - EPS:
-                continue
             t = r["turns"][t_idx]
+            v = r["j"][axis]
+            if t == 0:
+                continue
             base = int(round((v - zero[axis]) / 360.0))
             if base == t:
                 sign = 1.0
@@ -179,7 +284,7 @@ def fit_turns(rows):
             break
         if sign_determined:
             break
-    return zero, determined, sign, sign_determined, evidence
+    return zero, determined, sign, sign_determined, feasible
 
 
 def derive(j, rules):
@@ -189,6 +294,20 @@ def derive(j, rules):
         raw = int(round((j[axis] - rules["turn_zero_deg"][axis]) / 360.0))
         turns.append(raw if rules["turn_sign"] >= 0 else -raw)
     return letters, turns
+
+
+def rule_value(rule, j):
+    """规则的左端值：单轴 = gain·j[axis]；复合 = Σ gain·j[axis]。"""
+    if "terms" in rule:
+        return sum(g * j[a - 1] for a, g in rule["terms"])
+    return j[rule["axis"] - 1]
+
+
+def rule_text(rule):
+    if "terms" in rule:
+        parts = " + ".join(f"{'+' if g > 0 else '-'} J{a}" for a, g in rule["terms"])
+        return f"({parts}) > {rule['threshold']:g}"
+    return f"J{rule['axis']} > {rule['threshold']:g}"
 
 
 def main():
@@ -210,36 +329,64 @@ def main():
 
     rules = {}
     reports = {}
-    print("\n--- 逐字母拟合（规则形状：axis > threshold ⇒ 正支） ---")
+    print("\n--- 逐字母拟合（规则：单轴 axis > threshold；解释不了就试两轴带符号和） ---")
     for idx, (name, pos_label, neg_label) in enumerate(LETTERS):
         rule, rep = fit_letter(rows, idx, pos_label, neg_label)
+        if rule is not None and rep["agree_count"] != len(rows):
+            # 单轴解释不了 ⇒ 试复合规则（j2 与 j3 都要看的那种）
+            comp, crep = fit_composite(rows, idx)
+            if comp is not None:
+                srep = rep
+                rule = comp
+                rep = dict(crep)
+                for key in ("pos_count", "neg_count", "evidence", "identifiable"):
+                    if key in srep:
+                        rep[key] = srep[key]
+                # 证据强度：反类样本少 ⇒ 不算 strong（单靠 1 个反类样本谁都能拟合）
+                minority = min(rep["pos_count"], rep["neg_count"])
+                rep["minority_count"] = minority
+                rep["evidence"] = "strong" if minority >= 3 else ("weak" if minority == 2 else "insufficient")
+                rep["kind"] = "composite"
+            else:
+                rep["kind"] = "single-axis"
+        elif rule is not None:
+            rep["kind"] = "single-axis"
         rules[name] = rule
         reports[name] = rep
         if rule is None:
-            print(f"{name:6} 不可辨识：{rep['reason']}")
+            print(f"{name:6} 不可辨识：{rep.get('reason')}")
         else:
+            extra = ""
+            if rep.get("margin_deg") is not None:
+                extra = f"  余量={rep['margin_deg']:.1f}°"
+            usable = rep.get("evidence") in ("strong", "weak") and not rep.get("degenerate")
             print(
-                f"{name:6} ← J{rule['axis']} > {rule['threshold']:g}   "
+                f"{name:6} ← {rule_text(rule)}   "
                 f"一致率 {rep['agreement']}  "
                 f"({pos_label} {rep['pos_count']} / {neg_label} {rep['neg_count']})  "
                 f"证据={rep['evidence']}"
-                + ("  ⚠ 退化成「全归一支」" if rep["degenerate"] else "")
+                + extra
+                + ("" if usable else "  ⚠ 证据不足/退化 ⇒ 这条规则**不可用**")
             )
 
-    zero, zero_det, turn_sign, turn_sign_ok, turn_ev = fit_turns(rows)
+    order, order_ev = fit_turn_order(rows)
+    zero, zero_det, turn_sign, turn_sign_ok, turn_feasible = fit_turns(rows)
     print("\n--- turn（整圈标签） ---")
+    if order is None:
+        print(f"轴序：定不了（{order_ev.get('informative_samples')} 个 turn≠0 的样本）")
+    else:
+        print(f"轴序：turn 三位 ← " + " / ".join(f"J{a + 1}" for a in order) + "（唯一自洽排列）")
     print(f"turn_zero_deg = {zero}  determined={zero_det}")
-    print(f"turn_sign     = {turn_sign}  determined={turn_sign_ok}  {turn_ev}")
+    for axis, (lo, hi, seen) in turn_feasible.items():
+        if lo is not None:
+            print(f"  J{axis + 1}: 可行零点区间 ({lo:.1f}, {hi:.1f}]（{seen} 个样本）")
+    print(f"turn_sign     = {turn_sign}  determined={turn_sign_ok}")
 
     # 一致率：用拟合出的规则复核每条样本（**逐字母**报：一个字母不可辨识不应把整行打成不一致）
     eval_rules = {}
     for name, _, _ in LETTERS:
         r = rules[name]
-        eval_rules[name] = (
-            {"axis_index": r["axis"] - 1, "threshold": r["threshold"]}
-            if (r and not reports[name]["degenerate"])
-            else None
-        )
+        eval_rules[name] = r if (r and not reports[name].get("degenerate")) else None
     per_letter = {}
     for idx, (name, _, _) in enumerate(LETTERS):
         rule = eval_rules[name]
@@ -248,14 +395,19 @@ def main():
             continue
         agree = 0
         for r in rows:
-            got = r["j"][rule["axis_index"]] > rule["threshold"]
+            got = rule_value(rule, r["j"]) > rule["threshold"]
             agree += 1 if got == r["letters"][idx] else 0
         per_letter[name] = agree
-    branch_ok = sum(1 for r in rows if all(
-        eval_rules[name] is None
-        or (r["j"][eval_rules[name]["axis_index"]] > eval_rules[name]["threshold"]) == r["letters"][idx]
-        for idx, (name, _, _) in enumerate(LETTERS)
-    ))
+    branch_ok = sum(
+        1
+        for r in rows
+        if all(
+            eval_rules[name] is None
+            or (rule_value(eval_rules[name], r["j"]) > eval_rules[name]["threshold"])
+            == r["letters"][idx]
+            for idx, (name, _, _) in enumerate(LETTERS)
+        )
+    )
     turn_ok = sum(1 for r in rows if r["turns"] == [
         int(round((r["j"][a] - zero[a]) / 360.0)) * (1 if turn_sign >= 0 else -1)
         for a in (0, 3, 5)
@@ -273,8 +425,7 @@ def main():
         for idx, (name, _, _) in enumerate(LETTERS):
             rule = eval_rules[name]
             derived.append(
-                "?" if rule is None
-                else ("F" if r["j"][rule["axis_index"]] > rule["threshold"] else "N")
+                "?" if rule is None else ("F" if rule_value(rule, r["j"]) > rule["threshold"] else "N")
             )
         controller = [
             "F" if r["letters"][0] else "N",
@@ -302,15 +453,21 @@ def main():
         rep = reports[name]
         if not rep["identifiable"]:
             need.append(f"{name}（{pos_label}/{neg_label}）：数据里只有一类，需要反类样本")
-        elif rep["evidence"] == "insufficient":
+        elif rep.get("evidence") == "insufficient":
             need.append(
                 f"{name}：只有 {rep['minority_count']} 个 {rep['minority_class']} 样本 —— "
                 f"任何规则都能隔离它，证据不足，需要更多反类样本"
             )
-        elif rep["evidence"] == "weak":
+        elif rep.get("evidence") == "weak":
             need.append(f"{name}：反类样本只有 {rep['minority_count']} 个，建议补到 ≥3")
     if not all(zero_det):
-        need.append("turn_zero_deg / turn_sign：需要 |J| ≥ 360° 的整圈样本（选支不依赖它，但 turn 标签依赖）")
+        undetermined_axes = [f"J{i + 1}" for i, d in enumerate(zero_det) if not d]
+        need.append(
+            "turn 零点："
+            + "、".join(undetermined_axes)
+            + " 没有 turn≠0 的样本 ⇒ 零点不可辨识（该轴所有观测都是 turn 0，对标签无影响）；"
+            "该机型限位内到不了 |J| ≥ 360°，不必强求"
+        )
 
     calibrated = (
         all(reports[n]["identifiable"] for n, _, _ in LETTERS)
