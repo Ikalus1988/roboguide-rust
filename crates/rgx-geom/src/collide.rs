@@ -7,6 +7,15 @@
 //!
 //! gap 语义：碰撞 ⇔ 三角形对相交（含相触）或最小距离 < gap（严格）。
 //! `gap = 0` 退化为接触/穿透判定。恰好等于 gap 不算碰撞（净空要求恰好满足）。
+//!
+//! # 表面相交 ≠ 干涉：整体包含的假阴性（11-26 复盘补丁）
+//!
+//! 纯三角形对窄相**检测不到「一个网格整体落在另一个网格内部、表面完全不相交」**
+//! （例如小盒子完全在大盒子肚子里）。这类情形对工位检查是真实存在的（刀具/传感器
+//! 整体进入容器），所以判定入口改用 [`interference`]：先跑表面窄相，没相交时再用
+//! 「射线奇偶」做包含判定，三种结论显式区分（None / Surface / Containment）。
+//! [`colliding_pairs_exhaustive`] / [`colliding_pairs_realtime`] 语义**不变**（表面口径），
+//! 只是不再是「干涉」的唯一答案。
 
 use crate::bvh::{self, Bvh};
 use crate::mesh::TriMesh;
@@ -103,6 +112,125 @@ fn validate_gap(gap: f64) -> Result<(), GeomError> {
     Ok(())
 }
 
+/// 干涉结论：比「碰撞对」多一档——整体包含时**表面并不相交**。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Interference {
+    /// 无干涉。
+    None,
+    /// 表面相交或净空不足（碰撞对，升序）。
+    Surface(Vec<(u32, u32)>),
+    /// 一个网格整体落在另一个网格内部（表面不相交）：给出内部探针点（世界系）。
+    Containment { probe: [f64; 3] },
+}
+
+/// 干涉判定（表面窄相 + 包含判定），工位/刀具检查的推荐入口。
+///
+/// `gap > 0` 时「净空不足」按表面窄相处理；包含判定与 gap 无关（整体进入就是干涉）。
+pub fn interference(
+    a: &PlacedMesh<'_>,
+    b: &PlacedMesh<'_>,
+    gap: f64,
+) -> Result<Interference, GeomError> {
+    validate_gap(gap)?;
+    let pairs = colliding_pairs_realtime(a, b, gap)?;
+    if !pairs.is_empty() {
+        return Ok(Interference::Surface(pairs));
+    }
+    // 包含判定：拿 a 的一个顶点当探针看是否在 b 内，反之亦然。
+    for (probe, host) in [(a, b), (b, a)] {
+        let Some(probe_world) = probe
+            .mesh
+            .vertices()
+            .first()
+            .map(|v| probe.transform.apply_point(*v))
+        else {
+            continue;
+        };
+        if point_inside(host, probe_world) {
+            return Ok(Interference::Containment { probe: probe_world });
+        }
+    }
+    Ok(Interference::None)
+}
+
+/// 世界系点是否在放置体内部（射线奇偶，三个非轴对齐方向取多数，抑制退化）。
+///
+/// 语义：**包围体表面上的点**按「不在内部」处理（表面相交由窄相负责）。
+pub fn point_inside(host: &PlacedMesh<'_>, p: [f64; 3]) -> bool {
+    // 三条互不平行的方向：避免与轴对齐/共面三角形擦边导致奇偶抖动。
+    let dirs: [[f64; 3]; 3] = [
+        normalize([1.0, 1.0, 1.0]),
+        normalize([1.0, -1.0, 0.0]),
+        normalize([1.0, 2.0, -3.0]),
+    ];
+    let tris: Vec<Triangle> = (0..host.mesh.triangle_count())
+        .map(|i| transform_tri(host.mesh.triangle_vertices(i), &host.transform))
+        .collect();
+    let mut inside_votes = 0;
+    for d in dirs {
+        let mut crossings = 0usize;
+        for tri in &tris {
+            if ray_hits_triangle(p, d, tri) {
+                crossings += 1;
+            }
+        }
+        if crossings % 2 == 1 {
+            inside_votes += 1;
+        }
+    }
+    inside_votes >= 2
+}
+
+/// Möller–Trumbore 射线-三角形求交（只关心「前方命中」，平行/退化三角形直接跳过）。
+fn ray_hits_triangle(origin: [f64; 3], dir: [f64; 3], tri: &Triangle) -> bool {
+    const EPS: f64 = 1e-12;
+    let e1 = sub(tri[1], tri[0]);
+    let e2 = sub(tri[2], tri[0]);
+    let h = cross(dir, e2);
+    let det = dot(e1, h);
+    if det.abs() < EPS {
+        return false;
+    }
+    let inv = 1.0 / det;
+    let s = sub(origin, tri[0]);
+    let u = dot(s, h) * inv;
+    if !(-EPS..=1.0 + EPS).contains(&u) {
+        return false;
+    }
+    let q = cross(s, e1);
+    let v = dot(dir, q) * inv;
+    if v < -EPS || u + v > 1.0 + EPS {
+        return false;
+    }
+    let t = dot(e2, q) * inv;
+    t > EPS
+}
+
+fn normalize(a: [f64; 3]) -> [f64; 3] {
+    let n = dot(a, a).sqrt();
+    if n <= 0.0 {
+        a
+    } else {
+        [a[0] / n, a[1] / n, a[2] / n]
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +273,83 @@ mod tests {
                 assert!(rt.contains(p), "gap={gap} 时实时漏报 {p:?}");
             }
         }
+    }
+
+    fn box_mesh(lo: f64, hi: f64) -> TriMesh {
+        let v = vec![
+            [lo, lo, lo],
+            [hi, lo, lo],
+            [hi, hi, lo],
+            [lo, hi, lo],
+            [lo, lo, hi],
+            [hi, lo, hi],
+            [hi, hi, hi],
+            [lo, hi, hi],
+        ];
+        let t = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [1, 2, 6],
+            [1, 6, 5],
+            [0, 4, 7],
+            [0, 7, 3],
+        ];
+        TriMesh::new(v, t).expect("box")
+    }
+
+    #[test]
+    fn point_inside_detects_containment() {
+        let host = box_mesh(0.0, 1.0);
+        let hb = Bvh::build(&host);
+        let placed = PlacedMesh::new(&host, &hb, Transform::identity());
+        assert!(point_inside(&placed, [0.5, 0.5, 0.5]), "体内点必须判内部");
+        assert!(!point_inside(&placed, [1.5, 0.5, 0.5]), "体外点必须判外部");
+        assert!(!point_inside(&placed, [-0.01, 0.5, 0.5]));
+        // 平移后的放置体：点跟着走
+        let moved = PlacedMesh::new(
+            &host,
+            &hb,
+            Transform::from_translation([10.0, 0.0, 0.0]).expect("t"),
+        );
+        assert!(point_inside(&moved, [10.5, 0.5, 0.5]));
+        assert!(!point_inside(&moved, [0.5, 0.5, 0.5]));
+    }
+
+    #[test]
+    fn interference_reports_containment_not_none() {
+        // 小盒子完整落在大盒子内部：表面不相交，但必须是干涉（曾是假阴性）
+        let big = box_mesh(0.0, 1.0);
+        let small = box_mesh(0.4, 0.6);
+        let (big_bvh, small_bvh) = (Bvh::build(&big), Bvh::build(&small));
+        let a = PlacedMesh::new(&small, &small_bvh, Transform::identity());
+        let b = PlacedMesh::new(&big, &big_bvh, Transform::identity());
+        assert!(matches!(
+            interference(&a, &b, 0.0).expect("ok"),
+            Interference::Containment { .. }
+        ));
+        // 表面相表达式仍走 Surface
+        let shifted = PlacedMesh::new(
+            &small,
+            &small_bvh,
+            Transform::from_translation([0.5, 0.0, 0.0]).expect("t"),
+        );
+        assert!(matches!(
+            interference(&shifted, &b, 0.0).expect("ok"),
+            Interference::Surface(_)
+        ));
+        // 远离 → None
+        let far = PlacedMesh::new(
+            &small,
+            &small_bvh,
+            Transform::from_translation([5.0, 0.0, 0.0]).expect("t"),
+        );
+        assert_eq!(interference(&far, &b, 0.0).expect("ok"), Interference::None);
     }
 
     #[test]

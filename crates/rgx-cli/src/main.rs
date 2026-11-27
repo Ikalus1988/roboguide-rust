@@ -2249,7 +2249,7 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
     let mut total_samples = 0usize;
     let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY];
     let mut bbox_max = [f64::NEG_INFINITY; 3];
-    let mut violations: Vec<(usize, usize, [f64; 3])> = Vec::new();
+    let mut violations: Vec<(usize, usize, [f64; 3], &'static str)> = Vec::new();
 
     for (idx, mv) in moves.iter().enumerate() {
         let samples = match mv.sample_with(model.as_ref(), dt_s, cnt) {
@@ -2280,9 +2280,12 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                         obs_bvh,
                         rgx_geom::Transform::identity(),
                     );
-                    match rgx_geom::colliding_pairs_realtime(&placed_marker, &placed_obs, gap) {
-                        Ok(pairs) if !pairs.is_empty() => {
-                            violations.push((idx, k, [p.x, p.y, p.z]))
+                    match rgx_geom::interference(&placed_marker, &placed_obs, gap) {
+                        Ok(rgx_geom::Interference::Surface(pairs)) if !pairs.is_empty() => {
+                            violations.push((idx, k, [p.x, p.y, p.z], "SURFACE"))
+                        }
+                        Ok(rgx_geom::Interference::Containment { .. }) => {
+                            violations.push((idx, k, [p.x, p.y, p.z], "CONTAINED"))
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -2329,8 +2332,8 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                 "gap_mm": gap,
                 "check": "tcp marker (octahedron) vs obstacle mesh, tri-tri narrow phase",
                 "violations": violations.len(),
-                "first": violations.first().map(|(m, k, p)| serde_json::json!({
-                    "move": m, "sample": k, "tcp": p
+                "first": violations.first().map(|(m, k, p, kind)| serde_json::json!({
+                    "move": m, "sample": k, "tcp": p, "kind": kind
                 })),
             })),
             "notes": notes,
@@ -2356,9 +2359,9 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                 println!("  CLEAR");
             } else {
                 println!("  {} 个采样点碰撞（刀尖路径撞障碍物）", violations.len());
-                for (m, k, p) in violations.iter().take(5) {
+                for (m, k, p, kind) in violations.iter().take(5) {
                     println!(
-                        "    move {m} sample {k} tcp=({:.1}, {:.1}, {:.1})",
+                        "    move {m} sample {k} tcp=({:.1}, {:.1}, {:.1}) [{kind}]",
                         p[0], p[1], p[2]
                     );
                 }

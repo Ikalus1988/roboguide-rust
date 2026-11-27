@@ -388,10 +388,12 @@ fn tool_check_collision(args: &Value) -> Result<Value, String> {
             rgx_geom::Transform::from_translation(*p).map_err(|e| e.to_string())?,
         );
         let boxed = rgx_geom::PlacedMesh::new(&obs, &obs_bvh, rgx_geom::Transform::identity());
-        let pairs =
-            rgx_geom::colliding_pairs_realtime(&marker, &boxed, gap).map_err(|e| e.to_string())?;
-        if !pairs.is_empty() {
-            violations.push(row.clone());
+        match rgx_geom::interference(&marker, &boxed, gap).map_err(|e| e.to_string())? {
+            rgx_geom::Interference::Surface(pairs) if !pairs.is_empty() => {
+                violations.push(row.clone())
+            }
+            rgx_geom::Interference::Containment { .. } => violations.push(row.clone()),
+            _ => {}
         }
     }
     Ok(json!({

@@ -42,7 +42,10 @@ pub mod tri_tri;
 
 pub use aabb::Aabb;
 pub use bvh::Bvh;
-pub use collide::{PlacedMesh, colliding_pairs_exhaustive, colliding_pairs_realtime};
+pub use collide::{
+    Interference, PlacedMesh, colliding_pairs_exhaustive, colliding_pairs_realtime, interference,
+    point_inside,
+};
 pub use mesh::TriMesh;
 pub use transform::Transform;
 
