@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""G2.4 位姿互导比较器：两份位姿 JSON 按门限判定（≤0.5mm / ≤0.1°）。
+
+判据原文（docs/acceptance-gates.md G2.4）：自研复建工位与 RG 位姿**互导误差
+≤0.5mm / 0.1°**。本工具管判定层：按 Name 匹配帧，逐帧算
+位置差（欧氏，mm）+ 姿态差（测地角，度），超门即 FAIL（逐帧报告，不平均稀释）。
+
+口径：XYZWPR → R = Rz(W)·Ry(P)·Rx(R)（与 rgx-kin::pose / g31_diff.py 同款）。
+
+用法：
+  python scripts/g24_interop.py <ours.json> <rg.json> [--gate-mm 0.5] [--gate-deg 0.1] [--json out.jsonl]
+  python scripts/g24_interop.py --selftest
+"""
+import argparse
+import json
+import math
+import sys
+
+
+def rot(wpr):
+    w, p, r = (math.radians(v) for v in wpr)
+    cw, sw = math.cos(w), math.sin(w)
+    cp, sp = math.cos(p), math.sin(p)
+    cr, sr = math.cos(r), math.sin(r)
+    rz = [[cw, -sw, 0.0], [sw, cw, 0.0], [0.0, 0.0, 1.0]]
+    ry = [[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]]
+    rx = [[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]]
+
+    def mul(a, b):
+        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+    return mul(mul(rz, ry), rx)
+
+
+def geodesic_deg(wpr_a, wpr_b):
+    ra, rb = rot(wpr_a), rot(wpr_b)
+    # tr(Raᵀ·Rb) = 1 + 2cosθ
+    tr = sum(ra[k][i] * rb[k][i] for i in range(3) for k in range(3))
+    c = max(-1.0, min(1.0, (tr - 1.0) / 2.0))
+    return math.degrees(math.acos(c))
+
+
+def compare(a_doc, b_doc, gate_mm, gate_deg):
+    a = {f["name"]: f for f in a_doc["frames"]}
+    b = {f["name"]: f for f in b_doc["frames"]}
+    rows, worst_mm, worst_deg = [], 0.0, 0.0
+    for name in sorted(set(a) | set(b)):
+        if name not in a or name not in b:
+            rows.append({"name": name, "status": "UNMATCHED", "detail": "只在一侧出现"})
+            continue
+        va, vb = a[name]["xyzwpr"], b[name]["xyzwpr"]
+        if any(math.isnan(x) for x in va + vb):
+            # 半值记录（.frw 里只填了部分 Frame 属性）：不可比，如实标 PARTIAL
+            rows.append({"name": name, "status": "PARTIAL", "detail": "记录含 NaN，不可比"})
+            continue
+        pa, pb = va[:3], vb[:3]
+        dmm = math.dist(pa, pb)
+        ddeg = geodesic_deg(va[3:6], vb[3:6])
+        ok = dmm <= gate_mm and ddeg <= gate_deg
+        worst_mm, worst_deg = max(worst_mm, dmm), max(worst_deg, ddeg)
+        rows.append({
+            "name": name, "status": "OK" if ok else "OVER",
+            "d_mm": round(dmm, 4), "d_deg": round(ddeg, 4),
+        })
+    matched = [r for r in rows if r["status"] in ("OK", "OVER")]
+    passed = bool(matched) and all(r["status"] == "OK" for r in matched) \
+        and not any(r["status"] == "UNMATCHED" for r in rows)
+    return {
+        "schema": "rgx/g24-interop/v0.1",
+        "gate_mm": gate_mm, "gate_deg": gate_deg,
+        "frames": rows,
+        "worst_mm": round(worst_mm, 4), "worst_deg": round(worst_deg, 4),
+        "verdict": "PASS" if passed else "FAIL",
+    }
+
+
+def selftest() -> int:
+    mk = lambda name, x, w: {"frames": [{"name": name, "xyzwpr": [x, 0.0, 0.0, w, 0.0, 0.0]}]}
+    cases = [
+        ("0.4mm 同姿态", mk("F", 0.4, 0.0), mk("F", 0.0, 0.0), "PASS"),
+        ("0.6mm 超位置门", mk("F", 0.6, 0.0), mk("F", 0.0, 0.0), "FAIL"),
+        ("0.05° 超不过角度门", mk("F", 0.0, 0.05), mk("F", 0.0, 0.0), "PASS"),
+        ("0.2° 超角度门", mk("F", 0.0, 0.2), mk("F", 0.0, 0.0), "FAIL"),
+        ("缺帧", mk("A", 0.0, 0.0), mk("B", 0.0, 0.0), "FAIL"),
+    ]
+    for label, a, b, want in cases:
+        got = compare(a, b, 0.5, 0.1)["verdict"]
+        assert got == want, f"{label}: want {want} got {got}"
+        print(f"  ok  {label} -> {got}")
+    print("selftest OK（5 例：位置门×2 / 角度门×2 / 缺帧）")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("ours", nargs="?", help="我方场景位姿 JSON")
+    ap.add_argument("rg", nargs="?", help="RG 侧抽取位姿 JSON（frw_frames_extract.py 输出）")
+    ap.add_argument("--gate-mm", type=float, default=0.5)
+    ap.add_argument("--gate-deg", type=float, default=0.1)
+    ap.add_argument("--json", default=None, help="追加一行 JSONL 报告")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+    if args.selftest:
+        return selftest()
+    if not (args.ours and args.rg):
+        ap.error("需要 <ours.json> <rg.json> 或 --selftest")
+    load = lambda p: json.loads(open(p, encoding="utf-8").read())
+    rep = compare(load(args.ours), load(args.rg), args.gate_mm, args.gate_deg)
+    for r in rep["frames"]:
+        print(f"  {r['status']:9s} {r['name']}", r.get("d_mm", ""), r.get("d_deg", ""))
+    print(f"worst: {rep['worst_mm']}mm / {rep['worst_deg']}°  "
+          f"gate: {rep['gate_mm']}mm / {rep['gate_deg']}°  verdict: {rep['verdict']}")
+    if args.json:
+        with open(args.json, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rep, ensure_ascii=False) + "\n")
+    return 0 if rep["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
