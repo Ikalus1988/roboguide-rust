@@ -13,6 +13,7 @@ ABORT 前置链、无 DELAY 姿态程序、一姿一写）；本脚本**只读**
 
 Usage:
   python scripts/kin_readback_probe.py --plan          # 只打印计划（无需控制器，任何机器可跑）
+  python scripts/kin_readback_probe.py --selftest      # 零位锚点容差复现测试（离线）
   python scripts/kin_readback_probe.py                 # 5 姿 + 全口径回读 -> jsonl
   python scripts/kin_readback_probe.py --read-only     # 不动，只把当前态连读 3 次
   python scripts/kin_readback_probe.py --only KC11      # 只跑一姿
@@ -48,6 +49,11 @@ POSES = [
 ]
 
 FORMAT_IDS = list(range(0, 11))  # 全量探测：不知道哪个 id 是哪个帧，就别只读 2 和 6
+
+# 到点/零位/单轴判定统一容差（|Δj|≤0.005°，与 arrived 判据同）。
+# 起因：到点回读 j3=-1.7e-05 ≠ 精确 0，旧 1e-9 精确匹配把 KC01 判不成零位样本，
+# diagnose 直接跳过自洽性判别（2026-11-27 实测，issue #2）。
+J_EPS_DEG = 0.005
 
 
 # ---------- 纯离线部分（--plan 可跑） ----------
@@ -135,24 +141,34 @@ def _family_check(zero, family, k, fid):
     slope = None
     for rid, jval, dp, rot in meta:
         ang = math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(rot)) - 1.0) / 2.0))))
-        if abs(jval) > 1e-9:
+        if abs(jval) >= J_EPS_DEG:
             slope = ang / abs(jval)
             break
     return worst <= 0.5, out, slope
 
 
+def _zero_and_families(recs, eps=J_EPS_DEG):
+    """零位锚点 + 单轴家族分组。
+
+    |j| < eps 视为不动：到点回读有 1e-5 级伺服噪声（KC01 实测 j3=-1.7e-05），
+    用精确等于 0 匹配会丢零位锚点。
+    """
+    zero = next((r for r in recs
+                 if r.get("j_deg") and all(abs(v) < eps for v in r["j_deg"])), None)
+    by_joint = {}
+    for r in recs:
+        nz = [i for i, v in enumerate(r.get("j_deg") or []) if abs(v) >= eps]
+        if len(nz) == 1:
+            by_joint.setdefault(nz[0], []).append(r)
+    return zero, by_joint
+
+
 def diagnose(recs, fid="2"):
     """对整份回读结果做「位置/姿态自洽性」判别并打印。"""
-    zero = next((r for r in recs
-                 if r.get("j_deg") and all(abs(v) < 1e-9 for v in r["j_deg"])), None)
+    zero, by_joint = _zero_and_families(recs)
     if not zero:
         print("  没有零位样本，跳过自洽性判别")
         return
-    by_joint = {}
-    for r in recs:
-        nz = [i for i, v in enumerate(r.get("j_deg") or []) if abs(v) > 1e-9]
-        if len(nz) == 1:
-            by_joint.setdefault(nz[0], []).append(r)
     print(f"== 位置/姿态自洽性（口径 Formats({fid})，按关节族整族拟合） ==")
     if not by_joint:
         print("  没有「只动一根轴」的样本，无法整族判别")
@@ -302,7 +318,7 @@ def run_probe(robot, ids, out_path):
             except Exception as e:  # noqa: BLE001
                 rec = {"err": str(e)[:120]}
             j = rec.get("j_deg")
-            if j and all(abs(a - b) <= 0.005 for a, b in zip(j, target)):
+            if j and all(abs(a - b) <= J_EPS_DEG for a, b in zip(j, target)):
                 arrived = True
                 break
             time.sleep(1.0)
@@ -352,14 +368,39 @@ def read_only(robot):
     return 0
 
 
+def selftest() -> int:
+    """复现测试：零位锚点容差修复的回归抓手（离线，无需控制器）。
+
+    覆盖三例：①近零噪声样本须被认作零位锚点；②带噪声的单轴样本须入族；
+    ③双轴样本须被排除。另用旧 1e-9 判据复现「跳过判别」的行为，证明修的是真问题。
+    """
+    near_zero = {"id": "KC01", "j_deg": [0.0, 0.0, -1.7166136543636323e-05, 0.0, 0.0, 0.0]}
+    noisy_single = {"id": "KC08", "j_deg": [0.0, 30.00000424830674, 0.0, 0.0, 0.0, 0.0]}
+    two_axes = {"id": "KC26", "j_deg": [0.0, 20.0, 20.0, 0.0, 0.0, 0.0]}
+
+    zero, fam = _zero_and_families([near_zero, noisy_single, two_axes])
+    assert zero is near_zero, "近零样本（j3=-1.7e-05）必须被认作零位锚点"
+    assert list(fam) == [1] and fam[1] == [noisy_single], \
+        "带噪声单轴样本须入族、双轴样本须排除"
+
+    zero_old, _ = _zero_and_families([near_zero], eps=1e-9)
+    assert zero_old is None, "旧 1e-9 判据应复现「没有零位样本」的跳过行为"
+
+    print("selftest OK：J_EPS_DEG=0.005° 零位锚点容差生效（近零/噪声单轴/双轴三例）")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--plan", action="store_true", help="只打印计划（无需控制器）")
+    ap.add_argument("--selftest", action="store_true", help="零位锚点容差的复现测试（离线）")
     ap.add_argument("--read-only", action="store_true", help="不动，只回读当前态 3 次")
     ap.add_argument("--only", default=None, help="姿态 id，逗号分隔：KC11 或 KC01,KC11")
     ap.add_argument("--out", default=None, help="输出 jsonl 路径（默认写数据目录）")
     args = ap.parse_args()
 
+    if args.selftest:
+        return selftest()
     if args.plan:
         return plan()
 
