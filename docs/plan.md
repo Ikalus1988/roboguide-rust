@@ -27,7 +27,8 @@ P2 可视化+碰撞+工具链（8–20 周）──门2──▶ P3 运动学内
 → ⑤连杆网格 ↔ 关节绑定（本体自碰撞）~~机制已落~~ ✅（`rgx selfcheck`；真连杆 STL 待 hp 线导出）
 → ⑥`rgx check` 程序体检一条命令 ✅（可达 + 本体碰撞 + 刀尖碰撞一页结论，口径见
 [program-check.md](program-check.md)）→ ⑦~~IK 按 Config 选解~~ ✅（机制就位：`rgx kin ik --config`
-+ MCP `ik.config`；真实选解一致率仍等 S4 的 42 姿 Config 列与校准后的约定）→ ⑧`.csb` 私有格式（可选）。
++ MCP `ik.config`；真机只支撑 F/N 一个字母，U/D 留出不泛化、T/B 无样本）→ ⑧`rgx kin selrate`
+选解一致率一条命令 ✅（G3.1 分母；`scripts/selection_report.py` 采集侧一条命令）→ ⑨`.csb` 私有格式（可选）。
 **采集线**：⑥五姿口径判定 → ⑦42 姿全量交接 → ⑧G3.1 定案。
 
 相关设计：`docs/ik-design.md`（IK 判据/失败模式/构型未映射的边界）。

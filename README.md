@@ -54,8 +54,11 @@ rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰�
 rgx kin cfg "N U T, 0, 0, 0"                     # 构型串解析/比较（推导走显式约定）
 rgx reach <program.ls> --model <M>              # 可达性（OK / WARN 多圈解 / FAIL 不可达）
 rgx kin ik <model> --pose x,y,z,w,p,r --config 'N U T, 0, 0, 0'   # 按解支选解（约定未对拍时自带标记）
+rgx kin selrate --samples <jsonl> --model <label|def>   # IK 选解一致率（G3.1 分母；支命中/解一致分开报）
 rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>]  # 程序体检一页结论（PASS/FAIL/INCOMPLETE）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
 rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）
+python scripts/config_fit.py --in <kin_calib.jsonl>      # 从 (关节角,构型串) 反解构型约定（留出验证把门）
+python scripts/selection_report.py --samples <jsonl> --model <def>   # 约定+一致率一条命令（采集侧用）
 ```
