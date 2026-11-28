@@ -271,12 +271,12 @@ impl LetterRule {
 /// 合成夹具与单元测试。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConfigConvention {
-    /// F/N 的判定规则。
-    pub front: LetterRule,
-    /// U/D 的判定规则。
-    pub up: LetterRule,
-    /// T/B 的判定规则。
-    pub top: LetterRule,
+    /// F/N 的判定规则；`None` = **该字母未辨识**（数据不够）⇒ 不参与支比较。
+    pub front: Option<LetterRule>,
+    /// U/D 的判定规则；`None` = 未辨识 ⇒ 不参与支比较。
+    pub up: Option<LetterRule>,
+    /// T/B 的判定规则；`None` = 未辨识 ⇒ 不参与支比较。
+    pub top: Option<LetterRule>,
     /// 每个关节角的 turn 零点（度）。
     pub turn_zero_deg: [f64; 6],
     /// turn 符号（FANUC 是右手系；这里显式给，避免和关节方向混在一起）。
@@ -290,9 +290,9 @@ impl ConfigConvention {
     /// 占位（**真实机型不一定是这个轴**——实测那台的 F/N 跟 J5 走，见拟合脚本）。
     pub fn synthetic_default() -> ConfigConvention {
         ConfigConvention {
-            front: LetterRule::new(0, 0.0),
-            up: LetterRule::new(2, 0.0),
-            top: LetterRule::new(4, 0.0),
+            front: Some(LetterRule::new(0, 0.0)),
+            up: Some(LetterRule::new(2, 0.0)),
+            top: Some(LetterRule::new(4, 0.0)),
             turn_zero_deg: [0.0; 6],
             turn_sign: 1.0,
             synthetic: true,
@@ -308,10 +308,11 @@ impl ConfigConvention {
             let raw = (rel / 360.0).round() as i32;
             if self.turn_sign >= 0.0 { raw } else { -raw }
         };
+        let (f, u, t) = self.derive_letters(joints);
         RobotConfig {
-            front: self.front.is_positive(joints),
-            up: self.up.is_positive(joints),
-            top: self.top.is_positive(joints),
+            front: f.unwrap_or(false),
+            up: u.unwrap_or(false),
+            top: t.unwrap_or(false),
             turn_j1: turn(0),
             turn_j4: turn(3),
             turn_j6: turn(5),
@@ -344,10 +345,14 @@ impl ConfigConvention {
         // 每个字母一条规则。两种写法：
         //   扁平： {"axis": 5, "threshold": 0.0, "gain": 1.0, "axis2": 3, "gain2": 1.0}
         //   复合： {"terms": [[5, 1], [3, 1]], "threshold": 90.0}
-        let rule = |name: &str| -> Result<LetterRule, ConfigError> {
-            let obj = doc
-                .get(name)
-                .ok_or_else(|| bad(format!("missing '{name}' rule")))?;
+        let rule = |name: &str| -> Result<Option<LetterRule>, ConfigError> {
+            let Some(obj) = doc.get(name) else {
+                return Err(bad(format!("missing '{name}' rule")));
+            };
+            if obj.is_null() {
+                // null = 该字母未辨识（数据不够）⇒ 不参与支比较
+                return Ok(None);
+            }
             let threshold = obj
                 .get("threshold")
                 .and_then(|v| v.as_f64())
@@ -383,13 +388,13 @@ impl ConfigConvention {
                 }
                 let (axis, gain) = parsed[0];
                 let (axis2, gain2) = parsed.get(1).copied().unwrap_or((0, 0.0));
-                return Ok(LetterRule {
+                return Ok(Some(LetterRule {
                     axis,
                     gain,
                     axis2: if parsed.len() > 1 { Some(axis2) } else { None },
                     gain2,
                     threshold,
-                });
+                }));
             }
             let axis = obj
                 .get("axis")
@@ -402,7 +407,7 @@ impl ConfigConvention {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
             let gain2 = obj.get("gain2").and_then(|v| v.as_f64()).unwrap_or(1.0);
-            Ok(LetterRule {
+            Ok(Some(LetterRule {
                 axis: check_axis(axis)?,
                 gain,
                 axis2: match axis2 {
@@ -411,7 +416,7 @@ impl ConfigConvention {
                 },
                 gain2,
                 threshold,
-            })
+            }))
         };
         let front = rule("front")?;
         let up = rule("up")?;
@@ -445,6 +450,35 @@ impl ConfigConvention {
         })
     }
 
+    /// 关节角 → 三个字母（每个字母 `None` = 该字母未辨识/无规则）。
+    pub fn derive_letters(&self, joints: &[f64; 6]) -> (Option<bool>, Option<bool>, Option<bool>) {
+        (
+            self.front.map(|r| r.is_positive(joints)),
+            self.up.map(|r| r.is_positive(joints)),
+            self.top.map(|r| r.is_positive(joints)),
+        )
+    }
+
+    /// 哪些字母是**已知**的（参与支比较）。
+    pub fn known_letters(&self) -> [bool; 3] {
+        [self.front.is_some(), self.up.is_some(), self.top.is_some()]
+    }
+
+    /// 支比较：**只比已知的字母**（未辨识的字母不参与，也不算不匹配）。
+    pub fn branch_matches(&self, requested: &RobotConfig, joints: &[f64; 6]) -> bool {
+        let got = self.derive_letters(joints);
+        let want = (requested.front, requested.up, requested.top);
+        let pairs = [(got.0, want.0), (got.1, want.1), (got.2, want.2)];
+        for (g, w) in pairs {
+            if let Some(g) = g
+                && g != w
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// 为「请求的这一支」造一颗**种子关节角**（度）。
     ///
     /// 用途：IK 的确定性网格种子只有 `max_seeds` 个（默认 8），在多解机器上常够不到
@@ -457,11 +491,12 @@ impl ConfigConvention {
         let mut joints = [0.0f64; 6];
         let mut notes = Vec::new();
         let rules = [
-            ("F/N", &self.front, requested.front),
-            ("U/D", &self.up, requested.up),
-            ("T/B", &self.top, requested.top),
+            ("F/N", self.front.as_ref(), requested.front),
+            ("U/D", self.up.as_ref(), requested.up),
+            ("T/B", self.top.as_ref(), requested.top),
         ];
         for (name, rule, want_positive) in rules {
+            let Some(rule) = rule else { continue };
             let delta = 30.0_f64; // 离阈值 30°：够 DLS 起步，又不至于太远
             let want_value = if want_positive {
                 rule.threshold + delta
@@ -496,11 +531,15 @@ impl ConfigConvention {
 
     /// 人读一行（CLI 与日志用）：`F/N ← J5 > 0` 这种。
     pub fn describe(&self) -> String {
+        let one = |r: &Option<LetterRule>| match r {
+            Some(rule) => rule.describe(),
+            None => "未辨识".to_string(),
+        };
         format!(
             "F/N ← {}；U/D ← {}；T/B ← {}",
-            self.front.describe(),
-            self.up.describe(),
-            self.top.describe()
+            one(&self.front),
+            one(&self.up),
+            one(&self.top)
         )
     }
 }
@@ -595,7 +634,7 @@ pub fn select_by_branch(
     let mut other_branches: Vec<(IkSolution, RobotConfig)> = Vec::new();
     for sol in solutions {
         let cfg = convention.derive(&sol.joints);
-        if requested.same_branch(&cfg) {
+        if convention.branch_matches(requested, &sol.joints) {
             in_branch.push(sol.clone());
         } else {
             other_branches.push((sol.clone(), cfg));
@@ -702,14 +741,14 @@ mod tests {
         let j = [30.0, 0.0, 5.0, 0.0, 5.0, 0.0];
         assert!(conv.derive(&j).front);
         // 把阈值挪到 50：同一个角度就该变成 N
-        conv.front = LetterRule::new(0, 50.0);
+        conv.front = Some(LetterRule::new(0, 50.0));
         assert!(!conv.derive(&j).front);
         // 换轴：F/N 改由 J5 决定（实测那台机器就是这样）
-        conv.front = LetterRule::new(4, 0.0);
+        conv.front = Some(LetterRule::new(4, 0.0));
         assert!(conv.derive(&j).front, "J5=5 > 0 ⇒ F");
         // 反向阈值
-        conv.up = LetterRule::new(2, 10.0);
-        conv.top = LetterRule::new(4, 10.0);
+        conv.up = Some(LetterRule::new(2, 10.0));
+        conv.top = Some(LetterRule::new(4, 10.0));
         let c = conv.derive(&j);
         assert!(!c.up && !c.top, "{c}");
     }
@@ -718,13 +757,13 @@ mod tests {
     fn two_axis_rules_capture_composite_letters() {
         // 实测那台的 U/D：j2 + j3 ≥ 90 ⇒ D ⇒ 「U」这一支是 -(j2+j3) > -90
         let mut conv = ConfigConvention::synthetic_default();
-        conv.up = LetterRule {
+        conv.up = Some(LetterRule {
             axis: 1,
             gain: -1.0,
             axis2: Some(2),
             gain2: -1.0,
             threshold: -90.0,
-        };
+        });
         // j2=+30, j3=+60 ⇒ 90 ⇒ D
         let c = conv.derive(&[0.0, 30.0, 60.0, 0.0, 0.0, 0.0]);
         assert!(!c.up, "{c}");
@@ -747,10 +786,11 @@ mod tests {
             "turn_sign": 1.0
         }"#;
         let conv = ConfigConvention::from_json(json).expect("parse");
-        assert_eq!(conv.up.axis, 1);
-        assert_eq!(conv.up.gain, -1.0);
-        assert_eq!(conv.up.axis2, Some(2));
-        assert_eq!(conv.up.gain2, -1.0);
+        let up = conv.up.expect("up rule");
+        assert_eq!(up.axis, 1);
+        assert_eq!(up.gain, -1.0);
+        assert_eq!(up.axis2, Some(2));
+        assert_eq!(up.gain2, -1.0);
         // j2=+30, j3=+60 ⇒ -(90) > -90 为假 ⇒ D
         assert!(!conv.derive(&[0.0, 30.0, 60.0, 0.0, 0.0, 0.0]).up);
         // j2=+30, j3=+30 ⇒ -(60) > -90 ⇒ U
@@ -816,8 +856,8 @@ mod tests {
         let conv = ConfigConvention::from_json(json).expect("parse");
         assert!(conv.synthetic, "没写 calibrated ⇒ 仍然是未对拍");
         // axis 是**关节号**（1..6）：5 ⇒ J5
-        assert_eq!(conv.front.axis, 4);
-        assert_eq!(conv.up.axis, 2);
+        assert_eq!(conv.front.expect("front rule").axis, 4);
+        assert_eq!(conv.up.expect("up rule").axis, 2);
         assert!(
             conv.describe().contains("F/N ← J5 > 0"),
             "{}",

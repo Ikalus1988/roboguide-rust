@@ -167,3 +167,37 @@ fn near_tied_solutions_pick_the_neutral_posture() {
 {text}"
     );
 }
+
+#[test]
+fn an_unidentified_letter_does_not_take_part_in_branch_matching() {
+    // 真机基线分（51 姿 × partial 约定）里，约 24/51 行死于「T/B 占位规则把解标成 B，
+    // 而请求支是 T」。未辨识的字母必须**不参与比较**（约定文件里写 null），而不是用一个
+    // 占位规则去误伤。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--convention",
+        &fx("selrate_convention_partial.json"),
+        "--json",
+    ]);
+    assert_eq!(
+        code, 1,
+        "一致率未达 1.0 时必须非零退出：
+{text}"
+    );
+    let found = json_int(&text, "found_in_branch").expect("found_in_branch");
+    assert!(
+        found > 0,
+        "T/B 未知不应让所有样本都失配：
+{text}"
+    );
+    assert!(
+        text.contains("T/B ← 未辨识"),
+        "未辨识的字母要写出来：
+{text}"
+    );
+}

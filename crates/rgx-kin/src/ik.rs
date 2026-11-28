@@ -41,6 +41,9 @@ pub struct IkOptions {
     /// 姿态残差的长度权重（mm/rad）：让 1 rad 的姿态误差与多少 mm 位置误差等价。
     pub ori_weight_mm: f64,
     /// 生成多少个种子（确定性网格，不含随机）。
+    ///
+    /// 默认 28 = 完整网格（零位 + 12 单轴 + 15 成对偏移）。8 个太少：真机（M-900iB）
+    /// 51 姿里有 14 行「无种子收敛」——网格被截断，多解支够不到。
     pub max_seeds: usize,
     /// 种子网格步长（度）。
     pub seed_step_deg: f64,
@@ -63,7 +66,7 @@ impl Default for IkOptions {
             ori_tol_deg: 1e-4,
             damping: 1e-3,
             ori_weight_mm: 500.0,
-            max_seeds: 8,
+            max_seeds: 28,
             seed_step_deg: 60.0,
             dedupe_deg: 0.5,
             limits: None,

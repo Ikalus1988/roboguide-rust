@@ -50,6 +50,8 @@ struct Opts {
     joint_tol_deg: f64,
     pos_tol_mm: f64,
     min_rate: f64,
+    /// IK 种子预算（0 = 用默认）。
+    max_seeds: Option<usize>,
     /// 用不用「按支造的种子」：会改变落到哪个解族（取决于约定是否与机型对齐，未验证）。
     branch_seed: bool,
     json: bool,
@@ -64,6 +66,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         joint_tol_deg: 1.0,
         pos_tol_mm: 1.0,
         min_rate: 1.0,
+        max_seeds: None,
         branch_seed: false,
         json: false,
     };
@@ -126,6 +129,16 @@ pub fn run(args: &[&str]) -> ExitCode {
                     Some(v) => opts.min_rate = v,
                     None => {
                         eprintln!("--min-rate needs a ratio in [0,1]");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--max-seeds" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) => opts.max_seeds = Some(v.max(1)),
+                    None => {
+                        eprintln!("--max-seeds needs a positive integer");
                         return ExitCode::from(2);
                     }
                 }
@@ -199,7 +212,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 
     let mut rows: Vec<Row> = Vec::with_capacity(samples.len());
     for s in &samples {
-        rows.push(evaluate(&model, &conv, s, opts.branch_seed));
+        rows.push(evaluate(&model, &conv, s, opts.branch_seed, opts.max_seeds));
     }
     let found = rows.iter().filter(|r| r.found).count();
     let matched = rows
@@ -229,6 +242,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             "rate": rate,
             "min_rate": opts.min_rate,
             "branch_seed": opts.branch_seed,
+            "max_seeds": opts.max_seeds,
             "pass": rate >= opts.min_rate,
             "rows": rows.iter().map(|r| serde_json::json!({
                 "id": r.id,
@@ -300,7 +314,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> --model <label|def> \
-    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio] [--branch-seed] [--json]";
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--json]";
 
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
 fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
@@ -365,7 +379,13 @@ fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
 }
 
 /// 一条样本的评估。
-fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, branch_seed: bool) -> Row {
+fn evaluate(
+    model: &RobotModel,
+    conv: &ConfigConvention,
+    s: &Sample,
+    branch_seed: bool,
+    max_seeds: Option<usize>,
+) -> Row {
     // 目标位姿：优先教点笛卡尔；没有就用教点关节角 FK 出来（此时等价于「自身可达」）
     let target = match s.target {
         Some(p) => p,
@@ -385,6 +405,9 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, branch_seed
         },
     };
     let mut opts = rgx_kin::ik::IkOptions::default();
+    if let Some(n) = max_seeds {
+        opts.max_seeds = n;
+    }
     if branch_seed {
         // 按支造一颗种子：网格种子太少时够不到目标支（多解机器的常见病因）。
         // 但它会改变落到哪个解族 ⇒ 显式开关，让采集侧能与默认口径 A/B 对比。
