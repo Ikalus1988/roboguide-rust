@@ -216,6 +216,15 @@ pub struct LetterRule {
     pub gain2: f64,
     /// 阈值：左端 > 阈值 ⇒ 正支。
     pub threshold: f64,
+    /// **几何量名**（可选）：这条规则不是「关节角的线性组合 > 阈值」，
+    /// 而是「模型提供的某个**机构量** > 阈值」（如 U/D 的 `elbow_angle_deg`）。
+    ///
+    /// 为什么需要：FANUC 的 U/D 在这台机器上本质是**机构**决定的（有效肘角朝哪边），
+    /// 用关节角的线性组合 + 拟合阈值表达 ⇒ 阈值是从 3 个 D 样本拟合的 ⇒ 留出验证只过 11/13；
+    /// 换成机构量后阈值是**结构零**（两向量共线）⇒ **零拟合参数** ⇒ 留出天然成立。
+    ///
+    /// `None` = 线性形式（默认，行为不变）。
+    pub quantity: Option<Quantity>,
     /// **死区半宽**（度）：`|值 − 阈值| ≤ deadband_deg` ⇒ 这个字母**不确定**。
     ///
     /// 为什么需要：真机上「阈值正好在 0」的字母（如 F/N ← `J5 > 0`）在 `J5 ≈ 0`
@@ -223,6 +232,31 @@ pub struct LetterRule {
     /// 真解被**支过滤**扔掉（真机 51 姿：8 行栽在这）。
     /// 死区把这个刀锋变成「不确定 ⇒ 两支都收」，让择一/IK 去处理。
     pub deadband_deg: f64,
+}
+
+/// 构型约定可以引用的**机构量**（几何量名 ⇒ 枚举；不认识的名字一律报错，不猜）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantity {
+    /// 有效肘角（度）：臂平面内「上臂向量（基座原点 → 肘）」与「前臂向量（肘 → 腕心）」
+    /// 的有符号夹角（逆时针为正）。用于 FANUC 的 **U/D**（腕朝上/朝下）。
+    ElbowAngleDeg,
+}
+
+impl Quantity {
+    /// 人读/JSON 用的名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Quantity::ElbowAngleDeg => "elbow_angle_deg",
+        }
+    }
+
+    /// 从名字解析（不认识 ⇒ `None` ⇒ 调用方报错，不猜）。
+    pub fn parse(name: &str) -> Option<Quantity> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "elbow_angle_deg" | "elbow-angle-deg" | "elbowangle" => Some(Quantity::ElbowAngleDeg),
+            _ => None,
+        }
+    }
 }
 
 /// 一个字母的判定结果。
@@ -245,6 +279,7 @@ impl LetterRule {
             axis2: None,
             gain2: 0.0,
             threshold,
+            quantity: None,
             deadband_deg: 0.0,
         }
     }
@@ -268,7 +303,30 @@ impl LetterRule {
 
     /// 三态判定：正支 / 反支 / **死区内（不确定）**。
     pub fn judge(&self, joints: &[f64; 6]) -> LetterVerdict {
-        let v = self.value(joints);
+        self.judge_with(joints, None)
+    }
+
+    /// 三态判定（带模型）：几何量形式的规则需要模型给量。
+    ///
+    /// 模型给不出这个量（没实现 / 名字不认识）⇒ 判成**不确定**（不参与支比较），
+    /// 而不是猜一个方向 —— 猜错会把真解过滤掉。
+    pub fn judge_with(
+        &self,
+        joints: &[f64; 6],
+        model: Option<&dyn crate::fk::KinematicModel>,
+    ) -> LetterVerdict {
+        let v = match &self.quantity {
+            None => self.value(joints),
+            Some(name) => {
+                let Some(m) = model else {
+                    return LetterVerdict::Indeterminate;
+                };
+                let Some(value) = m.geometry(name.as_str(), joints) else {
+                    return LetterVerdict::Indeterminate;
+                };
+                value
+            }
+        };
         if v > self.threshold + self.deadband_deg {
             LetterVerdict::Positive
         } else if v < self.threshold - self.deadband_deg {
@@ -278,8 +336,16 @@ impl LetterRule {
         }
     }
 
-    /// 人读描述：`J5 > 0` / `(+ J2 + J3) > 90`（带死区时补 `±ε`）。
+    /// 人读描述：`J5 > 0` / `(+ J2 + J3) > 90` / `elbow_angle_deg > 0`（带死区时补 `±ε`）。
     pub fn describe(&self) -> String {
+        if let Some(q) = self.quantity {
+            let base = format!("{} > {}", q.as_str(), self.threshold);
+            return if self.deadband_deg > 0.0 {
+                format!("{base} ±{}°", self.deadband_deg)
+            } else {
+                base
+            };
+        }
         let base = match self.axis2 {
             None => format!("J{} > {}", self.axis + 1, self.threshold),
             Some(a2) => {
@@ -396,6 +462,15 @@ impl ConfigConvention {
                 .get("threshold")
                 .and_then(|v| v.as_f64())
                 .ok_or_else(|| bad(format!("'{name}.threshold' must be a number")))?;
+            // 几何量名（可选）：有它就是「模型给的机构量 > 阈值」这条规则。
+            let quantity = match obj.get("quantity").and_then(|v| v.as_str()) {
+                None => None,
+                Some(name) => Some(Quantity::parse(name).ok_or_else(|| {
+                    bad(format!(
+                        "'{name}.quantity' = '{name}' is not a known quantity (known: elbow_angle_deg)"
+                    ))
+                })?),
+            };
             // 死区是可选的（缺省 0 = 无死区，保持旧语义）。
             let deadband_deg = obj
                 .get("deadband_deg")
@@ -403,6 +478,18 @@ impl ConfigConvention {
                 .unwrap_or(0.0);
             if deadband_deg < 0.0 {
                 return Err(bad(format!("'{name}.deadband_deg' must be >= 0")));
+            }
+            // 几何量形式：有 `quantity` ⇒ 不需要 axis/terms（量由模型给）。
+            if quantity.is_some() {
+                return Ok(Some(LetterRule {
+                    axis: 0,
+                    gain: 1.0,
+                    axis2: None,
+                    gain2: 0.0,
+                    threshold,
+                    quantity,
+                    deadband_deg,
+                }));
             }
             let check_axis = |axis: usize| -> Result<usize, ConfigError> {
                 if !(1..=6).contains(&axis) {
@@ -441,6 +528,7 @@ impl ConfigConvention {
                     axis2: if parsed.len() > 1 { Some(axis2) } else { None },
                     gain2,
                     threshold,
+                    quantity,
                     deadband_deg,
                 }));
             }
@@ -464,6 +552,7 @@ impl ConfigConvention {
                 },
                 gain2,
                 threshold,
+                quantity,
                 deadband_deg,
             }))
         };
@@ -511,10 +600,23 @@ impl ConfigConvention {
         Option<LetterVerdict>,
         Option<LetterVerdict>,
     ) {
+        self.judge_letters_with(joints, None)
+    }
+
+    /// 三个字母的**三态**判定（带模型）：几何量形式的规则需要模型给量。
+    pub fn judge_letters_with(
+        &self,
+        joints: &[f64; 6],
+        model: Option<&dyn crate::fk::KinematicModel>,
+    ) -> (
+        Option<LetterVerdict>,
+        Option<LetterVerdict>,
+        Option<LetterVerdict>,
+    ) {
         (
-            self.front.map(|r| r.judge(joints)),
-            self.up.map(|r| r.judge(joints)),
-            self.top.map(|r| r.judge(joints)),
+            self.front.map(|r| r.judge_with(joints, model)),
+            self.up.map(|r| r.judge_with(joints, model)),
+            self.top.map(|r| r.judge_with(joints, model)),
         )
     }
 
@@ -534,7 +636,17 @@ impl ConfigConvention {
 
     /// 支比较：**只比已知的字母**（未辨识的字母不参与，也不算不匹配）。
     pub fn branch_matches(&self, requested: &RobotConfig, joints: &[f64; 6]) -> bool {
-        let got = self.judge_letters(joints);
+        self.branch_matches_with(requested, joints, None)
+    }
+
+    /// 支比较（带模型）：几何量形式的字母规则需要模型给量。
+    pub fn branch_matches_with(
+        &self,
+        requested: &RobotConfig,
+        joints: &[f64; 6],
+        model: Option<&dyn crate::fk::KinematicModel>,
+    ) -> bool {
+        let got = self.judge_letters_with(joints, model);
         let want = (requested.front, requested.up, requested.top);
         let pairs = [(got.0, want.0), (got.1, want.1), (got.2, want.2)];
         for (g, w) in pairs {
@@ -799,6 +911,18 @@ pub fn select_by_branch_with(
     convention: &ConfigConvention,
     tie: TieBreak,
 ) -> ConfigSelection {
+    select_by_branch_with_model(solutions, requested, convention, tie, None)
+}
+
+/// 同 [`select_by_branch_with`]，但带运动学模型：几何量形式的字母规则（U/D 的有效肘角）
+/// 需要模型给量 ⇒ 没有模型时那些字母判成**不确定**（两支都收，不误杀真解）。
+pub fn select_by_branch_with_model(
+    solutions: &[IkSolution],
+    requested: &RobotConfig,
+    convention: &ConfigConvention,
+    tie: TieBreak,
+    model: Option<&dyn crate::fk::KinematicModel>,
+) -> ConfigSelection {
     let mut in_branch: Vec<IkSolution> = Vec::new();
     let mut other_branches: Vec<(IkSolution, RobotConfig)> = Vec::new();
     for sol in solutions {
@@ -806,7 +930,7 @@ pub fn select_by_branch_with(
         let mut aligned = sol.clone();
         aligned.joints = convention.align_turns(requested, &sol.joints);
         let cfg = convention.derive(&aligned.joints);
-        if convention.branch_matches(requested, &aligned.joints) {
+        if convention.branch_matches_with(requested, &aligned.joints, model) {
             in_branch.push(aligned);
         } else {
             other_branches.push((aligned, cfg));
@@ -868,6 +992,66 @@ mod tests {
         ));
     }
 
+    /// 只给一个几何量的假模型（测「几何量形式的字母规则」）。
+    struct StubGeom;
+
+    impl crate::fk::KinematicModel for StubGeom {
+        fn joint_count(&self) -> usize {
+            6
+        }
+        fn tcp_pose(&self, _j: &[f64]) -> Result<crate::pose::Pose, crate::fk::FkError> {
+            Ok(crate::pose::Pose::ZERO)
+        }
+        fn geometry(&self, name: &str, _j: &[f64]) -> Option<f64> {
+            match name {
+                "elbow_angle_deg" => Some(30.0),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_geometric_rule_reads_the_quantity_from_the_model() {
+        // U/D 这类字母本质是**机构**决定的（有效肘角朝哪边）⇒ 阈值是结构零（0），
+        // 不是从样本拟合出来的 ⇒ 留出天然成立。
+        let mut conv = ConfigConvention::synthetic_default();
+        conv.up = Some(LetterRule {
+            axis: 0,
+            gain: 1.0,
+            axis2: None,
+            gain2: 0.0,
+            threshold: 0.0,
+            quantity: Some(Quantity::ElbowAngleDeg),
+            deadband_deg: 0.0,
+        });
+        let want_u = RobotConfig::parse("N U T, 0, 0, 0").unwrap();
+        let want_d = RobotConfig::parse("N D T, 0, 0, 0").unwrap();
+        // 模型给出 elbow_angle_deg = 30（> 0）⇒ 判 U
+        let joints = [0.0; 6];
+        assert_eq!(
+            conv.up
+                .as_ref()
+                .unwrap()
+                .judge_with(&joints, Some(&StubGeom)),
+            LetterVerdict::Positive
+        );
+        assert!(conv.branch_matches_with(&want_u, &joints, Some(&StubGeom)));
+        assert!(!conv.branch_matches_with(&want_d, &joints, Some(&StubGeom)));
+        // **模型给不出这个量 ⇒ 判「不确定」**（不判不匹配 ⇒ 不误杀真解）
+        assert_eq!(
+            conv.up.as_ref().unwrap().judge_with(&joints, None),
+            LetterVerdict::Indeterminate
+        );
+        assert!(conv.branch_matches_with(&want_u, &joints, None));
+        assert!(conv.branch_matches_with(&want_d, &joints, None));
+        // 人读串要写得出几何量名
+        assert!(
+            conv.describe().contains("elbow_angle_deg"),
+            "{}",
+            conv.describe()
+        );
+    }
+
     #[test]
     fn a_deadband_makes_the_letter_indeterminate_instead_of_guessing() {
         // 真机 51 姿的坑：F/N ← `J5 > 0` 在 J5 ≈ 0 处是刀锋 ⇒ 真解被支过滤扔掉。
@@ -878,6 +1062,7 @@ mod tests {
             axis2: None,
             gain2: 0.0,
             threshold: 0.0,
+            quantity: None,
             deadband_deg: 0.05,
         });
         let want_n = RobotConfig::parse("N U T, 0, 0, 0").unwrap();
@@ -983,6 +1168,7 @@ mod tests {
             axis2: Some(2),
             gain2: -1.0,
             threshold: -90.0,
+            quantity: None,
             deadband_deg: 0.0,
         });
         // j2=+30, j3=+60 ⇒ 90 ⇒ D

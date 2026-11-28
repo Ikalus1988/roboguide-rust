@@ -88,6 +88,15 @@ pub trait KinematicModel {
     fn joint_count(&self) -> usize;
     /// 关节角 → TCP 位姿。
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError>;
+    /// **机构几何量**（给构型约定用）：名字 → 值（度 / mm，量的定义见各实现）。
+    ///
+    /// 为什么需要：有些构型字母（FANUC 的 U/D）本质上是**机构**决定的
+    /// （「有效肘角朝上还是朝下」），不是关节角的线性组合 ⇒ 阈值拟合出来的规则
+    /// 在留出验证上过不去（真机 51 姿：旧规则 11/13，几何规则 3/3 且零拟合参数）。
+    /// 实现不了就返回 `None` ⇒ 调用方把该字母判成**不确定**（不参与支比较）。
+    fn geometry(&self, _name: &str, _joints: &[f64]) -> Option<f64> {
+        None
+    }
 }
 
 impl KinematicModel for RobotModel {

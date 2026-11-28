@@ -203,6 +203,51 @@ impl EquivModel {
         6
     }
 
+    /// **机构几何量**：`elbow_angle_deg` = 臂平面内「上臂向量（基座原点 → 肘）」与
+    /// 「前臂向量（肘 → 腕心）」的**有符号夹角**（度，逆时针为正）。
+    ///
+    /// 用途：FANUC 的 **U/D**（腕朝上/朝下）在这台机器上本质是「有效肘角朝哪边」——
+    /// 旧规则 `J2 + J3 < 90 ⇒ U` 的阈值 90 是**从 3 个 D 样本拟合出来的** ⇒ 留出验证
+    /// 只过 11/13；而这个量的阈值是**结构零**（两向量共线）⇒ **零拟合参数** ⇒ 留出天然成立
+    /// （真机 51 姿：3 个 D 与 48 个 U 完全分开，余量 12.92°）。
+    ///
+    /// 计算在**臂坐标系**里做（J1 = 0 的那张平面）⇒ 与 J1 无关。
+    pub fn elbow_angle_deg(&self, joints: &[f64]) -> Option<f64> {
+        let (p3, q5) = self.arm_frame_joints(joints)?;
+        let e = p3;
+        let fore = [q5[0] - p3[0], q5[1] - p3[1], q5[2] - p3[2]];
+        let plane_angle = |v: [f64; 3]| -> f64 {
+            // 臂平面 = 基座 XZ 平面（J1=0）：方向角 = atan2(v·Ẑ, v·X̂)。
+            (v[2].atan2(v[0])).to_degrees()
+        };
+        Some(plane_angle(e) - plane_angle(fore))
+    }
+
+    /// 臂坐标系里的 J3 轴点与 J5 轴点（J1 = 0 的那张平面，未加 J1 回转）。
+    fn arm_frame_joints(&self, joints: &[f64]) -> Option<([f64; 3], [f64; 3])> {
+        if joints.len() != 6 {
+            return None;
+        }
+        let crank = self.j2.crank;
+        let turned = apply_rot(
+            &rodrigues(self.j2.dir, self.j2.sign * joints[1].to_radians()),
+            crank,
+        );
+        let shift = [
+            turned[0] - crank[0],
+            turned[1] - crank[1],
+            turned[2] - crank[2],
+        ];
+        let p3 = add(self.j3.point, shift);
+        let mut q5 = add(self.j5.point, shift);
+        let rot3 = rodrigues(self.j3.dir, self.j3.sign * joints[2].to_radians());
+        q5 = rotate_about(q5, p3, &rot3);
+        let rot4 = rodrigues(self.j4.dir, self.j4.sign * joints[3].to_radians());
+        let tcp = add(self.tcp_zero, shift);
+        q5 = rotate_about(q5, tcp, &rot4);
+        Some((p3, q5))
+    }
+
     /// **位姿分辨不出的关节组**：同一根轴上的几根关节，位姿只定下它们的**和**。
     ///
     /// M-900iB/330L 的 J4/J6 **共轴**（都过 TCP、方向相同 ⇒ 其实是同一条线）：
@@ -307,6 +352,13 @@ impl crate::fk::KinematicModel for EquivModel {
 
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
         Ok(self.forward(joints)?.tcp_pose())
+    }
+
+    fn geometry(&self, name: &str, joints: &[f64]) -> Option<f64> {
+        match name {
+            "elbow_angle_deg" => self.elbow_angle_deg(joints),
+            _ => None,
+        }
     }
 }
 
@@ -463,6 +515,36 @@ mod tests {
             + (moved.tcp_position()[1] - zero.tcp_position()[1]).abs()
             + (moved.tcp_position()[2] - zero.tcp_position()[2]).abs();
         assert!(d > 1.0, "J5 must move the TCP (d={d})");
+    }
+
+    #[test]
+    fn elbow_angle_sign_flips_with_j3() {
+        // 有效肘角：U/D 用的机构量（阈值为结构零 ⇒ 零拟合参数）。
+        let m = model();
+        let zero = m.elbow_angle_deg(&[0.0; 6]).expect("elbow angle");
+        assert!(zero.is_finite(), "{zero}");
+        // 合成机的零位肘角是 −32° 左右 ⇒ 取 ±60° 才能跨过符号零。
+        let plus = m
+            .elbow_angle_deg(&[0.0, 0.0, 60.0, 0.0, 0.0, 0.0])
+            .expect("elbow angle");
+        let minus = m
+            .elbow_angle_deg(&[0.0, 0.0, -60.0, 0.0, 0.0, 0.0])
+            .expect("elbow angle");
+        assert!(
+            plus.signum() != minus.signum(),
+            "J3 的正负应翻 elbows 的符号：{plus} vs {minus}"
+        );
+    }
+
+    #[test]
+    fn the_model_exposes_the_geometry_quantity() {
+        use crate::fk::KinematicModel;
+        let m = model();
+        let v = m
+            .geometry("elbow_angle_deg", &[0.0; 6])
+            .expect("elbow_angle_deg must be provided");
+        assert!(v.is_finite());
+        assert!(m.geometry("no-such-quantity", &[0.0; 6]).is_none());
     }
 
     #[test]

@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
-use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak, select_by_branch_with};
+use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak};
 use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
 
@@ -124,6 +124,10 @@ struct Row {
     /// 的解判成不一致（真机 51 姿：11 行）。两个口径都报：严格口径是「IK 复原了
     /// 控制器的关节向量吗」，等价类口径是「IK 复原了位姿能定的那部分吗」。
     joint_err_equiv_deg: Option<f64>,
+    /// **等价类口径**的支内最优解误差（度）：位姿分辨不出的关节组（J4/J6 共轴）按和比。
+    ///
+    /// 用来区分两件事：「IK 没搜到真解」还是「真解就在支里、只是 J4/J6 的拆分不可分辨」。
+    oracle_joint_err_equiv_deg: Option<f64>,
     /// 支内**离真值最近**的解与教点关节角的最大逐轴差（度）。
     /// 这是「择一」这件事能达到的**上界**——与模型误差无关。
     oracle_joint_err_deg: Option<f64>,
@@ -553,6 +557,17 @@ pub fn run(args: &[&str]) -> ExitCode {
         .copied()
         .unwrap_or(0.0);
     let oracle_max = oracle_errs.last().copied().unwrap_or(0.0);
+    // 等价类口径的支内最优误差（区分「没搜到」与「机器歧义」）
+    let mut oracle_equiv_errs: Vec<f64> = rows
+        .iter()
+        .filter_map(|r| r.oracle_joint_err_equiv_deg)
+        .collect();
+    oracle_equiv_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let oracle_equiv_median = oracle_equiv_errs
+        .get(oracle_equiv_errs.len() / 2)
+        .copied()
+        .unwrap_or(0.0);
+    let oracle_equiv_max = oracle_equiv_errs.last().copied().unwrap_or(0.0);
 
     if opts.json {
         // 逐条记录先单独构造：json! 宏的递归深度有限，行内字段变多后必须拆出来。
@@ -571,6 +586,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     "model_ori_err_deg": r.model_ori_err_deg,
                     "candidates": r.candidates,
                     "oracle_joint_err_deg": r.oracle_joint_err_deg,
+                    "oracle_joint_err_equiv_deg": r.oracle_joint_err_equiv_deg,
                     "selected_is_oracle": r.selected_is_oracle,
                     "tiebreak_gain_deg": r.tiebreak_gain_deg,
                     "diagnosis": r.diagnosis,
@@ -626,6 +642,8 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "oracle_joint_err_min_deg": oracle_min,
                 "oracle_joint_err_median_deg": oracle_median,
                 "oracle_joint_err_max_deg": oracle_max,
+            "oracle_joint_err_equiv_median_deg": oracle_equiv_median,
+            "oracle_joint_err_equiv_max_deg": oracle_equiv_max,
                 "selection_total": selection_total,
                 "selection_hits": selection_hits,
                 "selection_rate": if selection_total == 0 {
@@ -689,6 +707,10 @@ pub fn run(args: &[&str]) -> ExitCode {
         println!(
             "  支内最优解离真值：最小 {:.2}°、中位 {:.2}°、最大 {:.2}°（很大 ⇒ 支里没像样的解）",
             oracle_min, oracle_median, oracle_max
+        );
+        println!(
+            "  支内最优解离真值（等价类口径，扣掉机器歧义）：中位 {:.4}°、最大 {:.4}°（⇒ 0.00° 表示 IK **搜到了真解**）",
+            oracle_equiv_median, oracle_equiv_max
         );
         println!(
             "  分诊：模型自检 {}/{} 行过位置门（≤{}mm）、{}/{} 行过姿态门（≤{}°）；模型过门后的择一 {}/{}",
@@ -885,6 +907,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                     model_ori_err_deg: None,
                     candidates: 0,
                     joint_err_equiv_deg: None,
+                    oracle_joint_err_equiv_deg: None,
                     oracle_joint_err_deg: None,
                     selected_is_oracle: None,
                     tiebreak_gain_deg: None,
@@ -943,6 +966,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                 model_ori_err_deg,
                 candidates: 0,
                 joint_err_equiv_deg: None,
+                oracle_joint_err_equiv_deg: None,
                 oracle_joint_err_deg: None,
                 selected_is_oracle: None,
                 tiebreak_gain_deg: None,
@@ -950,7 +974,14 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             };
         }
     };
-    let sel = select_by_branch_with(&sols, &s.config, conv, opts.tie_break);
+    // 带模型：几何量形式的字母规则（U/D 的有效肘角）需要模型给量。
+    let sel = rgx_kin::config::select_by_branch_with_model(
+        &sols,
+        &s.config,
+        conv,
+        opts.tie_break,
+        Some(model.as_dyn()),
+    );
     let Some(sol) = sel.selected() else {
         let others: Vec<String> = sel
             .other_branches
@@ -976,6 +1007,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             model_ori_err_deg,
             candidates: 0,
             joint_err_equiv_deg: None,
+            oracle_joint_err_equiv_deg: None,
             oracle_joint_err_deg: None,
             selected_is_oracle: None,
             tiebreak_gain_deg: None,
@@ -1004,6 +1036,13 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     // 等价类口径：位姿分辨不出的关节组（J4/J6 共轴）按**和**比。
     let groups = model.indistinguishable_joint_groups();
     let joint_err_equiv = max_axis_diff_equiv(&sol.joints, &s.joints, &groups);
+    // 等价类口径的支内最优（把「机器自带的歧义」扣掉后的可达上限）：
+    // 若它是 0.00° ⇒ IK **搜到了真解**，剩下的差异全是位姿分辨不出的那部分。
+    let oracle_equiv = sel
+        .in_branch
+        .iter()
+        .map(|c| max_axis_diff_equiv(&c.joints, &s.joints, &groups))
+        .fold(f64::INFINITY, f64::min);
     let oracle = sel
         .in_branch
         .iter()
@@ -1038,6 +1077,11 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         model_ori_err_deg,
         candidates: sel.in_branch.len(),
         joint_err_equiv_deg: Some(joint_err_equiv),
+        oracle_joint_err_equiv_deg: if oracle_equiv.is_finite() {
+            Some(oracle_equiv)
+        } else {
+            None
+        },
         oracle_joint_err_deg,
         selected_is_oracle,
         tiebreak_gain_deg,
