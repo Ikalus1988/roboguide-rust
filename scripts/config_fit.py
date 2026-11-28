@@ -296,6 +296,36 @@ def derive(j, rules):
     return letters, turns
 
 
+def split_holdout(rows, frac):
+    """分层留出：每个字母的少数类先各留若干条，再按比例留多数类。
+
+    为什么要分层：U/D 只有 3 个 D 样本，随机留出会把少数类全留走 ⇒ 训练集里再也拟合不出
+    规则，留出验证就变成自欺欺人。
+    """
+    if frac <= 0:
+        return rows, []
+    hold = set()
+    for idx in range(3):
+        pos = [i for i, r in enumerate(rows) if r["letters"][idx]]
+        neg = [i for i, r in enumerate(rows) if not r["letters"][idx]]
+        minority = pos if len(pos) <= len(neg) else neg
+        if not minority:
+            continue
+        k = max(1, round(len(minority) * frac))
+        step = max(1, len(minority) // k)
+        for j in range(k):
+            hold.add(minority[min(j * step, len(minority) - 1)])
+    rest = [i for i in range(len(rows)) if i not in hold]
+    k = max(0, round(len(rest) * frac))
+    if k:
+        step = max(1, len(rest) // k)
+        for j in range(k):
+            hold.add(rest[min(j * step, len(rest) - 1)])
+    train = [rows[i] for i in range(len(rows)) if i not in hold]
+    test = [rows[i] for i in sorted(hold)]
+    return train, test
+
+
 def rule_value(rule, j):
     """规则的左端值：单轴 = gain·j[axis]；复合 = Σ gain·j[axis]。"""
     if "terms" in rule:
@@ -316,11 +346,18 @@ def main():
     ap.add_argument("--out", dest="out", help="convention JSON to write")
     ap.add_argument("--report-only", action="store_true", help="print the report, write nothing")
     ap.add_argument(
+        "--holdout",
+        type=float,
+        default=0.2,
+        help="留出验证比例（0..0.5；0 = 不做）；分层留出，见 split_holdout",
+    )
+    ap.add_argument(
         "--allow-partial",
         action="store_true",
         help="即使还有字母不可辨识/证据不足也写出约定文件（带 _evidence 标记，calibrated 仍为 false）",
     )
     args = ap.parse_args()
+    holdout_frac = max(0.0, min(0.5, args.holdout))
 
     rows = load_rows(Path(args.inp))
     total = len(rows)
@@ -368,6 +405,34 @@ def main():
                 + extra
                 + ("" if usable else "  ⚠ 证据不足/退化 ⇒ 这条规则**不可用**")
             )
+
+    # ---- 留出验证：训练集拟合 ⇒ 留出集评估（防过拟合）----
+    holdout = {}
+    if holdout_frac > 0:
+        train, test = split_holdout(rows, holdout_frac)
+        if test:
+            print(f"--- 留出验证（train {len(train)} / test {len(test)}）---")
+            for idx, (name, _pos, _neg) in enumerate(LETTERS):
+                rule, rep = fit_letter(train, idx, _pos, _neg)
+                if rule is not None and rep["agree_count"] != len(train):
+                    comp, _crep = fit_composite(train, idx)
+                    if comp is not None:
+                        rule = comp
+                if rule is None:
+                    print(f"{name:6} 留出：训练集就没拟合出来（不可辨识）")
+                    continue
+                agree = sum(
+                    1
+                    for r in test
+                    if (rule_value(rule, r["j"]) > rule["threshold"]) == r["letters"][idx]
+                )
+                minority = min(
+                    sum(1 for r in test if r["letters"][idx]),
+                    sum(1 for r in test if not r["letters"][idx]),
+                )
+                caveat = "  ⚠ 留出集里少数类只有 %d 条 ⇒ 置信度很低" % minority if minority < 3 else ""
+                print(f"{name:6} 留出一致率 {agree}/{len(test)}  规则 {rule_text(rule)}{caveat}")
+                holdout[name] = (agree, len(test))
 
     order, order_ev = fit_turn_order(rows)
     zero, zero_det, turn_sign, turn_sign_ok, turn_feasible = fit_turns(rows)
@@ -496,12 +561,19 @@ def main():
         # 真机基线分里约 24/51 行就死于「占位规则把解误标成 B，而请求支是 T」。
         def usable(name):
             rep = reports[name]
-            return (
+            if not (
                 rep.get("identifiable")
                 and rep.get("evidence") in ("strong", "weak")
                 and not rep.get("degenerate")
                 and rep.get("agree_count") == len(rows)
-            )
+            ):
+                return False
+            # 留出验证不通过 ⇒ 该规则**不泛化** ⇒ 不许写进约定（宁可写 null）
+            ho = holdout.get(name)
+            if ho is not None and ho[0] != ho[1]:
+                print(f"  ! {name}：留出 {ho[0]}/{ho[1]} ⇒ 规则不泛化 ⇒ 约定里写 null")
+                return False
+            return True
 
         payload = {
             "front": rules["front"] if usable("front") else None,
