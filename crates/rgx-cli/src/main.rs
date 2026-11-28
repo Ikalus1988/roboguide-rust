@@ -1168,8 +1168,36 @@ fn kin_models(args: &[&str]) -> ExitCode {
 }
 
 /// `kin fk <model|def-path> [--j j1,j2,...,j6] [--json]` — 算一次 TCP。
+/// 解析工具变换 JSON：`{"xyz": [x,y,z], "wpr": [w,p,r]}`。
+///
+/// 语义：**实测 TCP = FK 法兰 ∘ 工具变换**（法兰系里的刚体变换，
+/// xyz 的单位 mm、wpr 的单位 deg）。真机采样里的 `xyzwpr_f2`
+/// 可能是工具点（TCP）而非法兰——差一个固定偏置就能对齐。
+pub(crate) fn parse_tool_transform(spec: &str) -> Result<rgx_kin::pose::Pose, String> {
+    let text = std::fs::read_to_string(spec).map_err(|e| format!("cannot read {spec}: {e}"))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{spec}: not JSON: {e}"))?;
+    let nums = |key: &str| -> Option<Vec<f64>> {
+        doc.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|n| n.as_f64()).collect())
+    };
+    let (Some(xyz), Some(wpr)) = (nums("xyz"), nums("wpr")) else {
+        return Err(format!(
+            "{spec}: needs \"xyz\": [x,y,z] and \"wpr\": [w,p,r]"
+        ));
+    };
+    if xyz.len() != 3 || wpr.len() != 3 {
+        return Err(format!("{spec}: xyz/wpr must have 3 numbers"));
+    }
+    Ok(rgx_kin::pose::Pose::new(
+        xyz[0], xyz[1], xyz[2], wpr[0], wpr[1], wpr[2],
+    ))
+}
+
 fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
     let mut joints_spec: Option<&str> = None;
+    let mut tool_spec: Option<String> = None;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -1183,9 +1211,21 @@ fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
                 };
                 joints_spec = Some(value);
             }
+            "--tool" => {
+                i += 1;
+                match args.get(i) {
+                    Some(value) => tool_spec = Some(value.to_string()),
+                    None => {
+                        eprintln!("--tool needs a JSON path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other => {
                 eprintln!("unknown flag {other}");
-                eprintln!("usage: rgx kin fk <model|def-path> [--j j1,..,j6] [--json]");
+                eprintln!(
+                    "usage: rgx kin fk <model|def-path> [--j j1,..,j6] [--tool <json>] [--json]"
+                );
                 return ExitCode::from(2);
             }
         }
@@ -1225,7 +1265,22 @@ fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tcp = chain.tcp_pose();
+    // 工具偏置：实测 TCP = FK 法兰 ∘ 工具变换（法兰系里的刚体变换）。
+    let tool = match tool_spec.as_deref() {
+        Some(spec) => match parse_tool_transform(spec) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let flange = chain.tcp_pose();
+    let tcp = match tool {
+        Some(t) => rgx_kin::pose::compose(&flange, &t),
+        None => flange,
+    };
 
     if json {
         let out = serde_json::json!({
@@ -1238,6 +1293,14 @@ fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
                 "x": tcp.x, "y": tcp.y, "z": tcp.z,
                 "w": tcp.w, "p": tcp.p, "r": tcp.r,
             },
+            "flange": {
+                "x": flange.x, "y": flange.y, "z": flange.z,
+                "w": flange.w, "p": flange.p, "r": flange.r,
+            },
+            "tool": tool.map(|t| serde_json::json!({
+                "xyz": [t.x, t.y, t.z],
+                "wpr": [t.w, t.p, t.r],
+            })),
             "unmodeled": chain.unmodeled,
             "calibrated": false,
             "calibration_note": "joint axis and parallel link not yet validated against ROBOGUIDE (issue #2 S4)",

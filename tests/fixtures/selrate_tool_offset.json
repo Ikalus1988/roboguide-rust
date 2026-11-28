@@ -1,0 +1,5 @@
+{
+  "_comment": "synthetic test fixture: the samples' xyzwpr_f2 is the TOOL point (flange + this offset), not the flange. Only with --tool does the model self-check pass.",
+  "xyz": [10.0, 0.0, 0.0],
+  "wpr": [0.0, 0.0, 0.0]
+}

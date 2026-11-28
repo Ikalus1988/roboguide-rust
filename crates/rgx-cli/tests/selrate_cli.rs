@@ -283,3 +283,55 @@ fn the_tie_break_rule_is_selectable_and_validated() {
     assert_eq!(code2, 2, "未知的择一规则必须是用法错：\n{text2}");
     assert!(text2.contains("--tie-break"), "{text2}");
 }
+
+#[test]
+fn a_tool_transform_makes_the_model_self_check_pass() {
+    // 夹具里的 xyzwpr_f2 是**工具点**（法兰 + 10mm 偏置）：
+    // 不给 --tool ⇒ 模型自检不过（模型错）；给了 ⇒ 逐位对上（模型对）。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_tool.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{text}");
+    let model_ok = json_int(&text, "model_ok").expect("model_ok");
+    assert_eq!(model_ok, 0, "不给工具偏置时模型对不上：\n{text}");
+    assert!(text.contains("\"diagnosis\":\"model\""), "{text}");
+
+    let (code2, text2) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_tool.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--tool",
+        &fx("selrate_tool_offset.json"),
+        "--json",
+    ]);
+    assert_eq!(code2, 1, "{text2}");
+    let model_ok2 = json_int(&text2, "model_ok").expect("model_ok");
+    assert_eq!(model_ok2, 2, "给了工具偏置后模型必须自检通过：\n{text2}");
+    assert_eq!(json_bool(&text2, "model_gate_pass"), Some(true), "{text2}");
+    assert!(text2.contains("\"tool\":"), "工具偏置要写进输出：\n{text2}");
+}
+
+#[test]
+fn a_broken_tool_transform_is_a_usage_error() {
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_tool.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--tool",
+        "no/such/tool.json",
+    ]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("cannot read"), "{text}");
+}

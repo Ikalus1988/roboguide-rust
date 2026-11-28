@@ -50,9 +50,15 @@ impl Pose {
 
     /// 齐次阵 → 位姿。
     ///
-    /// 姿态口径：`P_WPR ∈ [-90, 90]`（万向锁时 `W` 取 0，`R` 携带全部偏航）；
+    /// 姿态口径：`P_WPR ∈ [-90, 90]`；**万向锁（P = ±90°）时约定 `R = 0`、偏航全部记到 `W`**。
     /// 这是 FANUC `XYZWPR` 在 `|P| ≤ 90` 分支上的标准解，另一个分支（`|P| > 90`）
     /// 与 RG 显示口径不同，等 S4 采样校准时再定是否要切分支。
+    ///
+    /// **11-28 修的真 bug**：万向锁两个分支的符号曾写成一样，导致 **P = −90° 的姿态
+    /// 一律把 W 翻 180°**（M-900iB/330L 零位就是 P = −90 ⇒ J1 转 30° 时我们报
+    /// W=150、真机是 W=−150）。推导：`P = −90°` 时 `m[0][1] = −sin(R+W)`、
+    /// `m[1][1] = cos(R+W)` ⇒ `atan2(−m[0][1], m[1][1]) = R + W`，`R = 0` 时
+    /// **`W = combined`（不取负）**；`P = +90°` 时 `m[0][1] = sin(R−W)` ⇒ `W = −combined`。
     pub fn from_mat4(m: &Mat4) -> Pose {
         let sin_p = (-m[2][0]).clamp(-1.0, 1.0);
         let p = sin_p.asin();
@@ -60,13 +66,17 @@ impl Pose {
         let (w, r) = if cos_p < 1e-9 {
             // 万向锁（P = ±90°）：W 与 R 只剩一个自由度，口径约定 R = 0、全部记到 W 上。
             let combined = if sin_p > 0.0 {
-                // P = +90°：m[0][1] = sin(R - W)，m[1][1] = cos(R - W)
+                // P = +90°：m[0][1] = sin(R - W)，m[1][1] = cos(R - W) ⇒ (R - W)
                 m[0][1].atan2(m[1][1])
             } else {
-                // P = -90°：m[0][1] = -sin(R + W)，m[1][1] = cos(R + W)
+                // P = -90°：m[0][1] = -sin(R + W)，m[1][1] = cos(R + W) ⇒ (R + W)
                 (-m[0][1]).atan2(m[1][1])
             };
-            (-combined, 0.0)
+            if sin_p > 0.0 {
+                (-combined, 0.0)
+            } else {
+                (combined, 0.0)
+            }
         } else {
             (m[1][0].atan2(m[0][0]), m[2][1].atan2(m[2][2]))
         };
@@ -240,12 +250,44 @@ pub fn translation(m: &Mat4) -> [f64; 3] {
     [m[0][3], m[1][3], m[2][3]]
 }
 
+/// 两个位姿的复合（`a ∘ b`：先作用 `b`，再作用 `a`），FANUC XYZWPR 口径。
+///
+/// 工具偏置用它：`实测 TCP = FK 法兰 ∘ 工具变换`。
+pub fn compose(a: &Pose, b: &Pose) -> Pose {
+    Pose::from_mat4(&mat4_mul(a.to_mat4(), b.to_mat4()))
+}
+
+/// 位姿的逆（刚体逆变换）。
+pub fn inverse(a: &Pose) -> Pose {
+    Pose::from_mat4(&inverse_rigid(&a.to_mat4()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn compose_and_inverse_round_trip() {
+        // 工具偏置的底座：a ∘ b 与 (a ∘ b)⁻¹ = b⁻¹ ∘ a⁻¹ 必须互为逆。
+        let flange = Pose::new(100.0, -20.0, 500.0, 30.0, -90.0, 0.0);
+        let tool = Pose::new(-1735.0, 0.0, -1970.0, 0.0, 0.0, 0.0);
+        let tcp = compose(&flange, &tool);
+        // 复合后再逆回来 ⇒ 原位姿
+        let back = compose(&tcp, &inverse(&tool));
+        assert!(close(back.x, flange.x, 1e-9), "{back:?}");
+        assert!(close(back.y, flange.y, 1e-9), "{back:?}");
+        assert!(close(back.z, flange.z, 1e-9), "{back:?}");
+        // 逆变换的矩阵必须与原矩阵互逆（位姿层面：再复合回去位姿不变）
+        let inv = inverse(&flange);
+        let round = compose(&flange, &inv);
+        assert!(close(round.x, 0.0, 1e-9), "{round:?}");
+        assert!(close(round.w, 0.0, 1e-9), "{round:?}");
+        assert!(close(round.p, 0.0, 1e-9), "{round:?}");
+        assert!(close(round.r, 0.0, 1e-9), "{round:?}");
     }
 
     #[test]
@@ -287,6 +329,45 @@ mod tests {
         let back = Pose::from_mat4(&locked.to_mat4());
         assert!(close(back.p, 90.0, 1e-9), "{back:?}");
         assert!(close(back.r, 0.0, 1e-9), "{back:?}");
+        let a = locked.to_mat4();
+        let b = back.to_mat4();
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(close(a[i][j], b[i][j], 1e-9), "index {i},{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn gimbal_lock_at_p_minus_ninety_keeps_the_w_sign() {
+        // P = -90°：m[0][1] = -sin(R+W)、m[1][1] = cos(R+W) ⇒ W = R+W（不取负）。
+        // 这个分支曾与 P=+90° 共用同一个符号，导致所有 P=-90 姿态的 W 翻 180°
+        // （11-28 用 M-900iB/330L 的真机采样抓到）。
+        let locked = Pose::new(0.0, 0.0, 0.0, 30.0, -90.0, 0.0);
+        let back = Pose::from_mat4(&locked.to_mat4());
+        assert!(close(back.p, -90.0, 1e-9), "{back:?}");
+        assert!(close(back.r, 0.0, 1e-9), "{back:?}");
+        assert!(
+            close(back.w, 30.0, 1e-9),
+            "P=-90 时 W 必须是 {locked:?} 的 W，不是取负：{back:?}"
+        );
+        let a = locked.to_mat4();
+        let b = back.to_mat4();
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(close(a[i][j], b[i][j], 1e-9), "index {i},{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn gimbal_lock_at_p_minus_ninety_absorbs_r_into_w() {
+        // R ≠ 0 时，P = −90° 的口径是 R = 0、W = R + W（原值 150 + 60 = 210 ≡ −150）。
+        let locked = Pose::new(0.0, 0.0, 0.0, 150.0, -90.0, 60.0);
+        let back = Pose::from_mat4(&locked.to_mat4());
+        assert!(close(back.p, -90.0, 1e-9), "{back:?}");
+        assert!(close(back.r, 0.0, 1e-9), "{back:?}");
+        assert!(close(back.w, -150.0, 1e-9), "{back:?}");
         let a = locked.to_mat4();
         let b = back.to_mat4();
         for i in 0..3 {

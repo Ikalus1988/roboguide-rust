@@ -33,7 +33,6 @@ use std::process::ExitCode;
 use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak, select_by_branch_with};
 use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
-
 /// 一条样本（JSONL 一行）。
 struct Sample {
     id: String,
@@ -90,6 +89,9 @@ struct Opts {
     tie_break: TieBreak,
     /// 模型自检门（mm）：教点关节角喂进 FK 与教点笛卡尔位姿的差超过它 ⇒ 这一行算「模型错」。
     model_tol_mm: f64,
+    /// 工具偏置（法兰系里的刚体变换）：**实测 TCP = FK 法兰 ∘ 工具变换**。
+    /// 采样里的 `xyzwpr_f2` 若是工具点而不是法兰，就靠它把两边对到同一坐标系。
+    tool: Option<Pose>,
     json: bool,
 }
 
@@ -106,6 +108,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         branch_seed: false,
         tie_break: TieBreak::Neutral,
         model_tol_mm: 0.05,
+        tool: None,
         json: false,
     };
     let mut i = 0usize;
@@ -204,6 +207,25 @@ pub fn run(args: &[&str]) -> ExitCode {
                     Some(v) => opts.model_tol_mm = v,
                     None => {
                         eprintln!("--model-tol-mm needs mm");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--tool" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        let spec = v.to_string();
+                        match crate::parse_tool_transform(&spec) {
+                            Ok(t) => opts.tool = Some(t),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    None => {
+                        eprintln!("--tool needs a JSON path");
                         return ExitCode::from(2);
                     }
                 }
@@ -395,6 +417,10 @@ pub fn run(args: &[&str]) -> ExitCode {
             "joint_tol_deg": opts.joint_tol_deg,
             "pos_tol_mm": opts.pos_tol_mm,
             "model_tol_mm": opts.model_tol_mm,
+            "tool": opts.tool.map(|t| serde_json::json!({
+                "xyz": [t.x, t.y, t.z],
+                "wpr": [t.w, t.p, t.r],
+            })),
             "tie_break": opts.tie_break.as_str(),
             "found_in_branch": found,
             "matched": matched,
@@ -538,7 +564,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> --model <label|def> \
-    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs]     [--model-tol-mm mm] [--json]";
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs]     [--model-tol-mm mm] [--tool <json>] [--json]";
 
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
 fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
@@ -604,8 +630,22 @@ fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
 
 /// 一条样本的评估。
 fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
-    // 目标位姿：优先教点笛卡尔；没有就用教点关节角 FK 出来（此时等价于「自身可达」）
-    let target = match s.target {
+    // 工具偏置：采样里的 `xyzwpr_f2` 是**实测 TCP**，我们的 FK 给的是**法兰**。
+    // 带工具变换时：实测 = 法兰 ∘ T ⇒ 法兰 = 实测 ∘ T⁻¹（IK 的目标），自检也拿实测比。
+    // 不带工具变换时两者就是同一个点。
+    let tool = opts.tool;
+    let (target_flange, measured) = match s.target {
+        Some(p) => {
+            let flange = match tool {
+                Some(t) => rgx_kin::pose::compose(&p, &rgx_kin::pose::inverse(&t)),
+                None => p,
+            };
+            (Some(flange), Some(p))
+        }
+        None => (None, None),
+    };
+    // 目标位姿（法兰）：优先教点笛卡尔换算；没有就用教点关节角 FK 出来（此时等价于「自身可达」）
+    let target = match target_flange {
         Some(p) => p,
         None => match rgx_kin::fk::forward(model, &s.joints) {
             Ok(c) => c.tcp_pose(),
@@ -631,20 +671,25 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts
     };
     // **模型自检**：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
     // 不能 ⇒ 关节级比较（一致率）在这行上不可解释（先修模型，别归咎选解）。
-    let (model_pos_err_mm, model_ori_err_deg) = match rgx_kin::fk::forward(model, &s.joints) {
-        Ok(chain) => {
-            let tcp = chain.tcp_pose();
-            let d = ((tcp.x - target.x).powi(2)
-                + (tcp.y - target.y).powi(2)
-                + (tcp.z - target.z).powi(2))
-            .sqrt();
-            (
-                Some(d),
-                Some(rgx_kin::pose::rotation_angle_deg(&tcp, &target)),
-            )
-        }
-        Err(_) => (None, None),
-    };
+    let (model_pos_err_mm, model_ori_err_deg) =
+        match (rgx_kin::fk::forward(model, &s.joints), measured) {
+            (Ok(chain), Some(meas)) => {
+                let flange = chain.tcp_pose();
+                let predicted = match tool {
+                    Some(t) => rgx_kin::pose::compose(&flange, &t),
+                    None => flange,
+                };
+                let d = ((predicted.x - meas.x).powi(2)
+                    + (predicted.y - meas.y).powi(2)
+                    + (predicted.z - meas.z).powi(2))
+                .sqrt();
+                (
+                    Some(d),
+                    Some(rgx_kin::pose::rotation_angle_deg(&predicted, &meas)),
+                )
+            }
+            _ => (None, None),
+        };
     let model_ok = model_pos_err_mm
         .map(|e| e <= opts.model_tol_mm)
         .unwrap_or(false);
