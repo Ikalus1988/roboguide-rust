@@ -33,6 +33,12 @@ import json
 import sys
 from pathlib import Path
 
+# Windows GBK 控制台打不出报告里的 ⚠/→ 等字符会 UnicodeEncodeError 直接崩
+# （2026-11-28 实测在 main() 的警告 print 上炸）⇒ 统一 UTF-8 输出。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 EPS = 1e-6
 LETTERS = (("front", "F", "N"), ("up", "U", "D"), ("top", "T", "B"))
 
@@ -575,10 +581,22 @@ def main():
                 return False
             return True
 
+        # 死区半宽（docs/config.md §5）：F/N 这类「阈值正好在 0」的字母在
+        # J5 ≈ 0 处是刀锋——不带死区时真解被支过滤扔掉（真机 51 姿 8 行；
+        # 缺这个字段曾让独立复跑严格口径掉到 33/51，补上即 40/51）。
+        DEADBAND_DEG = 0.05
+
+        def emit(name):
+            r = rules[name] if usable(name) else None
+            if r is not None:
+                r = dict(r)
+                r["deadband_deg"] = DEADBAND_DEG
+            return r
+
         payload = {
-            "front": rules["front"] if usable("front") else None,
-            "up": rules["up"] if usable("up") else None,
-            "top": rules["top"] if usable("top") else None,
+            "front": emit("front"),
+            "up": emit("up"),
+            "top": emit("top"),
             "turn_zero_deg": zero,
             "turn_sign": turn_sign,
             "calibrated": calibrated,
