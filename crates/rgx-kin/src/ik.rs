@@ -46,6 +46,11 @@ pub struct IkOptions {
     pub max_seeds: usize,
     /// 种子网格步长（度）。
     pub seed_step_deg: f64,
+    /// 种子网格的**层数**：单轴种子取 `±k·seed_step_deg`（k = 1..=seed_levels）。
+    ///
+    /// 为什么要多层：28 颗种子（零位 + 12 单轴 + 15 成对）够不到某些支——真机 51 姿里
+    /// 有 5 行是「种子没搜到真解」（不是择一问题）。加密后单轴种子覆盖到 ±150°。
+    pub seed_levels: usize,
     /// 解去重阈值（度，关节空间）。
     pub dedupe_deg: f64,
     /// 关节限位（度），`None` = 不限。
@@ -65,8 +70,9 @@ impl Default for IkOptions {
             ori_tol_deg: 1e-4,
             damping: 1e-3,
             ori_weight_mm: 500.0,
-            max_seeds: 28,
-            seed_step_deg: 60.0,
+            max_seeds: 76,
+            seed_step_deg: 30.0,
+            seed_levels: 5,
             dedupe_deg: 0.5,
             limits: None,
             extra_seeds: Vec::new(),
@@ -153,7 +159,23 @@ pub fn solve(
     let mut best = (f64::INFINITY, f64::INFINITY);
 
     for seed in &seeds {
-        let (maybe, residual) = solve_from_with_residual(model, target, seed, options)?;
+        // **一颗种子失败 ≠ 整个位姿无解**：位置残差已经压到 0、但姿态卡在 180° 的
+        // 种子（姿态雅可比在翻转点奇异）会让整次枚举直接失败。11-28 实测：种子一加密
+        // 就有 2/51 行这样挂掉 ⇒ 这里把单颗种子的失败记下来、换下一颗继续。
+        let (maybe, residual) = match solve_from_with_residual(model, target, seed, options) {
+            Ok(v) => v,
+            Err(IkError::NotConverged {
+                pos_err_mm,
+                ori_err_deg,
+                ..
+            }) => {
+                if pos_err_mm < best.0 {
+                    best = (pos_err_mm, ori_err_deg);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if residual.0 < best.0 {
             best = residual;
         }
@@ -336,11 +358,19 @@ pub fn seed_grid(options: &IkOptions) -> Vec<[f64; 6]> {
     seeds.push([0.0; 6]);
     let step = options.seed_step_deg;
     if step.abs() > 1e-9 {
-        for axis in 0..6 {
-            for sign in [1.0, -1.0] {
-                let mut s = [0.0; 6];
-                s[axis] = sign * step;
-                seeds.push(s);
+        // 单轴种子：按「离零位的层数」由近到远排（k = 1..=seed_levels）。
+        // 先近后远 ⇒ 小 `max_seeds` 也先拿到最该试的种子。
+        for level in 1..=options.seed_levels.max(1) {
+            let offset = step * level as f64;
+            if offset.abs() > 180.0 {
+                break; // 超过半圈与「−offset 等价」，不再加新点
+            }
+            for axis in 0..6 {
+                for sign in [1.0, -1.0] {
+                    let mut s = [0.0; 6];
+                    s[axis] = sign * offset;
+                    seeds.push(s);
+                }
             }
         }
         // 成对偏移（对付需要两根轴同时离开零位才收敛的构型）
@@ -485,6 +515,35 @@ mod tests {
             ],
             rods: vec![],
         }
+    }
+    #[test]
+    fn seed_grid_covers_multiple_levels_and_respects_max_seeds() {
+        let mut opts = IkOptions::default();
+        // 默认：零位 + 5 层单轴（±30..±150）+ 成对 ⇒ 76 颗
+        let seeds = seed_grid(&opts);
+        assert!(
+            seeds.len() > 28,
+            "种子网格必须比旧的 28 颗密：{}",
+            seeds.len()
+        );
+        assert!(seeds.contains(&[0.0; 6]), "零位种子必须在");
+        // 单轴层：±30 / ±60 / ±90 / ±120 / ±150 各 6 根轴 ⇒ 60 颗
+        for level in 1..=5 {
+            let offset = 30.0 * level as f64;
+            assert!(
+                seeds.iter().any(|s| s[2] == offset),
+                "缺第 {level} 层单轴种子（{offset}°）"
+            );
+        }
+        // max_seeds 真正生效（截断）
+        opts.max_seeds = 5;
+        assert_eq!(seed_grid(&opts).len(), 5);
+        opts.max_seeds = 200;
+        assert_eq!(
+            seed_grid(&opts).len(),
+            seeds.len(),
+            "网格就这么多，调大上限不该变多"
+        );
     }
 
     #[test]

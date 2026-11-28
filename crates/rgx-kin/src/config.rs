@@ -216,6 +216,24 @@ pub struct LetterRule {
     pub gain2: f64,
     /// 阈值：左端 > 阈值 ⇒ 正支。
     pub threshold: f64,
+    /// **死区半宽**（度）：`|值 − 阈值| ≤ deadband_deg` ⇒ 这个字母**不确定**。
+    ///
+    /// 为什么需要：真机上「阈值正好在 0」的字母（如 F/N ← `J5 > 0`）在 `J5 ≈ 0`
+    /// 处是**刀锋**——教点的 `J5 = 0` 与 IK 解的 `J5 = +0.0001°` 会分到两支，
+    /// 真解被**支过滤**扔掉（真机 51 姿：8 行栽在这）。
+    /// 死区把这个刀锋变成「不确定 ⇒ 两支都收」，让择一/IK 去处理。
+    pub deadband_deg: f64,
+}
+
+/// 一个字母的判定结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetterVerdict {
+    /// 正支（F / U / T）。
+    Positive,
+    /// 反支（N / D / B）。
+    Negative,
+    /// **死区内**：不确定（不参与支比较 ⇒ 两支都收）。
+    Indeterminate,
 }
 
 impl LetterRule {
@@ -227,6 +245,7 @@ impl LetterRule {
             axis2: None,
             gain2: 0.0,
             threshold,
+            deadband_deg: 0.0,
         }
     }
 
@@ -240,13 +259,28 @@ impl LetterRule {
     }
 
     /// 这组关节角落在正支（F/U/T）吗？
+    ///
+    /// 死区内（`Indeterminate`）算**反支**——这是「非支比较」用途下的保守取值；
+    /// 支比较请走 [`LetterRule::judge`]（死区内不判不匹配）。
     pub fn is_positive(&self, joints: &[f64; 6]) -> bool {
-        self.value(joints) > self.threshold
+        self.judge(joints) == LetterVerdict::Positive
     }
 
-    /// 人读描述：`J5 > 0` / `(+ J2 + J3) > 90`。
+    /// 三态判定：正支 / 反支 / **死区内（不确定）**。
+    pub fn judge(&self, joints: &[f64; 6]) -> LetterVerdict {
+        let v = self.value(joints);
+        if v > self.threshold + self.deadband_deg {
+            LetterVerdict::Positive
+        } else if v < self.threshold - self.deadband_deg {
+            LetterVerdict::Negative
+        } else {
+            LetterVerdict::Indeterminate
+        }
+    }
+
+    /// 人读描述：`J5 > 0` / `(+ J2 + J3) > 90`（带死区时补 `±ε`）。
     pub fn describe(&self) -> String {
-        match self.axis2 {
+        let base = match self.axis2 {
             None => format!("J{} > {}", self.axis + 1, self.threshold),
             Some(a2) => {
                 let main = if self.gain >= 0.0 {
@@ -261,6 +295,11 @@ impl LetterRule {
                 };
                 format!("({} {}) > {}", main, second, self.threshold)
             }
+        };
+        if self.deadband_deg > 0.0 {
+            format!("{base} ±{}°", self.deadband_deg)
+        } else {
+            base
         }
     }
 }
@@ -357,6 +396,14 @@ impl ConfigConvention {
                 .get("threshold")
                 .and_then(|v| v.as_f64())
                 .ok_or_else(|| bad(format!("'{name}.threshold' must be a number")))?;
+            // 死区是可选的（缺省 0 = 无死区，保持旧语义）。
+            let deadband_deg = obj
+                .get("deadband_deg")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if deadband_deg < 0.0 {
+                return Err(bad(format!("'{name}.deadband_deg' must be >= 0")));
+            }
             let check_axis = |axis: usize| -> Result<usize, ConfigError> {
                 if !(1..=6).contains(&axis) {
                     return Err(bad(format!("'{name}' axis must be 1..6, got {axis}")));
@@ -394,6 +441,7 @@ impl ConfigConvention {
                     axis2: if parsed.len() > 1 { Some(axis2) } else { None },
                     gain2,
                     threshold,
+                    deadband_deg,
                 }));
             }
             let axis = obj
@@ -416,6 +464,7 @@ impl ConfigConvention {
                 },
                 gain2,
                 threshold,
+                deadband_deg,
             }))
         };
         let front = rule("front")?;
@@ -451,6 +500,25 @@ impl ConfigConvention {
     }
 
     /// 关节角 → 三个字母（每个字母 `None` = 该字母未辨识/无规则）。
+    /// 三个字母的**三态**判定（每个 `None` = 该字母未辨识；`Some(Indeterminate)` = 死区内）。
+    ///
+    /// 支比较用这个（死区 ⇒ 两支都收）；人读派生用 [`ConfigConvention::derive_letters`]。
+    pub fn judge_letters(
+        &self,
+        joints: &[f64; 6],
+    ) -> (
+        Option<LetterVerdict>,
+        Option<LetterVerdict>,
+        Option<LetterVerdict>,
+    ) {
+        (
+            self.front.map(|r| r.judge(joints)),
+            self.up.map(|r| r.judge(joints)),
+            self.top.map(|r| r.judge(joints)),
+        )
+    }
+
+    /// 三个字母的判定（每个 `None` = 该字母未辨识）。
     pub fn derive_letters(&self, joints: &[f64; 6]) -> (Option<bool>, Option<bool>, Option<bool>) {
         (
             self.front.map(|r| r.is_positive(joints)),
@@ -466,17 +534,58 @@ impl ConfigConvention {
 
     /// 支比较：**只比已知的字母**（未辨识的字母不参与，也不算不匹配）。
     pub fn branch_matches(&self, requested: &RobotConfig, joints: &[f64; 6]) -> bool {
-        let got = self.derive_letters(joints);
+        let got = self.judge_letters(joints);
         let want = (requested.front, requested.up, requested.top);
         let pairs = [(got.0, want.0), (got.1, want.1), (got.2, want.2)];
         for (g, w) in pairs {
+            // 死区内（Indeterminate）⇒ **不判不匹配**（两支都收）。
             if let Some(g) = g
-                && g != w
+                && g != LetterVerdict::Indeterminate
+                && (g == LetterVerdict::Positive) != w
             {
                 return false;
             }
         }
+        // **turn 也是构型的一部分**：控制器给的构型串带整圈数（J1/J4/J6），
+        // 它能分开「姿态一样、整圈数不同」的解（真机 51 姿：KC44 的 J6=359 → turn 1、
+        // KC49-51 的 J4=−190 → turn −1）。只比「请求的 turn ≠ 0」的轴：
+        // turn=0 的轴上，零点的取值区间有宽度（见 docs/config.md §5），
+        // 在半圈边界上比整圈数会误伤。
+        let derived = self.derive(joints);
+        for (got_turn, want_turn) in [
+            (derived.turn_j1, requested.turn_j1),
+            (derived.turn_j4, requested.turn_j4),
+            (derived.turn_j6, requested.turn_j6),
+        ] {
+            if want_turn != 0 && got_turn != want_turn {
+                return false;
+            }
+        }
         true
+    }
+
+    /// 把候选解的关节角**对齐到请求的 turn**（位姿不变、整圈数对上）。
+    ///
+    /// 为什么必须做：机器的位姿只定下关节角**模 360°** 的值；「转了几圈」是构型的
+    /// 一部分（真机 51 姿：KC44 的 J6=359 ⇒ turn 1、KC49 的 J4=−190 ⇒ turn −1）。
+    /// IK 在 (−180,180] 里搜 ⇒ 它找到的是 `J4 = +170` 而不是 `−190`
+    /// ⇒ 不对齐的话，支比较会把**真解**判成「不在这个支里」（KC44/49-51 四行）。
+    ///
+    /// 只有**请求的 turn ≠ 0** 的轴才动：turn=0 的轴上零点的取值区间有宽度
+    /// （docs/config.md §5），无脑对齐会误伤。
+    pub fn align_turns(&self, requested: &RobotConfig, joints: &[f64; 6]) -> [f64; 6] {
+        let mut out = *joints;
+        let derived = self.derive(joints);
+        for (axis, want, got) in [
+            (0usize, requested.turn_j1, derived.turn_j1),
+            (3usize, requested.turn_j4, derived.turn_j4),
+            (5usize, requested.turn_j6, derived.turn_j6),
+        ] {
+            if want != 0 && want != got {
+                out[axis] += (want - got) as f64 * 360.0;
+            }
+        }
+        out
     }
 
     /// 为「请求的这一支」造一颗**种子关节角**（度）。
@@ -497,6 +606,17 @@ impl ConfigConvention {
         ];
         for (name, rule, want_positive) in rules {
             let Some(rule) = rule else { continue };
+            // 死区内的字母**定向不了**（阈值两侧都可能是它）⇒ 用中性种子，让 IK 自己找。
+            if rule.deadband_deg > 0.0
+                && (rule.threshold - rule.deadband_deg..=rule.threshold + rule.deadband_deg)
+                    .contains(&0.0)
+            {
+                notes.push(format!(
+                    "{name} 阈值落在死区内（±{}°）⇒ 种子保持中性",
+                    rule.deadband_deg
+                ));
+                continue;
+            }
             let delta = 30.0_f64; // 离阈值 30°：够 DLS 起步，又不至于太远
             let want_value = if want_positive {
                 rule.threshold + delta
@@ -682,11 +802,14 @@ pub fn select_by_branch_with(
     let mut in_branch: Vec<IkSolution> = Vec::new();
     let mut other_branches: Vec<(IkSolution, RobotConfig)> = Vec::new();
     for sol in solutions {
-        let cfg = convention.derive(&sol.joints);
-        if convention.branch_matches(requested, &sol.joints) {
-            in_branch.push(sol.clone());
+        // 先按请求的 turn 对齐（位姿只定下模 360° 的角 ⇒ 不对齐会误判「不在支里」）。
+        let mut aligned = sol.clone();
+        aligned.joints = convention.align_turns(requested, &sol.joints);
+        let cfg = convention.derive(&aligned.joints);
+        if convention.branch_matches(requested, &aligned.joints) {
+            in_branch.push(aligned);
         } else {
-            other_branches.push((sol.clone(), cfg));
+            other_branches.push((aligned, cfg));
         }
     }
     in_branch.sort_by(|a, b| cmp_solutions(a, b, tie));
@@ -743,6 +866,54 @@ mod tests {
             RobotConfig::parse("N U T, a, 0, 0"),
             Err(ConfigError::BadTurn(_))
         ));
+    }
+
+    #[test]
+    fn a_deadband_makes_the_letter_indeterminate_instead_of_guessing() {
+        // 真机 51 姿的坑：F/N ← `J5 > 0` 在 J5 ≈ 0 处是刀锋 ⇒ 真解被支过滤扔掉。
+        let mut conv = ConfigConvention::synthetic_default();
+        conv.front = Some(LetterRule {
+            axis: 4,
+            gain: 1.0,
+            axis2: None,
+            gain2: 0.0,
+            threshold: 0.0,
+            deadband_deg: 0.05,
+        });
+        let want_n = RobotConfig::parse("N U T, 0, 0, 0").unwrap();
+        let want_f = RobotConfig::parse("F U T, 0, 0, 0").unwrap();
+        // J5 = +0.0001（教点是 0）：死区内 ⇒ **两支都收**
+        let knife = [0.0, 0.0, 0.0, 0.0, 0.0001, 0.0];
+        assert_eq!(
+            conv.front.as_ref().unwrap().judge(&knife),
+            LetterVerdict::Indeterminate
+        );
+        assert!(conv.branch_matches(&want_n, &knife), "死区内不应判不匹配");
+        assert!(conv.branch_matches(&want_f, &knife), "死区内不应判不匹配");
+        // 出了死区：照旧分两支
+        let above = [0.0, 0.0, 0.0, 0.0, 10.0, 0.0];
+        assert_eq!(
+            conv.front.as_ref().unwrap().judge(&above),
+            LetterVerdict::Positive
+        );
+        assert!(!conv.branch_matches(&want_n, &above));
+        assert!(conv.branch_matches(&want_f, &above));
+        // 人读串要带上死区
+        assert!(conv.describe().contains("±0.05°"), "{}", conv.describe());
+    }
+
+    #[test]
+    fn candidates_are_aligned_to_the_requested_turn() {
+        // 位姿只定下关节角模 360° 的值；「转了几圈」是构型的一部分。
+        // 真机 51 姿：KC49 的教点 J4=−190（turn −1），IK 找到的是 +170（turn 0）。
+        let conv = ConfigConvention::synthetic_default();
+        let want = RobotConfig::parse("N U T, 0, -1, 0").unwrap();
+        let aligned = conv.align_turns(&want, &[0.0, 0.0, 0.0, 170.0, 0.0, 0.0]);
+        assert!((aligned[3] + 190.0).abs() < 1e-9, "{aligned:?}");
+        // 对齐之后支比较（含 turn）才通过
+        assert!(conv.branch_matches(&want, &aligned));
+        // 未对齐的那个会被判成不在支里
+        assert!(!conv.branch_matches(&want, &[0.0, 0.0, 0.0, 170.0, 0.0, 0.0]));
     }
 
     #[test]
@@ -812,6 +983,7 @@ mod tests {
             axis2: Some(2),
             gain2: -1.0,
             threshold: -90.0,
+            deadband_deg: 0.0,
         });
         // j2=+30, j3=+60 ⇒ 90 ⇒ D
         let c = conv.derive(&[0.0, 30.0, 60.0, 0.0, 0.0, 0.0]);

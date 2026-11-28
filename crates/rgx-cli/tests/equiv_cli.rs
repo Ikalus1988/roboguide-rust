@@ -118,3 +118,26 @@ fn reading_the_sample_wpr_in_the_wrong_order_breaks_the_self_check() {
     );
     assert_eq!(json_bool(&text, "model_gate_pass"), Some(false), "{text}");
 }
+
+#[test]
+fn the_equivalence_class_metric_is_reported_next_to_the_strict_one() {
+    // J4/J6 共轴 ⇒ 位姿只定下它们的和 ⇒ 「和一样、拆分不同」在严格口径下算不一致。
+    // 两个口径都要报出来（严格口径 = 复原了控制器的关节向量吗；等价类 = 复原了位姿能定的那部分吗）。
+    let (_code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--json",
+    ]);
+    assert!(text.contains("\"matched_equiv\""), "{text}");
+    assert!(text.contains("\"joint_err_equiv_deg\""), "{text}");
+    let matched = json_int(&text, "matched").expect("matched");
+    let matched_equiv = json_int(&text, "matched_equiv").expect("matched_equiv");
+    assert!(
+        matched_equiv >= matched,
+        "等价类口径不该比严格口径更差（严格 ⇒ 等价类）：{text}"
+    );
+}

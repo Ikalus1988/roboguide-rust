@@ -73,6 +73,14 @@ impl KinModel {
         }
     }
 
+    /// 位姿分辨不出的关节组（空 = 没有）。
+    fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
+        match self {
+            KinModel::Def(_) => Vec::new(),
+            KinModel::Equiv(m) => m.indistinguishable_joint_groups(),
+        }
+    }
+
     /// 给 IK 用的接口（IK 只认 `KinematicModel`，换模型不用改 IK）。
     fn as_dyn(&self) -> &dyn rgx_kin::fk::KinematicModel {
         match self {
@@ -110,6 +118,12 @@ struct Row {
     model_ori_err_deg: Option<f64>,
     /// 请求支里的候选解个数（择一的作用域大小）。
     candidates: usize,
+    /// **等价类口径**的关节误差（度）：位姿分辨不出的关节组（J4/J6 共轴）按**和**比。
+    ///
+    /// 这台机器上 J4/J6 共轴 ⇒ 位姿只定下它们的和 ⇒ 逐轴比会把「和一样、拆分不同」
+    /// 的解判成不一致（真机 51 姿：11 行）。两个口径都报：严格口径是「IK 复原了
+    /// 控制器的关节向量吗」，等价类口径是「IK 复原了位姿能定的那部分吗」。
+    joint_err_equiv_deg: Option<f64>,
     /// 支内**离真值最近**的解与教点关节角的最大逐轴差（度）。
     /// 这是「择一」这件事能达到的**上界**——与模型误差无关。
     oracle_joint_err_deg: Option<f64>,
@@ -136,7 +150,11 @@ struct Opts {
     max_seeds: Option<usize>,
     /// 用不用「按支造的种子」：会改变落到哪个解族（取决于约定是否与机型对齐，未验证）。
     branch_seed: bool,
-    /// 同支多解的择一规则（默认 `neutral` = 离零位更近）。
+    /// 同支多解的择一规则。
+    ///
+    /// 默认 `min-abs`（各轴绝对值之和最小）：真机 51 姿实测它比 `neutral`
+    /// （离零位欧氏更近）好——平均损失 1.94° vs 8.15°、命中 46/51 vs 40/51
+    /// （docs/handoff-2026-11-28.md §十一）。
     tie_break: TieBreak,
     /// 模型自检门（mm）：教点关节角喂进 FK 与教点笛卡尔位姿的差超过它 ⇒ 这一行算「模型错」。
     model_tol_mm: f64,
@@ -166,7 +184,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         min_rate: 1.0,
         max_seeds: None,
         branch_seed: false,
-        tie_break: TieBreak::Neutral,
+        tie_break: TieBreak::MinAbsSum,
         model_tol_mm: 0.05,
         model_tol_deg: 0.01,
         tool: None,
@@ -466,6 +484,17 @@ pub fn run(args: &[&str]) -> ExitCode {
         })
         .count();
     let model_gate_pass = model_known > 0 && model_ok == model_known && model_ori_ok == model_known;
+    // 等价类口径的命中（位姿分辨不出的关节组按和比）。
+    let matched_equiv = rows
+        .iter()
+        .filter(|r| {
+            r.found
+                && r.joint_err_equiv_deg
+                    .map(|e| e <= opts.joint_tol_deg)
+                    .unwrap_or(false)
+                && r.pos_err_mm.map(|e| e <= opts.pos_tol_mm).unwrap_or(false)
+        })
+        .count();
     // 择一质量：分两层报。
     // - `tiebreak_*`：**模型无关**——支里有解的行里，我们选的是不是离真值最近的那个
     //   （这是择一规则本身的质量，不受 FK 模型对错影响）；
@@ -534,6 +563,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     "id": r.id,
                     "found": r.found,
                     "joint_err_deg": r.joint_err_deg,
+                    "joint_err_equiv_deg": r.joint_err_equiv_deg,
                     "pos_err_mm": r.pos_err_mm,
                     "ori_err_deg": r.ori_err_deg,
                     "selected_joints": r.selected,
@@ -573,6 +603,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             serde_json::json!({
                 "found_in_branch": found,
                 "matched": matched,
+            "matched_equiv": matched_equiv,
                 "rate": rate,
                 "min_rate": opts.min_rate,
                 "branch_seed": opts.branch_seed,
@@ -633,12 +664,15 @@ pub fn run(args: &[&str]) -> ExitCode {
         );
         println!("  约定：{}", conv.describe());
         println!(
-            "  选支命中 {}/{}；关节一致 {}/{}（{:.1}%）",
+            "  选支命中 {}/{}；关节一致 {}/{}（{:.1}%）；等价类口径 {}/{}（{:.1}%）",
             found,
             total,
             matched,
             total,
-            rate * 100.0
+            rate * 100.0,
+            matched_equiv,
+            total,
+            matched_equiv as f64 / total as f64 * 100.0
         );
         println!(
             "  择一：命中 {}/{}（{:.1}%，模型无关）；相对支内最优平均损失 {:.4}°、最大 {:.4}°",
@@ -850,6 +884,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                     model_pos_err_mm: None,
                     model_ori_err_deg: None,
                     candidates: 0,
+                    joint_err_equiv_deg: None,
                     oracle_joint_err_deg: None,
                     selected_is_oracle: None,
                     tiebreak_gain_deg: None,
@@ -907,6 +942,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                 model_pos_err_mm,
                 model_ori_err_deg,
                 candidates: 0,
+                joint_err_equiv_deg: None,
                 oracle_joint_err_deg: None,
                 selected_is_oracle: None,
                 tiebreak_gain_deg: None,
@@ -939,6 +975,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             model_pos_err_mm,
             model_ori_err_deg,
             candidates: 0,
+            joint_err_equiv_deg: None,
             oracle_joint_err_deg: None,
             selected_is_oracle: None,
             tiebreak_gain_deg: None,
@@ -964,6 +1001,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     // **oracle**：支内离真值最近的那个解 —— 择一质量的上界（与模型误差无关地可比）。
     // 注意：判「有没有挑中它」要比**关节向量本身**（而不是比到真值的距离）——
     // 两个候选到真值可能一样远（模型错时常见 180°），那种并列不算挑错。
+    // 等价类口径：位姿分辨不出的关节组（J4/J6 共轴）按**和**比。
+    let groups = model.indistinguishable_joint_groups();
+    let joint_err_equiv = max_axis_diff_equiv(&sol.joints, &s.joints, &groups);
     let oracle = sel
         .in_branch
         .iter()
@@ -997,11 +1037,40 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         model_pos_err_mm,
         model_ori_err_deg,
         candidates: sel.in_branch.len(),
+        joint_err_equiv_deg: Some(joint_err_equiv),
         oracle_joint_err_deg,
         selected_is_oracle,
         tiebreak_gain_deg,
         diagnosis,
     }
+}
+
+/// 等价类口径的逐轴差（度）：**位姿分辨不出的关节组按和比**，其余逐根比。
+///
+/// M-900iB/330L 的 J4/J6 共轴 ⇒ 位姿只定下它们的和 ⇒ 逐轴比会把「和一样、拆分
+/// 不同」的解判成不一致（真机 51 姿：11 行）。
+fn max_axis_diff_equiv(a: &[f64; 6], b: &[f64; 6], groups: &[Vec<usize>]) -> f64 {
+    let mut in_group = [false; 6];
+    for g in groups {
+        for &i in g {
+            if i < 6 {
+                in_group[i] = true;
+            }
+        }
+    }
+    let mut worst = 0.0_f64;
+    for i in 0..6 {
+        if in_group[i] {
+            continue;
+        }
+        worst = worst.max((rgx_kin::normalize_deg(a[i]) - rgx_kin::normalize_deg(b[i])).abs());
+    }
+    for g in groups {
+        let sum_a: f64 = g.iter().filter(|&&i| i < 6).map(|&i| a[i]).sum();
+        let sum_b: f64 = g.iter().filter(|&&i| i < 6).map(|&i| b[i]).sum();
+        worst = worst.max(rgx_kin::normalize_deg(sum_a - sum_b).abs());
+    }
+    worst
 }
 
 /// 逐轴差的最大值（度，归一化到 (−180,180] 后比）。

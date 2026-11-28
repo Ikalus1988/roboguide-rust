@@ -203,6 +203,24 @@ impl EquivModel {
         6
     }
 
+    /// **位姿分辨不出的关节组**：同一根轴上的几根关节，位姿只定下它们的**和**。
+    ///
+    /// M-900iB/330L 的 J4/J6 **共轴**（都过 TCP、方向相同 ⇒ 其实是同一条线）：
+    /// 绕同一条线的两次旋转只留下和 ⇒ 位姿分辨不出「J4 多少、J6 多少」的拆分。
+    /// 真机 51 姿里 11 行的关节级差异全部落在这件事上（实测：教点 J4=−30 的那行，
+    /// IK 给的是 J4=−23.51 / J6=−6.49 ⇒ 和一样）。
+    ///
+    /// ⇒ 比较关节解时，这几根轴要按**和**比，不是逐根比（`rgx kin selrate` 的
+    /// `joint_err_equiv_deg` 口径）。
+    pub fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
+        let same = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
+        if same(self.j4.dir, self.j6.dir) {
+            vec![vec![3usize, 5usize]]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// 正运动学：关节角 → TCP 位姿（基座系）。
     pub fn forward(&self, joints: &[f64]) -> Result<Chain, FkError> {
         if joints.len() != 6 {
