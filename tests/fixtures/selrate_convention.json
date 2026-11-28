@@ -1,0 +1,9 @@
+{
+  "_comment": "synthetic test fixture: thresholds deliberately unreachable, so some samples cannot be found in the requested branch (negative case for `rgx kin selrate`). Not a real machine convention.",
+  "front": {"axis": 1, "threshold": 1000.0},
+  "up": {"axis": 3, "threshold": 1000.0},
+  "top": {"axis": 5, "threshold": 1000.0},
+  "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "turn_sign": 1.0,
+  "calibrated": false
+}

@@ -1,0 +1,138 @@
+//! `rgx kin selrate`（IK 选解一致率，G3.1 的分母）的 CLI 级判据。
+//!
+//! 判据分三层：**命令契约**（字段/退出码/失败行的原因）、**一个必然命中的正例**
+//! （零位姿态：解与教点重合）、**一个必然失败的负例**（请求一个不存在的支 ⇒ found=false）。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+fn fx(name: &str) -> String {
+    fixture(name).to_string_lossy().replace('\\', "/")
+}
+
+fn rgx(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(args)
+        .output()
+        .expect("rgx binary must run");
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn json_int(text: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\":");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<i64>().ok()
+}
+
+fn json_bool(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn reports_the_contract_and_a_known_good_row() {
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    // 退出码跟随 --min-rate（默认 1.0）：合成夹具的一致率不是 1 ⇒ 失败退出
+    assert_eq!(code, 1, "一致率未达 1.0 时必须非零退出：\n{text}");
+    let samples = json_int(&text, "samples").expect("samples");
+    assert!(samples > 0, "{text}");
+    let found = json_int(&text, "found_in_branch").expect("found_in_branch");
+    let matched = json_int(&text, "matched").expect("matched");
+    assert!(matched <= found && found <= samples, "计数关系不对：{text}");
+    assert_eq!(json_bool(&text, "pass"), Some(false));
+    // 未校准的东西必须自带标记
+    assert_eq!(json_bool(&text, "convention_synthetic"), Some(true));
+
+    // 零位姿态：IK 解与教点重合 ⇒ 命中且关节差为 0
+    assert!(
+        text.contains("\"id\":\"SY01\""),
+        "逐条记录里要有样本 id：\n{text}"
+    );
+    assert!(
+        text.contains("\"joint_err_deg\":0.0"),
+        "零位样本的关节差应为 0：\n{text}"
+    );
+}
+
+#[test]
+fn a_branch_that_does_not_exist_is_reported_as_a_miss_with_a_reason() {
+    // 故意请求一个在解集里不存在的支（F U T 出现在合成约定下不存在）
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--convention",
+        &fx("selrate_convention.json"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("\"found\":false"), "{text}");
+    assert!(
+        text.contains("该支里没有解"),
+        "未命中必须给出原因与解出的支：\n{text}"
+    );
+}
+
+#[test]
+fn min_rate_zero_passes_even_when_nothing_matched() {
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--min-rate",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "--min-rate 0 时不该失败：\n{text}");
+    assert_eq!(json_bool(&text, "pass"), Some(true));
+}
+
+#[test]
+fn missing_arguments_are_usage_errors() {
+    let (code, text) = rgx(&["kin", "selrate", "--samples", &fx("selrate_synth.jsonl")]);
+    assert_eq!(code, 2, "缺 --model 必须是用法错：\n{text}");
+    let (code2, text2) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        "no/such/file.jsonl",
+        "--model",
+        &fx("synth6-3d.def"),
+    ]);
+    assert_eq!(code2, 2, "{text2}");
+    assert!(text2.contains("cannot read"), "{text2}");
+}

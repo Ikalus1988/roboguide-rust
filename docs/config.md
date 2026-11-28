@@ -86,6 +86,23 @@ F/N·U/D·T/B 背后是「各机型几何约定」，**必须与 ROBOGUIDE 对�
   退出码 1；可达但不在你要的支，是两件事。
 - 约定默认 `synthetic_default`（输出自带「未对拍」标记），`--convention <json>` 可换。
 
+### 选解一致率一条命令（G3.1 的分母）
+
+```
+rgx kin selrate --samples <kin_calib.jsonl> --model <label|def> \
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio] [--json]
+```
+
+- 输入 = S4 的 (教点关节角, 教点笛卡尔位姿, 控制器构型串) 三元组 JSONL；每条做一次
+  **笛卡尔 IK → 按支筛 → 与教点关节角比对**。
+- 输出两个数，**含义不同，不要混**：
+  - **选支命中**：请求的支里有没有解（没有 ⇒ 我们选不出控制器那一支，或该支不可达）；
+  - **关节一致**：选中的解与教点关节角逐轴差在容差内（这才是「选解一致」的严格口径：
+    支相同但解不同（肩肘换边）仍算不一致）。
+- 退出码跟随 `--min-rate`（默认 1.0）：一致率达标 0，否则 1；用法/输入错 2。
+- 未校准的东西自带标记：约定是合成值时输出 `convention_synthetic: true`，且逐条列出
+  未命中的原因与「解出来的支」。
+
 MCP 侧同名能力：`rgx mcp` 的 `ik` 工具多两个可选参数 `config` / `convention`，口径与
 CLI 完全一致（同一份 `rgx-kin::config::select_by_branch`）。
 
