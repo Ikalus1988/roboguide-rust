@@ -1,0 +1,466 @@
+//! 等效运动学模型：**用标定数据反解出来的一台机器**，不是厂商 CAD 链。
+//!
+//! ## 为什么要有它
+//!
+//! 厂商 `*-3d.def` 是 CAD 摆放、不是运动学真源（见 [docs/kin-model.md](../../docs/kin-model.md)
+//! §3.5）：M-900iB/330L 上它的 FK 与真机差到米级，关节级判据（选解一致率 G3.1）
+//! 因此**算不出来**。本模块提供第二条路：把真机采样当监督信号，**反解**出一台
+//! 等效运动学模型（结构 + 参数），让 FK 能复现真机位姿到 0.05mm / 0.01° 以内。
+//!
+//! ## 模型结构（`M-900iB/330L` 实测反解出的那台）
+//!
+//! 坐标：**基座系**（= S4 回读 `xyzwpr_f2` 的坐标系；零位 TCP 在 `[465, 0, 365]`）。
+//! 机械结构：
+//!
+//! 1. **J1**：绕基座 Z 轴（过原点）回转整个臂；
+//! 2. **J2**：**平行四边形**（曲柄 + 平行连杆）⇒ 平台（整条小臂）沿圆弧**平移**，
+//!    **姿态不变**（实测：J2 单独动时 TCP 走圆、姿态恒定）——刚体串联链做不到，
+//!    这就是 def 里 `PLink1`/`PLink1x2` 那对平行连杆的作用；
+//! 3. **J3**：绕 J3 轴（∥ 基座 Y）的真回转 ⇒ TCP 绕该轴画圆、姿态同步转；
+//! 4. **J4**：绕**过当前 TCP**、方向 ∥ 基座 X 的轴转（TCP 不动 ⇒ 腕轴过 TCP）；
+//! 5. **J5**：绕 J5 轴（∥ 基座 Y，距 TCP 80mm）转 ⇒ TCP 绕该轴画圆；
+//! 6. **J6**：与 J4 同轴（过 TCP）⇒ TCP 不动。
+//!
+//! ## 两个容易踩的口径
+//!
+//! - **各轴方向固定在臂坐标系里**：J4/J6 的轴方向**不跟着 J3 走**（实测：J3+J4 组合
+//!   姿态残差 0.00003°，若按「轴随上游转」会差 29.7°）。所以本模块的每个关节旋转
+//!   都是绕**臂系固定方向**的轴做，轴上的点随上游运动。
+//! - **S4 回读的 WPR 分量顺序**：回读对象给的是 `[X, Y, Z, R, P, W]`（**W 与 R 互换**）。
+//!   按 `[W, P, R]` 读会把 J3/J5 族的位置-姿态残差变成 `2×关节角`，看起来像
+//!   「数据不自洽」，其实只是读反了。判据见 `docs/kin-model.md` §3.6。
+
+use std::fmt;
+
+use crate::fk::{Chain, FkError};
+use crate::pose::{self, Mat4, Pose};
+
+/// 一个关节：**绕固定方向的轴**转，轴上的点随上游机构运动。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxisJoint {
+    /// 轴上一点（零位、臂坐标系；J2 造成的平台平移会加到它上面）。
+    pub point: [f64; 3],
+    /// 轴方向（臂坐标系，不随上游关节转）。
+    pub dir: [f64; 3],
+    /// 关节角符号系数（+1 / −1）：机械正转方向与关节角正方向的关系。
+    pub sign: f64,
+}
+
+/// J2 的平行四边形：曲柄转 ⇒ 平台**平移**（姿态不变）。
+///
+/// 平台平移量 = `rot(dir, sign·θ)·crank − crank`：`crank` 是零位时曲柄向量，
+/// 于是 TCP 沿半径 `|crank|` 的圆弧走，而平台姿态保持不变。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parallelogram {
+    pub crank: [f64; 3],
+    pub dir: [f64; 3],
+    pub sign: f64,
+}
+
+/// 腕部关节（J4/J6）：轴**过当前 TCP**，方向固定。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThroughTcp {
+    pub dir: [f64; 3],
+    pub sign: f64,
+}
+
+/// 一台等效模型。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EquivModel {
+    pub name: String,
+    /// 是否已与真机对拍过（没对拍就必须在输出里点名）。
+    pub calibrated: bool,
+    /// 模型来源（哪批采样、哪个脚本拟合的）。
+    pub source: Option<String>,
+    /// 补充说明（拟合口径、已知缺口）。
+    pub note: Option<String>,
+    /// 零位 TCP 位置（基座系 mm）。
+    pub tcp_zero: [f64; 3],
+    /// 零位 TCP 姿态（`WPR`，度，仓库口径 `R = Rz(W)·Ry(P)·Rx(R)`）。
+    pub tcp_zero_wpr: [f64; 3],
+    pub j1: AxisJoint,
+    pub j2: Parallelogram,
+    pub j3: AxisJoint,
+    pub j4: ThroughTcp,
+    pub j5: AxisJoint,
+    pub j6: ThroughTcp,
+}
+
+/// 等效模型解析/口径错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EquivError {
+    /// JSON 本身不合法。
+    BadJson(String),
+    /// 缺字段。
+    MissingField(String),
+    /// 字段类型/数值不合法（点明了是哪一项）。
+    BadField { field: String, reason: String },
+}
+
+impl fmt::Display for EquivError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EquivError::BadJson(msg) => write!(f, "not valid JSON: {msg}"),
+            EquivError::MissingField(field) => write!(f, "missing field '{field}'"),
+            EquivError::BadField { field, reason } => write!(f, "field '{field}': {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for EquivError {}
+
+fn num(v: &serde_json::Value, field: &str) -> Result<f64, EquivError> {
+    v.get(field)
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| EquivError::BadField {
+            field: field.to_string(),
+            reason: "must be a number".to_string(),
+        })
+}
+
+fn point(obj: &serde_json::Value, field: &str) -> Result<[f64; 3], EquivError> {
+    let arr = obj
+        .get(field)
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| EquivError::BadField {
+            field: field.to_string(),
+            reason: "must be an array of 3 numbers".to_string(),
+        })?;
+    if arr.len() != 3 {
+        return Err(EquivError::BadField {
+            field: field.to_string(),
+            reason: format!("must have 3 numbers, got {}", arr.len()),
+        });
+    }
+    let mut out = [0.0f64; 3];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = arr[i].as_f64().ok_or_else(|| EquivError::BadField {
+            field: field.to_string(),
+            reason: format!("element {i} must be a number"),
+        })?;
+    }
+    Ok(out)
+}
+
+fn axis_joint(obj: &serde_json::Value, name: &str) -> Result<AxisJoint, EquivError> {
+    let block = obj
+        .get(name)
+        .ok_or_else(|| EquivError::MissingField(name.to_string()))?;
+    Ok(AxisJoint {
+        point: point(block, "point")?,
+        dir: point(block, "dir")?,
+        sign: num(block, "sign")?,
+    })
+}
+
+fn through_tcp(obj: &serde_json::Value, name: &str) -> Result<ThroughTcp, EquivError> {
+    let block = obj
+        .get(name)
+        .ok_or_else(|| EquivError::MissingField(name.to_string()))?;
+    Ok(ThroughTcp {
+        dir: point(block, "dir")?,
+        sign: num(block, "sign")?,
+    })
+}
+
+impl EquivModel {
+    /// 解析等效模型 JSON。
+    pub fn from_json(text: &str) -> Result<EquivModel, EquivError> {
+        let doc: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| EquivError::BadJson(e.to_string()))?;
+        let j2_block = doc
+            .get("j2")
+            .ok_or_else(|| EquivError::MissingField("j2".to_string()))?;
+        Ok(EquivModel {
+            name: doc
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("equivalent model")
+                .to_string(),
+            calibrated: doc
+                .get("calibrated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            source: doc.get("source").and_then(|v| v.as_str()).map(String::from),
+            note: doc.get("note").and_then(|v| v.as_str()).map(String::from),
+            tcp_zero: point(&doc, "tcp_zero")?,
+            tcp_zero_wpr: point(&doc, "tcp_zero_wpr")?,
+            j1: axis_joint(&doc, "j1")?,
+            j2: Parallelogram {
+                crank: point(j2_block, "crank")?,
+                dir: point(j2_block, "dir")?,
+                sign: num(j2_block, "sign")?,
+            },
+            j3: axis_joint(&doc, "j3")?,
+            j4: through_tcp(&doc, "j4")?,
+            j5: axis_joint(&doc, "j5")?,
+            j6: through_tcp(&doc, "j6")?,
+        })
+    }
+
+    /// 关节数（固定 6）。
+    pub fn joint_count(&self) -> usize {
+        6
+    }
+
+    /// 正运动学：关节角 → TCP 位姿（基座系）。
+    pub fn forward(&self, joints: &[f64]) -> Result<Chain, FkError> {
+        if joints.len() != 6 {
+            return Err(FkError::JointCountMismatch {
+                need: 6,
+                got: joints.len(),
+            });
+        }
+        // ── 臂坐标系（J1 = 0）里的机构 ──────────────────────────────
+        // J2：平行四边形 ⇒ 平台平移（姿态不变）。
+        let rot2 = rodrigues(self.j2.dir, self.j2.sign * joints[1].to_radians());
+        let turned = apply_rot(&rot2, self.j2.crank);
+        let shift = [
+            turned[0] - self.j2.crank[0],
+            turned[1] - self.j2.crank[1],
+            turned[2] - self.j2.crank[2],
+        ];
+        let mut tcp = add(self.tcp_zero, shift);
+        let mut j5_point = add(self.j5.point, shift);
+        let j3_point = add(self.j3.point, shift);
+
+        // J3：绕 J3 轴转（TCP 与 J5 轴点一起转）。
+        let rot3 = rodrigues(self.j3.dir, self.j3.sign * joints[2].to_radians());
+        tcp = rotate_about(tcp, j3_point, &rot3);
+        j5_point = rotate_about(j5_point, j3_point, &rot3);
+
+        // J4：轴过当前 TCP ⇒ TCP 不动，J5 轴点跟着转。
+        let rot4 = rodrigues(self.j4.dir, self.j4.sign * joints[3].to_radians());
+        j5_point = rotate_about(j5_point, tcp, &rot4);
+
+        // J5：轴过当前 J5 点 ⇒ TCP 绕它画圆。
+        let rot5 = rodrigues(self.j5.dir, self.j5.sign * joints[4].to_radians());
+        tcp = rotate_about(tcp, j5_point, &rot5);
+
+        // J6：轴过当前 TCP ⇒ TCP 不动。
+        let rot6 = rodrigues(self.j6.dir, self.j6.sign * joints[5].to_radians());
+
+        // 姿态：R = R3·R4·R5·R6·A0（各轴方向固定在臂系，见模块文档）。
+        let a0 = Pose::new(
+            0.0,
+            0.0,
+            0.0,
+            self.tcp_zero_wpr[0],
+            self.tcp_zero_wpr[1],
+            self.tcp_zero_wpr[2],
+        )
+        .to_mat4();
+        let mut rot = rot3;
+        rot = pose::mat4_mul(rot, rot4);
+        rot = pose::mat4_mul(rot, rot5);
+        rot = pose::mat4_mul(rot, rot6);
+        rot = pose::mat4_mul(rot, a0);
+
+        // ── J1：基座回转（整条臂绕基座轴转）────────────────────────
+        let rot1 = rodrigues(self.j1.dir, self.j1.sign * joints[0].to_radians());
+        let tcp_world = rotate_about(tcp, self.j1.point, &rot1);
+        let world_rot = pose::mat4_mul(rot1, rot);
+
+        let mut tcp_mat = world_rot;
+        tcp_mat[0][3] = tcp_world[0];
+        tcp_mat[1][3] = tcp_world[1];
+        tcp_mat[2][3] = tcp_world[2];
+
+        let mut unmodeled = Vec::new();
+        if !self.calibrated {
+            unmodeled.push(
+                "equivalent model is not calibrated against the real robot (calibrated=false)"
+                    .to_string(),
+            );
+        }
+        let frames = vec![pose::IDENTITY, rot1, tcp_mat];
+        Ok(Chain {
+            frames,
+            tcp: tcp_mat,
+            unmodeled,
+        })
+    }
+}
+
+impl crate::fk::KinematicModel for EquivModel {
+    fn joint_count(&self) -> usize {
+        EquivModel::joint_count(self)
+    }
+
+    fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
+        Ok(self.forward(joints)?.tcp_pose())
+    }
+}
+
+/// 绕任意轴的旋转矩阵（Rodrigues）。
+fn rodrigues(axis: [f64; 3], rad: f64) -> Mat4 {
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if n < 1e-12 {
+        return pose::IDENTITY;
+    }
+    let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+    let (s, c) = rad.sin_cos();
+    let k = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
+    let mut out = pose::IDENTITY;
+    for i in 0..3 {
+        for j in 0..3 {
+            let k2 = k[i][0] * k[0][j] + k[i][1] * k[1][j] + k[i][2] * k[2][j];
+            // R = I + s·K + (1−c)·K²
+            out[i][j] = if i == j { 1.0 } else { 0.0 } + s * k[i][j] + (1.0 - c) * k2;
+        }
+    }
+    out
+}
+
+/// 用旋转阵转一个点（只取旋转部分）。
+fn apply_rot(r: &Mat4, v: [f64; 3]) -> [f64; 3] {
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+/// 点绕「过 `origin`、方向由 `r` 给」的轴旋转。
+fn rotate_about(p: [f64; 3], origin: [f64; 3], r: &Mat4) -> [f64; 3] {
+    let v = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+    let w = apply_rot(r, v);
+    [w[0] + origin[0], w[1] + origin[1], w[2] + origin[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合成夹具：一台「平面臂 + 平行四边形肩 + 过 TCP 腕轴」的玩具机。
+    /// 参数自造（数据政策：真机参数不入库），但结构与 M-900iB/330L 的等效模型同构。
+    const SYNTH: &str = r#"{
+      "name": "SYNTH planar arm",
+      "calibrated": false,
+      "tcp_zero": [100.0, 0.0, 50.0],
+      "tcp_zero_wpr": [0.0, -90.0, 0.0],
+      "j1": {"point": [0.0, 0.0, 0.0], "dir": [0.0, 0.0, 1.0], "sign": 1.0},
+      "j2": {"crank": [0.0, 0.0, 30.0], "dir": [0.0, 1.0, 0.0], "sign": 1.0},
+      "j3": {"point": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0], "sign": -1.0},
+      "j4": {"dir": [1.0, 0.0, 0.0], "sign": -1.0},
+      "j5": {"point": [80.0, 0.0, 50.0], "dir": [0.0, 1.0, 0.0], "sign": -1.0},
+      "j6": {"dir": [1.0, 0.0, 0.0], "sign": -1.0}
+    }"#;
+
+    fn model() -> EquivModel {
+        EquivModel::from_json(SYNTH).expect("synthetic model must parse")
+    }
+
+    #[test]
+    fn parses_all_fields() {
+        let m = model();
+        assert_eq!(m.name, "SYNTH planar arm");
+        assert!(!m.calibrated);
+        assert_eq!(m.joint_count(), 6);
+        assert_eq!(m.tcp_zero, [100.0, 0.0, 50.0]);
+        assert_eq!(m.j2.crank, [0.0, 0.0, 30.0]);
+        assert_eq!(m.j3.sign, -1.0);
+        assert_eq!(m.j6.dir, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn rejects_missing_and_bad_fields() {
+        let missing = r#"{"name": "x"}"#;
+        assert!(matches!(
+            EquivModel::from_json(missing),
+            Err(EquivError::MissingField(_))
+        ));
+        let bad = SYNTH.replace(r#""point": [0.0, 0.0, 0.0]"#, r#""point": [0.0, 0.0]"#);
+        assert!(matches!(
+            EquivModel::from_json(&bad),
+            Err(EquivError::BadField { .. })
+        ));
+        assert!(matches!(
+            EquivModel::from_json("not json"),
+            Err(EquivError::BadJson(_))
+        ));
+    }
+
+    #[test]
+    fn zero_pose_reproduces_the_declared_tcp() {
+        let m = model();
+        let chain = m.forward(&[0.0; 6]).expect("FK must solve");
+        assert_eq!(chain.tcp_position(), [100.0, 0.0, 50.0]);
+        let pose = chain.tcp_pose();
+        assert!((pose.w).abs() < 1e-9);
+        assert!((pose.p + 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn j1_rotates_the_whole_arm_about_the_base_axis() {
+        let m = model();
+        let chain = m
+            .forward(&[90.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .expect("FK must solve");
+        let p = chain.tcp_position();
+        assert!((p[0]).abs() < 1e-9, "{p:?}");
+        assert!((p[1] - 100.0).abs() < 1e-9, "{p:?}");
+        assert!((p[2] - 50.0).abs() < 1e-9, "{p:?}");
+    }
+
+    #[test]
+    fn j2_translates_the_platform_without_rotating_it() {
+        let m = model();
+        let zero = m.forward(&[0.0; 6]).expect("FK must solve");
+        let moved = m
+            .forward(&[0.0, 90.0, 0.0, 0.0, 0.0, 0.0])
+            .expect("FK must solve");
+        // 姿态不变（平行四边形的特征）
+        assert!(
+            (crate::pose::rotation_angle_deg(&zero.tcp_pose(), &moved.tcp_pose())).abs() < 1e-9
+        );
+        // 位置沿圆弧平移：位移 = 曲柄转 90° 后的差
+        let p = moved.tcp_position();
+        // 曲柄 (0,0,30) 转 90° ⇒ 平移 (30,0,−30)：TCP 走到 (130, 0, 20)
+        assert!((p[0] - 130.0).abs() < 1e-9, "{p:?}");
+        assert!((p[2] - 20.0).abs() < 1e-9, "{p:?}");
+    }
+
+    #[test]
+    fn j4_and_j6_do_not_move_the_tcp_but_j5_does() {
+        let m = model();
+        let zero = m.forward(&[0.0; 6]).expect("FK must solve");
+        for (j, idx) in [(30.0, 3usize), (30.0, 5usize)] {
+            let mut q = [0.0; 6];
+            q[idx] = j;
+            let moved = m.forward(&q).expect("FK must solve");
+            let d = (moved.tcp_position()[0] - zero.tcp_position()[0]).abs()
+                + (moved.tcp_position()[1] - zero.tcp_position()[1]).abs()
+                + (moved.tcp_position()[2] - zero.tcp_position()[2]).abs();
+            assert!(d < 1e-9, "J{idx} must not move the TCP (d={d})");
+        }
+        let mut q = [0.0; 6];
+        q[4] = 30.0;
+        let moved = m.forward(&q).expect("FK must solve");
+        let d = (moved.tcp_position()[0] - zero.tcp_position()[0]).abs()
+            + (moved.tcp_position()[1] - zero.tcp_position()[1]).abs()
+            + (moved.tcp_position()[2] - zero.tcp_position()[2]).abs();
+        assert!(d > 1.0, "J5 must move the TCP (d={d})");
+    }
+
+    #[test]
+    fn joint_count_mismatch_is_an_error() {
+        let m = model();
+        assert!(matches!(
+            m.forward(&[0.0; 5]),
+            Err(FkError::JointCountMismatch { need: 6, got: 5 })
+        ));
+    }
+
+    #[test]
+    fn uncalibrated_model_is_flagged_in_the_chain() {
+        let m = model();
+        let chain = m.forward(&[0.0; 6]).expect("FK must solve");
+        assert_eq!(chain.unmodeled.len(), 1);
+        assert!(chain.unmodeled[0].contains("not calibrated"));
+    }
+}

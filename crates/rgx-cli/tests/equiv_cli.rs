@@ -1,0 +1,120 @@
+//! `rgx kin fk --equiv` / `rgx kin selrate --equiv`：等效模型路径的 CLI 级判据。
+//!
+//! 判据：
+//!
+//! 1. **命令契约**：等效模型能出 TCP（位置 + 姿态），退出码 0；
+//! 2. **模型自检**：合成夹具的采样就是这台合成机器生成的 ⇒ 自检必须**逐行过门**
+//!    （≤0.05mm）；这正是 G3.1 分母成立的前提；
+//! 3. **采样 WPR 分量顺序**：S4 回读给的是 `[X, Y, Z, R, P, W]`（W 与 R 互换）。
+//!    按 `[W, P, R]` 读，自检必须**不过门**（位置/姿态差一个 180°）——
+//!    这条把「读反了」钉成回归项，别让它悄悄回来。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+fn fx(name: &str) -> String {
+    fixture(name).to_string_lossy().replace('\\', "/")
+}
+
+fn rgx(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(args)
+        .output()
+        .expect("rgx binary must run");
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn json_int(text: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\":");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<i64>().ok()
+}
+
+fn json_bool(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn equivalent_model_fk_reports_the_declared_tcp() {
+    let (code, text) = rgx(&[
+        "kin",
+        "fk",
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--j",
+        "0,0,0,0,0,0",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("\"model_kind\":\"equivalent\""), "{text}");
+    assert!(text.contains("\"x\":100.0"), "{text}");
+    assert!(text.contains("\"z\":50.0"), "{text}");
+    assert!(text.contains("\"calibrated\":true"), "{text}");
+}
+
+#[test]
+fn equivalent_model_passes_the_self_check_on_every_row() {
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--json",
+    ]);
+    let _ = code; // 退出码跟随 --min-rate，与本判据无关
+    let known = json_int(&text, "model_known").expect("model_known");
+    let ok = json_int(&text, "model_ok").expect("model_ok");
+    assert_eq!(known, 8, "合成夹具有 8 行：{text}");
+    assert_eq!(ok, known, "等效模型必须逐行过模型自检门：{text}");
+    assert_eq!(json_bool(&text, "model_gate_pass"), Some(true), "{text}");
+    // 支命中数不能超过样本数（合成玩具机多解多，支命中只做上界约束）
+    let found = json_int(&text, "found_in_branch").expect("found_in_branch");
+    assert!(found <= known, "支命中数不能超过样本数：{text}");
+}
+
+#[test]
+fn reading_the_sample_wpr_in_the_wrong_order_breaks_the_self_check() {
+    // S4 回读的 xyzwpr_f2 是 [X, Y, Z, R, P, W]；按 (W, P, R) 读必然对不上。
+    let (_code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--sample-wpr",
+        "w-p-r",
+        "--json",
+    ]);
+    let known = json_int(&text, "model_known").expect("model_known");
+    let ori_ok = json_int(&text, "model_ori_ok").expect("model_ori_ok");
+    assert_eq!(known, 8, "{text}");
+    assert!(
+        ori_ok < known,
+        "读反 WPR 分量顺序时姿态自检必须不过门（否则说明夹具没在测这件事）：{text}"
+    );
+    assert_eq!(json_bool(&text, "model_gate_pass"), Some(false), "{text}");
+}

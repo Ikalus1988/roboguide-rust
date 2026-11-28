@@ -57,7 +57,7 @@ fn main() -> ExitCode {
         ["fmt", "tpbytes", jsonl] => fmt_tpbytes(Path::new(jsonl)),
         ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
         ["kin", "models", rest @ ..] => kin_models(rest),
-        ["kin", "fk", model, rest @ ..] => kin_fk(model, rest),
+        ["kin", "fk", rest @ ..] => kin_fk(rest),
         ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
         ["kin", "traj", spec, rest @ ..] => kin_traj(Path::new(spec), rest),
         ["kin", "ik", model, rest @ ..] => kin_ik(model, rest),
@@ -1195,7 +1195,10 @@ pub(crate) fn parse_tool_transform(spec: &str) -> Result<rgx_kin::pose::Pose, St
     ))
 }
 
-fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
+/// `rgx kin fk [<model|def-path>] [--equiv <json>] [--j j1,..,j6] [--tool <json>] [--json]`
+fn kin_fk(args: &[&str]) -> ExitCode {
+    let mut model_arg: Option<&str> = None;
+    let mut equiv_path: Option<String> = None;
     let mut joints_spec: Option<&str> = None;
     let mut tool_spec: Option<String> = None;
     let mut json = false;
@@ -1203,6 +1206,16 @@ fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
     while i < args.len() {
         match args[i] {
             "--json" => json = true,
+            "--equiv" => {
+                i += 1;
+                match args.get(i) {
+                    Some(value) => equiv_path = Some(value.to_string()),
+                    None => {
+                        eprintln!("--equiv needs a JSON path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--j" | "-j" => {
                 i += 1;
                 let Some(value) = args.get(i) else {
@@ -1221,16 +1234,105 @@ fn kin_fk(model_arg: &str, args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            other if !other.starts_with('-') && model_arg.is_none() => model_arg = Some(other),
             other => {
                 eprintln!("unknown flag {other}");
                 eprintln!(
-                    "usage: rgx kin fk <model|def-path> [--j j1,..,j6] [--tool <json>] [--json]"
+                    "usage: rgx kin fk [<model|def-path>] [--equiv <json>] [--j j1,..,j6] [--tool <json>] [--json]"
                 );
                 return ExitCode::from(2);
             }
         }
         i += 1;
     }
+
+    // 等效模型（标定反解）与厂商 def 链二选一：前者直接给 TCP，后者给法兰。
+    if let Some(path) = equiv_path.as_deref() {
+        if model_arg.is_some() {
+            eprintln!("--equiv and a model argument are mutually exclusive");
+            return ExitCode::from(2);
+        }
+        if tool_spec.is_some() {
+            eprintln!(
+                "--tool does not apply to --equiv (the equivalent model already predicts the TCP)"
+            );
+            return ExitCode::from(2);
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("cannot read {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let model = match rgx_kin::equiv::EquivModel::from_json(&text) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("INVALID {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let joints = match joints_spec {
+            Some(spec) => match parse_joint_list(spec) {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => vec![0.0; model.joint_count()],
+        };
+        let chain = match model.forward(&joints) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("FK FAILED {}: {e}", model.name);
+                return ExitCode::FAILURE;
+            }
+        };
+        let tcp = chain.tcp_pose();
+        if json {
+            let out = serde_json::json!({
+                "model": model.name,
+                "model_kind": "equivalent",
+                "joints": model.joint_count(),
+                "j_deg": joints,
+                "tcp": {
+                    "x": tcp.x, "y": tcp.y, "z": tcp.z,
+                    "w": tcp.w, "p": tcp.p, "r": tcp.r,
+                },
+                "unmodeled": chain.unmodeled,
+                "calibrated": model.calibrated,
+                "calibration_note": model.note.clone().unwrap_or_default(),
+            });
+            println!("{out}");
+        } else {
+            println!(
+                "model : {}  (equivalent model, {} joints)",
+                model.name,
+                model.joint_count()
+            );
+            let joints_text: Vec<String> = joints.iter().map(|v| format!("{v:.3}")).collect();
+            println!("joints: [{}] deg", joints_text.join(", "));
+            println!(
+                "tcp   : X={:.3} Y={:.3} Z={:.3}  W={:.3} P={:.3} R={:.3}",
+                tcp.x, tcp.y, tcp.z, tcp.w, tcp.p, tcp.r
+            );
+            if let Some(note) = &model.note {
+                println!("note  : {note}");
+            }
+            for item in &chain.unmodeled {
+                println!("unmodeled: {item}");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(model_arg) = model_arg else {
+        eprintln!(
+            "usage: rgx kin fk [<model|def-path>] [--equiv <json>] [--j j1,..,j6] [--tool <json>] [--json]"
+        );
+        return ExitCode::from(2);
+    };
 
     let loaded = if model_arg.ends_with(".def") || Path::new(model_arg).is_file() {
         std::fs::read_to_string(model_arg)

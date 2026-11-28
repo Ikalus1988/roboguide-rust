@@ -33,6 +33,55 @@ use std::process::ExitCode;
 use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak, select_by_branch_with};
 use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
+
+/// 加载的运动学模型：**厂商 def 链**（给法兰）或**等效模型**（直接给 TCP）。
+///
+/// 厂商 def 是 CAD 摆放、不是运动学真源（docs/kin-model.md §3.5）；M-900iB/330L
+/// 上它的 FK 与真机差到米级 ⇒ 关节级判据算不出来。等效模型（docs/kin-model.md
+/// §3.6）是用标定采样反解出来的，FK 能复现真机位姿，G3.1 的分母才成立。
+enum KinModel {
+    Def(RobotModel),
+    Equiv(Box<rgx_kin::equiv::EquivModel>),
+}
+
+impl KinModel {
+    fn name(&self) -> String {
+        match self {
+            KinModel::Def(m) => m.name.clone(),
+            KinModel::Equiv(m) => m.name.clone(),
+        }
+    }
+
+    /// 该模型是否已经与真机对拍过（没对拍必须在输出里点名）。
+    fn calibrated(&self) -> bool {
+        match self {
+            KinModel::Def(_) => false,
+            KinModel::Equiv(m) => m.calibrated,
+        }
+    }
+
+    /// 关节角 → TCP 位姿。def 链给的是**法兰**，等效模型直接给 **TCP**。
+    fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, String> {
+        match self {
+            KinModel::Def(m) => rgx_kin::fk::forward(m, joints)
+                .map(|c| c.tcp_pose())
+                .map_err(|e| e.to_string()),
+            KinModel::Equiv(m) => m
+                .forward(joints)
+                .map(|c| c.tcp_pose())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// 给 IK 用的接口（IK 只认 `KinematicModel`，换模型不用改 IK）。
+    fn as_dyn(&self) -> &dyn rgx_kin::fk::KinematicModel {
+        match self {
+            KinModel::Def(m) => m,
+            KinModel::Equiv(m) => m.as_ref(),
+        }
+    }
+}
+
 /// 一条样本（JSONL 一行）。
 struct Sample {
     id: String,
@@ -77,6 +126,8 @@ struct Row {
 struct Opts {
     samples: Option<String>,
     model: Option<String>,
+    /// 等效模型（标定反解出来的机器）路径；与 `--model` 二选一。
+    equiv: Option<String>,
     convention: Option<String>,
     joint_tol_deg: f64,
     pos_tol_mm: f64,
@@ -89,9 +140,17 @@ struct Opts {
     tie_break: TieBreak,
     /// 模型自检门（mm）：教点关节角喂进 FK 与教点笛卡尔位姿的差超过它 ⇒ 这一行算「模型错」。
     model_tol_mm: f64,
+    /// 模型自检门（deg）：姿态残差超过它 ⇒ 这一行算「模型错」（姿态也算，位姿都得对上）。
+    model_tol_deg: f64,
     /// 工具偏置（法兰系里的刚体变换）：**实测 TCP = FK 法兰 ∘ 工具变换**。
     /// 采样里的 `xyzwpr_f2` 若是工具点而不是法兰，就靠它把两边对到同一坐标系。
     tool: Option<Pose>,
+    /// 采样 `xyzwpr_f2` 的后三个分量是不是 **(R, P, W)**（S4 回读的真口径）。
+    ///
+    /// 回读对象给的是 `[X, Y, Z, R, P, W]`——**W 与 R 互换**。按 `[W, P, R]` 读，
+    /// J3/J5 族的位置-姿态残差会变成 `2×关节角`，看着像「数据不自洽」，其实只是读反了
+    /// （docs/kin-model.md §3.6 有推导与判据）。
+    sample_wpr_rpw: bool,
     json: bool,
 }
 
@@ -100,6 +159,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     let mut opts = Opts {
         samples: None,
         model: None,
+        equiv: None,
         convention: None,
         joint_tol_deg: 1.0,
         pos_tol_mm: 1.0,
@@ -108,7 +168,9 @@ pub fn run(args: &[&str]) -> ExitCode {
         branch_seed: false,
         tie_break: TieBreak::Neutral,
         model_tol_mm: 0.05,
+        model_tol_deg: 0.01,
         tool: None,
+        sample_wpr_rpw: true,
         json: false,
     };
     let mut i = 0usize;
@@ -130,6 +192,16 @@ pub fn run(args: &[&str]) -> ExitCode {
                     Some(v) => opts.model = Some(v.to_string()),
                     None => {
                         eprintln!("--model needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--equiv" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.equiv = Some(v.to_string()),
+                    None => {
+                        eprintln!("--equiv needs a JSON path");
                         return ExitCode::from(2);
                     }
                 }
@@ -211,6 +283,16 @@ pub fn run(args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--model-tol-deg" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(v) => opts.model_tol_deg = v,
+                    None => {
+                        eprintln!("--model-tol-deg needs degrees");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--tool" => {
                 i += 1;
                 match args.get(i) {
@@ -230,6 +312,21 @@ pub fn run(args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--sample-wpr" => {
+                i += 1;
+                match args.get(i).map(|s| s.to_string()) {
+                    Some(v) if v == "r-p-w" || v == "rpw" => opts.sample_wpr_rpw = true,
+                    Some(v) if v == "w-p-r" || v == "wpr" => opts.sample_wpr_rpw = false,
+                    Some(v) => {
+                        eprintln!("--sample-wpr needs r-p-w | w-p-r, got '{v}'");
+                        return ExitCode::from(2);
+                    }
+                    None => {
+                        eprintln!("--sample-wpr needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--json" => opts.json = true,
             other => {
                 eprintln!("unknown flag {other}");
@@ -240,19 +337,52 @@ pub fn run(args: &[&str]) -> ExitCode {
         i += 1;
     }
 
-    let (Some(samples_path), Some(model_spec)) = (opts.samples.clone(), opts.model.clone()) else {
+    let (Some(samples_path), _) = (opts.samples.clone(), ()) else {
         eprintln!("{USAGE}");
-        eprintln!("rgx kin selrate 需要 --samples 与 --model");
+        eprintln!("rgx kin selrate 需要 --samples 与（--model 或 --equiv）");
         return ExitCode::from(2);
     };
+    if opts.model.is_some() && opts.equiv.is_some() {
+        eprintln!("--model 与 --equiv 二选一");
+        return ExitCode::from(2);
+    }
 
-    let model: RobotModel = match crate::kin_resolve_model(&model_spec) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("{e}");
+    let model: KinModel = match (opts.equiv.as_deref(), opts.model.as_deref()) {
+        (Some(path), None) => {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("cannot read {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match rgx_kin::equiv::EquivModel::from_json(&text) {
+                Ok(m) => KinModel::Equiv(Box::new(m)),
+                Err(e) => {
+                    eprintln!("INVALID {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        (None, Some(spec)) => match crate::kin_resolve_model(spec) {
+            Ok(m) => KinModel::Def(m),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        (None, None) => {
+            eprintln!("{USAGE}");
+            eprintln!("rgx kin selrate 需要 --samples 与（--model 或 --equiv）");
             return ExitCode::from(2);
         }
+        (Some(_), Some(_)) => unreachable!("上面已排除"),
     };
+    // 等效模型直接给 TCP，工具偏置对它无意义（给了就报错，别默默忽略）。
+    if matches!(model, KinModel::Equiv(_)) && opts.tool.is_some() {
+        eprintln!("--tool 不适用于 --equiv：等效模型的输出就是 TCP");
+        return ExitCode::from(2);
+    }
     let (conv, conv_src, conv_note) = match opts.convention.as_deref() {
         Some(p) => {
             let text = match std::fs::read_to_string(p) {
@@ -284,7 +414,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         ),
     };
 
-    let samples = match load_samples(Path::new(&samples_path)) {
+    let samples = match load_samples(Path::new(&samples_path), opts.sample_wpr_rpw) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -326,6 +456,16 @@ pub fn run(args: &[&str]) -> ExitCode {
                 .unwrap_or(false)
         })
         .count();
+    // 姿态也要对上：位姿两个门都过才算「模型对」。
+    let model_ori_ok = rows
+        .iter()
+        .filter(|r| {
+            r.model_ori_err_deg
+                .map(|e| e <= opts.model_tol_deg)
+                .unwrap_or(false)
+        })
+        .count();
+    let model_gate_pass = model_known > 0 && model_ok == model_known && model_ori_ok == model_known;
     // 择一质量：分两层报。
     // - `tiebreak_*`：**模型无关**——支里有解的行里，我们选的是不是离真值最近的那个
     //   （这是择一规则本身的质量，不受 FK 模型对错影响）；
@@ -408,9 +548,14 @@ pub fn run(args: &[&str]) -> ExitCode {
                 })
             })
             .collect();
-        let out = serde_json::json!({
+        // `serde_json::json!` 的宏展开有递归上限：字段一多就炸（issue #2 的老坑）。
+        // 口径：拆成几块分别构造再合并，别把整个输出塞进一个 json! 调用。
+        let mut out = serde_json::json!({
             "samples": total,
-            "model": model.name,
+            "model": model.name(),
+            "model_kind": if matches!(model, KinModel::Equiv(_)) { "equivalent" } else { "robot_def" },
+            "model_calibrated": model.calibrated(),
+            "sample_wpr_order": if opts.sample_wpr_rpw { "r-p-w" } else { "w-p-r" },
             "convention_source": conv_src,
             "convention_synthetic": conv.synthetic,
             "convention": conv.describe(),
@@ -422,55 +567,69 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "wpr": [t.w, t.p, t.r],
             })),
             "tie_break": opts.tie_break.as_str(),
-            "found_in_branch": found,
-            "matched": matched,
-            "rate": rate,
-            "min_rate": opts.min_rate,
-            "branch_seed": opts.branch_seed,
-            "max_seeds": opts.max_seeds,
-            "pass": rate >= opts.min_rate,
-            "model_known": model_known,
-            "model_ok": model_ok,
-            "model_gate_pass": model_known > 0 && model_ok == model_known,
-            "tiebreak_total": tiebreak_total,
-            "tiebreak_hits": tiebreak_hits,
-            "tiebreak_rate": if tiebreak_total == 0 {
-                0.0
-            } else {
-                tiebreak_hits as f64 / tiebreak_total as f64
-            },
-            "tiebreak_gain_mean_deg": gain_mean,
-            "tiebreak_gain_max_deg": gain_max,
-            "oracle_joint_err_min_deg": oracle_min,
-            "oracle_joint_err_median_deg": oracle_median,
-            "oracle_joint_err_max_deg": oracle_max,
-            "selection_total": selection_total,
-            "selection_hits": selection_hits,
-            "selection_rate": if selection_total == 0 {
-                0.0
-            } else {
-                selection_hits as f64 / selection_total as f64
-            },
-            "candidates_median": cand_median,
-            "candidates_max": cand_max,
-            "diagnosis_counts": diagnosis_counts,
-            "rows": row_json,
-            "notes": [
-                "选支一致 = 请求的支里找到解；关节一致 = 选中解与教点关节角的逐轴差在容差内",
-                "model_pos_err_mm = 教点关节角喂进我们 FK 与教点笛卡尔位姿的差；超过 model_tol_mm ⇒ 这一行算「模型错」，关节级一致率对它不可解释",
-                "oracle_joint_err_deg = 支内离真值最近的解能差多少（择一质量的上界）；selected_is_oracle = 我们有没有挑中它",
-                "tiebreak_rate = 模型无关的择一命中率（支里有解的行里，挑中离真值最近那个的比例）",
-                "tiebreak_gain_deg = 我们选中的解比支内最优解差多少度（0 = 没损失；并列也算 0）——无阈值的择一质量指标",
-                "oracle_joint_err_* = 支内最优解离真值多远；很大 ⇒ 支里根本没有像样的解（先查模型，别怪择一）",
-                "diagnosis 分诊：model=模型错 / branch_miss=支里没解（约定或 IK 完备性）/ selection=择一挑错 / mismatch=模型对但仍不一致 / unreachable=IK 无解 / ok",
-                "FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 偏差只在这套运动学下成立",
-            ],
         });
+        merge_json(
+            &mut out,
+            serde_json::json!({
+                "found_in_branch": found,
+                "matched": matched,
+                "rate": rate,
+                "min_rate": opts.min_rate,
+                "branch_seed": opts.branch_seed,
+                "max_seeds": opts.max_seeds,
+                "pass": rate >= opts.min_rate,
+                "model_known": model_known,
+                "model_ok": model_ok,
+                "model_ori_ok": model_ori_ok,
+                "model_tol_deg": opts.model_tol_deg,
+                "model_gate_pass": model_gate_pass,
+                "tiebreak_total": tiebreak_total,
+                "tiebreak_hits": tiebreak_hits,
+                "tiebreak_rate": if tiebreak_total == 0 {
+                    0.0
+                } else {
+                    tiebreak_hits as f64 / tiebreak_total as f64
+                },
+                "tiebreak_gain_mean_deg": gain_mean,
+                "tiebreak_gain_max_deg": gain_max,
+                "oracle_joint_err_min_deg": oracle_min,
+                "oracle_joint_err_median_deg": oracle_median,
+                "oracle_joint_err_max_deg": oracle_max,
+                "selection_total": selection_total,
+                "selection_hits": selection_hits,
+                "selection_rate": if selection_total == 0 {
+                    0.0
+                } else {
+                    selection_hits as f64 / selection_total as f64
+                },
+                "candidates_median": cand_median,
+                "candidates_max": cand_max,
+                "diagnosis_counts": diagnosis_counts,
+            }),
+        );
+        merge_json(
+            &mut out,
+            serde_json::json!({
+                "rows": row_json,
+                "notes": [
+                    "选支一致 = 请求的支里找到解；关节一致 = 选中解与教点关节角的逐轴差在容差内",
+                    "model_pos_err_mm = 教点关节角喂进我们 FK 与教点笛卡尔位姿的差；超过 model_tol_mm ⇒ 这一行算「模型错」，关节级一致率对它不可解释",
+                    "oracle_joint_err_deg = 支内离真值最近的解能差多少（择一质量的上界）；selected_is_oracle = 我们有没有挑中它",
+                    "tiebreak_rate = 模型无关的择一命中率（支里有解的行里，挑中离真值最近那个的比例）",
+                    "tiebreak_gain_deg = 我们选中的解比支内最优解差多少度（0 = 没损失；并列也算 0）——无阈值的择一质量指标",
+                    "oracle_joint_err_* = 支内最优解离真值多远；很大 ⇒ 支里根本没有像样的解（先查模型，别怪择一）",
+                    "diagnosis 分诊：model=模型错 / branch_miss=支里没解（约定或 IK 完备性）/ selection=择一挑错 / mismatch=模型对但仍不一致 / unreachable=IK 无解 / ok",
+                    "模型自检（model_pos_err_mm/model_ori_err_deg）不达标 ⇒ 这一行的关节级比较不可解释；厂商 def 链未校准，等效模型已与 S4 采样对拍",
+                ],
+            }),
+        );
         println!("{out}");
     } else {
         println!(
             "selrate: model={} samples={} convention={}",
-            model.name, total, conv_src
+            model.name(),
+            total,
+            conv_src
         );
         println!("  约定：{}", conv.describe());
         println!(
@@ -498,8 +657,15 @@ pub fn run(args: &[&str]) -> ExitCode {
             oracle_min, oracle_median, oracle_max
         );
         println!(
-            "  分诊：模型自检 {}/{} 行过门（≤{}mm）；模型过门后的择一 {}/{}",
-            model_ok, model_known, opts.model_tol_mm, selection_hits, selection_total
+            "  分诊：模型自检 {}/{} 行过位置门（≤{}mm）、{}/{} 行过姿态门（≤{}°）；模型过门后的择一 {}/{}",
+            model_ok,
+            model_known,
+            opts.model_tol_mm,
+            model_ori_ok,
+            model_known,
+            opts.model_tol_deg,
+            selection_hits,
+            selection_total
         );
         println!(
             "  病因分布：{}",
@@ -553,7 +719,14 @@ pub fn run(args: &[&str]) -> ExitCode {
         if let Some(note) = &conv_note {
             println!("note: {note}");
         }
-        println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 偏差只在这套运动学下成立");
+        if model.calibrated() {
+            println!(
+                "note: 等效模型已与 S4 采样对拍（model_gate_pass={}）",
+                model_known > 0 && model_ok == model_known
+            );
+        } else {
+            println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 偏差只在这套运动学下成立");
+        }
     }
 
     if rate >= opts.min_rate {
@@ -563,11 +736,20 @@ pub fn run(args: &[&str]) -> ExitCode {
     }
 }
 
-const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> --model <label|def> \
+const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> (--model <label|def> | --equiv <json>) \
     [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs]     [--model-tol-mm mm] [--tool <json>] [--json]";
 
+/// 把 `extra` 的字段并进 `base`（都是对象）。
+fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
+    if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
-fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
+fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut out = Vec::new();
@@ -602,11 +784,18 @@ fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
                 lineno + 1
             )
         })?;
+        // `xyzwpr_f2` = [X, Y, Z, R, P, W]（S4 回读真口径：W 与 R 互换）。
+        // 仓库口径是 R = Rz(W)·Ry(P)·Rx(R) ⇒ 后三个分量要按 (W, P, R) 取。
         let target = v.get("xyzwpr_f2").and_then(|x| x.as_array()).and_then(|a| {
             if a.len() == 6 {
                 let n: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).collect();
                 if n.len() == 6 {
-                    Some(Pose::new(n[0], n[1], n[2], n[3], n[4], n[5]))
+                    let (w, p, r) = if wpr_rpw {
+                        (n[5], n[4], n[3])
+                    } else {
+                        (n[3], n[4], n[5])
+                    };
+                    Some(Pose::new(n[0], n[1], n[2], w, p, r))
                 } else {
                     None
                 }
@@ -629,7 +818,7 @@ fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
 }
 
 /// 一条样本的评估。
-fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
+fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
     // 工具偏置：采样里的 `xyzwpr_f2` 是**实测 TCP**，我们的 FK 给的是**法兰**。
     // 带工具变换时：实测 = 法兰 ∘ T ⇒ 法兰 = 实测 ∘ T⁻¹（IK 的目标），自检也拿实测比。
     // 不带工具变换时两者就是同一个点。
@@ -647,8 +836,8 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts
     // 目标位姿（法兰）：优先教点笛卡尔换算；没有就用教点关节角 FK 出来（此时等价于「自身可达」）
     let target = match target_flange {
         Some(p) => p,
-        None => match rgx_kin::fk::forward(model, &s.joints) {
-            Ok(c) => c.tcp_pose(),
+        None => match model.tcp_pose(&s.joints) {
+            Ok(c) => c,
             Err(e) => {
                 return Row {
                     id: s.id.clone(),
@@ -671,28 +860,29 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts
     };
     // **模型自检**：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
     // 不能 ⇒ 关节级比较（一致率）在这行上不可解释（先修模型，别归咎选解）。
-    let (model_pos_err_mm, model_ori_err_deg) =
-        match (rgx_kin::fk::forward(model, &s.joints), measured) {
-            (Ok(chain), Some(meas)) => {
-                let flange = chain.tcp_pose();
-                let predicted = match tool {
-                    Some(t) => rgx_kin::pose::compose(&flange, &t),
-                    None => flange,
-                };
-                let d = ((predicted.x - meas.x).powi(2)
-                    + (predicted.y - meas.y).powi(2)
-                    + (predicted.z - meas.z).powi(2))
-                .sqrt();
-                (
-                    Some(d),
-                    Some(rgx_kin::pose::rotation_angle_deg(&predicted, &meas)),
-                )
-            }
-            _ => (None, None),
-        };
+    let (model_pos_err_mm, model_ori_err_deg) = match (model.tcp_pose(&s.joints), measured) {
+        (Ok(flange), Some(meas)) => {
+            let predicted = match tool {
+                Some(t) => rgx_kin::pose::compose(&flange, &t),
+                None => flange,
+            };
+            let d = ((predicted.x - meas.x).powi(2)
+                + (predicted.y - meas.y).powi(2)
+                + (predicted.z - meas.z).powi(2))
+            .sqrt();
+            (
+                Some(d),
+                Some(rgx_kin::pose::rotation_angle_deg(&predicted, &meas)),
+            )
+        }
+        _ => (None, None),
+    };
     let model_ok = model_pos_err_mm
         .map(|e| e <= opts.model_tol_mm)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && model_ori_err_deg
+            .map(|e| e <= opts.model_tol_deg)
+            .unwrap_or(false);
     let mut ik_opts = rgx_kin::ik::IkOptions::default();
     if let Some(n) = opts.max_seeds {
         ik_opts.max_seeds = n;
@@ -703,7 +893,7 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts
         let (seed, _notes) = conv.seed_for_branch(&s.config);
         ik_opts.extra_seeds = vec![seed];
     }
-    let sols = match rgx_kin::ik::solve(model, &target, &ik_opts) {
+    let sols = match rgx_kin::ik::solve(model.as_dyn(), &target, &ik_opts) {
         Ok(s) => s,
         Err(e) => {
             return Row {
@@ -758,9 +948,8 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, opts: &Opts
     // 关节差：归一化到 (−180,180] 后逐轴比
     let joint_err = max_axis_diff_deg(&sol.joints, &s.joints);
     // 位置/姿态差：选中解的 FK vs 教点笛卡尔位姿
-    let (pos_err, ori_err) = match rgx_kin::fk::forward(model, &sol.joints) {
-        Ok(chain) => {
-            let tcp = chain.tcp_pose();
+    let (pos_err, ori_err) = match model.tcp_pose(&sol.joints) {
+        Ok(tcp) => {
             let d = ((tcp.x - target.x).powi(2)
                 + (tcp.y - target.y).powi(2)
                 + (tcp.z - target.z).powi(2))

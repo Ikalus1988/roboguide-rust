@@ -30,6 +30,9 @@ import numpy as np
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rg_pose  # noqa: E402  （S4 回读 WPR 分量顺序：R,P,W）
+
 JOINTS = ["J1", "J2", "J3", "J4", "J5", "J6"]
 POS_GATE = 0.05  # mm，G3.1
 ORI_GATE = 0.01  # deg，G3.1
@@ -77,11 +80,18 @@ def load(path, ids=None):
         recs = [r for r in recs if r["id"] in want]
     out = []
     for r in recs:
-        pose = r.get("xyzwpr_f2") or r.get("xyzwpr")
-        if pose is None:  # 简化夹具形态：xyz + wpr
-            pose = list(r["xyz"]) + list(r["wpr"])
+        pose = r.get("xyzwpr_f2")
+        if pose is not None:
+            # S4 回读口径：[X, Y, Z, R, P, W]（W 与 R 互换）⇒ 换成仓库口径 (W,P,R)。
+            xyz = rg_pose.xyzwpr_f2_to_xyz(pose)
+            wpr = rg_pose.xyzwpr_f2_to_wpr(pose)
+        else:
+            pose = r.get("xyzwpr")
+            if pose is None:  # 简化夹具形态：xyz + wpr（已是仓库口径）
+                pose = list(r["xyz"]) + list(r["wpr"])
+            xyz, wpr = tuple(pose[:3]), tuple(pose[3:6])
         joints = r.get("j_deg", r.get("j"))
-        out.append({"id": r["id"], "j": np.array(joints, float), "T": wpr_to_T(pose[:3], pose[3:6])})
+        out.append({"id": r["id"], "j": np.array(joints, float), "T": wpr_to_T(xyz, wpr)})
     return out
 
 

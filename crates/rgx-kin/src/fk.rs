@@ -79,6 +79,27 @@ impl fmt::Display for FkError {
 
 impl std::error::Error for FkError {}
 
+/// 任何能算 TCP 位姿的运动学模型（串联链 [`RobotModel`]、等效模型
+/// [`crate::equiv::EquivModel`]……）。
+///
+/// IK 只依赖这个接口：**换模型不用改 IK**（厂商 def 链不可信时，换等效模型即可）。
+pub trait KinematicModel {
+    /// 关节数。
+    fn joint_count(&self) -> usize;
+    /// 关节角 → TCP 位姿。
+    fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError>;
+}
+
+impl KinematicModel for RobotModel {
+    fn joint_count(&self) -> usize {
+        RobotModel::joint_count(self)
+    }
+
+    fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
+        Ok(forward(self, joints)?.tcp_pose())
+    }
+}
+
 /// 关节旋转（**待 S4 校准**：只认实测本体机型出现的 `5` = 绕该节 Z 轴）。
 fn joint_rotation(link: &Link, joints_deg: &[f64]) -> Result<Mat4, FkError> {
     const ROTATION_INDEX_Z: i32 = 5;

@@ -74,6 +74,12 @@ def run_fk(bin_path: Path, model: str, j: list[float]) -> dict | None:
         return None
 
 
+def _pose_of(pose6) -> dict:
+    """S4 回读 `[X, Y, Z, R, P, W]` → 仓库口径的 x/y/z/w/p/r 字典。"""
+    x, y, z, r, p, w = pose6[:6]
+    return {"x": x, "y": y, "z": z, "w": w, "p": p, "r": r}
+
+
 def compare(pose: dict, fk_tcp: dict) -> tuple[float, float]:
     """返回 (位置误差 mm, 姿态测地角 deg)。"""
     dx = [pose["x"] - fk_tcp["x"], pose["y"] - fk_tcp["y"], pose["z"] - fk_tcp["z"]]
@@ -107,7 +113,7 @@ def main() -> int:
             f2, f6 = r.get("xyzwpr_f2"), r.get("xyzwpr_f6")
             if not (f2 and f6):
                 continue
-            a = dict(zip("xyzwpr", f2)); b = dict(zip("xyzwpr", f6))
+            a = _pose_of(f2); b = _pose_of(f6)
             pos, ori = compare(a, b)
             if pos > 1e-6 or ori > 1e-4:
                 bad += 1
@@ -125,7 +131,7 @@ def main() -> int:
     if zero:
         fk = run_fk(bin_path, args.model, zero["j_deg"])
         if fk:
-            rb = dict(zip("xyzwpr", zero["xyzwpr_f2"]))
+            rb = _pose_of(zero["xyzwpr_f2"])
             off = [rb[k] - fk["tcp"][k] for k in "xyz"]
             pos, ori = compare(rb, fk["tcp"])
             print(f"零位锚点 {zero['id']}: FK=({fk['tcp']['x']:.1f},{fk['tcp']['y']:.1f},"
@@ -144,7 +150,7 @@ def main() -> int:
         if not fk:
             rows.append((r["id"], None, None, "fk-fail"))
             continue
-        rb = dict(zip("xyzwpr", r["xyzwpr_f2"]))
+        rb = _pose_of(r["xyzwpr_f2"])
         pos, ori = compare(rb, fk["tcp"])
         pos_list.append(pos); ori_list.append(ori)
         verdict = "PASS" if (pos <= POS_GATE_MM and ori <= ORI_GATE_DEG) else "FAIL"

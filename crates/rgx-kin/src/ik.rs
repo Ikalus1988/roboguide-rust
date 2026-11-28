@@ -4,7 +4,7 @@
 //!
 //! 解析解依赖「哪一型机器人是球腕、DH 怎么排」，而当前 FK 的模型来源
 //! （`*-3d.def`）在 M-900iB 上已被实测证伪（见 `docs/kin-model.md` §3.5）。
-//! 数值解只依赖 [`crate::fk::forward`]，模型换一台/换一套参数都不用改这里，
+//! 数值解只依赖 [`crate::fk::KinematicModel`]，模型换一台/换一套参数都不用改这里，
 //! 所以先立数值解把「多解 / 构型选择 / 不可达」这套接口与判据钉死，
 //! 等 FK 校准好了再按机型补解析解（届时与本模块共用 [`IkSolution`]）。
 //!
@@ -26,8 +26,7 @@
 
 use std::fmt;
 
-use crate::fk::{self, FkError};
-use crate::model::RobotModel;
+use crate::fk::{FkError, KinematicModel};
 use crate::pose::{self, Pose};
 
 /// IK 求解选项。
@@ -145,7 +144,7 @@ impl From<FkError> for IkError {
 
 /// 求解并返回**全部**收敛解（按残差升序）。
 pub fn solve(
-    model: &RobotModel,
+    model: &dyn KinematicModel,
     target: &Pose,
     options: &IkOptions,
 ) -> Result<Vec<IkSolution>, IkError> {
@@ -201,7 +200,7 @@ pub fn solve(
 /// 不收敛时**不丢弃信息**：调用 [`solve_from_with_residual`] 可以拿到这次尝试达到的
 /// 最好残差（`Unreachable` 的「差一点 / 差很远」判断就靠它）。
 pub fn solve_from(
-    model: &RobotModel,
+    model: &dyn KinematicModel,
     target: &Pose,
     seed: &[f64; 6],
     options: &IkOptions,
@@ -211,7 +210,7 @@ pub fn solve_from(
 
 /// 同 [`solve_from`]，但额外回报这次尝试达到的最好残差 `(pos_mm, ori_deg)`。
 pub fn solve_from_with_residual(
-    model: &RobotModel,
+    model: &dyn KinematicModel,
     target: &Pose,
     seed: &[f64; 6],
     options: &IkOptions,
@@ -285,12 +284,12 @@ pub fn solve_from_with_residual(
 
 /// 残差向量 `[dx, dy, dz, ωx, ωy, ωz]`（位置 mm；姿态 = 轴角 × `ori_weight_mm`）。
 fn residual(
-    model: &RobotModel,
+    model: &dyn KinematicModel,
     target: &Pose,
     q: &[f64; 6],
     options: &IkOptions,
 ) -> Result<([f64; 6], f64, f64), IkError> {
-    let current = fk::forward(model, q)?.tcp_pose();
+    let current = model.tcp_pose(q)?;
     let pos_err = ((current.x - target.x).powi(2)
         + (current.y - target.y).powi(2)
         + (current.z - target.z).powi(2))
@@ -414,6 +413,7 @@ fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fk;
     use crate::model::{Link, PxyzRxyz, RobotModel};
 
     fn link(name: &str, joint: i32, zero: PxyzRxyz) -> Link {
