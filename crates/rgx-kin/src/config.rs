@@ -445,6 +445,55 @@ impl ConfigConvention {
         })
     }
 
+    /// 为「请求的这一支」造一颗**种子关节角**（度）。
+    ///
+    /// 用途：IK 的确定性网格种子只有 `max_seeds` 个（默认 8），在多解机器上常够不到
+    /// 目标支；先按支造一颗种子，IK 就从目标支附近起步。
+    ///
+    /// - 每条规则只动它的**主项轴**（两轴规则用第一项近似）。
+    /// - 请求的 turn（J1/J4/J6 整圈）会加到对应轴上。
+    /// - 两条规则抢同一个轴且方向相反 ⇒ 后写的赢，并在 notes 里点名。
+    pub fn seed_for_branch(&self, requested: &RobotConfig) -> ([f64; 6], Vec<String>) {
+        let mut joints = [0.0f64; 6];
+        let mut notes = Vec::new();
+        let rules = [
+            ("F/N", &self.front, requested.front),
+            ("U/D", &self.up, requested.up),
+            ("T/B", &self.top, requested.top),
+        ];
+        for (name, rule, want_positive) in rules {
+            let delta = 30.0_f64; // 离阈值 30°：够 DLS 起步，又不至于太远
+            let want_value = if want_positive {
+                rule.threshold + delta
+            } else {
+                rule.threshold - delta
+            };
+            let gain = if rule.gain.abs() > 1e-9 {
+                rule.gain
+            } else {
+                1.0
+            };
+            let value = want_value / gain;
+            if joints[rule.axis].abs() > 1e-9 && (joints[rule.axis] > 0.0) != (value > 0.0) {
+                notes.push(format!(
+                    "{name} 与另一条规则争 J{}（后者赢）",
+                    rule.axis + 1
+                ));
+            }
+            joints[rule.axis] = value;
+        }
+        for (axis, turn) in [
+            (0usize, requested.turn_j1),
+            (3usize, requested.turn_j4),
+            (5usize, requested.turn_j6),
+        ] {
+            if turn != 0 {
+                joints[axis] += turn as f64 * 360.0;
+            }
+        }
+        (joints, notes)
+    }
+
     /// 人读一行（CLI 与日志用）：`F/N ← J5 > 0` 这种。
     pub fn describe(&self) -> String {
         format!(
@@ -481,6 +530,55 @@ impl ConfigSelection {
     }
 }
 
+/// 关节角到零位的距离（度，360 周期取最短）。
+fn neutral_distance(joints: &[f64; 6]) -> f64 {
+    joints
+        .iter()
+        .map(|j| {
+            let d = j.rem_euclid(360.0);
+            if d > 180.0 { 360.0 - d } else { d }
+        })
+        .map(|d| d * d)
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// 同支多解时的确定性择一。
+///
+/// 1. **残差差得超过容差**（1e-4 mm / 1e-4 deg）⇒ 残差小的赢；
+/// 2. 残差在容差内（同一族解的数值噪声）⇒ **离零位更近的赢**：零位是中立姿态，
+///    控制器教的解通常离它更近（同支多解的肩肘换边就是靠这条区分）；
+/// 3. 还一样 ⇒ 逐轴比关节角（保证完全确定的次序）。
+fn cmp_solutions(a: &IkSolution, b: &IkSolution) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if (a.pos_err_mm - b.pos_err_mm).abs() > 1e-4 {
+        return a
+            .pos_err_mm
+            .partial_cmp(&b.pos_err_mm)
+            .unwrap_or(Ordering::Equal);
+    }
+    if (a.ori_err_deg - b.ori_err_deg).abs() > 1e-4 {
+        return a
+            .ori_err_deg
+            .partial_cmp(&b.ori_err_deg)
+            .unwrap_or(Ordering::Equal);
+    }
+    neutral_distance(&a.joints)
+        .partial_cmp(&neutral_distance(&b.joints))
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| {
+            for i in 0..6 {
+                let c = a.joints[i]
+                    .partial_cmp(&b.joints[i])
+                    .unwrap_or(Ordering::Equal);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            Ordering::Equal
+        })
+}
+
 /// 按解支挑解：**只比三个字母**（F/N·U/D·T/B）。
 ///
 /// - turn 数（J1/J4/J6 的整圈偏移）不参与筛选：IK 解的关节角已归一化到 (−180,180]，
@@ -503,16 +601,7 @@ pub fn select_by_branch(
             other_branches.push((sol.clone(), cfg));
         }
     }
-    in_branch.sort_by(|a, b| {
-        a.pos_err_mm
-            .partial_cmp(&b.pos_err_mm)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(
-                a.ori_err_deg
-                    .partial_cmp(&b.ori_err_deg)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-    });
+    in_branch.sort_by(cmp_solutions);
     other_branches.sort_by(|a, b| {
         a.0.pos_err_mm
             .partial_cmp(&b.0.pos_err_mm)

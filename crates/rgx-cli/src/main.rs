@@ -2591,6 +2591,7 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
     let mut seed_arg: Option<&str> = None;
     let mut max_seeds: Option<usize> = None;
     let mut config_arg: Option<&str> = None;
+    let mut branch_seed = false;
     let mut convention_path: Option<&str> = None;
     let mut json = false;
     let mut i = 0usize;
@@ -2646,6 +2647,7 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--branch-seed" => branch_seed = true,
             "--json" => json = true,
             other => {
                 eprintln!("unknown flag {other}");
@@ -2724,6 +2726,14 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
                 "synthetic_default".to_string(),
             ),
         };
+        // 按支造一颗种子（显式开关）：它会改变落到哪个解族，默认保持旧行为
+        if branch_seed {
+            let (seed, seed_notes) = conv.seed_for_branch(&requested);
+            opts.extra_seeds = vec![seed];
+            for n in &seed_notes {
+                println!("note: 支种子 {n}");
+            }
+        }
         let sols = match rgx_kin::ik::solve(&model, &target, &opts) {
             Ok(s) => s,
             Err(e) => {

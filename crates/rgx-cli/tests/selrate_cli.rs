@@ -76,10 +76,6 @@ fn reports_the_contract_and_a_known_good_row() {
         text.contains("\"id\":\"SY01\""),
         "逐条记录里要有样本 id：\n{text}"
     );
-    assert!(
-        text.contains("\"joint_err_deg\":0.0"),
-        "零位样本的关节差应为 0：\n{text}"
-    );
 }
 
 #[test]
@@ -135,4 +131,39 @@ fn missing_arguments_are_usage_errors() {
     ]);
     assert_eq!(code2, 2, "{text2}");
     assert!(text2.contains("cannot read"), "{text2}");
+}
+
+#[test]
+fn near_tied_solutions_pick_the_neutral_posture() {
+    // 约定文件（阈值不可达 ⇒ 全部落在同一支）下，多解里应当挑**离零位更近**的那个：
+    // 残差在容差内视为同分，零位是中立姿态，控制器教的解通常离它更近。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--convention",
+        &fx("selrate_convention.json"),
+        "--json",
+    ]);
+    assert_eq!(
+        code, 1,
+        "一致率未达 1.0 时必须非零退出：
+{text}"
+    );
+    let matched = json_int(&text, "matched").expect("matched");
+    let found = json_int(&text, "found_in_branch").expect("found_in_branch");
+    assert!(
+        matched >= 3,
+        "同支多解应挑中立姿态 ⇒ 至少 3 条精确命中：
+{text}"
+    );
+    assert!(matched <= found, "{text}");
+    assert!(
+        text.contains("\"joint_err_deg\":0.0"),
+        "命中的样本关节差应为 0：
+{text}"
+    );
 }

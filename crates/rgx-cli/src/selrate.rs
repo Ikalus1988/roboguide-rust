@@ -50,6 +50,8 @@ struct Opts {
     joint_tol_deg: f64,
     pos_tol_mm: f64,
     min_rate: f64,
+    /// 用不用「按支造的种子」：会改变落到哪个解族（取决于约定是否与机型对齐，未验证）。
+    branch_seed: bool,
     json: bool,
 }
 
@@ -62,6 +64,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         joint_tol_deg: 1.0,
         pos_tol_mm: 1.0,
         min_rate: 1.0,
+        branch_seed: false,
         json: false,
     };
     let mut i = 0usize;
@@ -127,6 +130,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--branch-seed" => opts.branch_seed = true,
             "--json" => opts.json = true,
             other => {
                 eprintln!("unknown flag {other}");
@@ -195,7 +199,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 
     let mut rows: Vec<Row> = Vec::with_capacity(samples.len());
     for s in &samples {
-        rows.push(evaluate(&model, &conv, s));
+        rows.push(evaluate(&model, &conv, s, opts.branch_seed));
     }
     let found = rows.iter().filter(|r| r.found).count();
     let matched = rows
@@ -224,6 +228,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             "matched": matched,
             "rate": rate,
             "min_rate": opts.min_rate,
+            "branch_seed": opts.branch_seed,
             "pass": rate >= opts.min_rate,
             "rows": rows.iter().map(|r| serde_json::json!({
                 "id": r.id,
@@ -295,7 +300,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> --model <label|def> \
-    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio] [--json]";
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio] [--branch-seed] [--json]";
 
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
 fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
@@ -360,7 +365,7 @@ fn load_samples(path: &Path) -> Result<Vec<Sample>, String> {
 }
 
 /// 一条样本的评估。
-fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample) -> Row {
+fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample, branch_seed: bool) -> Row {
     // 目标位姿：优先教点笛卡尔；没有就用教点关节角 FK 出来（此时等价于「自身可达」）
     let target = match s.target {
         Some(p) => p,
@@ -379,7 +384,13 @@ fn evaluate(model: &RobotModel, conv: &ConfigConvention, s: &Sample) -> Row {
             }
         },
     };
-    let opts = rgx_kin::ik::IkOptions::default();
+    let mut opts = rgx_kin::ik::IkOptions::default();
+    if branch_seed {
+        // 按支造一颗种子：网格种子太少时够不到目标支（多解机器的常见病因）。
+        // 但它会改变落到哪个解族 ⇒ 显式开关，让采集侧能与默认口径 A/B 对比。
+        let (seed, _notes) = conv.seed_for_branch(&s.config);
+        opts.extra_seeds = vec![seed];
+    }
     let sols = match rgx_kin::ik::solve(model, &target, &opts) {
         Ok(s) => s,
         Err(e) => {

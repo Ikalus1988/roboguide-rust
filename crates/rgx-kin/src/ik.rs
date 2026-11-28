@@ -48,6 +48,11 @@ pub struct IkOptions {
     pub dedupe_deg: f64,
     /// 关节限位（度），`None` = 不限。
     pub limits: Option<[[f64; 2]; 6]>,
+    /// **额外种子**（度）：优先于网格种子尝试。
+    ///
+    /// 用途：按构型选解时，把「落在请求那一支」的关节向量当种子，IK 就不用靠网格碰
+    /// 运气——网格只有 `max_seeds` 个（默认 8），多解机器上常够不到目标支。
+    pub extra_seeds: Vec<[f64; 6]>,
 }
 
 impl Default for IkOptions {
@@ -62,6 +67,7 @@ impl Default for IkOptions {
             seed_step_deg: 60.0,
             dedupe_deg: 0.5,
             limits: None,
+            extra_seeds: Vec::new(),
         }
     }
 }
@@ -322,7 +328,10 @@ fn residual(
 
 /// 确定性种子网格：零位 + 每根轴一圈 `seed_step_deg` 偏移，取前 `max_seeds` 个。
 pub fn seed_grid(options: &IkOptions) -> Vec<[f64; 6]> {
-    let mut seeds = vec![[0.0; 6]];
+    let mut seeds: Vec<[f64; 6]> = Vec::new();
+    // 额外种子优先（按构型选解时用）
+    seeds.extend(options.extra_seeds.iter().copied());
+    seeds.push([0.0; 6]);
     let step = options.seed_step_deg;
     if step.abs() > 1e-9 {
         for axis in 0..6 {
