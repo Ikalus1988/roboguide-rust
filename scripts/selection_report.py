@@ -26,12 +26,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Windows GBK 控制台打不出 UTF-8 报告字符会崩（config_fit 同款，2026-11-28）。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 HERE = Path(__file__).resolve().parent
 FIT = HERE / "config_fit.py"
 
 
 def run(cmd):
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # 子进程输出统一按 UTF-8 收（config_fit 侧已强制 UTF-8 输出；locale=GBK 时
+    # text=True 默认编码会把中文/⚠ 解花）。
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return proc.returncode, proc.stdout, proc.stderr
 
 
