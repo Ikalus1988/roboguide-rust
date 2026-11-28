@@ -492,13 +492,25 @@ def main():
             print("\n不出文件：还有字母不可辨识/证据不足——一份半成品的约定拿去选支会得到"
                   "「看起来像结论」的错误结果（--allow-partial 可强制出一份带标记的探索用文件）。")
             return 0
+        # **证据不足的字母写 null**（未辨识 ⇒ 不参与支比较），不写占位规则：
+        # 真机基线分里约 24/51 行就死于「占位规则把解误标成 B，而请求支是 T」。
+        def usable(name):
+            rep = reports[name]
+            return (
+                rep.get("identifiable")
+                and rep.get("evidence") in ("strong", "weak")
+                and not rep.get("degenerate")
+                and rep.get("agree_count") == len(rows)
+            )
+
         payload = {
-            "front": rules["front"] or {"axis": 1, "threshold": 0.0},
-            "up": rules["up"] or {"axis": 3, "threshold": 0.0},
-            "top": rules["top"] or {"axis": 5, "threshold": 0.0},
+            "front": rules["front"] if usable("front") else None,
+            "up": rules["up"] if usable("up") else None,
+            "top": rules["top"] if usable("top") else None,
             "turn_zero_deg": zero,
             "turn_sign": turn_sign,
             "calibrated": calibrated,
+            "_note": "null 的字母 = 未辨识（数据不够）⇒ 不参与支比较；calibrated 只有全绿才 true",
             "_evidence": {
                 name: {
                     "agreement": reports[name].get("agreement"),
