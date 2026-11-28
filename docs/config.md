@@ -105,7 +105,8 @@ rgx kin selrate --samples <kin_calib.jsonl> --model <label|def> \
 - 退出码跟随 `--min-rate`（默认 1.0）：一致率达标 0，否则 1；用法/输入错 2。
 - **同支多解怎么择一**（确定性的，不看教点）：残差差过容差（1e-4 mm / 1e-4 deg）⇒ 残差小的赢；
   残差在容差内（同族的数值噪声）⇒ **离零位更近的赢**（零位是中立姿态，控制器教的解通常离它更近）；
-  还一样 ⇒ 逐轴比关节角。
+  还一样 ⇒ 逐轴比关节角。规则可切：`--tie-break neutral`（默认）/ `--tie-break min-abs`
+  （各轴绝对值之和最小）——真机上做 A/B 用，选了哪条写在 JSON 的 `tie_break` 字段里。
 - **`--branch-seed`**（默认关）：按请求的支造一颗 IK 种子，让求解器从目标支附近起步。
   它会改变落到哪个解族——合成夹具上**没有测出好处**（默认约定下反而更差），所以保持显式开关，
   供真机数据上做 A/B。
@@ -114,6 +115,52 @@ rgx kin selrate --samples <kin_calib.jsonl> --model <label|def> \
 
 MCP 侧同名能力：`rgx mcp` 的 `ik` 工具多两个可选参数 `config` / `convention`，口径与
 CLI 完全一致（同一份 `rgx-kin::config::select_by_branch`）。
+
+### 逐条分诊（11-28 加）：一致率 0 的时候，先看**病在哪**
+
+> 「一致率 0」本身不告诉你病在哪。真机 51 姿基线分（issue #2）曾被归因为
+> 「支内多解择一」，实测是**归因错了**：同一批数据的 FK 模型误差是**米级**
+> （厂商 `-3d.def` 是 CAD 摆放、不是运动学真源，见 [kin-model.md](kin-model.md) §3.5）。
+> FK 落不到教点位姿上，关节级一致率必然全灭——这时比较关节角没有意义。
+
+所以每条样本额外报几件事（`--json` 里的字段）：
+
+| 字段 | 含义 | 怎么读 |
+|---|---|---|
+| `model_pos_err_mm` / `model_ori_err_deg` | **教点关节角喂进我们的 FK**，与教点笛卡尔位姿差多少 | > `--model-tol-mm`（默认 0.05）⇒ 这行是**模型错**，一致率对它不可解释 |
+| `oracle_joint_err_deg` / `selected_is_oracle` | 支内**离真值最近**的解能差多少；我们选的是不是它 | 择一质量的**上界**；与模型对错无关地可比 |
+| `tiebreak_gain_deg` | 我们选中的解比支内最优解差多少度（0 = 没损失；并列也算 0） | **无阈值**的择一质量指标 |
+| `diagnosis` | 病因分类 | `model` / `branch_miss` / `selection` / `mismatch` / `unreachable` / `ok` |
+
+汇总字段：`model_ok` / `model_gate_pass`（模型自检）、`tiebreak_hits` / `tiebreak_total` /
+`tiebreak_rate`（**模型无关**的择一命中率）、`selection_hits` / `selection_total`
+（模型自检过门后的择一命中率）、`candidates_median` / `candidates_max`（支内候选规模）、
+`oracle_joint_err_min/median/max_deg`（支内最优解离真值多远）。
+
+**读法**：先看 `model_gate_pass`——不通过就别看一致率；再看 `tiebreak_gain_mean_deg`——
+接近 0 说明择一没损失精度，病不在择一；最后才看 `diagnosis` 里 `branch_miss` 的占比
+（那是约定或 IK 完备性的锅）。
+
+### 真机 51 姿实测结论（M-900iB/330L，11-28）
+
+```bash
+rgx kin selrate --samples kin_calib_51poses.jsonl --model M-900iB_330L-3d.def \
+    --convention config_convention.json --json
+```
+
+| 指标 | 数值 | 判定 |
+|---|---|---|
+| 样本 / 支命中 | 51 / 34 | 支命中受模型影响，不可单独解读 |
+| **模型自检过门** | **0 / 51**（误差中位 **2625 mm**） | ❌ **FK 模型是米级错** ⇒ 一致率 0/51 不可解释 |
+| 择一命中（模型无关） | 29 / 34 | ✅ 择一**不是**病 |
+| **择一相对支内最优的损失** | **平均 0.0000°、最大 0.0000°** | ✅ 择一**一点精度都没损失** |
+| 支内最优解离真值 | 最小 77°、中位 180°、最大 180° | 支里根本没有像样的解（模型错） |
+| `--tie-break min-abs` 对照 | 与 `neutral` 同为零损失 | 换规则无收益 ⇒ **默认不改** |
+
+结论：**病在 FK 模型，不在择一**。约定侧也已闭合（F/N 可辨识；U/D 与 T/B 留出未过 ⇒ 写
+`null`），剩下的路只有一条：把 M-900iB 的运动学模型建对（四杆机构，或用标定数据反解一台
+等效模型），否则任何「选解一致率」都是拿错尺子量东西。
+
 
 ## 5. 与 S4 数据的接法：拟合脚本
 
@@ -176,4 +223,5 @@ U/D 只有 3 个 D 样本，随机留出会把少数类全留走）：训练集�
 | turn 整圈数 | ✅ **floor → 最近整数**（数据抓出的真 bug，已修） |
 | FANUC 真实约定 | ❌ 未校准：F/N 可辨识，U/D 证据不足（1 个 D 样本），T/B 无样本，turn 无整圈样本 |
 | 与 IK 解支选择联动 | ✅ **机制就位**（`select_by_branch` + `rgx kin ik --config` + MCP `ik.config`） |
-| 选解一致率（G3.1 分母） | ❌ 未算：需要校准后的约定 + 该机型的 `-3d.def` |
+| 逐条分诊（模型 / 约定 / 择一） | ✅ **机制已就位**（`rgx kin selrate` 的 `model_*` / `oracle_*` / `tiebreak_*` / `diagnosis`，11-28） |
+| 选解一致率（G3.1 分母） | ❌ **未算，且当前算不出来**：M-900iB 的 FK 模型是米级错（0/51 行过模型自检门）⇒ 一致率不可解释；等效模型建好后再算 |

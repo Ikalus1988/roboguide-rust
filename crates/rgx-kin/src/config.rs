@@ -544,6 +544,45 @@ impl ConfigConvention {
     }
 }
 
+/// 同支多解的**择一规则**（只在残差同族、即数值噪声量级时才起作用）。
+///
+/// 规则都是「不看教点」的确定性规则——真机上我们不知道教点的关节角，
+/// 只能靠**物理上说得通的偏好**来选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TieBreak {
+    /// 离零位更近（欧氏距离，360 周期取最短）：零位是中立姿态，控制器教的解通常离它更近。
+    Neutral,
+    /// 各轴绝对值之和最小：另一种「靠近零位」的写法（逐轴和，不是欧氏距离）。
+    MinAbsSum,
+}
+
+impl TieBreak {
+    /// CLI/脚本用的名字（`neutral` / `min-abs`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TieBreak::Neutral => "neutral",
+            TieBreak::MinAbsSum => "min-abs",
+        }
+    }
+
+    /// 从名字解析（大小写不敏感）。
+    pub fn parse(text: &str) -> Option<TieBreak> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "neutral" => Some(TieBreak::Neutral),
+            "min-abs" | "min_abs" | "minabs" => Some(TieBreak::MinAbsSum),
+            _ => None,
+        }
+    }
+
+    /// 择一用的「离中性姿态有多近」（越小越近）。
+    fn score(self, joints: &[f64; 6]) -> f64 {
+        match self {
+            TieBreak::Neutral => neutral_distance(joints),
+            TieBreak::MinAbsSum => joints.iter().map(|j| j.abs()).sum(),
+        }
+    }
+}
+
 /// 按解支（三个字母）挑解的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigSelection {
@@ -585,10 +624,10 @@ fn neutral_distance(joints: &[f64; 6]) -> f64 {
 /// 同支多解时的确定性择一。
 ///
 /// 1. **残差差得超过容差**（1e-4 mm / 1e-4 deg）⇒ 残差小的赢；
-/// 2. 残差在容差内（同一族解的数值噪声）⇒ **离零位更近的赢**：零位是中立姿态，
-///    控制器教的解通常离它更近（同支多解的肩肘换边就是靠这条区分）；
+/// 2. 残差在容差内（同一族解的数值噪声）⇒ **按择一规则**（默认：离零位更近）：零位是
+///    中立姿态，控制器教的解通常离它更近（同支多解的肩肘换边就是靠这条区分）；
 /// 3. 还一样 ⇒ 逐轴比关节角（保证完全确定的次序）。
-fn cmp_solutions(a: &IkSolution, b: &IkSolution) -> std::cmp::Ordering {
+fn cmp_solutions(a: &IkSolution, b: &IkSolution, tie: TieBreak) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     if (a.pos_err_mm - b.pos_err_mm).abs() > 1e-4 {
         return a
@@ -602,8 +641,8 @@ fn cmp_solutions(a: &IkSolution, b: &IkSolution) -> std::cmp::Ordering {
             .partial_cmp(&b.ori_err_deg)
             .unwrap_or(Ordering::Equal);
     }
-    neutral_distance(&a.joints)
-        .partial_cmp(&neutral_distance(&b.joints))
+    tie.score(&a.joints)
+        .partial_cmp(&tie.score(&b.joints))
         .unwrap_or(Ordering::Equal)
         .then_with(|| {
             for i in 0..6 {
@@ -630,6 +669,16 @@ pub fn select_by_branch(
     requested: &RobotConfig,
     convention: &ConfigConvention,
 ) -> ConfigSelection {
+    select_by_branch_with(solutions, requested, convention, TieBreak::Neutral)
+}
+
+/// 同 [`select_by_branch`]，但择一规则可指定（真机上做 A/B 用）。
+pub fn select_by_branch_with(
+    solutions: &[IkSolution],
+    requested: &RobotConfig,
+    convention: &ConfigConvention,
+    tie: TieBreak,
+) -> ConfigSelection {
     let mut in_branch: Vec<IkSolution> = Vec::new();
     let mut other_branches: Vec<(IkSolution, RobotConfig)> = Vec::new();
     for sol in solutions {
@@ -640,7 +689,7 @@ pub fn select_by_branch(
             other_branches.push((sol.clone(), cfg));
         }
     }
-    in_branch.sort_by(cmp_solutions);
+    in_branch.sort_by(|a, b| cmp_solutions(a, b, tie));
     other_branches.sort_by(|a, b| {
         a.0.pos_err_mm
             .partial_cmp(&b.0.pos_err_mm)

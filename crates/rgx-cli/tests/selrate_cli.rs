@@ -201,3 +201,85 @@ fn an_unidentified_letter_does_not_take_part_in_branch_matching() {
 {text}"
     );
 }
+
+#[test]
+fn the_model_self_check_separates_model_errors_from_selection_errors() {
+    // 合成夹具的教点位姿就是合成臂的 FK 真值 ⇒ 模型自检必须全过门。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{text}");
+    let samples = json_int(&text, "samples").expect("samples");
+    let model_known = json_int(&text, "model_known").expect("model_known");
+    let model_ok = json_int(&text, "model_ok").expect("model_ok");
+    assert_eq!(model_known, samples, "每条样本都要能自检：\n{text}");
+    assert_eq!(model_ok, samples, "合成夹具的模型必须自检全绿：\n{text}");
+    assert_eq!(json_bool(&text, "model_gate_pass"), Some(true));
+    // 逐条也要带模型误差、分诊与择一质量
+    assert!(text.contains("\"model_pos_err_mm\""), "{text}");
+    assert!(text.contains("\"diagnosis\""), "{text}");
+    assert!(text.contains("\"oracle_joint_err_deg\""), "{text}");
+    assert!(text.contains("\"tiebreak_gain_deg\""), "{text}");
+}
+
+#[test]
+fn a_model_that_cannot_reproduce_the_pose_is_reported_as_a_model_failure() {
+    // 夹具把教点位姿挪了 100mm：FK 复现不了 ⇒ 这一行必须判成「模型错」，
+    // 绝不能算到「支内多解择一」头上（真机 51 姿基线分就误归因过一次）。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_model_broken.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{text}");
+    assert_eq!(json_bool(&text, "model_gate_pass"), Some(false), "{text}");
+    let model_ok = json_int(&text, "model_ok").expect("model_ok");
+    assert_eq!(model_ok, 0, "挪了 100mm 的那行不该算模型自检通过：\n{text}");
+    assert!(
+        text.contains("\"diagnosis\":\"model\""),
+        "病因必须是模型：\n{text}"
+    );
+}
+
+#[test]
+fn the_tie_break_rule_is_selectable_and_validated() {
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--tie-break",
+        "min-abs",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("\"tie_break\":\"min-abs\""), "{text}");
+    // 择一质量指标必须存在（无阈值）
+    assert!(text.contains("\"tiebreak_gain_mean_deg\""), "{text}");
+    assert!(text.contains("\"oracle_joint_err_median_deg\""), "{text}");
+
+    let (code2, text2) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--tie-break",
+        "no-such-rule",
+    ]);
+    assert_eq!(code2, 2, "未知的择一规则必须是用法错：\n{text2}");
+    assert!(text2.contains("--tie-break"), "{text2}");
+}
