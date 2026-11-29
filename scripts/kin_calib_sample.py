@@ -140,6 +140,33 @@ END {name}
 """
 
 
+def load_poses(path: Path) -> list[tuple[str, list[float]]]:
+    """从 JSONL 读姿态表（`scripts/gen_bulk_poses.py` 产的 index.jsonl 即可）。
+
+    格式：每行至少有 `id` 与 `j_deg`（6 个数）。批量对拍用：1000+ 个点，
+    硬编码在 POSES 表里不现实 ⇒ 走文件。
+    """
+    out: list[tuple[str, list[float]]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        j = obj.get("j_deg")
+        if not j or len(j) != 6:
+            continue
+        out.append((str(obj.get("id", f"P{len(out):04d}")), [float(x) for x in j]))
+    return out
+
+
+POSES_OVERRIDE: list[tuple[str, list[float]]] | None = None
+
+
+def poses() -> list[tuple[str, list[float]]]:
+    """当前姿态表（`--poses` 可覆盖内置 POSES）。"""
+    return POSES_OVERRIDE if POSES_OVERRIDE is not None else POSES
+
+
 def fmt(v: float) -> str:
     return f"{v:.2f}"
 
@@ -161,7 +188,7 @@ def invoke_method(obj, name, *args):
 
 def gen(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    for name, j in POSES:
+    for name, j in poses():
         src = out / f"{name}.KL"
         src.write_text(
             TEMPLATE.format(
@@ -178,7 +205,7 @@ def compile_all(out: Path) -> int:
     if not KTRANS.exists():
         print(f"FAIL ktrans not found: {KTRANS}", file=sys.stderr)
         return 1
-    for name, _ in POSES:
+    for name, _ in poses():
         kl = out / f"{name}.KL"
         r = subprocess.run([str(KTRANS), str(kl)], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=60, cwd=out)
@@ -285,7 +312,7 @@ def run_all(r, only: str | None) -> int:
 
     only_set = {s.strip() for s in only.split(",")} if only else None
     prev_prog: str | None = None
-    for prog_name, target in POSES:
+    for prog_name, target in poses():
         if only_set and prog_name not in only_set:
             continue
         arrived, rb = False, None
@@ -383,7 +410,22 @@ def main() -> int:
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--only", default=None, help="pose id(s), comma-separated: KC03 or KC01,KC02")
+    ap.add_argument(
+        "--poses",
+        default=None,
+        help="姿态表 JSONL（每行 id + j_deg[6]）；给了就用文件替掉内置 POSES 表 —— "
+             "批量对拍点用 scripts/gen_bulk_poses.py 产的 index.jsonl",
+    )
     args = ap.parse_args()
+
+    global POSES_OVERRIDE
+    if args.poses:
+        p = Path(args.poses)
+        if not p.exists():
+            print(f"FAIL poses file not found: {p}", file=sys.stderr)
+            return 1
+        POSES_OVERRIDE = load_poses(p)
+        print(f"poses: {len(POSES_OVERRIDE)} 个（来自 {p}）")
 
     if args.gen:
         gen(BUILD_DIR)

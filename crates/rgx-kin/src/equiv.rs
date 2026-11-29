@@ -220,7 +220,10 @@ impl EquivModel {
             // 臂平面 = 基座 XZ 平面（J1=0）：方向角 = atan2(v·Ẑ, v·X̂)。
             (v[2].atan2(v[0])).to_degrees()
         };
-        Some(plane_angle(e) - plane_angle(fore))
+        // **归一化到 (-180,180]**：两个方向角各自在 ±180 处会跳变 ⇒ 差值可能差 360°
+        // （实测：J3=150 的 KC45 会差 330°）⇒ 符号判据不受影响（360 是偶数），
+        // 但**按边界采样会摆错点** ⇒ 必须归一。
+        Some(crate::normalize_deg(plane_angle(e) - plane_angle(fore)))
     }
 
     /// 臂坐标系里的 J3 轴点与 J5 轴点（J1 = 0 的那张平面，未加 J1 回转）。
@@ -246,6 +249,15 @@ impl EquivModel {
         let tcp = add(self.tcp_zero, shift);
         q5 = rotate_about(q5, tcp, &rot4);
         Some((p3, q5))
+    }
+
+    /// **机构量**（名字 → 值）：给构型约定与采样计划用（见 [`EquivModel::elbow_angle_deg`]）。
+    pub fn geometry_map(&self, joints: &[f64]) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        if let Some(v) = self.elbow_angle_deg(joints) {
+            out.push(("elbow_angle_deg".to_string(), v));
+        }
+        out
     }
 
     /// **位姿分辨不出的关节组**：同一根轴上的几根关节，位姿只定下它们的**和**。
@@ -341,6 +353,7 @@ impl EquivModel {
             frames,
             tcp: tcp_mat,
             unmodeled,
+            geometry: self.geometry_map(joints),
         })
     }
 }
@@ -534,6 +547,22 @@ mod tests {
             plus.signum() != minus.signum(),
             "J3 的正负应翻 elbows 的符号：{plus} vs {minus}"
         );
+    }
+
+    #[test]
+    fn the_elbow_angle_is_normalized_so_the_boundary_sampling_is_trustworthy() {
+        // 两个方向角各自在 ±180 处跳变 ⇒ 差值可能差 360°（实测 J3=150 的 KC45 差 330°）。
+        // 符号判据不受影响（360 是偶数），但**按边界采样会摆错点** ⇒ 必须归一化。
+        let m = model();
+        for j3 in [-150.0f64, -60.0, 0.0, 60.0, 150.0] {
+            let a = m
+                .elbow_angle_deg(&[0.0, 0.0, j3, 0.0, 0.0, 0.0])
+                .expect("elbow angle");
+            assert!(
+                (-180.0..=180.0).contains(&a),
+                "肘角必须落在 (-180,180]：J3={j3} ⇒ {a}"
+            );
+        }
     }
 
     #[test]

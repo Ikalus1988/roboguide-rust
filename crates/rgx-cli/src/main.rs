@@ -1301,6 +1301,11 @@ fn kin_fk(args: &[&str]) -> ExitCode {
                     "w": tcp.w, "p": tcp.p, "r": tcp.r,
                 },
                 "unmodeled": chain.unmodeled,
+                "geometry": chain
+                    .geometry
+                    .iter()
+                    .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
+                    .collect::<Vec<_>>(),
                 "calibrated": model.calibrated,
                 "calibration_note": model.note.clone().unwrap_or_default(),
             });

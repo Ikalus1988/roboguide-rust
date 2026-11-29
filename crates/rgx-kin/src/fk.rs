@@ -40,6 +40,9 @@ pub struct Chain {
     pub tcp: Mat4,
     /// 未建模、需 S4 校准的项（平行连杆等），逐条点名。
     pub unmodeled: Vec<String>,
+    /// **机构量**（名字 → 值）：构型约定与采样计划要用的几何量（如 `elbow_angle_deg`）。
+    /// 串联链（def）没有 ⇒ 空。
+    pub geometry: Vec<(String, f64)>,
 }
 
 impl Chain {
@@ -164,6 +167,7 @@ pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError>
         frames,
         tcp: acc,
         unmodeled,
+        geometry: Vec::new(),
     })
 }
 

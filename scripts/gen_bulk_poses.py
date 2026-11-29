@@ -79,6 +79,73 @@ END
 """
 
 AXES = ["j1", "j2", "j3", "j4", "j5", "j6"]
+
+
+# ── 等效模型的最小复刻（只为算「有效肘角」这一件事）────────────────────────
+# 口径与 crates/rgx-kin/src/equiv.rs 一致：
+#   J2 = 平行四边形 ⇒ 平台沿圆弧平移（姿态不变）
+#   J3 = 绕 J3 轴（∥ 基座 Y）转，前臂带着腕心一起转
+#   J4 = 绕过 TCP 的轴（∥ 基座 X）转 ⇒ J5 轴点跟着转
+#   有效肘角 = 臂平面内「基座原点→肘」与「肘→腕心」两个向量的有符号夹角
+class Equiv:
+    """等效模型的几何复刻（只支持算肘角；数值口径与 equiv.rs 对齐）。"""
+
+    def __init__(self, doc: dict):
+        self.tcp0 = doc["tcp_zero"]
+        self.crank = doc["j2"]["crank"]
+        self.j2_sign = doc["j2"]["sign"]
+        self.j3_point = doc["j3"]["point"]
+        self.j3_sign = doc["j3"]["sign"]
+        self.j4_dir = doc["j4"]["dir"]
+        self.j4_sign = doc["j4"]["sign"]
+        self.j5_point = doc["j5"]["point"]
+        self.j5_sign = doc["j5"]["sign"]
+
+    @staticmethod
+    def _rot_y(v, deg):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        return [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c]
+
+    @staticmethod
+    def _rot_axis(v, axis, deg):
+        """绕任意轴的 Rodrigues 旋转（v·c + (k×v)·s + k(k·v)(1−c)）。"""
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        k = list(axis)
+        n = math.sqrt(sum(t * t for t in k)) or 1.0
+        k = [t / n for t in k]
+        dot = sum(v[i] * k[i] for i in range(3))
+        cross = [
+            k[1] * v[2] - k[2] * v[1],
+            k[2] * v[0] - k[0] * v[2],
+            k[0] * v[1] - k[1] * v[0],
+        ]
+        return [
+            v[i] * c + cross[i] * s + k[i] * dot * (1 - c)
+            for i in range(3)
+        ]
+
+    def elbow_angle_deg(self, j) -> float:
+        """有效肘角（度）：臂平面内两个向量的有符号夹角（J1 无关 ⇒ 在臂系里算）。"""
+        turned = self._rot_y(self.crank, self.j2_sign * j[1])
+        shift = [turned[i] - self.crank[i] for i in range(3)]
+        p3 = [self.j3_point[i] + shift[i] for i in range(3)]
+        q5 = [self.j5_point[i] + shift[i] for i in range(3)]
+        # J3：绕 J3 轴转，前臂（肘→腕心）一起转
+        fore = self._rot_axis([q5[i] - p3[i] for i in range(3)], [0.0, 1.0, 0.0], self.j3_sign * j[2])
+        q5 = [p3[i] + fore[i] for i in range(3)]
+        # J4：绕过 TCP 的轴转 ⇒ J5 轴点跟着转（TCP 位置本身不动）
+        tcp = [self.tcp0[i] + shift[i] for i in range(3)]
+        rel = [q5[i] - tcp[i] for i in range(3)]
+        rel = self._rot_axis(rel, self.j4_dir, self.j4_sign * j[3])
+        q5 = [tcp[i] + rel[i] for i in range(3)]
+        # 平面角：atan2(v·Ẑ, v·X̂)（臂系 = 基座系在 J1=0 时）
+        ang_e = math.degrees(math.atan2(p3[2], p3[0]))
+        ang_f = math.degrees(math.atan2(q5[2] - p3[2], q5[0] - p3[0]))
+        # 归一化到 (-180,180]（与 equiv.rs 同口径）：方向角在 ±180 处跳变 ⇒ 差值可能差 360°
+        d = (ang_e - ang_f + 180.0) % 360.0 - 180.0
+        return d
 # 保守幅值（未取到手册限位前的默认；用 --limits 收紧）
 DEFAULT_SPAN = {"j1": 170.0, "j2": 120.0, "j3": 150.0, "j4": 170.0, "j5": 120.0, "j6": 170.0}
 AXIS_STEPS = (10.0, 30.0, 60.0, 90.0)
@@ -201,6 +268,37 @@ def gen_tb_group() -> list[tuple[str, list[float]]]:
     return out
 
 
+def gen_boundary_group(model: Equiv | None, span: dict, band: float, want: int, rng: random.Random):
+    """**判别边界组**：用模型算出「有效肘角」，把采样点摆在 **U/D 判定边界**上。
+
+    为什么：第一性原理上，一个判据的可辨识性只在**它的判定边界附近**被检验。
+    随机撒点几乎不会落在边界上（余量 12.92° 的规则，随机点落在 ±3° 内的概率极低）
+    ⇒ 边界附近的点才是「判决性」的样本 ⇒ 采样点应该由**模型反解的边界**决定，
+    而不是由随机数决定。
+    """
+    if model is None:
+        return []
+    out: list[tuple[str, list[float]]] = []
+    tries = 0
+    # 网格 + 抖动（保证可复现）：J2/J3 是肘角的主因，J1/J5 给点多样性
+    j2s = [-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150]
+    j3s = [-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150]
+    while len(out) < want and tries < want * 400:
+        tries += 1
+        j2 = j2s[tries % len(j2s)]
+        j3 = j3s[(tries // len(j2s)) % len(j3s)]
+        j1 = round(rng.uniform(-span["j1"], span["j1"]), 2)
+        j5 = round(rng.uniform(-span["j5"], span["j5"]), 2)
+        j = [j1, float(j2), float(j3), 0.0, j5, 0.0]
+        try:
+            a = model.elbow_angle_deg(j)
+        except (ValueError, ZeroDivisionError):
+            continue
+        if abs(a) <= band:
+            out.append((f"boundary_{len(out):03d}", j))
+    return out
+
+
 def gen_j1_group() -> list[tuple[str, list[float]]]:
     """J1 的符号缺口：51 姿里 J1 只有单轴姿 ⇒ 符号只能靠先验。
 
@@ -243,8 +341,48 @@ def build_index(groups, fit_keys):
     return index, dup_fit, dup_in_group
 
 
-def self_test() -> int:
-    """生成器自检：① 与拟合集零重叠 ② 组内无重复 ③ 分组齐整 ④ 夹紧生效 ⑤ 可复现。"""
+def crosscheck_with_rust(rgx_bin: str | None, model_path: Path | None) -> str | None:
+    """Python 复刻 ↔ Rust 实现（`rgx kin fk --equiv`）的肘角交叉核对。
+
+    为什么必须有：采样计划（尤其**判别边界组**）是按 Python 算的肘角摆点 ⇒
+    若两份实现漂移（例如方向角未归一化、Rodrigues 写错），点会摆到错的地方 ⇒
+    而那正是判决性样本 ⇒ 必须机检。
+    """
+    if not rgx_bin or model_path is None or not Path(rgx_bin).exists():
+        return None
+    import subprocess
+
+    model = Equiv(json.loads(Path(model_path).read_text(encoding="utf-8")))
+    probes = [
+        [0.0] * 6,
+        [0.0, 30.0, 60.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 150.0, 0.0, 0.0, 0.0],
+        [0.0, 145.0, 0.0, 0.0, 0.0, 0.0],
+        [30.0, -30.0, 30.0, 20.0, -30.0, 15.0],
+        [0.0, 90.0, 0.0, 0.0, 0.0, 0.0],
+    ]
+    worst = 0.0
+    for j in probes:
+        py = model.elbow_angle_deg(j)
+        out = subprocess.run(
+            [rgx_bin, "kin", "fk", "--equiv", str(model_path), "--j",
+             ",".join(str(x) for x in j), "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        if out.returncode != 0:
+            return f"交叉核对失败：rgx 返回 {out.returncode}（{out.stderr.strip()[:120]}）"
+        doc = json.loads(out.stdout)
+        geom = {g["name"]: g["value"] for g in doc.get("geometry", [])}
+        if "elbow_angle_deg" not in geom:
+            return "交叉核对失败：rgx 的输出里没有 geometry/elbow_angle_deg"
+        worst = max(worst, abs(py - geom["elbow_angle_deg"]))
+    if worst > 1e-6:
+        return f"交叉核对失败：Python 与 Rust 的肘角最大差 {worst:.6f}°"
+    return f"交叉核对 OK（Python ↔ Rust 肘角最大差 {worst:.2e}°）"
+
+
+def self_test(rgx_bin: str | None = None, model_path: Path | None = None) -> int:
+    """生成器自检：① 与拟合集零重叠 ② 组内无重复 ③ 分组齐整 ④ 夹紧生效 ⑤ 可复现 ⑥ 与 Rust 交叉核对。"""
     fit = [[0.0] * 6, [30.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, -30.0, 0.0, 0.0, 0.0]]
     fit_keys = {key(j) for j in fit}
     rng = random.Random(20261128)
@@ -285,10 +423,17 @@ def self_test() -> int:
     b = {key(j) for _n, j in gen_bulk_group(r2, span, 50)}
     if a != b:
         problems.append("同种子两次生成不一致（不可复现）")
+    xcheck = crosscheck_with_rust(rgx_bin, model_path)
+    if xcheck and xcheck.startswith("交叉核对失败"):
+        problems.append(xcheck)
     if problems:
         print("SELF-TEST FAIL: " + "；".join(problems))
         return 1
-    print(f"SELF-TEST OK（{len(seen)} 个唯一点；六组齐整；夹紧与可复现都过）")
+    print(
+        f"SELF-TEST OK（{len(seen)} 个唯一点；六组齐整；夹紧与可复现都过"
+        + (f"；{xcheck}" if xcheck else "；未做 Rust 交叉核对（没给 --rgx-bin/--model）")
+        + "）"
+    )
     return 0
 
 
@@ -300,11 +445,15 @@ def main() -> int:
     ap.add_argument("--fit-set", type=Path, default=None, help="拟合集 jsonl（这些点会被排除）")
     ap.add_argument("--limits", type=Path, default=None, help="关节限位 JSON（可选）")
     ap.add_argument("--dry-run", action="store_true", help="只统计，不写文件")
-    ap.add_argument("--self-test", action="store_true", help="跑生成器的自检（去重/排除/分组），不做别的")
+    ap.add_argument("--self-test", action="store_true", help="跑生成器的自检（去重/排除/分组/与 Rust 交叉核对），不做别的")
+    ap.add_argument("--rgx-bin", default=None, help="rgx 可执行文件路径（给了就做 Python↔Rust 的肘角交叉核对）")
+    ap.add_argument("--model", type=Path, default=None, help="等效模型 JSON（给了才能生成判别边界组）")
+    ap.add_argument("--boundary-band", type=float, default=3.0, help="边界组的带宽（度）：|有效肘角| ≤ band")
+    ap.add_argument("--boundary-count", type=int, default=40, help="边界组的目标点数")
     args = ap.parse_args()
 
     if args.self_test:
-        return self_test()
+        return self_test(args.rgx_bin, args.model)
 
     rng = random.Random(args.seed)
     limits = None
@@ -321,8 +470,12 @@ def main() -> int:
     fit_keys = {key(j) for j in fit}
     print(f"拟合集排除：{len(fit)} 个点（来自 {args.fit_set}）", file=sys.stderr)
 
+    model = None
+    if args.model and args.model.exists():
+        model = Equiv(json.loads(args.model.read_text(encoding="utf-8")))
     groups: list[tuple[str, list[tuple[str, list[float]]]]] = [
         ("axis", gen_axis_group(span)),
+        ("boundary", gen_boundary_group(model, span, args.boundary_band, args.boundary_count, rng)),
         ("pair", gen_pair_group(rng, span, max(20, args.count // 20))),
         ("ud", gen_ud_group()),
         ("tb", gen_tb_group()),
