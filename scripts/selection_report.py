@@ -45,7 +45,13 @@ def run(cmd):
 def main():
     ap = argparse.ArgumentParser(description="convention fit + IK selection rate, one page")
     ap.add_argument("--samples", required=True, help="samples JSONL (j_deg + xyzwpr_f2 + cfg)")
-    ap.add_argument("--model", required=True, help="robot model: label or path to *-3d.def")
+    ap.add_argument("--model", default=None, help="robot model: label or path to *-3d.def")
+    ap.add_argument(
+        "--equiv",
+        default=None,
+        help="等效模型 JSON（推荐！厂商 def 链在 M-900iB 上不可信：FK 差到米级 ⇒ "
+             "用 scripts/fit_equiv_model.py 拟合的等效模型）",
+    )
     ap.add_argument("--out-dir", help="where to write the convention file (default: samples dir)")
     ap.add_argument("--min-rate", type=float, default=0.95, help="closure threshold (default 0.95)")
     ap.add_argument("--rgx", default="rgx", help="rgx binary (default: rgx)")
@@ -60,6 +66,9 @@ def main():
     samples = Path(args.samples)
     if not samples.exists():
         print(f"no samples file: {samples}", file=sys.stderr)
+        return 2
+    if not args.model and not args.equiv:
+        print("需要 --model（厂商 def）或 --equiv（等效模型，推荐）", file=sys.stderr)
         return 2
     out_dir = Path(args.out_dir) if args.out_dir else samples.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -100,8 +109,12 @@ def main():
         "selrate",
         "--samples",
         str(samples),
-        "--model",
-        args.model,
+    ]
+    if args.equiv:
+        cmd2 += ["--equiv", args.equiv]
+    else:
+        cmd2 += ["--model", args.model]
+    cmd2 += [
         "--convention",
         str(conv_path),
         "--json",
@@ -117,27 +130,45 @@ def main():
     found = rep.get("found_in_branch", 0)
     matched = rep.get("matched", 0)
     rate = rep.get("rate", 0.0)
-    print(f"样本 {n}；支命中 {found}；解一致 {matched}；一致率 {rate * 100:.1f}%")
+    matched_equiv = rep.get("matched_equiv")
+    print(f"样本 {n}；支命中 {found}")
+    print(f"解一致（严格口径）{matched}/{n} = {rate * 100:.1f}%")
+    if matched_equiv is not None:
+        print(f"解一致（**等价类口径**，门禁按此判）{matched_equiv}/{n} = {matched_equiv / n * 100:.1f}%")
     print(f"约定：{rep.get('convention')}")
 
     print()
     print("=" * 72)
     print("收口判据")
     print("=" * 72)
-    print(f"G3.1 分母：解一致 {matched}/{n} = {rate * 100:.1f}%（门槛 {args.min_rate * 100:.0f}%）")
-    if matched < n * args.min_rate:
-        gap = n * args.min_rate - matched
-        print(f"  ⇒ 差 {gap:.1f} 条未达标。分诊：")
+    # 门禁按**等价类口径**判（owner 2026-11-28 拍板，方案 A）；严格口径与歧义上限同时报出。
+    equiv = matched_equiv if matched_equiv is not None else matched
+    oracle_max = rep.get("oracle_joint_err_max_deg")
+    oracle_equiv_max = rep.get("oracle_joint_err_equiv_max_deg")
+    print(
+        f"G3.1 ②（IK 选解一致率，门槛 {args.min_rate * 100:.0f}%）："
+        f"等价类 {equiv}/{n} = {equiv / n * 100:.1f}%"
+        f"｜严格 {matched}/{n} = {rate * 100:.1f}%"
+        + (f"｜歧义上限(oracle) 残差最大 {oracle_max:.2f}°" if oracle_max is not None else "")
+        + (f"（等价类口径 {oracle_equiv_max:.2f}°）" if oracle_equiv_max is not None else "")
+    )
+    if equiv < n * args.min_rate:
+        gap = n * args.min_rate - equiv
+        print(f"  ⇒ 等价类口径差 {gap:.1f} 条未达标。分诊：")
         if found - matched > 0:
             print(
                 f"     - 支命中 {found} 但解一致 {matched}：差 {found - matched} 条是**支内多解择一**问题"
                 "（约定没问题，是我们在同支里挑错了那个解）"
             )
         print("     - 若支命中本身就低：约定规则或 IK 完备性二选一")
-        print("       · 约定 ⇒ 需要更多反类样本（尤其 T/B 的 B 样本）")
-        print("       · IK 完备性 ⇒ 加大 --max-seeds / --branch-seed 再跑一遍对比")
+        print("       · 约定 ⇒ 需要更多反类样本（尤其 T/B 的 B 样本；语义锚点实验见 handoff §十四.2）")
+        print("       · IK 完备性 ⇒ 加大 --max-seeds 再跑一遍对比（等价类 oracle 可证覆盖是否够）")
     else:
-        print("  ⇒ 已达门槛：可以把这组数写进 G3.1 判据表（并附约定文件与样本口径）。")
+        print(
+            "  ⇒ 等价类口径已达门槛。**但 G3.1 ①（1000 点独立对拍）仍未闭合**："
+            "现有样本全部参与拟合 ⇒ 自检是样本内的 ⇒ 需要独立点（scripts/gen_bulk_poses.py 已备料）。"
+        )
+        print("  ⇒ 写进 G3.1 判据表时，请把「严格口径 + 机器歧义上限」一并附上。")
     if unknown:
         print(f"  注意：{unknown} 未辨识 ⇒ 相关结论只在**已知字母**上成立。")
     return 0

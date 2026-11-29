@@ -87,7 +87,7 @@ def load_rows(path):
     return rows
 
 
-def fit_letter(rows, letter_idx, pos_label, neg_label):
+def fit_letter(rows, letter_idx, pos_label, neg_label, try_geometry=False):
     """给一个字母找最好的 `axis > threshold ⇒ 正支` 规则。
 
     返回 (rule or None, report)：
@@ -95,6 +95,35 @@ def fit_letter(rows, letter_idx, pos_label, neg_label):
     """
     pos = [r for r in rows if r["letters"][letter_idx]]
     neg = [r for r in rows if not r["letters"][letter_idx]]
+    # **机构量优先**（只对 U/D）：本机 J5 轴恒水平 ⇒ FANUC 的「J5 朝上/朝下」是退化的 ⇒
+    # U/D 只能来自**臂的折叠方向** ⇒ 试「有效肘角的符号」（阈值 = 结构零 ⇒ 零拟合参数
+    # ⇒ 留出天然成立；见 docs/handoff-2026-11-28.md §十四.2）。
+    if try_geometry and pos and neg:
+        geo_rule = {"quantity": "elbow_angle_deg", "threshold": 0.0}
+        agree = 0
+        usable = True
+        for r in rows:
+            v = rule_value(geo_rule, r)
+            if v != v:  # NaN ⇒ 模型没给这个量
+                usable = False
+                break
+            agree += 1 if (v > 0) == r["letters"][letter_idx] else 0
+        if usable and agree == len(rows):
+            minority = min(len(pos), len(neg))
+            evidence = "strong" if minority >= 3 else ("weak" if minority >= 2 else "insufficient")
+            return geo_rule, {
+                "identifiable": True,
+                "agreement": f"{agree}/{len(rows)}",
+                "agree_count": agree,
+                "pos_count": len(pos),
+                "neg_count": len(neg),
+                "minority_class": neg_label if len(neg) <= len(pos) else pos_label,
+                "minority_count": minority,
+                "evidence": evidence,
+                "degenerate": False,
+                "predicted_pos": len(pos),
+                "geometry": "elbow_angle_deg（有效肘角的符号；阈值 0 = 结构零 ⇒ 零拟合参数）",
+            }
     if not pos or not neg:
         return None, {
             "identifiable": False,
@@ -332,14 +361,26 @@ def split_holdout(rows, frac):
     return train, test
 
 
-def rule_value(rule, j):
-    """规则的左端值：单轴 = gain·j[axis]；复合 = Σ gain·j[axis]。"""
+def rule_value(rule, row):
+    """规则的左端值。
+
+    - 单轴 = j[axis]；复合 = Σ gain·j[axis]；
+    - **几何量**（`quantity`）= 模型给该样本算的机构量（如 `elbow_angle_deg`）。
+
+    `row` 是样本字典（要带 `j`，几何量形式还要带 `geo`）。
+    """
+    if "quantity" in rule:
+        geo = row.get("geo") or {}
+        return float(geo.get(rule["quantity"], float("nan")))
+    j = row["j"]
     if "terms" in rule:
         return sum(g * j[a - 1] for a, g in rule["terms"])
     return j[rule["axis"] - 1]
 
 
 def rule_text(rule):
+    if "quantity" in rule:
+        return f"{rule['quantity']} > {rule['threshold']:g}（机构量，零拟合参数）"
     if "terms" in rule:
         parts = " + ".join(f"{'+' if g > 0 else '-'} J{a}" for a, g in rule["terms"])
         return f"({parts}) > {rule['threshold']:g}"
@@ -351,6 +392,11 @@ def main():
     ap.add_argument("--in", dest="inp", required=True, help="JSONL with j_deg + cfg")
     ap.add_argument("--out", dest="out", help="convention JSON to write")
     ap.add_argument("--report-only", action="store_true", help="print the report, write nothing")
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="等效模型 JSON（给了才试「机构量」形式的规则：U/D = 有效肘角的符号 ⇒ 零拟合参数 ⇒ 留出天然成立）",
+    )
     ap.add_argument(
         "--holdout",
         type=float,
@@ -366,6 +412,15 @@ def main():
     holdout_frac = max(0.0, min(0.5, args.holdout))
 
     rows = load_rows(Path(args.inp))
+    # 机构量（若给了模型）：给每行算一次有效肘角 ⇒ U/D 可以用「几何量规则」而不是拟合阈值。
+    if args.model:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import gen_bulk_poses as gbp
+
+        gm = gbp.Equiv(json.loads(Path(args.model).read_text(encoding="utf-8")))
+        for r in rows:
+            r["geo"] = {"elbow_angle_deg": gm.elbow_angle_deg(r["j"])}
+        print(f"机构量：已按 {args.model} 算好（elbow_angle_deg）")
     total = len(rows)
     print(f"source: {args.inp}")
     print(f"rows: {total}  (arrived={sum(1 for r in rows if r.get('arrived'))}/{total})")
@@ -374,7 +429,7 @@ def main():
     reports = {}
     print("\n--- 逐字母拟合（规则：单轴 axis > threshold；解释不了就试两轴带符号和） ---")
     for idx, (name, pos_label, neg_label) in enumerate(LETTERS):
-        rule, rep = fit_letter(rows, idx, pos_label, neg_label)
+        rule, rep = fit_letter(rows, idx, pos_label, neg_label, try_geometry=(idx == 1))
         if rule is not None and rep["agree_count"] != len(rows):
             # 单轴解释不了 ⇒ 试复合规则（j2 与 j3 都要看的那种）
             comp, crep = fit_composite(rows, idx)
@@ -419,7 +474,7 @@ def main():
         if test:
             print(f"--- 留出验证（train {len(train)} / test {len(test)}）---")
             for idx, (name, _pos, _neg) in enumerate(LETTERS):
-                rule, rep = fit_letter(train, idx, _pos, _neg)
+                rule, rep = fit_letter(train, idx, _pos, _neg, try_geometry=(idx == 1))
                 if rule is not None and rep["agree_count"] != len(train):
                     comp, _crep = fit_composite(train, idx)
                     if comp is not None:
@@ -430,7 +485,7 @@ def main():
                 agree = sum(
                     1
                     for r in test
-                    if (rule_value(rule, r["j"]) > rule["threshold"]) == r["letters"][idx]
+                    if (rule_value(rule, r) > rule["threshold"]) == r["letters"][idx]
                 )
                 minority = min(
                     sum(1 for r in test if r["letters"][idx]),
@@ -466,7 +521,7 @@ def main():
             continue
         agree = 0
         for r in rows:
-            got = rule_value(rule, r["j"]) > rule["threshold"]
+            got = rule_value(rule, r) > rule["threshold"]
             agree += 1 if got == r["letters"][idx] else 0
         per_letter[name] = agree
     branch_ok = sum(
@@ -474,7 +529,7 @@ def main():
         for r in rows
         if all(
             eval_rules[name] is None
-            or (rule_value(eval_rules[name], r["j"]) > eval_rules[name]["threshold"])
+            or (rule_value(eval_rules[name], r) > eval_rules[name]["threshold"])
             == r["letters"][idx]
             for idx, (name, _, _) in enumerate(LETTERS)
         )
@@ -496,7 +551,7 @@ def main():
         for idx, (name, _, _) in enumerate(LETTERS):
             rule = eval_rules[name]
             derived.append(
-                "?" if rule is None else ("F" if rule_value(rule, r["j"]) > rule["threshold"] else "N")
+                "?" if rule is None else ("F" if rule_value(rule, r) > rule["threshold"] else "N")
             )
         controller = [
             "F" if r["letters"][0] else "N",

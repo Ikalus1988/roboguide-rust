@@ -167,6 +167,12 @@ struct Opts {
     /// 工具偏置（法兰系里的刚体变换）：**实测 TCP = FK 法兰 ∘ 工具变换**。
     /// 采样里的 `xyzwpr_f2` 若是工具点而不是法兰，就靠它把两边对到同一坐标系。
     tool: Option<Pose>,
+    /// 只做**模型自检**（不跑 IK）：批量对拍（1000+ 点）用。
+    ///
+    /// 为什么要它：G3.1 的「1000 点对拍」只关心 **FK 精度**（位置 ≤0.05mm、姿态 ≤0.01°）；
+    /// IK 与择一是另一件事（选解一致率）⇒ 批量对拍不必为每个点跑一遍 IK
+    /// （1000+ 点 × 76 颗种子 ⇒ 慢十几倍，且与判据无关）。
+    model_only: bool,
     /// 采样 `xyzwpr_f2` 的后三个分量是不是 **(R, P, W)**（S4 回读的真口径）。
     ///
     /// 回读对象给的是 `[X, Y, Z, R, P, W]`——**W 与 R 互换**。按 `[W, P, R]` 读，
@@ -192,6 +198,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         model_tol_mm: 0.05,
         model_tol_deg: 0.01,
         tool: None,
+        model_only: false,
         sample_wpr_rpw: true,
         json: false,
     };
@@ -349,6 +356,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--model-only" => opts.model_only = true,
             "--json" => opts.json = true,
             other => {
                 eprintln!("unknown flag {other}");
@@ -602,6 +610,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             "model_kind": if matches!(model, KinModel::Equiv(_)) { "equivalent" } else { "robot_def" },
             "model_calibrated": model.calibrated(),
             "sample_wpr_order": if opts.sample_wpr_rpw { "r-p-w" } else { "w-p-r" },
+            "model_only": opts.model_only,
             "convention_source": conv_src,
             "convention_synthetic": conv.synthetic,
             "convention": conv.describe(),
@@ -681,6 +690,22 @@ pub fn run(args: &[&str]) -> ExitCode {
             conv_src
         );
         println!("  约定：{}", conv.describe());
+        if opts.model_only {
+            println!(
+                "  模型自检（--model-only）：位置过门 {}/{}（≤{}mm）、姿态过门 {}/{}（≤{}°）⇒ {}",
+                model_ok,
+                model_known,
+                opts.model_tol_mm,
+                model_ori_ok,
+                model_known,
+                opts.model_tol_deg,
+                if model_known > 0 && model_ok == model_known && model_ori_ok == model_known {
+                    "**全部过门**"
+                } else {
+                    "未全过 ⇒ 见逐行 model_pos_err_mm / model_ori_err_deg"
+                }
+            );
+        }
         println!(
             "  选支命中 {}/{}；关节一致 {}/{}（{:.1}%）；等价类口径 {}/{}（{:.1}%）",
             found,
@@ -785,6 +810,15 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     }
 
+    // 退出码：model-only ⇒ 看**模型门**（FK 精度）；否则看一致率门。
+    if opts.model_only {
+        let gate = model_known > 0 && model_ok == model_known && model_ori_ok == model_known;
+        return if gate {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if rate >= opts.min_rate {
         ExitCode::SUCCESS
     } else {
@@ -941,6 +975,27 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         && model_ori_err_deg
             .map(|e| e <= opts.model_tol_deg)
             .unwrap_or(false);
+    // 只做模型自检：不跑 IK（批量对拍用；FK 精度才是那一门要的东西）。
+    if opts.model_only {
+        return Row {
+            id: s.id.clone(),
+            found: false,
+            selected: None,
+            joint_err_deg: None,
+            pos_err_mm: None,
+            ori_err_deg: None,
+            note: Some("model-only：未跑 IK".to_string()),
+            model_pos_err_mm,
+            model_ori_err_deg,
+            candidates: 0,
+            joint_err_equiv_deg: None,
+            oracle_joint_err_equiv_deg: None,
+            oracle_joint_err_deg: None,
+            selected_is_oracle: None,
+            tiebreak_gain_deg: None,
+            diagnosis: if model_ok { "ok" } else { "model" },
+        };
+    }
     let mut ik_opts = rgx_kin::ik::IkOptions::default();
     if let Some(n) = opts.max_seeds {
         ik_opts.max_seeds = n;

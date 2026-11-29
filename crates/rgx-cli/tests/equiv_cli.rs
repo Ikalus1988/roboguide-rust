@@ -141,3 +141,28 @@ fn the_equivalence_class_metric_is_reported_next_to_the_strict_one() {
         "等价类口径不该比严格口径更差（严格 ⇒ 等价类）：{text}"
     );
 }
+
+#[test]
+fn model_only_reports_the_fk_precision_without_running_the_ik() {
+    // 批量对拍（1000+ 点）只关心 FK 精度 ⇒ `--model-only` 跳过 IK（快两个数量级）。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--model-only",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(json_bool(&text, "model_only"), Some(true), "{text}");
+    let known = json_int(&text, "model_known").expect("model_known");
+    let ok = json_int(&text, "model_ok").expect("model_ok");
+    let ori_ok = json_int(&text, "model_ori_ok").expect("model_ori_ok");
+    assert_eq!(known, 8, "{text}");
+    assert_eq!(ok, known, "模型自检必须逐行过门：{text}");
+    assert_eq!(ori_ok, known, "姿态自检也必须逐行过门：{text}");
+    // 没跑 IK ⇒ 一致率类的字段是空的
+    assert_eq!(json_int(&text, "matched").expect("matched"), 0, "{text}");
+}
