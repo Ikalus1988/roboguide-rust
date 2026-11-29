@@ -551,6 +551,12 @@ def main() -> int:
     ap.add_argument("--model", type=Path, default=None, help="等效模型 JSON（给了才能生成判别边界组）")
     ap.add_argument("--boundary-band", type=float, default=3.0, help="边界组的带宽（度）：|有效肘角| ≤ band")
     ap.add_argument("--boundary-count", type=int, default=40, help="边界组的目标点数")
+    ap.add_argument(
+        "--groups",
+        default=None,
+        help="只生成这些组（逗号分隔）；默认全给。**按时段分批跑**用："
+             "先跑判定组（semantic,boundary,ud,tb,j1combo），再跑 bulk 主体",
+    )
     args = ap.parse_args()
 
     if args.self_test:
@@ -585,7 +591,17 @@ def main() -> int:
         ("bulk", gen_bulk_group(rng, span, args.count)),
     ]
 
+    if args.groups:
+        want = {g.strip() for g in args.groups.split(",") if g.strip()}
+        groups = [(g, items) for g, items in groups if g in want]
+        if not groups:
+            print(f"FAIL 没有任何匹配组：{args.groups}", file=sys.stderr)
+            return 1
     index, dup_fit, _dup_in_group = build_index(groups, fit_keys)
+    # **优先级排序**：判定组在前（semantic/boundary/ud/tb/j1combo），bulk 主体在后
+    # ⇒ 时段不够时，先跑到的就是判决性的那些（控制器时段是稀缺资源）。
+    prio = {"semantic": 0, "boundary": 1, "ud": 2, "tb": 3, "j1combo": 4, "axis": 5, "pair": 6, "bulk": 7}
+    index.sort(key=lambda r: (prio.get(r["group"], 9), r["id"]))
     clamped_rows = []
     for row in index:
         j2, touched = clamp_to_limits(row["j_deg"], limits)
@@ -594,7 +610,15 @@ def main() -> int:
         row["j_deg"] = j2
 
     total = len(index)
+    # 幅值汇总（**关节限位未知** ⇒ 采样人必须对着手册核一眼）
+    amp = []
+    for i, name in enumerate(AXES):
+        vals = [abs(r["j_deg"][i]) for r in index]
+        amp.append(f"{name}≤{max(vals) if vals else 0:.0f}°")
     print(f"生成 {total} 个独立点（分组：" + " ".join(f"{g}={len(items)}" for g, items in groups) + "）")
+    print("  各轴最大幅值（**限位未知，须对手册核**）：" + " ".join(amp))
+    # 时长估算：采集侧每个姿态要跑到位（≈3~10s）⇒ 给出量级，让时段可规划
+    print(f"  时段估算：{total} 姿 × 3~10s ≈ {total * 3 // 60}~{total * 10 // 60} 分钟（单线程控制器）")
     print(f"  落在拟合集里被排除：{dup_fit}；组内重复被去重；限位夹紧：{len(clamped_rows)}")
     if clamped_rows:
         print("  ⚠ 以下点被限位夹过（需人工核对）：")

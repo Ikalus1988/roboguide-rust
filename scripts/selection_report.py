@@ -53,6 +53,12 @@ def main():
              "用 scripts/fit_equiv_model.py 拟合的等效模型）",
     )
     ap.add_argument("--out-dir", help="where to write the convention file (default: samples dir)")
+    ap.add_argument(
+        "--convention",
+        default=None,
+        help="用现成的约定文件（**不给就重新拟合**，会覆盖 out-dir 里的约定文件！）"
+             "—— 批量复跑建议显式给 data 目录里脚本产出的那份",
+    )
     ap.add_argument("--min-rate", type=float, default=0.95, help="closure threshold (default 0.95)")
     ap.add_argument("--rgx", default="rgx", help="rgx binary (default: rgx)")
     ap.add_argument(
@@ -77,22 +83,33 @@ def main():
     print("=" * 72)
     print("step 1/2  拟合构型约定（证据不足的字母写 null，不写占位规则）")
     print("=" * 72)
-    cmd1 = [
-        sys.executable,
-        str(FIT),
-        "--in",
-        str(samples),
-        "--allow-partial",
-        "--out",
-        str(conv_path),
-    ]
-    code, out1, err1 = run(cmd1)
-    sys.stdout.write(out1)
-    if err1.strip():
-        sys.stderr.write(err1)
-    if code != 0:
-        print(f"拟合失败（exit {code}）", file=sys.stderr)
-        return code
+    if args.convention:
+        # 用现成的约定（不重新拟合 ⇒ 不会覆盖数据目录里脚本产出的那份）
+        conv_path = Path(args.convention)
+        if not conv_path.exists():
+            print(f"no convention file: {conv_path}", file=sys.stderr)
+            return 2
+        print("=" * 72)
+        print("step 1/2  用现成的约定文件（不重新拟合）")
+        print("=" * 72)
+        print(f"约定文件：{conv_path}")
+    else:
+        cmd1 = [
+            sys.executable,
+            str(FIT),
+            "--in",
+            str(samples),
+            "--allow-partial",
+            "--out",
+            str(conv_path),
+        ]
+        code, out1, err1 = run(cmd1)
+        sys.stdout.write(out1)
+        if err1.strip():
+            sys.stderr.write(err1)
+        if code != 0:
+            print(f"拟合失败（exit {code}）", file=sys.stderr)
+            return code
     conv = json.loads(conv_path.read_text(encoding="utf-8"))
     usable = [k for k in ("front", "up", "top") if conv.get(k) is not None]
     unknown = [k for k in ("front", "up", "top") if conv.get(k) is None]
@@ -132,6 +149,21 @@ def main():
     rate = rep.get("rate", 0.0)
     matched_equiv = rep.get("matched_equiv")
     print(f"样本 {n}；支命中 {found}")
+    # 按组（id 前缀）拆分：批量对拍时能一眼看出「哪一组不过」
+    groups: dict[str, list[dict]] = {}
+    for row in rep.get("rows", []):
+        gid = str(row.get("id", "?"))
+        gname = gid.split("_")[0] if "_" in gid else "other"
+        groups.setdefault(gname, []).append(row)
+    if len(groups) > 1:
+        print("  按组（id 前缀）：")
+        for gname, grows in groups.items():
+            gok = sum(1 for r in grows if (r.get("model_pos_err_mm") is not None
+                    and r["model_pos_err_mm"] <= 0.05 and r.get("model_ori_err_deg") is not None
+                    and r["model_ori_err_deg"] <= 0.01))
+            gstrict = sum(1 for r in grows if (r.get("joint_err_deg") is not None
+                    and r["joint_err_deg"] <= 1.0))
+            print(f"     {gname:10} n={len(grows):5}  模型自检过门 {gok:5}  关节一致(严格) {gstrict:5}")
     print(f"解一致（严格口径）{matched}/{n} = {rate * 100:.1f}%")
     if matched_equiv is not None:
         print(f"解一致（**等价类口径**，门禁按此判）{matched_equiv}/{n} = {matched_equiv / n * 100:.1f}%")
@@ -142,6 +174,21 @@ def main():
     print("收口判据")
     print("=" * 72)
     # 门禁按**等价类口径**判（owner 2026-11-28 拍板，方案 A）；严格口径与歧义上限同时报出。
+    # --model-only：只算了 FK 精度，G3.1 ②（选解一致率）**没算** ⇒ 别拿 0/51 报错。
+    if rep.get("model_only"):
+        model_ok = rep.get("model_ok", 0)
+        model_ori_ok = rep.get("model_ori_ok", 0)
+        known = rep.get("model_known", 0)
+        print(
+            f"（--model-only：本次只算 FK 精度 ⇒ G3.1 ② 的选解一致率**没算**）"
+        )
+        print(
+            f"G3.1 ①（FK 精度）：位置过门 {model_ok}/{known}（≤0.05mm）、"
+            f"姿态过门 {model_ori_ok}/{known}（≤0.01°）"
+            + ("⇒ **全部过门**" if known and model_ok == known and model_ori_ok == known else "⇒ 未全过")
+        )
+        print("  ⇒ 要 G3.1 ② 的数，去掉 --model-only 再跑一遍。")
+        return 0
     equiv = matched_equiv if matched_equiv is not None else matched
     oracle_max = rep.get("oracle_joint_err_max_deg")
     oracle_equiv_max = rep.get("oracle_joint_err_equiv_max_deg")

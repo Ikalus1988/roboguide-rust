@@ -304,15 +304,18 @@ def smoke(r) -> int:
     return 0 if ok else 1
 
 
-def run_all(r, only: str | None) -> int:
+def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None = None) -> int:
     import win32com.client  # noqa: F401  (parent already imported via Dispatch)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    dataset = OUT_DIR / "kin_calib.jsonl"
+    dataset = dataset or (OUT_DIR / "kin_calib.jsonl")
     results: dict[str, dict] = {}
 
     only_set = {s.strip() for s in only.split(",")} if only else None
     prev_prog: str | None = None
-    for prog_name, target in poses():
+    todo = poses()
+    if max_n is not None and max_n >= 0:
+        todo = todo[:max_n]
+    for prog_name, target in todo:
         if only_set and prog_name not in only_set:
             continue
         arrived, rb = False, None
@@ -411,6 +414,17 @@ def main() -> int:
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--only", default=None, help="pose id(s), comma-separated: KC03 or KC01,KC02")
     ap.add_argument(
+        "--out",
+        default=None,
+        help="回读结果写哪（默认 OUT_DIR/kin_calib.jsonl）；批量对拍建议另写一个文件，别覆盖既有数据集",
+    )
+    ap.add_argument(
+        "--max",
+        type=int,
+        default=None,
+        help="只跑前 N 个姿态（时段不够时按优先级分批：判定组在前）",
+    )
+    ap.add_argument(
         "--poses",
         default=None,
         help="姿态表 JSONL（每行 id + j_deg[6]）；给了就用文件替掉内置 POSES 表 —— "
@@ -439,7 +453,8 @@ def main() -> int:
         print("connected:", bool(r.IsConnected), flush=True)
         if args.smoke:
             return smoke(r)
-        return run_all(r, args.only)
+        ds = Path(args.out) if args.out else None
+        return run_all(r, args.only, ds, args.max)
     return 0
 
 
