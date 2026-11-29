@@ -263,7 +263,9 @@ def load_poses_full(path: Path) -> list[dict]:
 
 
 # 「回零位」用的姿态（每站前的中转点）——零位永远可达。
-_HOME_POSE = "KC01"
+_HOME_POSE = "HOME"
+# 回零位程序要几个唯一名（每站轮换 ⇒ 永不撞名）
+_HOME_COPIES = 8
 
 POSES_OVERRIDE: list | None = None
 
@@ -310,11 +312,15 @@ def invoke_method(obj, name, *args):
 def gen(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     # **零位程序必备**：批量模式下姿态表来自外部文件（不含 KC01），
-    # 但每站前要回零位 ⇒ 这里无条件额外生成一个零位程序。
-    if not any(n == _HOME_POSE for n, _ in poses()):
-        src = out / f"{_HOME_POSE}.KL"
+    # 但每站前要回零位 ⇒ 这里无条件额外生成零位程序。
+    # ⚠ **唯一名**（2026-11-28 实测）：回零位用固定名 KC01 ⇒ 同名 COPY 不替换
+    # ⇒ 控制器跑的是旧版本（带 WRITE）⇒ 卡在 PAUSED @ 23 ⇒ **占住运动组**
+    # ⇒ 之后每一站都 INTP-313（症状：整批 0 到位）。
+    for i in range(_HOME_COPIES):
+        name = f"{_HOME_POSE}{i:03d}"
+        src = out / f"{name}.KL"
         src.write_text(
-            TEMPLATE.format(name=_HOME_POSE, j1="0.00", j2="0.00", j3="0.00",
+            TEMPLATE.format(name=name, j1="0.00", j2="0.00", j3="0.00",
                             j4="0.00", j5="0.00", j6="0.00"),
             encoding="ascii")
         print(f"wrote {src} (home pose)")
@@ -347,7 +353,7 @@ def compile_all(out: Path) -> int:
         return 1
     todo = list(poses())
     if _HOME_POSE not in pose_ids(todo):
-        todo.append((_HOME_POSE, [0.0] * 6))
+        todo += [(f"{_HOME_POSE}{i:03d}", [0.0] * 6) for i in range(_HOME_COPIES)]
     for it in todo:
         if isinstance(it, dict):
             name = str(it.get("kl") or it.get("id"))
@@ -718,6 +724,12 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
         #     ktrans 遇到下划线直接报 `Id expected.`）⇒ Programs.Item 用它
         # 之前把后两者混成一个 ⇒ COPY 报 "File not found" + Run 报
         # "Program does not exist"，看着像「控制器不认程序」。
+        # ⚠ **两个名字**（2026-11-28 实测）：
+        #   - `prog_name` = **.pc 文件名**（COPY 用它，来自 .KL 文件名）
+        #   - `run_name`  = **控制器注册名**（= .pc 内部程序名，来自 .KL 的
+        #     `PROGRAM` 行）⇒ 两者不同！实测：文件 sem_arm_down_0000.pc 的
+        #     内部程序名是 SEMARMDO0000 ⇒ 用文件名去 Run ⇒
+        #     "Program does not exist"。
         pc_file = prog_name.lower()
         run_name = run_name or prog_name
         # ⚠ KCL 语法：`DELETE FILE MD:<x>.pc`（**不是** `DELETE MD:<x>.pc` ——
@@ -736,7 +748,8 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
                 log.append(f"KCL {cmd!r} ok")
             except Exception as e:  # noqa: BLE001
                 log.append(f"KCL {cmd!r} note {str(e)[:60]}")
-        time.sleep(1.5)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
+        time.sleep(3.0)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
+        #   ⚠ 1.5s 实测不够（间歇性失败：同一目标有时成有时败）⇒ 3.0s
         try:
             invoke_method(r2.Programs.Item(tp_name(run_name)), "Run", -1, 1, 0)
             log.append(f"Run {run_name} fired")
@@ -812,6 +825,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             time.sleep(1.0)
         return False
 
+    home_seq = 0
     for item in todo:
         if isinstance(item, dict):
             prog_name = str(item["id"])
@@ -852,20 +866,28 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # 每站多 ~12s，换来可靠。
             if attempt == 1 and target != [0.0] * 6:
                 home = [0.0] * 6
-                th2 = threading.Thread(target=fire_run, args=(_HOME_POSE, [], prev_prog, _HOME_POSE),
+                home_name = f"{_HOME_POSE}{home_seq % _HOME_COPIES:03d}"
+                home_seq += 1
+                th2 = threading.Thread(target=fire_run, args=(home_name, [], prev_prog, home_name),
                                        daemon=True)
                 th2.start()
                 th2.join(timeout=30)
-                t_home = time.time()
-                while time.time() - t_home < 12:
-                    try:
-                        rb_h = readback(_reconnect())
-                    except Exception:  # noqa: BLE001
-                        rb_h = None
-                    if rb_h and rb_h.get("j_deg") and all(
-                            abs(a - b) <= 0.005 for a, b in zip(rb_h["j_deg"], home)):
-                        break
-                    time.sleep(0.8)
+                # ⚠ **回零位必须确认到位**：没到位就发下一指令 ⇒ 起点不对 ⇒
+                # 运动被拒（INTP-313，无其它信息）⇒ 表现为「间歇性失败」。
+                for _try in range(2):
+                    t_home = time.time()
+                    while time.time() - t_home < 15:
+                        try:
+                            rb_h = readback(_reconnect())
+                        except Exception:  # noqa: BLE001
+                            rb_h = None
+                        if rb_h and rb_h.get("j_deg") and all(
+                                abs(a - b) <= 0.005 for a, b in zip(rb_h["j_deg"], home)):
+                            break
+                        time.sleep(0.8)
+                    else:
+                        continue
+                    break
             # 记下**尝试前**的姿态 ⇒ 之后能判「纹丝不动」
             try:
                 last_j = (readback(_reconnect()) or {}).get("j_deg")
@@ -923,6 +945,10 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 "xyzwpr_f2_config": rb.get("xyzwpr_f2_config"),
                 "xyzwpr_f6": rb.get("xyzwpr_f6"),
                 "xyzwpr_f6_config": rb.get("xyzwpr_f6_config"),
+                # `cfg` 别名：仓库侧 `rgx kin selrate` 读 `cfg` 字段（字符串）。
+                # ⚠ 口径：控制器给的是 `N U T, 0, 0, 1` 这种带逗号的串 ⇒ 取前三段。
+                "cfg": (str(rb.get("xyzwpr_f2_config") or "").split(",")[0].strip()
+                        or None),
                 "arrived": arrived,
                 "frame_ctx": rb.get("frame_ctx"),
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
