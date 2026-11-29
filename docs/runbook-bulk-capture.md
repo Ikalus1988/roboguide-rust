@@ -99,6 +99,29 @@ rgx kin selrate --samples D:/roboguide-rust-data/kin_calib/bulk_slot2.jsonl \
 
 ---
 
+## 2·五、采集前必须做的两件事（2026-11-29 实测；不做 ⇒ 运动被静默拒绝）
+
+1. **关掉 TP 客户端**：ROBOGUIDE 主窗口里那个**内嵌 IE 面板**（子窗口类名
+   `Internet Explorer_Server`）就是 TP 网页客户端 ⇒ 它**持有控制权** ⇒ 外部程序运动被拒
+   （logfile/程序回执：`MCTL-001 TP is enabled`）。⇒ 关掉它（`WM_CLOSE`）再采。
+   *判据*：采第一站时若机器人**纹丝不动且无报警**，先查这条。
+2. **别删控制器镜像**：镜像（`Robot_1/cmosimg.bin` / `fromimg.bin`）带**机器人专属的伺服/运动
+   配置**；删掉让 FRVRC 从媒体基镜像重建 ⇒ 得到**通用控制器** ⇒ logfile 刷
+   `cannot find $MOR_GRP[1].$SVOFF` ⇒ **运动被静默拒绝**（程序 ABORT 在 MOVE 那行、无报警），
+   **比原来更糟**。⇒ 要恢复就恢复**原镜像**。
+
+★ **GUI 崩 ≠ 不能采**：ROBOGUIDE 的冷启动可能崩在
+`Invalid variable name.`（控制器缺 `$UTOOL`/`$UFRAME` 用户坐标系 ⇒ Jog 监视器读不到），
+但**控制器是独立进程**（`frvirtual.exe`）⇒ COM + ktrans + UD1 依然全通 ⇒ **照常能采**。
+⇒ **判断「能不能采」只看控制器，别看 GUI。**
+
+### 2·六、开工位只能用 GUI（命令行不可行）
+
+`/WC:` 的路径**含空格**时，`ROBOGUIDE.exe` 会**吞掉引号** ⇒ 报「输入了不正确的指令行」。
+⇒ 无参启动 ROBOGUIDE → 「最近使用的工作单元」卡片**双击**打开。
+
+---
+
 ## 3. 出故障怎么办
 
 | 现象 | 处理 |
@@ -108,6 +131,12 @@ rgx kin selrate --samples D:/roboguide-rust-data/kin_calib/bulk_slot2.jsonl \
 | 某些姿态 `arrived=false` | 多半是**超限位或路径不可达** ⇒ 记下 id，从 `index.jsonl` 里去掉它们再续跑（回读是**一姿一写**的，中断不丢已采） |
 | 中途控制器死了 | 重新跑同一条命令即可：已采到的会被合并保留（`arrived=true` 的记录优先） |
 | `rgx` 报 `INVALID ...config_convention.json` | 约定文件没按 §0.② 生成 ⇒ 重跑那条命令 |
+| 机器人**纹丝不动、无报警**、程序 `ABORTED @ Line 22`（MOVE 那行） | ①TP 客户端还连着（`MCTL-001 TP is enabled`）⇒ 关 IE 面板；②起点姿态走不通（伸展/折叠）⇒ 先回零位；③控制器是**通用镜像**（logfile 刷 `cannot find $SVOFF`）⇒ 恢复原镜像 |
+| `Program does not exist` | 用**注册名**（程序内部名）而不是 `.pc` 文件名去 Run（两者不同！） |
+| `ktrans` 报 `Id expected.` | FANUC TP **程序名不允许下划线** ⇒ 用纯字母数字（≤12 字符） |
+| `COPY UD1:...` 报 `File not found` | UD1 缺件 ⇒ 先 `--stage-ud1` 把 `.pc` 拷进工位 `Robot_1/UD1` |
+| `File not found` / 跑的是别的程序 | 同名 `COPY OVERWRITE` 不一定替换 ⇒ **每站用唯一程序名**（生成器已发 `prog`/`kl` 字段） |
+| 旧程序没被替换 | KCL 删程序要用 **`DELETE FILE MD:<x>.pc`**（不是 `DELETE MD:<x>.pc`） |
 
 ---
 
