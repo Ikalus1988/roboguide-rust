@@ -568,12 +568,93 @@ def preflight(r) -> int:
 _RB_ERR_SHOWN: list = []
 
 
-def _reconnect():
-    """新建一条 COM 连接（主线程那条可能已被后台线程的 CoUninitialize 弄失效）。"""
+class ControllerConn:
+    """COM 连接**复用器**（2026-11-30 修进程泄漏）。
+
+    为什么要有它：旧写法每次回读都 `Dispatch` 一条新连接
+    （`readback(_reconnect())`）⇒ 每站（到位窗口 30s、1s 一次回读 + 等静止
+    窗口 40s）能攒出几十条连接，跑 1000 点就是几万条 ⇒ 机器上会留下一堆
+    `frrobot.exe`（实测跑完剩 9 个，handoff §十八 已记为待修）。
+
+    口径：
+      - **一条连接跑完整批**，回读直接复用；
+      - 读失败（连接被后台线程的 CoUninitialize 弄失效是已知情形）才**重建**
+        一次再读 ⇒ 既不复用死连接，也不每次都新建；
+      - `close()` 显式释放（收尾时调用，别让进程留在机器上）。
+
+    工厂可注入（`factory=`）⇒ 能在**不接控制器**的情况下测（见
+    `scripts/test_com_conn_reuse.py`）。
+    """
+
+    def __init__(self, factory=None):
+        self._factory = factory or _default_conn_factory
+        self._conn = None
+        self.created = 0
+
+    def get(self):
+        """当前连接（没有就建一条）。"""
+        if self._conn is None:
+            self._conn = self._factory()
+            self.created += 1
+        return self._conn
+
+    def invalidate(self):
+        """丢弃当前连接（下次 get 会重建）。"""
+        conn, self._conn = self._conn, None
+        release_conn(conn)
+
+    def close(self):
+        """显式释放（收尾用）。"""
+        self.invalidate()
+
+
+def _default_conn_factory():
+    """默认连接工厂：连本机虚拟控制器。"""
     import win32com.client
     r = win32com.client.Dispatch("FRRobot.FRCRobot")
     r.ConnectEx("localhost", False, 5, 2.0)
     return r
+
+
+def release_conn(conn) -> None:
+    """尽最大努力释放一条 COM 连接（best-effort，不抛）。"""
+    if conn is None:
+        return
+    try:
+        ole = getattr(conn, "_oleobj_", None)
+        if ole is not None:
+            ole.Release()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# 批内共享的一条连接（run_all 用它；测试里另建自己的实例）。
+CONN = ControllerConn()
+
+
+def _reconnect():
+    """新建一条 COM 连接（主线程那条可能已被后台线程的 CoUninitialize 弄失效）。
+
+    ⚠ **新代码请用 `readback_safe(CONN)`**：这个函数每次都新建连接，
+    反复调用会漏进程（见 `ControllerConn` 的说明）。它只留给「确实要一条
+    全新连接」的场景。
+    """
+    return _default_conn_factory()
+
+
+def readback_safe(conn, retries: int = 1) -> dict | None:
+    """回读；连接失效就重建一次再读（不复用死连接，也不每次新建）。
+
+    返回 `None` 表示这次没读到（调用方按「姿态没到」处理）。
+    """
+    for attempt in range(retries + 1):
+        try:
+            return readback(conn.get())
+        except Exception:  # noqa: BLE001
+            if attempt >= retries:
+                return None
+            conn.invalidate()
+    return None
 
 
 def readback(r) -> dict:
@@ -784,6 +865,8 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
     except Exception as e:  # noqa: BLE001
         log.append(f"fire FAIL {type(e).__name__} {str(e)[:80]}")
     finally:
+        # 释放这条连接（每次发射一条 ⇒ 跑 1000 点就是 1000 条 ⇒ 会漏进程）
+        release_conn(locals().get("r2"))
         pythoncom.CoUninitialize()
 
 
@@ -841,7 +924,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         while time.time() - t0 < max_s:
             if not active_tasks():
                 try:
-                    j = (readback(_reconnect()) or {}).get("j_deg")
+                    j = (readback_safe(CONN) or {}).get("j_deg")
                 except Exception:  # noqa: BLE001
                     j = None
                 if j and last is not None and j == last:
@@ -907,7 +990,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     t_home = time.time()
                     while time.time() - t_home < 15:
                         try:
-                            rb_h = readback(_reconnect())
+                            rb_h = readback_safe(CONN)
                         except Exception:  # noqa: BLE001
                             rb_h = None
                         if rb_h and rb_h.get("j_deg") and all(
@@ -934,7 +1017,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     break
             # 记下**尝试前**的姿态 ⇒ 之后能判「纹丝不动」
             try:
-                last_j = (readback(_reconnect()) or {}).get("j_deg")
+                last_j = (readback_safe(CONN) or {}).get("j_deg")
             except Exception:  # noqa: BLE001
                 last_j = None
             log: list[str] = []
@@ -951,11 +1034,13 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # 中途姿态）。⇒ 30s。
             while time.time() - t0 < 30:
                 try:
-                    # ⚠ **每次回读都新建连接**：主线程那条连接在后台线程反复
-                    # CoInitialize/CoUninitialize 之后可能失效（2026-11-28 实测：
-                    # 手工每次新建连接就读得到，脚本用旧连接就一直 j=None）。
-                    # 别把「连接死了」误读成「姿态没到」。
-                    rb = readback(_reconnect())
+                    # ⚠ **连接复用，失败才重建**（2026-11-30 修进程泄漏）：
+                    # 旧写法每次回读都新建一条 COM 连接 ⇒ 一站能攒几十条
+                    # ⇒ 跑 1000 点会漏几百个 `frrobot.exe`。现在复用批内那条
+                    # 连接；读不到就重建一次（后台线程反复 CoInitialize/
+                    # CoUninitialize 会把主线程那条连接弄失效，这是已知情形）
+                    # ⇒ 别把「连接死了」误读成「姿态没到」。
+                    rb = readback_safe(CONN)
                 except Exception as e:  # noqa: BLE001
                     rb = None
                     print(f"  [readback err] {type(e).__name__}: {str(e)[:200]}", flush=True)
@@ -1059,6 +1144,9 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
     ok = sum(1 for v in results.values() if v.get("arrived"))
     print(f"\ndataset: {dataset}  merged={len(merged)}  "
           f"this-run={len(results)}  arrival-verified={ok}")
+    # 收尾：释放批内那条 COM 连接（别把 `frrobot.exe` 留在机器上）。
+    CONN.close()
+    print(f"COM 连接：整批复用 {CONN.created} 条（复用器计数），已释放", flush=True)
     return 0 if (results and ok == len(results)) else 1
 
 
