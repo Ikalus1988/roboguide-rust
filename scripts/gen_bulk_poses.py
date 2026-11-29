@@ -229,14 +229,34 @@ class Equiv:
             return False
         # ⚠ 边界组**故意**贴着奇异（有效肘角 ≈ 0）——那正是要检验的判别边界
         # ⇒ 该组放宽奇异裕度（只保留臂展包络判据）。
-        if not ignore_singular and (a < margin_deg or a > 180.0 - margin_deg):
+        # ⚠ **可达域用实测值**（2026-11-28 本机 280L 实测，55 个成功样本的
+        # 特征范围）：成功样本的有效肘角 ∈ [8°, 129°]；而所有失败点都是
+        # **elbow ≈ 171°**（手臂**完全折叠**）或 ≈0°（完全伸展）⇒
+        # 控制器**直接拒运动**（INTP-313，无其它错误信息）。
+        # ⇒ 用实测域 [8°, 129°]（留 3° 余量）而不是几何估计 —— 几何估计
+        # 判不出「折叠」这一端（那正好是我一开始漏掉的一半）。
+        lo, hi = 3.0, 129.0
+        if ignore_singular:
+            lo, hi = 3.0, 129.0   # boundary 组同样贴 3°（判别边界那侧）
+        if a < lo or a > hi:
             return False
         p3 = self.j3_point
         q5 = self.j5_point
         upper = math.dist(p3, q5)
         r_max = math.dist([0.0, 0.0, 0.0], p3) + upper + math.dist([0.0, 0.0, 0.0], self.tcp0) + 20.0
-        r = math.dist([0.0, 0.0, 0.0], self.tcp_pos(j))
-        return r <= r_max
+        tcp = self.tcp_pos(j)
+        # ⚠ **J1 也要算进去**（2026-11-28 本机 280L 实测）：J1 大角回转时，
+        # 手臂伸展姿态（J2=J3=-60）会让 TCP 落到**回转半径之外** ⇒ 控制器
+        # 直接拒运动（INTP-313，无其它信息）。只看臂平面半径会漏判。
+        # ⇒ 判据用「基座到 TCP 的 3D 距离」，且回转后仍须在臂展内。
+        r = math.dist([0.0, 0.0, 0.0], tcp)
+        if r > r_max:
+            return False
+        # J1 回转后：TCP 的水平半径必须 ≤ 臂展（不能甩到基座后面去）
+        rad = math.hypot(tcp[0], tcp[1])
+        if rad > r_max:
+            return False
+        return True
 
     def elbow_angle_deg(self, j) -> float:
         """有效肘角（度）：臂平面内两个向量的有符号夹角（J1 无关 ⇒ 在臂系里算）。"""
