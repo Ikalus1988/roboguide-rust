@@ -27,6 +27,8 @@ Usage:
 
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -34,9 +36,80 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-KTRANS = Path(r"D:\program\roboguide\WinOLPC\bin\ktrans.exe")
-OUT_DIR = Path(r"D:\roboguide-rust-data\kin_calib")
-BUILD_DIR = Path(r"D:\roboguide-rust\build\kincalib")
+# Windows 控制台默认 GBK ⇒ 打印非 ASCII 会 UnicodeEncodeError（2026-11-28 实测，
+# 脚本里一个「⚠」就让 preflight 崩在最后一行）。其它脚本早就 reconfigure 过，
+# 这里漏了 ⇒ 补上（errors="replace" 保证任何字符都不会把采集链打断）。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _find_ktrans() -> Path:
+    """ktrans 路径**不写死**（2026-11-28 修正）。
+
+    原先把 `D:\\program\\roboguide\\WinOLPC\\bin\\ktrans.exe` 写死 —— 那只是
+    某台机器的安装布局；换机/换装路径就直接 `FAIL ktrans not found`，
+    采集链整条废掉（而人只会以为「控制器坏了」）。现在按优先级探测：
+
+      1. 环境变量 `RGX_KTRANS`（显式覆盖，最优先）
+      2. `D:\\program\\fanuc roboguide\\WinOLPC\\bin\\ktrans.exe`（本机布局）
+      3. `D:\\program\\roboguide\\WinOLPC\\bin\\ktrans.exe`（旧布局，留兼容）
+      4. 注册表 / 常见安装根下递归找 `ktrans.exe`
+
+    找谁都一样：ktrans 只做 .KL → .pc 编译，与机型无关。
+    """
+    env = os.environ.get("RGX_KTRANS")
+    if env:
+        return Path(env)
+    for cand in (
+        r"D:\program\fanuc roboguide\WinOLPC\bin\ktrans.exe",
+        r"D:\program\roboguide\WinOLPC\bin\ktrans.exe",
+        r"C:\Program Files\FANUC\Roboguide\WinOLPC\bin\ktrans.exe",
+    ):
+        p = Path(cand)
+        if p.exists():
+            return p
+    for root in (Path("D:/program"), Path("C:/Program Files/FANUC")):
+        if not root.exists():
+            continue
+        for p in root.glob("**/WinOLPC/bin/ktrans.exe"):
+            return p
+    # 全都找不到 ⇒ 回落到首选路径，让报错信息指向它（compile_all 会判 FAIL）
+    return Path(r"D:\program\fanuc roboguide\WinOLPC\bin\ktrans.exe")
+
+
+def _default_out_dir() -> Path:
+    env = os.environ.get("RGX_KIN_DATA")
+    if env:
+        return Path(env)
+    for cand in (Path(r"D:\roboguide-rust-data\kin_calib"),
+                 Path("D:/roboguide-rust-data/kin_calib")):
+        if cand.parent.exists():
+            return cand
+    return Path("kin_calib")
+
+
+def _default_build_dir() -> Path:
+    env = os.environ.get("RGX_KIN_BUILD")
+    if env:
+        return Path(env)
+    for cand in (Path(r"D:\roboguide-rust\build\kincalib"),
+                 Path("D:/roboguide-rust/build/kincalib")):
+        if cand.parent.exists():
+            return cand
+    # 仓根旁边的 build/（本机仓在 C:\Users\Eric Jia\roboguide-rust）
+    here = Path.cwd()
+    for up in (here, *here.parents):
+        cand = up / "build" / "kincalib"
+        if (up / ".git").exists() or (up / "Cargo.toml").exists():
+            return cand
+    return Path("build/kincalib")
+
+
+KTRANS = _find_ktrans()
+OUT_DIR = _default_out_dir()
+BUILD_DIR = _default_build_dir()
 
 # 目标取自 Cindy 的标定规格（issue #2 评论）：零位 + 单轴 ±30/±60 +
 # J2/J3 联动点。相邻目标位移全部 >=20°（零位移死区 >=0.01°，G23 教训
@@ -135,9 +208,15 @@ BEGIN
   ra[6] = {j6}
   CNV_REL_JPOS(ra, jp, st)
   MOVE TO jp
-  WRITE('{name}-AT-POSE', CR)
 END {name}
 """
+# ⚠ **不要加 WRITE**：2026-11-28 本机实测（L10SIM_PNS02）——
+# 控制台是**死壳**（从未配 KCL/CRT ⇒ `SHOW PROGRAM` 无回显）⇒ `WRITE` 把程序
+# 卡在 **PAUSED**（PRGSTATE 实锤：`[1] KC01 PAUSED ← KC01:23`，而第 23 行正是
+# WRITE）⇒ 任务不 END ⇒ **占住运动组** ⇒ 之后每个程序都
+# `INTP-313 (…, 22) Motion statement failed` + `PROG-040 Already locked by other task`。
+# 到位判据用**回读关节角**（readback）而不是程序自报 ⇒ 删掉 WRITE 无损失。
+# （另一台机器控制台是活的，加 WRITE 也不坏；但两边统一不加更稳。）
 
 
 def load_poses(path: Path) -> list[tuple[str, list[float]]]:
@@ -218,6 +297,169 @@ def compile_all(out: Path) -> int:
     return 0
 
 
+def controller_identity() -> dict:
+    """当前连着的控制器**是谁**：机型 / 工位 / 控制器 PID。
+
+    为什么必须有（2026-11-28 实测踩出来的）：
+    `ConnectEx("localhost")` 连的是**本机此刻活着的那个虚拟控制器**，而本机
+    可以同时躺着多台不同机型的工位（实测：`L10SIM_PNS02` = M-900iB/**280L**，
+    而 330L 的工位在另一台机器上）。一旦在这台机上采了数据却当 330L 用，
+    后面所有 FK/IK 数字都会「看起来很对但全错」——**最坏的一类错**：
+    不报错，只是错。所以每次采集都必须把身份写进数据行，让证据自带出处，
+    并且在采集前就能拒跑。
+
+    身份来源（都不写死）：
+      - 工位目录：按 `Robot_1/services.txt` 的 `ROBOGUIDE (pid)` 认领
+        ⇒ pid 与运行中的 RGCore 对上 ⇒ 那个工位就是当前控制器的主人。
+      - 机型：工位的 `*.frw` 里 `ModelName="..."`（厂商签发，权威）。
+
+    读不到就如实标 None（**不猜**），由闸门决定放不放行。
+    """
+    ident: dict = {"workcell": None, "model_name": None, "controller_pid": None,
+                   "services": None}
+    pid = None
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq RGCore.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r'"RGCore\.exe","(\d+)"', out)
+        if m:
+            pid = int(m.group(1))
+    except Exception:  # noqa: BLE001
+        pid = None
+    ident["controller_pid"] = pid
+    roots = [Path(r"C:\Users\Eric Jia\OneDrive\Documents\My Workcells")]
+    wc_env = os.environ.get("RGX_WORKCELLS")
+    if wc_env:
+        roots.append(Path(wc_env))
+    for root in roots:
+        if not root.exists():
+            continue
+        try:
+            cells = sorted(p for p in root.iterdir() if p.is_dir())
+        except Exception:  # noqa: BLE001
+            continue
+        for cell in cells:
+            svc = cell / "Robot_1" / "services.txt"
+            if not svc.exists():
+                continue
+            try:
+                txt = svc.read_text(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                continue
+            m = re.search(r"ROBOGUIDE \(pid\)\s*:\s*(\d+)", txt)
+            if not m:
+                continue
+            if pid is not None and int(m.group(1)) != pid:
+                continue
+            ident["workcell"] = str(cell)
+            ident["services"] = str(svc)
+            for frw in cell.glob("*.frw"):
+                try:
+                    raw = frw.read_bytes()
+                except Exception:  # noqa: BLE001
+                    continue
+                mm = re.search(rb'ModelName="([^"]+)"', raw)
+                if mm:
+                    ident["model_name"] = mm.group(1).decode("utf-8", "replace")
+            break
+        if ident["workcell"]:
+            break
+    return ident
+
+
+def check_model_gate(expect: str | None, ident: dict) -> bool:
+    """机型闸门：期望机型与当前控制器机型不符 ⇒ 拒跑（除非显式 --force）。
+
+    口径：`expect` 形如 `M-900iB/330L`；与 `ModelName` 做**子串双向匹配**
+    （`ModelName` 可能是 `M-900iB/280L` 这种带机型族前缀的形式）。
+    """
+    if not expect:
+        return True
+    got = ident.get("model_name") or ""
+    ok = expect.lower() in got.lower() or (got and got.lower() in expect.lower())
+    if ok:
+        print(f"MODEL-GATE OK: 当前控制器机型 = {got}（期望 {expect}）")
+        return True
+    print(f"MODEL-GATE FAIL: 当前控制器机型 = {got or '(未识别)'}，期望 {expect}",
+          file=sys.stderr)
+    print("  ⇒ 采到的数据会被当成期望机型的证据用（最坏的一类错：不报错、只是错）。",
+          file=sys.stderr)
+    print(f"  ⇒ 工位 = {ident.get('workcell')}，控制器 pid = {ident.get('controller_pid')}",
+          file=sys.stderr)
+    print("  ⇒ 要么换到正确机型的工位，要么显式 --force（并在文档里写明用的是哪台）。",
+          file=sys.stderr)
+    return False
+
+
+def controller_reset(r) -> bool:
+    """清控制器错误态（MCTL-003）——**跑之前必做**。
+
+    2026-11-28 本机实测：`Run` 发射成功但**机器人纹丝不动**，logfile 实锤
+    ```
+    INTP-313 (KC01, 22) Motion statement failed
+    MCTL-003 system is in error status
+    ```
+    根因：控制器停在**错误态**⇒ 运动语句直接被拒。执行 `RESET` 后**同一个
+    程序立刻跑通**（3 秒到位、logfile 干净）。
+
+    ⚠ 这一条很容易被误读成「控制器坏了 / 机型不对 / 程序不对」—— 实际
+    只是「上次留下的错误态没清」。所以它必须是采集链的**固定前置**，
+    而不是「出错了再补救」。
+    """
+    ok = True
+    for cmd in ("RESET", "RESET"):
+        try:
+            r.KCL(cmd, 3.0)
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"KCL {cmd} ERR {str(e)[:80]}", flush=True)
+    time.sleep(0.5)
+    print("controller RESET done", flush=True)
+    return ok
+
+
+def preflight(r) -> int:
+    """采集前体检（一条命令回答「这台机器能不能采」）：
+
+      1. 身份（机型/工位/pid）
+      2. ktrans 可用（.KL → .pc）
+      3. COM 连得上 + 读得到位姿
+      4. 错误态清零（RESET）
+      5. 报「结论」：可采 / 不可采（不可采要说清为什么）
+
+    换机器、换机型、换工位之后**先跑这个**——比直接开跑失败再猜快得多。
+    """
+    print("== 1 身份"); ident = controller_identity()
+    print("  ", json.dumps(ident, ensure_ascii=False))
+    print("== 2 ktrans")
+    print("   path:", KTRANS, "exists:", KTRANS.exists())
+    print("== 3 COM + 回读")
+    try:
+        g = r.CurPosition.Group(1, 0)
+        try:
+            g.Refresh()
+        except Exception:  # noqa: BLE001
+            pass
+        f = g.Formats(9)
+        j = [round(float(f.Item(i)), 4) for i in range(1, 7)]
+        c = g.Formats(2)
+        xyz = [round(float(getattr(c, a)), 4) for a in ("X", "Y", "Z")]
+        wpr = [round(float(getattr(c, a)), 4) for a in ("W", "P", "R")]
+        print(f"    j={j}  xyz={xyz} wpr={wpr} cfg={str(c.Config)!r}")
+    except Exception as e:  # noqa: BLE001
+        print("    READ FAIL:", str(e)[:120])
+        print("PREFLIGHT: NOT-READY（读不到位姿 ⇒ 不能采）")
+        return 1
+    print("== 4 RESET")
+    controller_reset(r)
+    print("== 5 结论")
+    print(f"PREFLIGHT: READY  机型={ident.get('model_name')} "
+          f"工位={ident.get('workcell')} ktrans={'OK' if KTRANS.exists() else 'MISSING'}")
+    print("  ⚠ 采集前请确认：期望机型 == 实际机型（--expect-model 会在不符时拒跑）。")
+    return 0
+
+
 def readback(r) -> dict:
     """关节 + 两种笛卡尔口径全记（Formats(2/6) 具体语义差异留给差分侧）。
 
@@ -260,12 +502,61 @@ def readback(r) -> dict:
     return out
 
 
+def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
+    """开局清扫：把**所有**本表里的程序都 ABORT 一遍。
+
+    为什么必须（2026-11-28 本机实测）：一个跑完的程序会以
+    `PAUSED ← KCxx:23`（第 23 行 = `END`）的形态**留在任务表里** ⇒ 它
+    **持着运动组** ⇒ 之后任何程序的 MOVE 都
+    `INTP-313 Motion statement failed` + `PROG-040 Already locked by other task`。
+
+    而采集脚本原本只 ABORT「当前站 + 上一站」⇒ **上一轮/上一次会话的残留**
+    根本没人清 ⇒ 看起来像「控制器坏了」，其实是「自己的旧任务还占着位子」。
+
+    判据：清扫后 `robot_ops --abort-all --dry-run` 里不应再有本表程序处于
+    PAUSED/RUNNING。
+    """
+    n = 0
+    for name in prog_names:
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            try:
+                r = win32com.client.Dispatch("FRRobot.FRCRobot")
+                r.ConnectEx("localhost", False, 5, 2.0)
+                for cmd in (f"ABORT {name}", "RESET"):
+                    try:
+                        r.KCL(cmd, 3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                n += 1
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as e:  # noqa: BLE001
+            if log is not None:
+                log.append(f"sweep {name} ERR {str(e)[:60]}")
+    if log is not None:
+        log.append(f"swept {n} programs")
+    print(f"sweep: aborted {n} stale program tasks", flush=True)
+    return n
+
+
 def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> None:
     """fresh COM connection per attempt (main-thread object is apartment-bound).
 
     配方 = g23_com_run.py 原方：ABORT 前任务（不杀则占运动组 → 后续 MOVE TO
     报 INTP-313）→ DELETE MD: 旧件 → COPY → Run。"Task is not found" 是
     ABORT 的常态回包，不是错误。
+
+    ⚠ **2026-11-28 本机实测补的三条**（都是“看起来像控制器坏了”的坑）：
+      1. **RESET 必须在每次 Run 之前**：控制器一旦进 `MCTL-003 system is in
+         error status`，运动语句被直接拒（`INTP-313`），且不会自愈。
+      2. **COPY 之后不能立刻 Run**：新注册的 .pc 还没装载完，立刻 Run 会
+         `PROG-040 Already locked by other task` ⇒ 需要等一拍（~1.5s）。
+      3. **不能有 PAUSED 的残留任务**：任务 PAUSED 就占着运动组 ⇒ 下一个
+         程序必 INTP-313。（PAUSED 的成因：程序里的 `WRITE` 打在死壳控制台
+         上 ⇒ 程序不 END。TEMPLATE 已去掉 WRITE。）
     """
     import pythoncom
     pythoncom.CoInitialize()
@@ -277,6 +568,7 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> No
             cmds.append(f"ABORT {prev_prog}")
         cmds += [f"DELETE MD:{prog_name.lower()}.pc",
                  f"COPY UD1:{prog_name.lower()}.pc MD: OVERWRITE",
+                 "RESET",            # ← 清 MCTL-003，否则 MOVE 直接 INTP-313
                  "SET VAR $RMT_MASTER=1"]
         for cmd in cmds:
             try:
@@ -284,6 +576,7 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> No
                 log.append(f"KCL {cmd!r} ok")
             except Exception as e:  # noqa: BLE001
                 log.append(f"KCL {cmd!r} note {str(e)[:60]}")
+        time.sleep(1.5)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
         try:
             invoke_method(r2.Programs.Item(prog_name), "Run", -1, 1, 0)
             log.append(f"Run {prog_name} fired")
@@ -304,7 +597,8 @@ def smoke(r) -> int:
     return 0 if ok else 1
 
 
-def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None = None) -> int:
+def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None = None,
+            ident: dict | None = None) -> int:
     import win32com.client  # noqa: F401  (parent already imported via Dispatch)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     dataset = dataset or (OUT_DIR / "kin_calib.jsonl")
@@ -315,6 +609,10 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
     todo = poses()
     if max_n is not None and max_n >= 0:
         todo = todo[:max_n]
+    # 开局清扫：上一轮/上一次会话残留的 PAUSED 任务会**占住运动组**
+    # ⇒ 不清的话，后面每一站都会 INTP-313 + PROG-040（看着像控制器坏了）。
+    sweep_log: list[str] = []
+    sweep_abort([n for n, _ in todo], sweep_log)
     for prog_name, target in todo:
         if only_set and prog_name not in only_set:
             continue
@@ -356,6 +654,11 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "source": "FRRobot.FRCRobot COM CurPosition.Group(1)",
             }
+            # **身份随行**：证据自带出处（哪台控制器、哪个机型、哪个工位）。
+            # 缺了它，采错机型的数据会「看起来很对但全错」——
+            # 事后没人能分辨那份数据是哪台机器采的。
+            if ident:
+                rec["identity"] = ident
             results[prog_name] = rec
             print(f"  {prog_name} -> j={rec['j_deg']} "
                   f"f2={rec['xyzwpr_f2']} f6={rec['xyzwpr_f6']}", flush=True)
@@ -430,6 +733,27 @@ def main() -> int:
         help="姿态表 JSONL（每行 id + j_deg[6]）；给了就用文件替掉内置 POSES 表 —— "
              "批量对拍点用 scripts/gen_bulk_poses.py 产的 index.jsonl",
     )
+    ap.add_argument(
+        "--expect-model",
+        default=None,
+        help="期望机型（如 M-900iB/330L）：与当前控制器的实际机型不符就**拒跑**。"
+             "采错机型不报错、只是错 ⇒ 用闸门把它挡在采集之前。",
+    )
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="机型不符仍然采集（须在文档里写明用的是哪台机器）",
+    )
+    ap.add_argument(
+        "--identity",
+        action="store_true",
+        help="只打印当前控制器的身份（机型/工位/pid）就退出 —— 采集前的体检",
+    )
+    ap.add_argument(
+        "--preflight",
+        action="store_true",
+        help="采集前体检：身份 + ktrans + COM 回读 + RESET ⇒ 可采/不可采",
+    )
     args = ap.parse_args()
 
     global POSES_OVERRIDE
@@ -446,6 +770,19 @@ def main() -> int:
     if args.compile:
         if compile_all(BUILD_DIR) != 0:
             return 1
+    if args.smoke or args.run or args.identity or args.preflight:
+        ident = controller_identity()
+        print("controller identity:", json.dumps(ident, ensure_ascii=False), flush=True)
+        if args.identity:
+            return 0
+        if not check_model_gate(args.expect_model, ident) and not args.force:
+            return 2
+    if args.preflight:
+        import win32com.client
+        r = win32com.client.Dispatch("FRRobot.FRCRobot")
+        r.ConnectEx("localhost", False, 5, 2.0)
+        print("connected:", bool(r.IsConnected), flush=True)
+        return preflight(r)
     if args.smoke or args.run:
         import win32com.client
         r = win32com.client.Dispatch("FRRobot.FRCRobot")
@@ -454,7 +791,7 @@ def main() -> int:
         if args.smoke:
             return smoke(r)
         ds = Path(args.out) if args.out else None
-        return run_all(r, args.only, ds, args.max)
+        return run_all(r, args.only, ds, args.max, ident)
     return 0
 
 
