@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""生成**独立**的标定/对拍姿态（控制器 .KL 程序 + 清单）。
+
+## 为什么要有这个脚本（第一性原理）
+
+G3.1 的正文是「**1000 点对拍**：位置 ≤0.05mm、姿态 ≤0.01°；IK 选解一致率 ≥95%」。
+我们手上现在的 51 姿**全部参与了等效模型的拟合** ⇒ 用它们自检是**样本内**的
+（残差 0.00005mm 只说明「模型能复现它被拟合出来的点」）⇒ **不构成独立证据**。
+留出验证（同批数据内）能查过拟合，但代替不了「新点上的精度」。
+
+⇒ 所以真正的缺口是：**一批没参与拟合的点**。这个脚本负责生成它们：
+① 排除拟合点；② 系统覆盖关节空间；③ 可复现（固定种子）；④ 顺带生成
+   **构型字母的判定集**（U/D 分歧区、T/B 候选，见下面的分组）。
+
+## 分组（每组解决一个具体问题）
+
+| 组 | 目的 | 采样方式 |
+|---|---|---|
+| `axis` | 每根轴单独动，覆盖多个幅值 | 每轴 ±10/±30/±60/±90（可调） |
+| `pair` | 两轴组合（拟合集里几乎没有组合姿） | 随机取两根轴 |
+| `bulk` | 主体：关节空间随机点（对拍用） | 均匀随机（种子固定） |
+| `ud` | **U/D 分歧区**：负有效肘角但 `J2+J3 ≥ 90` | 手工构造的若干姿态 |
+| `tb` | **T/B 候选**：J3 大（≈+150 邻域）而**腕部姿态各异** | J3∈[120,160] × (J4,J6) 组合 |
+| `j1combo` | **J1 的符号缺口**：J1 与其它轴的组合姿 | J1∈{±150,±60} × 另一轴 |
+
+## 用法
+
+```bash
+# 生成 N 个点（默认 1000），排除拟合集
+python scripts/gen_bulk_poses.py --out <dir> --count 1000 \
+    --fit-set D:/roboguide-rust-data/kin_calib/kin_calib_51poses.jsonl
+
+# 只看统计（不写文件）
+python scripts/gen_bulk_poses.py --out <dir> --count 1000 --dry-run
+
+# 控制器侧跑法（沿用 scripts/kin_calib_sample.py 的流程）：
+#   逐个 .KL 用 ktrans 转成 .pc，再按 kin_calib_sample.py 的 readback 读回
+# 回读后的 jsonl 用它比对：
+rgx kin selrate --samples <回读.jsonl> --equiv <model.json> \
+    --convention <convention.json> --json      # model_ok / model_ori_ok 就是 FK 精度
+```
+
+**关节限位未知**：厂商 def 给的限位不可信（CAD）、手册限位在本仓之外 ⇒ 本脚本
+**默认按保守幅值采样**并在清单里标出「需要人工核对限位」的点；可用 `--limits`
+喂一份限位 JSON（`{"j1": [-180,180], ...}`）来收紧。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+TEMPLATE = """PROGRAM {name}
+%COMMENT = 'bulk kin calib {name} -> [{j1}, {j2}, {j3}, {j4}, {j5}, {j6}]'
+%NOBUSYLAMP
+%NOLOCKGROUP
+%NOPAUSE = COMMAND + TPENABLE + ERROR
+%NOABORT = ERROR + COMMAND
+%ENVIRONMENT uif
+VAR
+  jp : JOINTPOS
+  ra : ARRAY[9] OF REAL
+  st : INTEGER
+BEGIN
+  jp = CURJPOS(0, 0)
+  CNV_JPOS_REL(jp, ra, st)
+  ra[1] = {j1}
+  ra[2] = {j2}
+  ra[3] = {j3}
+  ra[4] = {j4}
+  ra[5] = {j5}
+  ra[6] = {j6}
+  MOVE JOINTPOS(ra, st)
+END
+"""
+
+AXES = ["j1", "j2", "j3", "j4", "j5", "j6"]
+# 保守幅值（未取到手册限位前的默认；用 --limits 收紧）
+DEFAULT_SPAN = {"j1": 170.0, "j2": 120.0, "j3": 150.0, "j4": 170.0, "j5": 120.0, "j6": 170.0}
+AXIS_STEPS = (10.0, 30.0, 60.0, 90.0)
+
+
+def fmt(v: float) -> str:
+    return f"{v:.2f}"
+
+
+def load_fit_set(path: Path | None) -> list[list[float]]:
+    """拟合集（要排除的点）：从采样 jsonl 读 j_deg。"""
+    if path is None or not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        j = obj.get("j_deg")
+        if j and len(j) == 6:
+            out.append([float(x) for x in j])
+    return out
+
+
+def key(j: list[float]) -> tuple:
+    """姿态的量化键（0.01° 分辨率）⇒ 用来判「已在拟合集里」。"""
+    return tuple(round(v / 0.01) for v in j)
+
+
+def clamp_to_limits(j: list[float], limits: dict | None) -> tuple[list[float], list[str]]:
+    """按限位夹紧，并返回被夹的轴（⇒ 需要人工核对的点）。"""
+    if not limits:
+        return j, []
+    clamped = list(j)
+    touched = []
+    for i, name in enumerate(AXES):
+        rng = limits.get(name)
+        if not rng:
+            continue
+        lo, hi = float(rng[0]), float(rng[1])
+        v = clamped[i]
+        nv = max(lo, min(hi, v))
+        if abs(nv - v) > 1e-9:
+            clamped[i] = nv
+            touched.append(name)
+    return clamped, touched
+
+
+def gen_axis_group(span: dict) -> list[tuple[str, list[float]]]:
+    out = []
+    for i, name in enumerate(AXES):
+        for step in AXIS_STEPS:
+            if step > span[name]:
+                continue
+            for sign in (1.0, -1.0):
+                j = [0.0] * 6
+                j[i] = sign * step
+                out.append((f"axis_{name}_{'p' if sign > 0 else 'm'}{int(step)}", j))
+    return out
+
+
+def gen_pair_group(rng: random.Random, span: dict, n: int) -> list[tuple[str, list[float]]]:
+    out = []
+    for k in range(n):
+        a, b = sorted(rng.sample(range(6), 2))
+        j = [0.0] * 6
+        j[a] = round(rng.uniform(-span[AXES[a]], span[AXES[a]]), 2)
+        j[b] = round(rng.uniform(-span[AXES[b]], span[AXES[b]]), 2)
+        out.append((f"pair_{AXES[a]}_{AXES[b]}_{k:04d}", j))
+    return out
+
+
+def gen_bulk_group(rng: random.Random, span: dict, n: int) -> list[tuple[str, list[float]]]:
+    out = []
+    for k in range(n):
+        j = [round(rng.uniform(-span[name], span[name]), 2) for name in AXES]
+        out.append((f"bulk_{k:05d}", j))
+    return out
+
+
+def gen_ud_group() -> list[tuple[str, list[float]]]:
+    """U/D 分歧区：**负有效肘角**但 `J2 + J3 ≥ 90`（旧阈值规则与几何规则在这里打架）。
+
+    有效肘角 = 臂平面内「上臂向量 vs 前臂向量」的有符号夹角；J2 大 ⇒ 上臂朝下 ⇒
+    肘角转负 ⇒ 几何规则判 D；而 `J2+J3` 大 ⇒ 旧阈值规则判 D 之外的情形。
+    这里给出若干组合，让两条规则的分歧区被真实数据覆盖。
+    """
+    out = []
+    combos = [
+        ([0.0, 120.0, 0.0, 0.0, 0.0, 0.0], "J2 大（肘角负）"),
+        ([0.0, 145.0, 0.0, 0.0, 0.0, 0.0], "J2=145（KC48 同类）"),
+        ([0.0, 120.0, 60.0, 0.0, 0.0, 0.0], "J2 大 + J3 正"),
+        ([0.0, 120.0, -60.0, 0.0, 0.0, 0.0], "J2 大 + J3 负"),
+        ([0.0, 100.0, 30.0, 0.0, 0.0, 0.0], "J2+J3=130"),
+        ([0.0, 90.0, 0.0, 0.0, 0.0, 0.0], "J2=90（肘角零附近）"),
+        ([0.0, 60.0, 60.0, 0.0, 0.0, 0.0], "KC12 同类"),
+        ([0.0, 150.0, 30.0, 0.0, 0.0, 0.0], "J2 大 + J3 中"),
+    ]
+    for k, (j, note) in enumerate(combos):
+        out.append((f"ud_{k:02d}", j))
+    return out
+
+
+def gen_tb_group() -> list[tuple[str, list[float]]]:
+    """T/B 候选：**J3 大**而**腕部姿态各异**。
+
+    现有唯一的 B 样本 KC45 的 J4=J5=J6=0 ⇒ 它的腕部姿态与所有 T 样本相同
+    ⇒ 它是**退化点**，说明不了 T/B 到底跟什么有关（J6？J3？）。
+    ⇒ 这里让 J3 大（≈+150 邻域）而腕部（J4/J5/J6）取不同组合：
+    若 B 只看 J3 ⇒ 这些点都是 B；若 B 与 J6 有关 ⇒ 它们会分家 ⇒ **一次采完就能分辨**。
+    """
+    out = []
+    k = 0
+    for j3 in (120.0, 135.0, 150.0, 160.0):
+        for j4, j6 in ((0.0, 0.0), (30.0, 0.0), (0.0, 30.0), (-30.0, 0.0), (0.0, -30.0), (30.0, 30.0)):
+            j = [0.0, 0.0, j3, j4, 0.0, j6]
+            out.append((f"tb_{k:02d}", j))
+            k += 1
+    return out
+
+
+def gen_j1_group() -> list[tuple[str, list[float]]]:
+    """J1 的符号缺口：51 姿里 J1 只有单轴姿 ⇒ 符号只能靠先验。
+
+    这里给 J1=±150/±60 与**其它轴的组合**（J1 与 J2/J3 同时动）⇒
+    组合里 J1 的符号由别的轴的运动方向决定 ⇒ 拟合时不再只能靠单轴先验。
+    """
+    out = []
+    k = 0
+    for j1 in (-150.0, 150.0, -60.0, 60.0):
+        for other, val in ((1, 30.0), (1, -30.0), (2, 30.0), (2, -30.0)):
+            j = [0.0] * 6
+            j[0] = j1
+            j[other] = val
+            out.append((f"j1combo_{k:02d}", j))
+            k += 1
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", required=True, type=Path, help="输出目录")
+    ap.add_argument("--count", type=int, default=1000, help="bulk 随机点数量")
+    ap.add_argument("--seed", type=int, default=20261128, help="随机种子（固定 ⇒ 可复现）")
+    ap.add_argument("--fit-set", type=Path, default=None, help="拟合集 jsonl（这些点会被排除）")
+    ap.add_argument("--limits", type=Path, default=None, help="关节限位 JSON（可选）")
+    ap.add_argument("--dry-run", action="store_true", help="只统计，不写文件")
+    args = ap.parse_args()
+
+    rng = random.Random(args.seed)
+    limits = None
+    if args.limits and args.limits.exists():
+        limits = json.loads(args.limits.read_text(encoding="utf-8"))
+    span = dict(DEFAULT_SPAN)
+    if limits:
+        for name in AXES:
+            if name in limits:
+                lo, hi = abs(float(limits[name][0])), abs(float(limits[name][1]))
+                span[name] = min(span[name], max(lo, hi))
+
+    fit = load_fit_set(args.fit_set)
+    fit_keys = {key(j) for j in fit}
+    print(f"拟合集排除：{len(fit)} 个点（来自 {args.fit_set}）", file=sys.stderr)
+
+    groups: list[tuple[str, list[tuple[str, list[float]]]]] = [
+        ("axis", gen_axis_group(span)),
+        ("pair", gen_pair_group(rng, span, max(20, args.count // 20))),
+        ("ud", gen_ud_group()),
+        ("tb", gen_tb_group()),
+        ("j1combo", gen_j1_group()),
+        ("bulk", gen_bulk_group(rng, span, args.count)),
+    ]
+
+    index = []
+    seen: set[tuple] = set()
+    dup_fit = 0
+    clamped_rows = []
+    for group, items in groups:
+        for name, j in items:
+            k = key(j)
+            if k in fit_keys:
+                dup_fit += 1
+                continue
+            if k in seen:
+                continue
+            seen.add(k)
+            j2, touched = clamp_to_limits(j, limits)
+            if touched:
+                clamped_rows.append((name, touched))
+            index.append({"id": name, "group": group, "j_deg": j2})
+
+    total = len(index)
+    print(f"生成 {total} 个独立点（分组：" + " ".join(f"{g}={len(items)}" for g, items in groups) + "）")
+    print(f"  落在拟合集里被排除：{dup_fit}；组内重复被去重；限位夹紧：{len(clamped_rows)}")
+    if clamped_rows:
+        print("  ⚠ 以下点被限位夹过（需人工核对）：")
+        for name, axes in clamped_rows[:10]:
+            print(f"     {name}: {axes}")
+    if total == 0:
+        print("FAIL 没有可用的点", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        return 0
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "index.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in index) + "\n", encoding="utf-8"
+    )
+    for i, row in enumerate(index):
+        j = row["j_deg"]
+        (args.out / f"{row['id']}.KL").write_text(
+            TEMPLATE.format(
+                name=row["id"].upper(),
+                j1=fmt(j[0]), j2=fmt(j[1]), j3=fmt(j[2]),
+                j4=fmt(j[3]), j5=fmt(j[4]), j6=fmt(j[5]),
+            ),
+            encoding="ascii",
+        )
+    print(f"wrote {args.out/'index.jsonl'} + {total} 个 .KL")
+    print(
+        "控制器侧：逐个 .KL 用 ktrans 转 .pc，再按 scripts/kin_calib_sample.py 的 readback 读回；\n"
+        "          回读 jsonl 交给 `rgx kin selrate --samples … --equiv … --convention … --json`\n"
+        "          ⇒ model_ok / model_ori_ok 就是 FK 精度（门：位置 ≤0.05mm、姿态 ≤0.01°）。"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
