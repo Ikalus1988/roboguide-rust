@@ -840,7 +840,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             continue
         # 换站守卫：先确认机器人已静止
         wait_still()
-        arrived, rb = False, None
+        arrived, rb, good_rb = False, None, None
         # 上一站是否需要先回零位：首站要；上一站没到位也要（起点可能已跑飞）
         need_home = True
         prev_failed = True   # 首站先清一次
@@ -914,9 +914,10 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     print(f"  [readback err] {type(e).__name__}: {str(e)[:200]}", flush=True)
                 if rb and rb.get("j_deg"):
                     last_j = rb["j_deg"]
-                if rb and rb.get("j_deg") and all(
+                if rb and rb.get("j_deg") and len(rb["j_deg"]) == 6 and all(
                         abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
                     arrived = True
+                    good_rb = rb        # ← 记下**判定成功那一刻**的读数
                     break
                 time.sleep(1.0)
             # ⚠ **不要在这里判「不可达」**：2026-11-28 实测，这个判据会**误杀**
@@ -936,6 +937,11 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         need_home = not arrived
         prev_failed = not arrived
 
+        # ⚠ **用判定成功那一刻的读数**（不是最后一次）：控制器异步 ⇒ 判定后
+        # 机器人可能继续动 ⇒ 存最后一帧会得到「关节≠目标却 arrived=True」的
+        # 行 ⇒ 事后对拍会出现莫名其妙的 12mm 残差（2026-11-28 实测）。
+        if good_rb:
+            rb = good_rb
         if rb:
             rec = {
                 "id": prog_name,
