@@ -219,6 +219,79 @@ def gen_j1_group() -> list[tuple[str, list[float]]]:
     return out
 
 
+def build_index(groups, fit_keys):
+    """流水线：去掉落在拟合集里的点 + 组内去重。
+
+    返回 (index, dup_fit, dup_in_group)：后两个是**被丢掉的**计数（自检要看它们非零，
+    否则说明排除/去重逻辑其实没在工作）。
+    """
+    index = []
+    seen: set[tuple] = set()
+    dup_fit = 0
+    dup_in_group = 0
+    for group, items in groups:
+        for name, j in items:
+            k = key(j)
+            if k in fit_keys:
+                dup_fit += 1
+                continue
+            if k in seen:
+                dup_in_group += 1
+                continue
+            seen.add(k)
+            index.append({"id": name, "group": group, "j_deg": list(j)})
+    return index, dup_fit, dup_in_group
+
+
+def self_test() -> int:
+    """生成器自检：① 与拟合集零重叠 ② 组内无重复 ③ 分组齐整 ④ 夹紧生效 ⑤ 可复现。"""
+    fit = [[0.0] * 6, [30.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, -30.0, 0.0, 0.0, 0.0]]
+    fit_keys = {key(j) for j in fit}
+    rng = random.Random(20261128)
+    span = dict(DEFAULT_SPAN)
+    groups = {
+        "axis": gen_axis_group(span),
+        "pair": gen_pair_group(rng, span, 20),
+        "ud": gen_ud_group(),
+        "tb": gen_tb_group(),
+        "j1combo": gen_j1_group(),
+        "bulk": gen_bulk_group(rng, span, 100),
+    }
+    index, dup_fit, dup_in_group = build_index(
+        [(g, items) for g, items in groups.items()], fit_keys
+    )
+    seen = {key(r["j_deg"]) for r in index}
+    problems = []
+    # 排除与去重之后：**与拟合集零重叠**、**组内无重复**
+    if any(key(r["j_deg"]) in fit_keys for r in index):
+        problems.append("流水线之后仍与拟合集重叠")
+    if len(seen) != len(index):
+        problems.append("流水线之后仍有重复")
+    # 原始生成里确实有重叠/重复 ⇒ 证明排除与去重真的在工作
+    if dup_fit == 0 and dup_in_group == 0:
+        problems.append("原始生成里没有重叠/重复 ⇒ 自检测不到排除与去重逻辑")
+    # 分组齐整：ud/tb/j1combo 是人工判定集，数量必须与设计一致
+    if len(groups["ud"]) != 8 or len(groups["tb"]) != 24 or len(groups["j1combo"]) != 16:
+        problems.append("人工判定集的条数与设计不一致")
+    # 夹紧生效
+    limits = {"j1": [-90.0, 90.0]}
+    j, touched = clamp_to_limits([120.0, 0.0, 0.0, 0.0, 0.0, 0.0], limits)
+    if not touched or abs(j[0] - 90.0) > 1e-9:
+        problems.append("限位夹紧没生效")
+    # 可复现：同种子两次生成的集合相同
+    r1 = random.Random(7)
+    r2 = random.Random(7)
+    a = {key(j) for _n, j in gen_bulk_group(r1, span, 50)}
+    b = {key(j) for _n, j in gen_bulk_group(r2, span, 50)}
+    if a != b:
+        problems.append("同种子两次生成不一致（不可复现）")
+    if problems:
+        print("SELF-TEST FAIL: " + "；".join(problems))
+        return 1
+    print(f"SELF-TEST OK（{len(seen)} 个唯一点；六组齐整；夹紧与可复现都过）")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True, type=Path, help="输出目录")
@@ -227,7 +300,11 @@ def main() -> int:
     ap.add_argument("--fit-set", type=Path, default=None, help="拟合集 jsonl（这些点会被排除）")
     ap.add_argument("--limits", type=Path, default=None, help="关节限位 JSON（可选）")
     ap.add_argument("--dry-run", action="store_true", help="只统计，不写文件")
+    ap.add_argument("--self-test", action="store_true", help="跑生成器的自检（去重/排除/分组），不做别的")
     args = ap.parse_args()
+
+    if args.self_test:
+        return self_test()
 
     rng = random.Random(args.seed)
     limits = None
@@ -253,23 +330,13 @@ def main() -> int:
         ("bulk", gen_bulk_group(rng, span, args.count)),
     ]
 
-    index = []
-    seen: set[tuple] = set()
-    dup_fit = 0
+    index, dup_fit, _dup_in_group = build_index(groups, fit_keys)
     clamped_rows = []
-    for group, items in groups:
-        for name, j in items:
-            k = key(j)
-            if k in fit_keys:
-                dup_fit += 1
-                continue
-            if k in seen:
-                continue
-            seen.add(k)
-            j2, touched = clamp_to_limits(j, limits)
-            if touched:
-                clamped_rows.append((name, touched))
-            index.append({"id": name, "group": group, "j_deg": j2})
+    for row in index:
+        j2, touched = clamp_to_limits(row["j_deg"], limits)
+        if touched:
+            clamped_rows.append((row["id"], touched))
+        row["j_deg"] = j2
 
     total = len(index)
     print(f"生成 {total} 个独立点（分组：" + " ".join(f"{g}={len(items)}" for g, items in groups) + "）")
