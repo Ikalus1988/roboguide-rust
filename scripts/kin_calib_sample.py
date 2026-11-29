@@ -239,14 +239,52 @@ def load_poses(path: Path) -> list[tuple[str, list[float]]]:
     return out
 
 
+def load_poses_full(path: Path) -> list[dict]:
+    """读姿态表（保留 `kl` / `prog` 字段）。
+
+    ⚠ **唯一程序名**（2026-11-28 实测）：同名程序的 `COPY ... OVERWRITE`
+    **不一定替换控制器里的旧版本** ⇒ 实测发「零位」却跑到 J2=51.32
+    （跑的是别的程序）⇒ 生成器给每站发唯一名（`kl`/`prog` 字段），
+    采集侧必须用它们（而不是 id）去 COPY/Run。
+    """
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        j = obj.get("j_deg")
+        if not j or len(j) != 6:
+            continue
+        obj["j_deg"] = [float(x) for x in j]
+        obj.setdefault("id", f"P{len(rows):04d}")
+        rows.append(obj)
+    return rows
+
+
 # 「回零位」用的姿态（每站前的中转点）——零位永远可达。
 _HOME_POSE = "KC01"
 
-POSES_OVERRIDE: list[tuple[str, list[float]]] | None = None
+POSES_OVERRIDE: list | None = None
 
 
-def poses() -> list[tuple[str, list[float]]]:
-    """当前姿态表（`--poses` 可覆盖内置 POSES）。"""
+def pose_ids(todo) -> list[str]:
+    """姿态表里的 id 列表（元素可能是 dict 或二元组 ⇒ 两种都认）。"""
+    out = []
+    for it in todo:
+        if isinstance(it, dict):
+            out.append(str(it.get("id", "")))
+        else:
+            out.append(str(it[0]))
+    return out
+
+
+def poses() -> list:
+    """当前姿态表（`--poses` 可覆盖内置 POSES）。
+
+    ⚠ 元素可能是 `(id, j_deg)` 二元组（内置表）也可能是 dict（外部清单，
+    带 `kl`/`prog` 唯一程序名）⇒ 发射时按 dict 取唯一名。
+    """
     return POSES_OVERRIDE if POSES_OVERRIDE is not None else POSES
 
 
@@ -308,10 +346,17 @@ def compile_all(out: Path) -> int:
         print(f"FAIL ktrans not found: {KTRANS}", file=sys.stderr)
         return 1
     todo = list(poses())
-    if not any(n == _HOME_POSE for n, _ in todo):
+    if _HOME_POSE not in pose_ids(todo):
         todo.append((_HOME_POSE, [0.0] * 6))
-    for name, _ in todo:
+    for it in todo:
+        if isinstance(it, dict):
+            name = str(it.get("kl") or it.get("id"))
+        else:
+            name = str(it[0])
         kl = out / f"{name}.KL"
+        if not kl.exists():
+            print(f"skip {name}: {kl} 不存在（批量模式由生成器编译）", flush=True)
+            continue
         r = subprocess.run([str(KTRANS), str(kl)], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=60, cwd=out)
         # .pc 文件名 = **.KL 文件名**（ktrans 按文件名落盘，不按程序名）
@@ -541,6 +586,21 @@ def readback(r) -> dict:
     return out
 
 
+def _web_port() -> int:
+    """当前工位的 Web Server 端口（从 services.txt 取，不写死）。"""
+    try:
+        ident = controller_identity()
+        svc = ident.get("services")
+        if svc and Path(svc).exists():
+            txt = Path(svc).read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"Web Server\s*:\s*(\d+)", txt)
+            if m:
+                return int(m.group(1))
+    except Exception:  # noqa: BLE001
+        pass
+    return 80
+
+
 def _http_prgstate(host: str, port: int, timeout: float = 8.0) -> str:
     """读 `GET /MD/PRGSTATE.DG`（HTTP，免凭据）并剥掉网页外壳。
 
@@ -584,7 +644,8 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
             port = int(m.group(1)) if m else 80
             body = _http_prgstate("127.0.0.1", port)
             # 形如 `KC01  PAUSED` / `KC02  RUNNING`
-            for mm in re.finditer(r"\b([A-Za-z][A-Za-z0-9_]{1,15})\s+(PAUSED|RUNNING)\b", body):
+            pat = chr(92) + "b([A-Za-z][A-Za-z0-9_]{1,15})" + chr(92) + "s+(PAUSED|RUNNING)" + chr(92) + "b"
+            for mm in re.finditer(pat, body):
                 tasks.append(mm.group(1))
     except Exception as e:  # noqa: BLE001
         if log is not None:
@@ -624,7 +685,8 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
     return n
 
 
-def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> None:
+def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
+             run_name: str | None = None) -> None:
     """fresh COM connection per attempt (main-thread object is apartment-bound).
 
     配方 = g23_com_run.py 原方：ABORT 前任务（不杀则占运动组 → 后续 MOVE TO
@@ -657,7 +719,14 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> No
         # 之前把后两者混成一个 ⇒ COPY 报 "File not found" + Run 报
         # "Program does not exist"，看着像「控制器不认程序」。
         pc_file = prog_name.lower()
-        cmds += [f"DELETE MD:{pc_file}.pc",
+        run_name = run_name or prog_name
+        # ⚠ KCL 语法：`DELETE FILE MD:<x>.pc`（**不是** `DELETE MD:<x>.pc` ——
+        # 后者是 "Undefined parse syntax error." ⇒ 旧程序没被删 ⇒
+        # `COPY ... OVERWRITE` 也不替换 ⇒ 控制器**一直跑旧程序** ⇒
+        # 症状是「程序发了但不动 / 动到别处 / 参数不生效」。
+        # 2026-11-28 本机实测：控制器里 KC01 的 size=236 字节，而 UD1 的
+        # kc01.pc=247 字节 ⇒ 跑的是旧版本（差的 11 字节正是去掉 WRITE）。
+        cmds += [f"DELETE FILE MD:{pc_file}.pc",
                  f"COPY UD1:{pc_file}.pc MD: OVERWRITE",
                  "RESET",            # ← 清 MCTL-003，否则 MOVE 直接 INTP-313
                  "SET VAR $RMT_MASTER=1"]
@@ -669,8 +738,8 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> No
                 log.append(f"KCL {cmd!r} note {str(e)[:60]}")
         time.sleep(1.5)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
         try:
-            invoke_method(r2.Programs.Item(tp_name(prog_name)), "Run", -1, 1, 0)
-            log.append(f"Run {prog_name} fired")
+            invoke_method(r2.Programs.Item(tp_name(run_name)), "Run", -1, 1, 0)
+            log.append(f"Run {run_name} fired")
         except Exception as e:  # noqa: BLE001
             log.append(f"Run {prog_name} FAIL {str(e)[:80]}")
     except Exception as e:  # noqa: BLE001
@@ -703,10 +772,60 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
     # 开局清扫：上一轮/上一次会话残留的 PAUSED 任务会**占住运动组**
     # ⇒ 不清的话，后面每一站都会 INTP-313 + PROG-040（看着像控制器坏了）。
     sweep_log: list[str] = []
-    sweep_abort([n for n, _ in todo], sweep_log)
-    for prog_name, target in todo:
+    sweep_abort(pose_ids(todo), sweep_log)
+    def active_tasks() -> list[str]:
+        """PRGSTATE 里处于 PAUSED/RUNNING 的任务名（不含内置任务）。"""
+        builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM"}
+        try:
+            body = _http_prgstate("127.0.0.1", _web_port())
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        pat = chr(92) + "b([A-Za-z][A-Za-z0-9_]{1,15})" + chr(92) + "s+(PAUSED|RUNNING)" + chr(92) + "b"
+        for mm in re.finditer(pat, body):
+            if mm.group(1).upper() not in builtin:
+                out.append(mm.group(1))
+        return out
+
+    def wait_still(max_s: float = 40.0) -> bool:
+        """换站前等**没有活跃任务 + 机器人静止**。
+
+        为什么必须（2026-11-28 本机实测踩出来的）：控制器是**异步**的 ——
+        本站指令发出去后，机器人可能还在走上一站的路；此时发下一站，
+        新指令会被无视（运动组被占）⇒ 症状是「停在上一站的中途姿态」
+        （实测停在 [122.8, 58.8, -58.8, …]、[92.2, 52.1, -52.1, …]）。
+        ⇒ 判据：**PRGSTATE 里没有我们的活跃任务**（这是权威判据，比回读猜
+        靠得住）+ **连续两次回读一致**（机器人确实不动了）。
+        """
+        t0 = time.time()
+        last = None
+        while time.time() - t0 < max_s:
+            if not active_tasks():
+                try:
+                    j = (readback(_reconnect()) or {}).get("j_deg")
+                except Exception:  # noqa: BLE001
+                    j = None
+                if j and last is not None and j == last:
+                    return True
+                if j:
+                    last = j
+            time.sleep(1.0)
+        return False
+
+    for item in todo:
+        if isinstance(item, dict):
+            prog_name = str(item["id"])
+            target = item["j_deg"]
+            kl_name = str(item.get("kl") or prog_name)
+            run_name = str(item.get("prog") or prog_name)
+        else:
+            prog_name, target = item
+            kl_name = prog_name
+            run_name = prog_name
         if only_set and prog_name not in only_set:
             continue
+        # 换站守卫：先确认机器人已静止
+        wait_still()
         arrived, rb = False, None
         # 上一站是否需要先回零位：首站要；上一站没到位也要（起点可能已跑飞）
         need_home = True
@@ -733,7 +852,8 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # 每站多 ~12s，换来可靠。
             if attempt == 1 and target != [0.0] * 6:
                 home = [0.0] * 6
-                th2 = threading.Thread(target=fire_run, args=(_HOME_POSE, [], prev_prog), daemon=True)
+                th2 = threading.Thread(target=fire_run, args=(_HOME_POSE, [], prev_prog, _HOME_POSE),
+                                       daemon=True)
                 th2.start()
                 th2.join(timeout=30)
                 t_home = time.time()
@@ -746,8 +866,14 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                             abs(a - b) <= 0.005 for a, b in zip(rb_h["j_deg"], home)):
                         break
                     time.sleep(0.8)
+            # 记下**尝试前**的姿态 ⇒ 之后能判「纹丝不动」
+            try:
+                last_j = (readback(_reconnect()) or {}).get("j_deg")
+            except Exception:  # noqa: BLE001
+                last_j = None
             log: list[str] = []
-            th = threading.Thread(target=fire_run, args=(prog_name, log, prev_prog), daemon=True)
+            th = threading.Thread(target=fire_run, args=(kl_name, log, prev_prog, run_name),
+                                  daemon=True)
             th.start()
             th.join(timeout=30)
             for ln in log:
@@ -771,19 +897,19 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     arrived = True
                     break
                 time.sleep(1.0)
-            # **不可达快判**：连续两试都纹丝不动（回读不变）⇒ 该姿态多半
-            # 超限位/不可达 ⇒ 不再重试（每站省 ~40s，93 站省 1 小时）。
-            # 判据：两次回读**完全相同**且与目标差距 > 1°。
-            if not arrived and attempt >= 2 and rb and rb.get("j_deg"):
-                if (rb.get("j_deg") == last_j) and any(
-                        abs(a - b) > 1.0 for a, b in zip(rb["j_deg"], target)):
-                    print(f"[{prog_name}] unreachable? 停在 {rb.get('j_deg')} "
-                          f"（目标 {target}）⇒ 放弃重试", flush=True)
-                    break
+            # ⚠ **不要在这里判「不可达」**：2026-11-28 实测，这个判据会**误杀**
+            # 正在运动的站（回读恰好与尝试前一致的一瞬 ⇒ 被判成「没动」⇒ 放弃）。
+            # ⇒ 不可达只由**离线**判据（生成器的 reach_ok）负责；采集端老老实实
+            # 重试到位。
             print(f"[{prog_name}] attempt {attempt}: arrived={arrived} "
                   f"j={rb.get('j_deg') if rb else None} ({time.time()-t0:.1f}s)", flush=True)
             if arrived:
                 break
+            # ⚠ **等上一站真正停下**：控制器是异步的 ⇒ 本站发指令时上一站
+            # 还在运动 ⇒ 表现为「停在别的姿态」（2026-11-28 实测：停在
+            # [122.8, 58.8, -58.8, …] 这种上一站的中途姿态）。
+            # ⇒ 换站前连续两次回读一致（= 已静止）才继续。
+
         # 下一站是否需要回零位：这一站没到位 ⇒ 起点可疑 ⇒ 先回零位
         need_home = not arrived
         prev_failed = not arrived
@@ -915,7 +1041,7 @@ def main() -> int:
         if not p.exists():
             print(f"FAIL poses file not found: {p}", file=sys.stderr)
             return 1
-        POSES_OVERRIDE = load_poses(p)
+        POSES_OVERRIDE = load_poses_full(p)
         print(f"poses: {len(POSES_OVERRIDE)} 个（来自 {p}）")
 
     if args.gen:

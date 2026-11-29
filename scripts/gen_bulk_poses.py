@@ -750,17 +750,18 @@ def main() -> int:
             "\n".join(sheet) + "\n", encoding="utf-8"
         )
         print(f"wrote {args.out/'semantic_sheet.md'}（语义锚点实验用）")
-    (args.out / "index.jsonl").write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in index) + "\n", encoding="utf-8"
-    )
     for i, row in enumerate(index):
         j = row["j_deg"]
         # FANUC TP **程序名不允许下划线**（2026-11-28 实测：ktrans 报
-        # `Id expected.`，BOUNDARY_001 / B_001 / BOUNDARY001 一律不行；
-        # 纯字母数字（≤12 字符）才行）⇒ 程序名用去下划线的形式。
-        # 清单里的 id 保持原样（可读、便于人工核对），只有 .KL 程序名换。
-        prog = row["id"].upper().replace("_", "")[:12]
-        (args.out / f"{row['id']}.KL").write_text(
+        # `Id expected.`）⇒ 程序名去下划线。
+        # ⚠⚠ **还要带序号**（2026-11-28 实测）：同名程序的
+        # `COPY ... OVERWRITE` **不一定替换控制器里的旧版本** ⇒ 实测发「零位」
+        # 却跑到 J2=51.32（跑的是别的程序）⇒ 每站用**唯一名**。
+        stem = row["id"].upper().replace("_", "")
+        prog = (stem[:8] + f"{i:04d}")[:12]
+        row["prog"] = prog
+        row["kl"] = f"{row['id']}_{i:04d}"
+        (args.out / f"{row['kl']}.KL").write_text(
             TEMPLATE.format(
                 name=prog,
                 j1=fmt(j[0]), j2=fmt(j[1]), j3=fmt(j[2]),
@@ -768,6 +769,10 @@ def main() -> int:
             ),
             encoding="ascii",
         )
+    (args.out / "index.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in index) + "\n",
+        encoding="utf-8",
+    )
     print(f"wrote {args.out/'index.jsonl'} + {total} 个 .KL")
     print(
         "控制器侧：逐个 .KL 用 ktrans 转 .pc，再按 scripts/kin_calib_sample.py 的 readback 读回；\n"
