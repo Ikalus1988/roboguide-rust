@@ -708,16 +708,29 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         if only_set and prog_name not in only_set:
             continue
         arrived, rb = False, None
+        # 上一站是否需要先回零位：首站要；上一站没到位也要（起点可能已跑飞）
+        need_home = True
+        prev_failed = True   # 首站先清一次
         for attempt in range(1, 5):
             # **每站前都清扫**：上一站若卡在 PAUSED（占着运动组），后面全灭。
             # 只在开局清一次是不够的（2026-11-28 实测：93 站里只有 2 站到位，
             # 全卡在第一个 PAUSED 之后）。这里只清「非内置的活跃任务」。
-            sweep_abort([], None)
+            # ⚠ 清扫要 ~8s ⇒ 只在**上一站没到位**时清（正常连拍时运动组是空的）。
+            if attempt == 1 and prev_failed:
+                sweep_abort([], None)
             # **每站前先回零位**：从「伸展/奇异」姿态出发，控制器会拒绝运动
             # （INTP-313，无其它错误信息）⇒ 看着像「程序不对」，实际是
             # 「起点姿态走不通」。零位永远可达 ⇒ 先回零位再进目标。
             # 2026-11-28 实测：从 J2=60/J3=-60 的伸展姿态出发，J1+30 直接
             # INTP-313；先回零位后同一程序 5.9s 到位。
+            #
+            # ⚠ 但**每站都回零位太慢**（每站多 ~12s，93 站多 20 分钟）⇒
+            # 只在「上一站没到位 / 上一站异常」时才回（那才是运动组被占、
+            # 起点姿态可疑的情形）。正常连拍时，上一站本身就是合法起点。
+            # ⚠ **每站都回零位**（2026-11-28 定案）：上一站的终点姿态**可能**
+            # 让下一站走不通（控制器直接拒运动，INTP-313 无其它信息）⇒
+            # 「只在失败时回零位」会导致连拍大面积失败（实测 10 站 0 到位）。
+            # 每站多 ~12s，换来可靠。
             if attempt == 1 and target != [0.0] * 6:
                 home = [0.0] * 6
                 th2 = threading.Thread(target=fire_run, args=(_HOME_POSE, [], prev_prog), daemon=True)
@@ -771,6 +784,9 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                   f"j={rb.get('j_deg') if rb else None} ({time.time()-t0:.1f}s)", flush=True)
             if arrived:
                 break
+        # 下一站是否需要回零位：这一站没到位 ⇒ 起点可疑 ⇒ 先回零位
+        need_home = not arrived
+        prev_failed = not arrived
 
         if rb:
             rec = {

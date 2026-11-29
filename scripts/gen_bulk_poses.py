@@ -406,7 +406,10 @@ def gen_boundary_group(model: Equiv | None, span: dict, band: float, want: int, 
             a = model.elbow_angle_deg(j)
         except (ValueError, ZeroDivisionError):
             continue
-        if abs(a) <= band:
+        # ⚠ **必须同时物理可达**（2026-11-28 本机 280L 实测）：贴着奇异的点
+        # 控制器**直接拒运动**（INTP-313，无其它错误）⇒ 采回来全是「没到」。
+        # ⇒ 用「可达集合里最贴近边界」的点：band 内 + 臂展包络内 + 不贴奇异。
+        if abs(a) <= band and model.reach_ok(j, margin_deg=2.0):
             out.append((f"boundary_{len(out):03d}", j))
     return out
 
