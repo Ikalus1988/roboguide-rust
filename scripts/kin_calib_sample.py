@@ -324,7 +324,15 @@ def gen(out: Path) -> None:
                             j4="0.00", j5="0.00", j6="0.00"),
             encoding="ascii")
         print(f"wrote {src} (home pose)")
-    for name, j in poses():
+    for it in poses():
+        # 元素可能是二元组 (id, j_deg)，也可能是 dict（批量清单：{"id","j_deg"}）
+        # ⇒ dict 必须走 dict 分支（2026-11-30 实测：批量模式直接崩在这里，
+        #    表现为 `ValueError: too many values to unpack`）。
+        if isinstance(it, dict):
+            name = str(it.get("kl") or it.get("id"))
+            j = it.get("j_deg") or it.get("target_j_deg")
+        else:
+            name, j = str(it[0]), it[1]
         src = out / f"{name}.KL"
         src.write_text(
             TEMPLATE.format(
