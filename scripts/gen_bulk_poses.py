@@ -54,6 +54,13 @@ import random
 import sys
 from pathlib import Path
 
+# Windows 控制台默认 GBK ⇒ 打印「⇒」「⚠」等非 ASCII 会 UnicodeEncodeError
+# （2026-11-28 实测：生成器在最后一段提示里崩掉，前面的点全白生成）。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 TEMPLATE = """PROGRAM {name}
 %COMMENT = 'bulk kin calib {name} -> [{j1}, {j2}, {j3}, {j4}, {j5}, {j6}]'
 %NOBUSYLAMP
@@ -74,9 +81,16 @@ BEGIN
   ra[4] = {j4}
   ra[5] = {j5}
   ra[6] = {j6}
-  MOVE JOINTPOS(ra, st)
-END
+  CNV_REL_JPOS(ra, jp, st)
+  MOVE TO jp
+END {name}
 """
+# ⚠ 模板必须与 scripts/kin_calib_sample.py 的 TEMPLATE **逐字一致**：
+#   - `MOVE TO jp`（不是 `MOVE JOINTPOS(ra, st)` —— 后者不是合法 TP 语句，
+#     ktrans 会报 `TO, ALONG, NEAR, … expected`，2026-11-28 实测）；
+#   - `CNV_REL_JPOS(ra, jp, st)` 先把相对量转回关节位姿；
+#   - **不写 WRITE**（死壳控制台 ⇒ 程序卡 PAUSED ⇒ 占住运动组）。
+#   - 程序名不带下划线（FANUC TP 不允许）。
 
 AXES = ["j1", "j2", "j3", "j4", "j5", "j6"]
 
@@ -662,9 +676,14 @@ def main() -> int:
     )
     for i, row in enumerate(index):
         j = row["j_deg"]
+        # FANUC TP **程序名不允许下划线**（2026-11-28 实测：ktrans 报
+        # `Id expected.`，BOUNDARY_001 / B_001 / BOUNDARY001 一律不行；
+        # 纯字母数字（≤12 字符）才行）⇒ 程序名用去下划线的形式。
+        # 清单里的 id 保持原样（可读、便于人工核对），只有 .KL 程序名换。
+        prog = row["id"].upper().replace("_", "")[:12]
         (args.out / f"{row['id']}.KL").write_text(
             TEMPLATE.format(
-                name=row["id"].upper(),
+                name=prog,
                 j1=fmt(j[0]), j2=fmt(j[1]), j3=fmt(j[2]),
                 j4=fmt(j[3]), j5=fmt(j[4]), j6=fmt(j[5]),
             ),

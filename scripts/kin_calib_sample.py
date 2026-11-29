@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -238,6 +239,9 @@ def load_poses(path: Path) -> list[tuple[str, list[float]]]:
     return out
 
 
+# 「回零位」用的姿态（每站前的中转点）——零位永远可达。
+_HOME_POSE = "KC01"
+
 POSES_OVERRIDE: list[tuple[str, list[float]]] | None = None
 
 
@@ -267,6 +271,15 @@ def invoke_method(obj, name, *args):
 
 def gen(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
+    # **零位程序必备**：批量模式下姿态表来自外部文件（不含 KC01），
+    # 但每站前要回零位 ⇒ 这里无条件额外生成一个零位程序。
+    if not any(n == _HOME_POSE for n, _ in poses()):
+        src = out / f"{_HOME_POSE}.KL"
+        src.write_text(
+            TEMPLATE.format(name=_HOME_POSE, j1="0.00", j2="0.00", j3="0.00",
+                            j4="0.00", j5="0.00", j6="0.00"),
+            encoding="ascii")
+        print(f"wrote {src} (home pose)")
     for name, j in poses():
         src = out / f"{name}.KL"
         src.write_text(
@@ -280,14 +293,29 @@ def gen(out: Path) -> None:
         print(f"wrote {src}")
 
 
+def tp_name(name: str) -> str:
+    """FANUC TP 程序名规则：**不允许下划线**，≤12 字符（大写）。
+
+    2026-11-28 实测：ktrans 对 `BOUNDARY_001` / `B_001` / `BOUNDARY001` 一律报
+    `Id expected.`，纯字母数字才过。生成器、编译器、发射器三处必须用同一条规则，
+    否则 COPY 找不到件（表现为「程序发了但没动」）。
+    """
+    return name.upper().replace("_", "")[:12]
+
+
 def compile_all(out: Path) -> int:
     if not KTRANS.exists():
         print(f"FAIL ktrans not found: {KTRANS}", file=sys.stderr)
         return 1
-    for name, _ in poses():
+    todo = list(poses())
+    if not any(n == _HOME_POSE for n, _ in todo):
+        todo.append((_HOME_POSE, [0.0] * 6))
+    for name, _ in todo:
         kl = out / f"{name}.KL"
         r = subprocess.run([str(KTRANS), str(kl)], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=60, cwd=out)
+        # .pc 文件名 = **.KL 文件名**（ktrans 按文件名落盘，不按程序名）
+        # ⇒ 与 fire_run 的 COPY 名一致
         pc = out / f"{name.lower()}.pc"
         ok = pc.exists() and r.returncode == 0 and "successful" in r.stdout.lower()
         print(f"ktrans {name}: rc={r.returncode} pc={'OK' if pc.exists() else 'MISSING'}")
@@ -460,6 +488,17 @@ def preflight(r) -> int:
     return 0
 
 
+_RB_ERR_SHOWN: list = []
+
+
+def _reconnect():
+    """新建一条 COM 连接（主线程那条可能已被后台线程的 CoUninitialize 弄失效）。"""
+    import win32com.client
+    r = win32com.client.Dispatch("FRRobot.FRCRobot")
+    r.ConnectEx("localhost", False, 5, 2.0)
+    return r
+
+
 def readback(r) -> dict:
     """关节 + 两种笛卡尔口径全记（Formats(2/6) 具体语义差异留给差分侧）。
 
@@ -502,43 +541,86 @@ def readback(r) -> dict:
     return out
 
 
-def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
-    """开局清扫：把**所有**本表里的程序都 ABORT 一遍。
+def _http_prgstate(host: str, port: int, timeout: float = 8.0) -> str:
+    """读 `GET /MD/PRGSTATE.DG`（HTTP，免凭据）并剥掉网页外壳。
 
-    为什么必须（2026-11-28 本机实测）：一个跑完的程序会以
-    `PAUSED ← KCxx:23`（第 23 行 = `END`）的形态**留在任务表里** ⇒ 它
-    **持着运动组** ⇒ 之后任何程序的 MOVE 都
+    端口从工位的 `services.txt` 取（不写死：端口按工位动态分配）。
+    """
+    import urllib.request
+    url = f"http://{host}:{port}/MD/PRGSTATE.DG"
+    req = urllib.request.Request(url, headers={"User-Agent": "rgx-kin"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read().decode("latin-1", "replace")
+    body = re.sub(r"(?s)<script.*?</script>|<style.*?</style>", " ", body)
+    return re.sub(r"<[^>]+>", " ", body)
+
+
+def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
+    """开局清扫：**读 PRGSTATE → ABORT 一切非内置的活跃任务**。
+
+    为什么必须（2026-11-28 本机实测，两次踩坑）：
+    一个跑完（或卡住）的程序会以 `PAUSED ← KCxx:23` / `RUNNING` 的形态**留在
+    任务表里** ⇒ 它**持着运动组** ⇒ 之后任何程序的 MOVE 都
     `INTP-313 Motion statement failed` + `PROG-040 Already locked by other task`。
 
-    而采集脚本原本只 ABORT「当前站 + 上一站」⇒ **上一轮/上一次会话的残留**
-    根本没人清 ⇒ 看起来像「控制器坏了」，其实是「自己的旧任务还占着位子」。
+    ⚠ **光枚举「本批要跑的程序名」不够**：上一轮/上一次会话的残留（KC29、KC60…）
+    不在本批名单里 ⇒ 清不到 ⇒ 整批全灭（2026-11-28 实测：93 个点全 INTP-313，
+    看着像「控制器坏了」）。
+    ⇒ 改成**读 PRGSTATE 拿活跃任务真名单**再 ABORT。
 
-    判据：清扫后 `robot_ops --abort-all --dry-run` 里不应再有本表程序处于
-    PAUSED/RUNNING。
+    内置任务（USR_EVT2 / PSCOLD / SYRSRUTL / ATSHELL / SWIMSET …）**不停** ——
+    停掉等于拆工位；只清「我们自己的标定程序」。
+
+    判据：清完后 PRGSTATE 里不应再有非内置任务处于 PAUSED/RUNNING。
     """
+    # 1) 读 PRGSTATE 拿活跃任务
+    tasks: list[str] = []
+    try:
+        ident = controller_identity()
+        svc = ident.get("services")
+        if svc and Path(svc).exists():
+            txt = Path(svc).read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"Web Server\s*:\s*(\d+)", txt)
+            port = int(m.group(1)) if m else 80
+            body = _http_prgstate("127.0.0.1", port)
+            # 形如 `KC01  PAUSED` / `KC02  RUNNING`
+            for mm in re.finditer(r"\b([A-Za-z][A-Za-z0-9_]{1,15})\s+(PAUSED|RUNNING)\b", body):
+                tasks.append(mm.group(1))
+    except Exception as e:  # noqa: BLE001
+        if log is not None:
+            log.append(f"prgstate read ERR {str(e)[:80]}")
+    # 2) 内置任务不碰
+    builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM"}
+    targets = [t for t in dict.fromkeys(tasks) if t.upper() not in builtin]
+    # 3) 名单兜底：把本批程序名也带上（PRGSTATE 读不到时至少清本批）
+    targets += [p for p in prog_names if p not in targets]
+    # 4) 逐个 ABORT + RESET（**一条连接**搞定：每站新建连接既慢又容易失败）
     n = 0
-    for name in prog_names:
+    try:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
         try:
-            import pythoncom
-            import win32com.client
-            pythoncom.CoInitialize()
+            r = win32com.client.Dispatch("FRRobot.FRCRobot")
+            r.ConnectEx("localhost", False, 5, 2.0)
+            for name in dict.fromkeys(targets):
+                try:
+                    r.KCL(f"ABORT {name}", 3.0)
+                    n += 1
+                except Exception:  # noqa: BLE001
+                    pass
             try:
-                r = win32com.client.Dispatch("FRRobot.FRCRobot")
-                r.ConnectEx("localhost", False, 5, 2.0)
-                for cmd in (f"ABORT {name}", "RESET"):
-                    try:
-                        r.KCL(cmd, 3.0)
-                    except Exception:  # noqa: BLE001
-                        pass
-                n += 1
-            finally:
-                pythoncom.CoUninitialize()
-        except Exception as e:  # noqa: BLE001
-            if log is not None:
-                log.append(f"sweep {name} ERR {str(e)[:60]}")
+                r.KCL("RESET", 3.0)
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception as e:  # noqa: BLE001
+        if log is not None:
+            log.append(f"sweep ERR {str(e)[:60]}")
     if log is not None:
-        log.append(f"swept {n} programs")
-    print(f"sweep: aborted {n} stale program tasks", flush=True)
+        log.append(f"swept {n} tasks (prgstate active: {tasks})")
+    print(f"sweep: aborted {n} stale tasks（PRGSTATE 活跃任务 {tasks}）", flush=True)
     return n
 
 
@@ -566,8 +648,17 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> No
         cmds = [f"ABORT {prog_name}"]
         if prev_prog and prev_prog != prog_name:
             cmds.append(f"ABORT {prev_prog}")
-        cmds += [f"DELETE MD:{prog_name.lower()}.pc",
-                 f"COPY UD1:{prog_name.lower()}.pc MD: OVERWRITE",
+        # ⚠ **三个名字必须解耦**（2026-11-28 实测踩出来的）：
+        #   - 清单 id（可读、带下划线）：boundary_001
+        #   - **.pc 文件名**：跟 .KL 同名 ⇒ boundary_001.pc（ktrans 按**文件名**落盘，
+        #     不按程序名！）⇒ COPY 用它
+        #   - **控制器注册名**：程序内部名 ⇒ BOUNDARY001（FANUC TP 不允许下划线，
+        #     ktrans 遇到下划线直接报 `Id expected.`）⇒ Programs.Item 用它
+        # 之前把后两者混成一个 ⇒ COPY 报 "File not found" + Run 报
+        # "Program does not exist"，看着像「控制器不认程序」。
+        pc_file = prog_name.lower()
+        cmds += [f"DELETE MD:{pc_file}.pc",
+                 f"COPY UD1:{pc_file}.pc MD: OVERWRITE",
                  "RESET",            # ← 清 MCTL-003，否则 MOVE 直接 INTP-313
                  "SET VAR $RMT_MASTER=1"]
         for cmd in cmds:
@@ -578,7 +669,7 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None) -> No
                 log.append(f"KCL {cmd!r} note {str(e)[:60]}")
         time.sleep(1.5)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
         try:
-            invoke_method(r2.Programs.Item(prog_name), "Run", -1, 1, 0)
+            invoke_method(r2.Programs.Item(tp_name(prog_name)), "Run", -1, 1, 0)
             log.append(f"Run {prog_name} fired")
         except Exception as e:  # noqa: BLE001
             log.append(f"Run {prog_name} FAIL {str(e)[:80]}")
@@ -618,6 +709,30 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             continue
         arrived, rb = False, None
         for attempt in range(1, 5):
+            # **每站前都清扫**：上一站若卡在 PAUSED（占着运动组），后面全灭。
+            # 只在开局清一次是不够的（2026-11-28 实测：93 站里只有 2 站到位，
+            # 全卡在第一个 PAUSED 之后）。这里只清「非内置的活跃任务」。
+            sweep_abort([], None)
+            # **每站前先回零位**：从「伸展/奇异」姿态出发，控制器会拒绝运动
+            # （INTP-313，无其它错误信息）⇒ 看着像「程序不对」，实际是
+            # 「起点姿态走不通」。零位永远可达 ⇒ 先回零位再进目标。
+            # 2026-11-28 实测：从 J2=60/J3=-60 的伸展姿态出发，J1+30 直接
+            # INTP-313；先回零位后同一程序 5.9s 到位。
+            if attempt == 1 and target != [0.0] * 6:
+                home = [0.0] * 6
+                th2 = threading.Thread(target=fire_run, args=(_HOME_POSE, [], prev_prog), daemon=True)
+                th2.start()
+                th2.join(timeout=30)
+                t_home = time.time()
+                while time.time() - t_home < 12:
+                    try:
+                        rb_h = readback(_reconnect())
+                    except Exception:  # noqa: BLE001
+                        rb_h = None
+                    if rb_h and rb_h.get("j_deg") and all(
+                            abs(a - b) <= 0.005 for a, b in zip(rb_h["j_deg"], home)):
+                        break
+                    time.sleep(0.8)
             log: list[str] = []
             th = threading.Thread(target=fire_run, args=(prog_name, log, prev_prog), daemon=True)
             th.start()
@@ -627,9 +742,14 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             t0 = time.time()
             while time.time() - t0 < 10:
                 try:
-                    rb = readback(r)
-                except Exception:  # noqa: BLE001
+                    # ⚠ **每次回读都新建连接**：主线程那条连接在后台线程反复
+                    # CoInitialize/CoUninitialize 之后可能失效（2026-11-28 实测：
+                    # 手工每次新建连接就读得到，脚本用旧连接就一直 j=None）。
+                    # 别把「连接死了」误读成「姿态没到」。
+                    rb = readback(_reconnect())
+                except Exception as e:  # noqa: BLE001
                     rb = None
+                    print(f"  [readback err] {type(e).__name__}: {str(e)[:200]}", flush=True)
                 if rb and rb.get("j_deg") and all(
                         abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
                     arrived = True
@@ -754,6 +874,11 @@ def main() -> int:
         action="store_true",
         help="采集前体检：身份 + ktrans + COM 回读 + RESET ⇒ 可采/不可采",
     )
+    ap.add_argument(
+        "--stage-ud1",
+        action="store_true",
+        help="把编译好的 .pc 拷进工位的 UD1（= 控制器 COPY 的来源）",
+    )
     args = ap.parse_args()
 
     global POSES_OVERRIDE
@@ -770,6 +895,21 @@ def main() -> int:
     if args.compile:
         if compile_all(BUILD_DIR) != 0:
             return 1
+    if args.stage_ud1:
+        ident0 = controller_identity()
+        wc = ident0.get("workcell")
+        if not wc:
+            print("FAIL 认领不到工位 ⇒ 不知道 UD1 在哪（先看 --identity）", file=sys.stderr)
+            return 1
+        ud1 = Path(wc) / "Robot_1" / "UD1"
+        ud1.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for pc in BUILD_DIR.glob("*.pc"):
+            shutil.copy2(pc, ud1 / pc.name)
+            n += 1
+        print(f"staged {n} .pc -> {ud1}")
+    if args.stage_ud1 and not (args.smoke or args.run):
+        return 0
     if args.smoke or args.run or args.identity or args.preflight:
         ident = controller_identity()
         print("controller identity:", json.dumps(ident, ensure_ascii=False), flush=True)
