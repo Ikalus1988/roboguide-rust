@@ -786,14 +786,30 @@ pub enum TieBreak {
     Neutral,
     /// 各轴绝对值之和最小：另一种「靠近零位」的写法（逐轴和，不是欧氏距离）。
     MinAbsSum,
+    /// **腕部集中**：腕部两轴（J4/J6）同轴时，优先挑「旋转集中在一根轴上」的解
+    /// （`min(|J4|,|J6|)` 最小的那条），再按离零位近近。
+    ///
+    /// 动机（M-900iB/330L 与 280L 实测）：这台机器 J4/J6 共轴 ⇒ 位姿只定下两轴的
+    /// **和** ⇒ 解集里混进一整条「拆分流形」（同一根轴上转 30° 可以记在 J4、
+    /// 记在 J6、或各记 15°，位姿完全一样）。控制器教的解**从不拆开**
+    /// （真机 51 姿与 280L 独立 76 点里，腕部旋转要么记在 J4、要么记在 J6）
+    /// ⇒ 拆开的那条是模型退化造出来的假解。
+    ///
+    /// ⚠ **失效条件（必读）**：这条规则**判不出「记在哪根轴上」**——同一姿态下
+    /// 「J4=30、J6=0」与「J4=0、J6=30」位姿完全相同，而真机教点两种都有
+    /// （330L 拟合集 3 组、280L 独立集 6 组「位姿完全相同、真值不同」⇒ 物理歧义，
+    /// 不是我们解错）。⇒ 它只把「拆开」换成「不拆开」，**不能**把严格一致率
+    /// 提到 100%，也不能替我们猜「老师当时拧的是哪根轴」。
+    WristSingle,
 }
 
 impl TieBreak {
-    /// CLI/脚本用的名字（`neutral` / `min-abs`）。
+    /// CLI/脚本用的名字（`neutral` / `min-abs` / `wrist-single`）。
     pub fn as_str(self) -> &'static str {
         match self {
             TieBreak::Neutral => "neutral",
             TieBreak::MinAbsSum => "min-abs",
+            TieBreak::WristSingle => "wrist-single",
         }
     }
 
@@ -802,6 +818,7 @@ impl TieBreak {
         match text.trim().to_ascii_lowercase().as_str() {
             "neutral" => Some(TieBreak::Neutral),
             "min-abs" | "min_abs" | "minabs" => Some(TieBreak::MinAbsSum),
+            "wrist-single" | "wrist_single" | "wristsingle" => Some(TieBreak::WristSingle),
             _ => None,
         }
     }
@@ -811,6 +828,24 @@ impl TieBreak {
         match self {
             TieBreak::Neutral => neutral_distance(joints),
             TieBreak::MinAbsSum => joints.iter().map(|j| j.abs()).sum(),
+            TieBreak::WristSingle => neutral_distance(joints),
+        }
+    }
+
+    /// 择一的**字典序键**（先比第一个分量，相等才比下一个）。
+    ///
+    /// - `Neutral` / `MinAbsSum`：只有一个分量 ⇒ 行为与旧版逐字一致；
+    /// - `WristSingle`：先比「腕部两轴里更小的那根」（越小越好 = 旋转越集中），
+    ///   再比离零位远近。
+    fn key(self, joints: &[f64; 6]) -> Vec<f64> {
+        match self {
+            TieBreak::Neutral => vec![self.score(joints)],
+            TieBreak::MinAbsSum => vec![self.score(joints)],
+            TieBreak::WristSingle => {
+                let j4 = joints[3].abs();
+                let j6 = joints[5].abs();
+                vec![j4.min(j6), self.score(joints)]
+            }
         }
     }
 }
@@ -873,8 +908,17 @@ fn cmp_solutions(a: &IkSolution, b: &IkSolution, tie: TieBreak) -> std::cmp::Ord
             .partial_cmp(&b.ori_err_deg)
             .unwrap_or(Ordering::Equal);
     }
-    tie.score(&a.joints)
-        .partial_cmp(&tie.score(&b.joints))
+    tie.key(&a.joints)
+        .iter()
+        .zip(tie.key(&b.joints).iter())
+        .find_map(|(x, y)| {
+            let ord = x.partial_cmp(y).unwrap_or(Ordering::Equal);
+            if ord == Ordering::Equal {
+                None
+            } else {
+                Some(ord)
+            }
+        })
         .unwrap_or(Ordering::Equal)
         .then_with(|| {
             for i in 0..6 {
@@ -965,6 +1009,32 @@ mod tests {
         assert!(b.front && !b.up && !b.top);
         assert_eq!(b.turn_deltas(&a), [-1, 0, 2]);
         assert_eq!(b.to_string_canonical(), "F D B, -1, 0, 2");
+    }
+
+    #[test]
+    fn the_wrist_single_tie_break_prefers_the_unsplit_wrist() {
+        // J4/J6 共轴 ⇒ 位姿只定两轴的和 ⇒ 解集里混着「拆开」的假解
+        // （30/0、15/15、0/30 位姿完全相同）。控制器教的解从不拆开。
+        let conv = ConfigConvention::synthetic_default();
+        let requested = RobotConfig::parse("N U T, 0, 0, 0").expect("cfg");
+        let mk = |j4: f64, j6: f64, err: f64| IkSolution {
+            joints: [0.0, 0.0, 0.0, j4, 0.0, j6],
+            pos_err_mm: err,
+            ori_err_deg: 0.0,
+            iterations: 1,
+        };
+        let sols = vec![mk(15.0, 15.0, 1e-6), mk(30.0, 0.0, 1e-6)];
+        let sel = select_by_branch_with(&sols, &requested, &conv, TieBreak::WristSingle);
+        let picked = sel.selected().expect("选中解");
+        assert!(
+            (picked.joints[3] - 30.0).abs() < 1e-9 && picked.joints[5].abs() < 1e-9,
+            "腕部集中规则应选「不拆开」的那条：{:?}",
+            picked.joints
+        );
+        // 旧规则不受影响：min-abs / neutral 的行为保持原样（单分量键）。
+        assert_eq!(TieBreak::Neutral.key(&[0.0; 6]).len(), 1);
+        assert_eq!(TieBreak::MinAbsSum.key(&[0.0; 6]).len(), 1);
+        assert_eq!(TieBreak::WristSingle.key(&[0.0; 6]).len(), 2);
     }
 
     #[test]

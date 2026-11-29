@@ -282,6 +282,21 @@ fn the_tie_break_rule_is_selectable_and_validated() {
     ]);
     assert_eq!(code2, 2, "未知的择一规则必须是用法错：\n{text2}");
     assert!(text2.contains("--tie-break"), "{text2}");
+
+    // `wrist-single`（腕部集中）也可选，但**实测有害**（会破坏等价类口径）⇒
+    // 只保留它是为了让那次实验可复现，不是推荐用法。
+    let (_code3, text3) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--tie-break",
+        "wrist-single",
+        "--json",
+    ]);
+    assert!(text3.contains("\"tie_break\":\"wrist-single\""), "{text3}");
 }
 
 #[test]
