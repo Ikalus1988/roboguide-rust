@@ -100,6 +100,9 @@ class Equiv:
         self.j4_sign = doc["j4"]["sign"]
         self.j5_point = doc["j5"]["point"]
         self.j5_sign = doc["j5"]["sign"]
+        self.j6_dir = doc["j6"]["dir"]
+        self.j6_sign = doc["j6"]["sign"]
+        self.a0_wpr = [float(x) for x in doc["tcp_zero_wpr"]]
 
     @staticmethod
     def _rot_y(v, deg):
@@ -125,6 +128,56 @@ class Equiv:
             v[i] * c + cross[i] * s + k[i] * dot * (1 - c)
             for i in range(3)
         ]
+
+    def tool_axes(self, j) -> list[list[float]]:
+        """工具坐标系 XYZ 三轴在基座系的方向（= 完整 FK 的旋转部分）。
+
+        口径与 equiv.rs 一致：R = R1·R3·R4·R5·R6·A0（每个旋转在**上一级**的系里）。
+        """
+        R1 = self._rot_matrix([0.0, 0.0, 1.0], j[0])
+        turned = self._rot_y(self.crank, self.j2_sign * j[1])
+        shift = [turned[i] - self.crank[i] for i in range(3)]
+        R3 = self._rot_matrix([0.0, 1.0, 0.0], self.j3_sign * j[2])
+        R4 = self._rot_matrix(self.j4_dir, self.j4_sign * j[3])
+        R5 = self._rot_matrix([0.0, 1.0, 0.0], self.j5_sign * j[4])
+        R6 = self._rot_matrix(self.j6_dir, self.j6_sign * j[5])
+        w, p, r = self.a0_wpr
+        A0 = self._matmul(
+            self._matmul(
+                self._rot_matrix([0.0, 0.0, 1.0], w),
+                self._rot_matrix([0.0, 1.0, 0.0], p),
+            ),
+            self._rot_matrix([1.0, 0.0, 0.0], r),
+        )
+        R = self._matmul(self._matmul(self._matmul(self._matmul(R1, R3), R4), self._matmul(R5, R6)), A0)
+        return [[R[0][c], R[1][c], R[2][c]] for c in range(3)]
+
+    @staticmethod
+    def _rot_matrix(axis, deg):
+        """绕任意轴的 3x3 旋转阵（Rodrigues）。"""
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        k = list(axis)
+        n = math.sqrt(sum(t * t for t in k)) or 1.0
+        k = [t / n for t in k]
+        K = [
+            [0.0, -k[2], k[1]],
+            [k[2], 0.0, -k[0]],
+            [-k[1], k[0], 0.0],
+        ]
+        I = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
+        K2 = [[sum(K[i][t] * K[t][j] for t in range(3)) for j in range(3)] for i in range(3)]
+        return [
+            [
+                I[i][j] + s * K[i][j] + (1 - c) * K2[i][j]
+                for j in range(3)
+            ]
+            for i in range(3)
+        ]
+
+    @staticmethod
+    def _matmul(a, b):
+        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
 
     def elbow_angle_deg(self, j) -> float:
         """有效肘角（度）：臂平面内两个向量的有符号夹角（J1 无关 ⇒ 在臂系里算）。"""
@@ -299,6 +352,34 @@ def gen_boundary_group(model: Equiv | None, span: dict, band: float, want: int, 
     return out
 
 
+def gen_semantic_group() -> list[tuple[str, list[float]]]:
+    """**语义探针组**：6~8 个**人工一眼能判**的姿态（工具朝上/朝下/朝前/朝后…）。
+
+    为什么需要：我们拟合的三个 cfg 标签与 FANUC 标准语义对不上（§十四.2）⇒
+    需要一次「语义锚点」实验：操作员**看着机器人**说出「工具朝上」这类**可观察事实**，
+    同时读回 cfg 串 ⇒ 一次就把「哪个字母对应哪个语义」钉死。
+
+    这里只保证「姿态好认」：J5 摆不同幅值让工具明显前倾/后仰，J4 摆 0/±90 让工具的朝向分明，
+    J2/J3 取一个把臂抬到中等高度的固定姿态。**观察什么、怎么填**见 `--sheet` 产的表格。
+    """
+    out = []
+    # 工具 Z 在零位沿基座 +X（水平向前）⇒ J3 决定它抬多高：J3=−90 ⇒ 工具朝下，
+    # J3=+90 ⇒ 朝上，J3=0 ⇒ 水平向前 ⇒ 这几个姿态**人眼一看就知道**。
+    plan = [
+        ("tool_down", [0.0, 20.0, -90.0, 0.0, 0.0, 0.0]),
+        ("tool_up", [0.0, 20.0, 90.0, 0.0, 0.0, 0.0]),
+        ("tool_horiz", [0.0, 20.0, 0.0, 0.0, 0.0, 0.0]),
+        ("tool_roll90", [0.0, 20.0, 0.0, 90.0, 0.0, 0.0]),
+        ("tool_rollm90", [0.0, 20.0, 0.0, -90.0, 0.0, 0.0]),
+        ("tool_zflip", [0.0, 20.0, 0.0, 0.0, 0.0, 180.0]),
+        ("arm_down", [0.0, -40.0, 20.0, 0.0, 0.0, 0.0]),
+        ("arm_up", [0.0, 90.0, 20.0, 0.0, 0.0, 0.0]),
+    ]
+    for name, j in plan:
+        out.append((f"sem_{name}", j))
+    return out
+
+
 def gen_j1_group() -> list[tuple[str, list[float]]]:
     """J1 的符号缺口：51 姿里 J1 只有单轴姿 ⇒ 符号只能靠先验。
 
@@ -362,6 +443,7 @@ def crosscheck_with_rust(rgx_bin: str | None, model_path: Path | None) -> str | 
         [0.0, 90.0, 0.0, 0.0, 0.0, 0.0],
     ]
     worst = 0.0
+    worst_axis = 0.0
     for j in probes:
         py = model.elbow_angle_deg(j)
         out = subprocess.run(
@@ -376,9 +458,28 @@ def crosscheck_with_rust(rgx_bin: str | None, model_path: Path | None) -> str | 
         if "elbow_angle_deg" not in geom:
             return "交叉核对失败：rgx 的输出里没有 geometry/elbow_angle_deg"
         worst = max(worst, abs(py - geom["elbow_angle_deg"]))
+        # 工具轴向也要对（语义锚点表的预测靠它）
+        tcp = doc.get("tcp", {})
+        w, p_, r_ = (float(tcp.get("w", 0.0)), float(tcp.get("p", 0.0)), float(tcp.get("r", 0.0)))
+        def rot(deg, axis):
+            a = math.radians(deg)
+            c, s = math.cos(a), math.sin(a)
+            if axis == "z":
+                return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+            if axis == "y":
+                return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+            return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+        M = model._matmul(model._matmul(rot(w, "z"), rot(p_, "y")), rot(r_, "x"))
+        rust_z = [M[0][2], M[1][2], M[2][2]]
+        py_z = model.tool_axes(j)[2]
+        worst_axis = max(worst_axis, max(abs(rust_z[i] - py_z[i]) for i in range(3)))
     if worst > 1e-6:
         return f"交叉核对失败：Python 与 Rust 的肘角最大差 {worst:.6f}°"
-    return f"交叉核对 OK（Python ↔ Rust 肘角最大差 {worst:.2e}°）"
+    if worst_axis > 1e-6:
+        return f"交叉核对失败：Python 与 Rust 的工具 Z 方向最大差 {worst_axis:.6f}"
+    return (
+        f"交叉核对 OK（Python ↔ Rust：肘角最大差 {worst:.2e}°、工具 Z 方向最大差 {worst_axis:.2e}）"
+    )
 
 
 def self_test(rgx_bin: str | None = None, model_path: Path | None = None) -> int:
@@ -476,6 +577,7 @@ def main() -> int:
     groups: list[tuple[str, list[tuple[str, list[float]]]]] = [
         ("axis", gen_axis_group(span)),
         ("boundary", gen_boundary_group(model, span, args.boundary_band, args.boundary_count, rng)),
+        ("semantic", gen_semantic_group()),
         ("pair", gen_pair_group(rng, span, max(20, args.count // 20))),
         ("ud", gen_ud_group()),
         ("tb", gen_tb_group()),
@@ -506,6 +608,31 @@ def main() -> int:
         return 0
 
     args.out.mkdir(parents=True, exist_ok=True)
+    # 语义锚点表：给操作员「看着机器人填」用（模型的预测只是参考，人说的为准）
+    if model is not None:
+        sheet = [
+            "# 语义锚点实验：看着机器人，填「工具朝哪」+ 回读的 cfg 串",
+            "> 每个姿态跑完，把控制器回读的 cfg 串抄到最后一列；「工具朝向」由**你看着机器人**判断。",
+            "> 模型预测只是参考（若与你的观察不一致 ⇒ 模型或语义理解有问题，请圈出来）。",
+            "| id | 关节角 | 模型预测的工具 Z 朝向 | 你的观察（工具朝上/朝下/朝前/朝后…） | 回读 cfg 串 |",
+                 "|---|---|---|---|---|"]
+        for row in index:
+            if row["group"] != "semantic":
+                continue
+            ax = model.tool_axes(row["j_deg"])
+            zdir = ax[2]
+            xdir = ax[0]
+            desc = []
+            desc.append("朝上" if zdir[2] > 0.3 else ("朝下" if zdir[2] < -0.3 else "水平"))
+            desc.append("朝前" if xdir[0] > 0.3 else ("朝后" if xdir[0] < -0.3 else ""))
+            sheet.append(
+                f"| {row['id']} | {[round(x,1) for x in row['j_deg']]} | "
+                f"Z·基座Z={zdir[2]:+.2f}, X·基座X={xdir[0]:+.2f}（{' '.join(desc)}） | | |"
+            )
+        (args.out / "semantic_sheet.md").write_text(
+            "\n".join(sheet) + "\n", encoding="utf-8"
+        )
+        print(f"wrote {args.out/'semantic_sheet.md'}（语义锚点实验用）")
     (args.out / "index.jsonl").write_text(
         "\n".join(json.dumps(r, ensure_ascii=False) for r in index) + "\n", encoding="utf-8"
     )
