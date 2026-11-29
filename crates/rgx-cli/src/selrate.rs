@@ -39,21 +39,29 @@ use rgx_kin::pose::Pose;
 /// 厂商 def 是 CAD 摆放、不是运动学真源（docs/kin-model.md §3.5）；M-900iB/330L
 /// 上它的 FK 与真机差到米级 ⇒ 关节级判据算不出来。等效模型（docs/kin-model.md
 /// §3.6）是用标定采样反解出来的，FK 能复现真机位姿，G3.1 的分母才成立。
-enum KinModel {
+pub(crate) enum KinModel {
     Def(RobotModel),
     Equiv(Box<rgx_kin::equiv::EquivModel>),
 }
 
 impl KinModel {
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         match self {
             KinModel::Def(m) => m.name.clone(),
             KinModel::Equiv(m) => m.name.clone(),
         }
     }
 
+    /// 模型种类（`robot_def` / `equivalent`）——输出里要能一眼看出用的是哪条路径。
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            KinModel::Def(_) => "robot_def",
+            KinModel::Equiv(_) => "equivalent",
+        }
+    }
+
     /// 该模型是否已经与真机对拍过（没对拍必须在输出里点名）。
-    fn calibrated(&self) -> bool {
+    pub(crate) fn calibrated(&self) -> bool {
         match self {
             KinModel::Def(_) => false,
             KinModel::Equiv(m) => m.calibrated,
@@ -82,7 +90,7 @@ impl KinModel {
     }
 
     /// 给 IK 用的接口（IK 只认 `KinematicModel`，换模型不用改 IK）。
-    fn as_dyn(&self) -> &dyn rgx_kin::fk::KinematicModel {
+    pub(crate) fn as_dyn(&self) -> &dyn rgx_kin::fk::KinematicModel {
         match self {
             KinModel::Def(m) => m,
             KinModel::Equiv(m) => m.as_ref(),
@@ -136,6 +144,13 @@ struct Row {
     /// **择一损失**：我们选中的解比支内最优解差多少度（0 = 没损失）。
     /// 这是无阈值的择一质量指标：并列（距离相同但解不同）也算 0。
     tiebreak_gain_deg: Option<f64>,
+    /// **机器歧义的条数**：支内有多少个候选与选中解**在位姿上不可分辨**（等价类
+    /// 口径下等价）、但**关节向量不同**（严格口径下不一致）。
+    ///
+    /// 这台机器 J4/J6 共轴 ⇒ 位姿只定下两轴的**和** ⇒ 支里混着一整条「拆分流形」
+    /// （30/0、15/15、0/30 位姿完全一样）。⇒ 这一行的**严格**关节值不是事实，
+    /// 是「老师当时把旋转记在哪根轴上」的约定 ⇒ 别拿它当判据。
+    ambiguous_splits: usize,
     /// 这一行的病因分类（人读）。
     diagnosis: &'static str,
 }
@@ -292,7 +307,9 @@ pub fn run(args: &[&str]) -> ExitCode {
                     Some(v) => match TieBreak::parse(v) {
                         Some(t) => opts.tie_break = t,
                         None => {
-                            eprintln!("--tie-break needs neutral | min-abs, got '{v}'");
+                            eprintln!(
+                                "--tie-break needs neutral | min-abs | wrist-single, got '{v}'"
+                            );
                             return ExitCode::from(2);
                         }
                     },
@@ -461,6 +478,9 @@ pub fn run(args: &[&str]) -> ExitCode {
         rows.push(evaluate(&model, &conv, s, &opts));
     }
     let found = rows.iter().filter(|r| r.found).count();
+    // **机器歧义行**：支里有「位姿不可分辨、关节向量不同」的候选 ⇒ 这一行的
+    // 严格关节值是约定、不是事实 ⇒ 拿它当判据就是在测「老师拧的是哪根轴」。
+    let ambiguous_rows = rows.iter().filter(|r| r.ambiguous_splits > 0).count();
     let matched = rows
         .iter()
         .filter(|r| {
@@ -597,6 +617,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     "oracle_joint_err_equiv_deg": r.oracle_joint_err_equiv_deg,
                     "selected_is_oracle": r.selected_is_oracle,
                     "tiebreak_gain_deg": r.tiebreak_gain_deg,
+                    "ambiguous_splits": r.ambiguous_splits,
                     "diagnosis": r.diagnosis,
                     "note": r.note,
                 })
@@ -629,6 +650,8 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "found_in_branch": found,
                 "matched": matched,
             "matched_equiv": matched_equiv,
+                "ambiguous_rows": ambiguous_rows,
+                "strict_identifiable_rows": found.saturating_sub(ambiguous_rows),
                 "rate": rate,
                 "min_rate": opts.min_rate,
                 "branch_seed": opts.branch_seed,
@@ -677,6 +700,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                     "tiebreak_gain_deg = 我们选中的解比支内最优解差多少度（0 = 没损失；并列也算 0）——无阈值的择一质量指标",
                     "oracle_joint_err_* = 支内最优解离真值多远；很大 ⇒ 支里根本没有像样的解（先查模型，别怪择一）",
                     "diagnosis 分诊：model=模型错 / branch_miss=支里没解（约定或 IK 完备性）/ selection=择一挑错 / mismatch=模型对但仍不一致 / unreachable=IK 无解 / ok",
+                    "ambiguous_splits = 支里与选中解「位姿不可分辨（等价类等价）但关节向量不同」的候选个数；>0 ⇒ 这一行的严格关节值是约定（J4/J6 共轴的拆分流形），不是事实。ambiguous_rows / strict_identifiable_rows 汇总了这个口径",
                     "模型自检（model_pos_err_mm/model_ori_err_deg）不达标 ⇒ 这一行的关节级比较不可解释；厂商 def 链未校准，等效模型已与 S4 采样对拍",
                 ],
             }),
@@ -827,7 +851,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> (--model <label|def> | --equiv <json>) \
-    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs]     [--model-tol-mm mm] [--tool <json>] [--json]";
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs|wrist-single]     [--model-tol-mm mm] [--tool <json>] [--json]";
 
 /// 把 `extra` 的字段并进 `base`（都是对象）。
 fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
@@ -945,6 +969,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                     oracle_joint_err_deg: None,
                     selected_is_oracle: None,
                     tiebreak_gain_deg: None,
+                    ambiguous_splits: 0,
                     diagnosis: "unreachable",
                 };
             }
@@ -993,6 +1018,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             oracle_joint_err_deg: None,
             selected_is_oracle: None,
             tiebreak_gain_deg: None,
+            ambiguous_splits: 0,
             diagnosis: if model_ok { "ok" } else { "model" },
         };
     }
@@ -1025,6 +1051,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                 oracle_joint_err_deg: None,
                 selected_is_oracle: None,
                 tiebreak_gain_deg: None,
+                ambiguous_splits: 0,
                 diagnosis: if model_ok { "unreachable" } else { "model" },
             };
         }
@@ -1066,6 +1093,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             oracle_joint_err_deg: None,
             selected_is_oracle: None,
             tiebreak_gain_deg: None,
+            ambiguous_splits: 0,
             diagnosis: if model_ok { "branch_miss" } else { "model" },
         };
     };
@@ -1111,6 +1139,16 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     let selected_is_oracle = oracle.map(|(_, oj)| max_axis_diff_deg(&sol.joints, &oj) <= 1e-6);
     // 择一损失：与支内最优解的距离差（0 = 没损失；并列也算 0）。
     let tiebreak_gain_deg = oracle_joint_err_deg.map(|o| (joint_err - o).max(0.0));
+    // **机器歧义**：支内与选中解「位姿上不可分辨（等价类等价）、但关节向量不同」
+    // 的候选个数 ⇒ 这一行的严格关节值是约定、不是事实（J4/J6 共轴的拆分流形）。
+    let ambiguous_splits = sel
+        .in_branch
+        .iter()
+        .filter(|c| {
+            max_axis_diff_equiv(&c.joints, &sol.joints, &groups) <= opts.joint_tol_deg
+                && max_axis_diff_deg(&c.joints, &sol.joints) > opts.joint_tol_deg
+        })
+        .count();
     let diagnosis = if !model_ok {
         "model"
     } else if selected_is_oracle == Some(false) {
@@ -1140,6 +1178,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         oracle_joint_err_deg,
         selected_is_oracle,
         tiebreak_gain_deg,
+        ambiguous_splits,
         diagnosis,
     }
 }

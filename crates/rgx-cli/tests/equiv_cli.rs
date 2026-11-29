@@ -143,6 +143,73 @@ fn the_equivalence_class_metric_is_reported_next_to_the_strict_one() {
 }
 
 #[test]
+fn ik_accepts_the_equivalent_model_and_solves_the_pose() {
+    // `rgx kin ik --equiv`：等效模型路径（真机口径：厂商 def 链在 M-900iB 上不可信，
+    // 只有等效模型能给出真机位姿 ⇒ 诊断多解必须能直接用等效模型跑 IK）。
+    let (code, text) = rgx(&[
+        "kin",
+        "ik",
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--pose",
+        "100,0,50,0,-90,0",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("\"model_kind\":\"equivalent\""), "{text}");
+    assert!(text.contains("\"solutions\""), "{text}");
+}
+
+#[test]
+fn ik_needs_a_model_source_and_rejects_two_of_them() {
+    // 没有模型来源 ⇒ 退 2（别让人以为 IK 跑了）。
+    let (code, text) = rgx(&["kin", "ik", "--pose", "100,0,50,0,-90,0", "--json"]);
+    assert_eq!(code, 2, "{text}");
+    // 模型位置参数与 --equiv 同时给 ⇒ 退 2（等效模型给 TCP、def 链给法兰，混用无意义）。
+    let (code, text) = rgx(&[
+        "kin",
+        "ik",
+        "SYNTH",
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--pose",
+        "100,0,50,0,-90,0",
+        "--json",
+    ]);
+    assert_eq!(code, 2, "{text}");
+}
+
+#[test]
+fn the_machine_ambiguity_is_reported_next_to_the_strict_rate() {
+    // J4/J6 共轴 ⇒ 位姿只定两轴的和 ⇒ 「严格关节值」在这一行是约定、不是事实。
+    // ⇒ 每行要报「支里有多少候选与选中解位姿不可分辨但关节向量不同」
+    // （`ambiguous_splits`），汇总报 `ambiguous_rows` / `strict_identifiable_rows`。
+    let (_code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--json",
+    ]);
+    assert!(text.contains("\"ambiguous_splits\""), "{text}");
+    assert!(text.contains("\"ambiguous_rows\""), "{text}");
+    assert!(text.contains("\"strict_identifiable_rows\""), "{text}");
+    let samples = json_int(&text, "samples").expect("samples");
+    let ambiguous = json_int(&text, "ambiguous_rows").expect("ambiguous_rows");
+    assert!(ambiguous <= samples, "歧义行数不能超过样本数：{text}");
+    let identifiable =
+        json_int(&text, "strict_identifiable_rows").expect("strict_identifiable_rows");
+    let found = json_int(&text, "found_in_branch").expect("found_in_branch");
+    assert_eq!(
+        identifiable + ambiguous,
+        found,
+        "可判行 + 歧义行应等于「支里找到解」的行数：{text}"
+    );
+}
+
+#[test]
 fn model_only_reports_the_fk_precision_without_running_the_ik() {
     // 批量对拍（1000+ 点）只关心 FK 精度 ⇒ `--model-only` 跳过 IK（快两个数量级）。
     let (code, text) = rgx(&[

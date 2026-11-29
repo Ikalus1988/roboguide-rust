@@ -60,7 +60,7 @@ fn main() -> ExitCode {
         ["kin", "fk", rest @ ..] => kin_fk(rest),
         ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
         ["kin", "traj", spec, rest @ ..] => kin_traj(Path::new(spec), rest),
-        ["kin", "ik", model, rest @ ..] => kin_ik(model, rest),
+        ["kin", "ik", rest @ ..] => kin_ik(rest),
         ["kin", "cfg", rest @ ..] => config_cmd::run(rest),
         ["kin", "selrate", rest @ ..] => selrate::run(rest),
         ["plan", spec, rest @ ..] => kin_plan(Path::new(spec), rest),
@@ -2755,8 +2755,14 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
 
 // ---------- kin ik：逆解（数值多解 + 构型未映射） ----------
 
-/// `kin ik <model> --pose x,y,z,w,p,r [--seed j1..j6] [--max-seeds n] [--json]`
-fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
+/// `kin ik [<model>] --pose x,y,z,w,p,r [--seed j1..j6] [--max-seeds n] [--equiv <json>] [--json]`
+///
+/// 模型来源二选一：位置参数（厂商 def / label）或 `--equiv <json>`（等效模型）。
+/// 等效模型直接给 TCP（厂商 def 链给法兰）⇒ 两者不可混用。
+fn kin_ik(args: &[&str]) -> ExitCode {
+    let mut model_arg: Option<&str> = None;
+    let mut equiv_path: Option<String> = None;
+    let mut positionals: Vec<&str> = Vec::new();
     let mut pose_arg: Option<&str> = None;
     let mut seed_arg: Option<&str> = None;
     let mut max_seeds: Option<usize> = None;
@@ -2818,15 +2824,26 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
                 }
             }
             "--branch-seed" => branch_seed = true,
+            "--equiv" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => equiv_path = Some(v.to_string()),
+                    None => {
+                        eprintln!("--equiv needs a JSON path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--json" => json = true,
-            other => {
+            other if other.starts_with("--") => {
                 eprintln!("unknown flag {other}");
                 eprintln!(
-                    "usage: rgx kin ik <model|def-path> --pose x,y,z,w,p,r [--seed j1..j6] \
-                     [--max-seeds n] [--config '<cfg>'] [--convention <json>] [--json]"
+                    "usage: rgx kin ik [<model|def-path>] --pose x,y,z,w,p,r [--seed j1..j6] \
+                     [--max-seeds n] [--config '<cfg>'] [--convention <json>] [--equiv <json>] [--json]"
                 );
                 return ExitCode::from(2);
             }
+            other => positionals.push(other),
         }
         i += 1;
     }
@@ -2850,12 +2867,42 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
     }
     let target = rgx_kin::pose::Pose::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]);
 
-    let model = match kin_resolve_model(model_arg) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
+    if let Some(first) = positionals.first() {
+        model_arg = Some(first);
+    }
+    if model_arg.is_some() && equiv_path.is_some() {
+        eprintln!("模型位置参数与 --equiv 二选一");
+        return ExitCode::from(2);
+    }
+    let model: selrate::KinModel = match (equiv_path.as_deref(), model_arg) {
+        (Some(path), None) => {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("cannot read {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match rgx_kin::equiv::EquivModel::from_json(&text) {
+                Ok(m) => selrate::KinModel::Equiv(Box::new(m)),
+                Err(e) => {
+                    eprintln!("INVALID {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
         }
+        (None, Some(spec)) => match kin_resolve_model(spec) {
+            Ok(m) => selrate::KinModel::Def(m),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (None, None) => {
+            eprintln!("rgx kin ik 需要模型来源：位置参数（def/label）或 --equiv <json>");
+            return ExitCode::from(2);
+        }
+        (Some(_), Some(_)) => unreachable!("上面已排除"),
     };
     let mut opts = rgx_kin::ik::IkOptions::default();
     if let Some(n) = max_seeds {
@@ -2904,7 +2951,7 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
                 println!("note: 支种子 {n}");
             }
         }
-        let sols = match rgx_kin::ik::solve(&model, &target, &opts) {
+        let sols = match rgx_kin::ik::solve(model.as_dyn(), &target, &opts) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("IK FAILED: {e}");
@@ -2914,7 +2961,8 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
         let sel = rgx_kin::config::select_by_branch(&sols, &requested, &conv);
         if json {
             let out = serde_json::json!({
-                "model": model.name,
+                "model": model.name(),
+                "model_kind": model.kind(),
                 "target": {"x": target.x, "y": target.y, "z": target.z,
                            "w": target.w, "p": target.p, "r": target.r},
                 "requested_config": requested.to_string_canonical(),
@@ -2942,7 +2990,8 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
         } else {
             println!(
                 "IK by config branch: model={} requested={}",
-                model.name, requested
+                model.name(),
+                requested
             );
             match sel.selected() {
                 Some(sol) => {
@@ -3001,11 +3050,11 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
             Ok(v) if v.len() == 6 => {
                 // 显式种子优先：只跑这一颗（便于复现与单点调试）
                 let seed = [v[0], v[1], v[2], v[3], v[4], v[5]];
-                match rgx_kin::ik::solve_from(&model, &target, &seed, &opts) {
+                match rgx_kin::ik::solve_from(model.as_dyn(), &target, &seed, &opts) {
                     Ok(Some(sol)) => {
                         println!(
                             "IK OK model={} joints=[{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}] pos_err={:.6}mm ori_err={:.6}deg iter={}",
-                            model.name,
+                            model.name(),
                             sol.joints[0],
                             sol.joints[1],
                             sol.joints[2],
@@ -3042,11 +3091,12 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
         }
     }
 
-    match rgx_kin::ik::solve(&model, &target, &opts) {
+    match rgx_kin::ik::solve(model.as_dyn(), &target, &opts) {
         Ok(sols) => {
             if json {
                 let out = serde_json::json!({
-                    "model": model.name,
+                    "model": model.name(),
+                    "model_kind": model.kind(),
                     "target": {"x": target.x, "y": target.y, "z": target.z,
                                "w": target.w, "p": target.p, "r": target.r},
                     "solutions": sols.iter().map(|s| serde_json::json!({
@@ -3060,7 +3110,7 @@ fn kin_ik(model_arg: &str, args: &[&str]) -> ExitCode {
             } else {
                 println!(
                     "IK model={} solutions={} (按残差升序)",
-                    model.name,
+                    model.name(),
                     sols.len()
                 );
                 for (k, s) in sols.iter().enumerate() {
