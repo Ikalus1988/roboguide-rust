@@ -376,6 +376,32 @@ def compile_all(out: Path) -> int:
     return 0
 
 
+def stage_ud1(build: Path | None = None, poses_file: Path | None = None) -> int:
+    """把编译好的 `.pc` 拷进工位 UD1（= 控制器 `COPY UD1:… MD:` 的来源）。
+
+    ⚠ 必须在采集前做（2026-11-28 实测）：UD1 缺件 ⇒ COPY 失败 ⇒
+    **回零位程序没跑** ⇒ 起点姿态随机 ⇒ 运动被拒 ⇒ 整批间歇性失败。
+    """
+    build = build or BUILD_DIR
+    ident = controller_identity()
+    wc = ident.get("workcell")
+    if not wc:
+        print("FAIL 认领不到工位 ⇒ 不知道 UD1 在哪（先看 --identity）", file=sys.stderr)
+        return 1
+    ud1 = Path(wc) / "Robot_1" / "UD1"
+    ud1.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for pc in build.glob("*.pc"):
+        shutil.copy2(pc, ud1 / pc.name)
+        n += 1
+    if poses_file:
+        for pc in poses_file.parent.glob("*.pc"):
+            shutil.copy2(pc, ud1 / pc.name)
+            n += 1
+    print(f"staged {n} .pc -> {ud1}")
+    return n
+
+
 def controller_identity() -> dict:
     """当前连着的控制器**是谁**：机型 / 工位 / 控制器 PID。
 
@@ -864,7 +890,10 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # 让下一站走不通（控制器直接拒运动，INTP-313 无其它信息）⇒
             # 「只在失败时回零位」会导致连拍大面积失败（实测 10 站 0 到位）。
             # 每站多 ~12s，换来可靠。
-            if attempt == 1 and target != [0.0] * 6:
+            # ⚠ **只在「上一站没到位」时回零位**（2026-11-28 定案）：
+            # 每站都回零位会多花 ~15s/站，且回零位本身可能因起点姿态被拒
+            # ⇒ 反而更容易失败。正常连拍时上一站的终点就是合法起点。
+            if attempt == 1 and target != [0.0] * 6 and need_home:
                 home = [0.0] * 6
                 home_name = f"{_HOME_POSE}{home_seq % _HOME_COPIES:03d}"
                 home_seq += 1
@@ -887,6 +916,21 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                         time.sleep(0.8)
                     else:
                         continue
+                    # ⚠⚠ **回零位程序跑完/卡住后必须 ABORT 它**（2026-11-28 实测）：
+                    # HOME 程序常卡在 `PAUSED`（第 23 行 = MOVE）⇒ 机器人虽已到零位，
+                    # 但**任务仍占着运动组** ⇒ 紧接着的目标程序被 `PROG-040` 拒
+                    # ⇒ 整批 0 到位。⇒ 到位后立刻 ABORT 释放。
+                    try:
+                        import win32com.client
+                        rr = win32com.client.Dispatch("FRRobot.FRCRobot")
+                        rr.ConnectEx("localhost", False, 5, 2.0)
+                        for nm in (home_name, tp_name(home_name)):
+                            try:
+                                rr.KCL(f"ABORT {nm}", 3.0)
+                            except Exception:  # noqa: BLE001
+                                pass
+                    except Exception:  # noqa: BLE001
+                        pass
                     break
             # 记下**尝试前**的姿态 ⇒ 之后能判「纹丝不动」
             try:
@@ -902,7 +946,10 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 print("  ", ln, flush=True)
             t0 = time.time()
             last_j = None
-            while time.time() - t0 < 10:
+            # ⚠ **回读窗口要够长**（2026-11-28 实测）：10 秒不够 —— 慢速大角
+            # 运动未完成就判「没到位」⇒ 重试又打断它 ⇒ 永远到不了（症状：停在
+            # 中途姿态）。⇒ 30s。
+            while time.time() - t0 < 30:
                 try:
                     # ⚠ **每次回读都新建连接**：主线程那条连接在后台线程反复
                     # CoInitialize/CoUninitialize 之后可能失效（2026-11-28 实测：
@@ -1110,6 +1157,9 @@ def main() -> int:
         print("connected:", bool(r.IsConnected), flush=True)
         return preflight(r)
     if args.smoke or args.run:
+        # ⚠ **采集前自动 stage .pc 进 UD1**：UD1 缺件 ⇒ `COPY UD1:…` 报
+        # `File not found` ⇒ **回零位程序根本没跑** ⇒ 起点随机 ⇒ 整批失败。
+        stage_ud1(poses_file=(Path(args.poses) if args.poses else None))
         import win32com.client
         r = win32com.client.Dispatch("FRRobot.FRCRobot")
         r.ConnectEx("localhost", False, 5, 2.0)
