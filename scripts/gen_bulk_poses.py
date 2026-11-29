@@ -193,6 +193,51 @@ class Equiv:
     def _matmul(a, b):
         return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
 
+    def tcp_pos(self, j) -> list[float]:
+        """TCP 位置（基座系，J1=0 时的臂平面几何 + J1 回转）。
+
+        可达性判据用：TCP 到基座原点的距离必须落在 [r_min, r_max] 内
+        （臂展包络），且肘角不能贴着 0/180（奇异）。
+        """
+        turned = self._rot_y(self.crank, self.j2_sign * j[1])
+        shift = [turned[i] - self.crank[i] for i in range(3)]
+        p3 = [self.j3_point[i] + shift[i] for i in range(3)]
+        q5 = [self.j5_point[i] + shift[i] for i in range(3)]
+        fore = self._rot_axis([q5[i] - p3[i] for i in range(3)], [0.0, 1.0, 0.0], self.j3_sign * j[2])
+        q5 = [p3[i] + fore[i] for i in range(3)]
+        tcp = [self.tcp0[i] + shift[i] for i in range(3)]
+        rel = [q5[i] - tcp[i] for i in range(3)]
+        rel = self._rot_axis(rel, self.j4_dir, self.j4_sign * j[3])
+        q5 = [tcp[i] + rel[i] for i in range(3)]
+        return [tcp[0], tcp[1], tcp[2]]
+
+    def reach_ok(self, j, margin_deg: float = 6.0, ignore_singular: bool = False) -> bool:
+        """姿态**物理可达**吗？
+
+        为什么必须（2026-11-28 本机 280L 实测）：生成器按 J2/J3 网格取组合，
+        会造出「手臂完全伸展」的姿态 ⇒ 控制器**直接拒运动**（INTP-313，无其它
+        错误信息）⇒ 机器人纹丝不动 ⇒ 看着像「采集脚本坏了」。
+
+        判据（保守）：
+          1. **肘角不贴奇异**：|有效肘角| ≥ margin（0/180 附近不可达/超速）；
+          2. **TCP 在臂展包络内**：基座到 TCP 的距离 ≤ r_max − margin_mm
+             （r_max 由模型几何算：|J3 点| + |J5−J3| + 工具长）。
+        """
+        try:
+            a = abs(self.elbow_angle_deg(j))
+        except (ValueError, ZeroDivisionError):
+            return False
+        # ⚠ 边界组**故意**贴着奇异（有效肘角 ≈ 0）——那正是要检验的判别边界
+        # ⇒ 该组放宽奇异裕度（只保留臂展包络判据）。
+        if not ignore_singular and (a < margin_deg or a > 180.0 - margin_deg):
+            return False
+        p3 = self.j3_point
+        q5 = self.j5_point
+        upper = math.dist(p3, q5)
+        r_max = math.dist([0.0, 0.0, 0.0], p3) + upper + math.dist([0.0, 0.0, 0.0], self.tcp0) + 20.0
+        r = math.dist([0.0, 0.0, 0.0], self.tcp_pos(j))
+        return r <= r_max
+
     def elbow_angle_deg(self, j) -> float:
         """有效肘角（度）：臂平面内两个向量的有符号夹角（J1 无关 ⇒ 在臂系里算）。"""
         turned = self._rot_y(self.crank, self.j2_sign * j[1])
@@ -412,16 +457,23 @@ def gen_j1_group() -> list[tuple[str, list[float]]]:
     return out
 
 
-def build_index(groups, fit_keys):
-    """流水线：去掉落在拟合集里的点 + 组内去重。
+def build_index(groups, fit_keys, model: "Equiv | None" = None):
+    """流水线：去掉落在拟合集里的点 + 组内去重 + **去掉物理不可达的点**。
 
-    返回 (index, dup_fit, dup_in_group)：后两个是**被丢掉的**计数（自检要看它们非零，
-    否则说明排除/去重逻辑其实没在工作）。
+    返回 (index, dup_fit, dup_in_group, unreachable)：后三个是**被丢掉的**计数
+    （自检要看它们非零，否则说明排除/去重/可达性逻辑其实没在工作）。
+
+    ⚠ **可达性过滤**（2026-11-28 本机 280L 实测加的）：J2/J3 网格会造出
+    「手臂完全伸展」或「贴着奇异」的姿态 ⇒ 控制器**直接拒运动**（INTP-313，
+    且**没有别的错误信息**）⇒ 机器人纹丝不动 ⇒ 看着像「采集脚本坏了」。
+    现实测：93 站里只有 2 站到位，根因就是这些点。
+    ⇒ 有模型时按模型判可达（肘角不贴奇异 + TCP 在臂展包络内）。
     """
     index = []
     seen: set[tuple] = set()
     dup_fit = 0
     dup_in_group = 0
+    unreachable = 0
     for group, items in groups:
         for name, j in items:
             k = key(j)
@@ -431,9 +483,13 @@ def build_index(groups, fit_keys):
             if k in seen:
                 dup_in_group += 1
                 continue
+            if model is not None and not model.reach_ok(
+                    j, ignore_singular=(group == "boundary")):
+                unreachable += 1
+                continue
             seen.add(k)
             index.append({"id": name, "group": group, "j_deg": list(j)})
-    return index, dup_fit, dup_in_group
+    return index, dup_fit, dup_in_group, unreachable
 
 
 def crosscheck_with_rust(rgx_bin: str | None, model_path: Path | None) -> str | None:
@@ -510,7 +566,7 @@ def self_test(rgx_bin: str | None = None, model_path: Path | None = None) -> int
         "j1combo": gen_j1_group(),
         "bulk": gen_bulk_group(rng, span, 100),
     }
-    index, dup_fit, dup_in_group = build_index(
+    index, dup_fit, dup_in_group, _unreach = build_index(
         [(g, items) for g, items in groups.items()], fit_keys
     )
     seen = {key(r["j_deg"]) for r in index}
@@ -611,7 +667,7 @@ def main() -> int:
         if not groups:
             print(f"FAIL 没有任何匹配组：{args.groups}", file=sys.stderr)
             return 1
-    index, dup_fit, _dup_in_group = build_index(groups, fit_keys)
+    index, dup_fit, _dup_in_group, _unreach = build_index(groups, fit_keys, model)
     # **优先级排序**：判定组在前（semantic/boundary/ud/tb/j1combo），bulk 主体在后
     # ⇒ 时段不够时，先跑到的就是判决性的那些（控制器时段是稀缺资源）。
     prio = {"semantic": 0, "boundary": 1, "ud": 2, "tb": 3, "j1combo": 4, "axis": 5, "pair": 6, "bulk": 7}

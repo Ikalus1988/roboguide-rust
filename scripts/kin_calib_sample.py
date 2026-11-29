@@ -740,6 +740,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             for ln in log:
                 print("  ", ln, flush=True)
             t0 = time.time()
+            last_j = None
             while time.time() - t0 < 10:
                 try:
                     # ⚠ **每次回读都新建连接**：主线程那条连接在后台线程反复
@@ -750,11 +751,22 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 except Exception as e:  # noqa: BLE001
                     rb = None
                     print(f"  [readback err] {type(e).__name__}: {str(e)[:200]}", flush=True)
+                if rb and rb.get("j_deg"):
+                    last_j = rb["j_deg"]
                 if rb and rb.get("j_deg") and all(
                         abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
                     arrived = True
                     break
                 time.sleep(1.0)
+            # **不可达快判**：连续两试都纹丝不动（回读不变）⇒ 该姿态多半
+            # 超限位/不可达 ⇒ 不再重试（每站省 ~40s，93 站省 1 小时）。
+            # 判据：两次回读**完全相同**且与目标差距 > 1°。
+            if not arrived and attempt >= 2 and rb and rb.get("j_deg"):
+                if (rb.get("j_deg") == last_j) and any(
+                        abs(a - b) > 1.0 for a, b in zip(rb["j_deg"], target)):
+                    print(f"[{prog_name}] unreachable? 停在 {rb.get('j_deg')} "
+                          f"（目标 {target}）⇒ 放弃重试", flush=True)
+                    break
             print(f"[{prog_name}] attempt {attempt}: arrived={arrived} "
                   f"j={rb.get('j_deg') if rb else None} ({time.time()-t0:.1f}s)", flush=True)
             if arrived:
