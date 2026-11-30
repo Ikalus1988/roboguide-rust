@@ -139,4 +139,16 @@ jobs:
             exit 1
           fi
           echo "HOME_DIR -> $hd"
+          # 通道层接口判据（2026-12-01 抽层引入）：**纯离线、不接控制器**。
+          # 它钉两件事：① 协议不含 COM 参数（编排层能只对着接口写）；
+          # ② ComChannel 的 KCL 序列/字段口径与原 fire_run/readback 逐条一致。
+          # ⇒ 这两条一旦破，抽层就白做了（换个实现必然重踩六个坑），必须进 CI。
+          echo "--- channel interface must stay source-agnostic ---"
+          python scripts/test_channel_iface.py
+
+          # 既有连接复用测试也不能坏（抽层时 `factory=` / `invalidate()` 的兼容性
+          # 就是被它抓到的 —— 改名会直接 TypeError）。
+          echo "--- COM conn reuse (factory= / invalidate() compatibility) ---"
+          python scripts/test_com_conn_reuse.py
+
           echo "gate scripts smoke OK"

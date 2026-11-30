@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import calib_channel  # noqa: E402  通道层（四个动作：connect/readback/run/abort）
 import rgx_com  # noqa: E402  COM 入口唯一（ADR-001/ADR-005）
 
 # Windows 控制台默认 GBK ⇒ 打印非 ASCII 会 UnicodeEncodeError（2026-11-28 实测，
@@ -298,18 +299,11 @@ def fmt(v: float) -> str:
 
 
 def invoke_method(obj, name, *args):
-    """vtable-only 方法（IProgram.Run）按 memid 直调（handoff §七.2）。"""
-    import pythoncom
-    tinfo = obj._oleobj_.GetTypeInfo()
-    count = tinfo.GetTypeAttr().cFuncs
-    for i in range(count):
-        fdesc = tinfo.GetFuncDesc(i)
-        names = tinfo.GetNames(fdesc.memid)
-        if names and names[0] == name:
-            # lcid 是字面量 0 —— pythoncom.LCID 并不存在（2026-11-26 实测
-            # AttributeError，害整场 Run 从未发射；g23 配方原样用 0）。
-            return obj._oleobj_.Invoke(fdesc.memid, 0, pythoncom.DISPATCH_METHOD, *args)
-    raise AttributeError(f"{name} not found in typelib")
+    """按名称调 COM 方法（`Run` 是 dispinterface 方法）。
+
+    **已搬进 `calib_channel._invoke`**；保留别名因为生成/编译腿也在用它。
+    """
+    return calib_channel._invoke(obj, name, *args)
 
 
 def gen(out: Path) -> None:
@@ -612,14 +606,10 @@ def controller_reset(r) -> bool:
     只是「上次留下的错误态没清」。所以它必须是采集链的**固定前置**，
     而不是「出错了再补救」。
     """
-    ok = True
-    for cmd in ("RESET", "RESET"):
-        try:
-            r.KCL(cmd, 3.0)
-        except Exception as e:  # noqa: BLE001
-            ok = False
-            print(f"KCL {cmd} ERR {str(e)[:80]}", flush=True)
-    time.sleep(0.5)
+    # KCL 细节交给通道层（`ComChannel.reset`）；`r` 非空时包一个专用通道，
+    # 保持"调用方已有权柄就直接用它"的老语义。
+    ch = _channel_for(r) if r is not None else (_channel_for(None))
+    ok = ch.reset(times=2)  # ← 两次 RESET 是 2026-11-28 实测结论，别减
     print("controller RESET done", flush=True)
     return ok
 
@@ -641,17 +631,11 @@ def preflight(r) -> int:
     print("   path:", KTRANS, "exists:", KTRANS.exists())
     print("== 3 COM + 回读")
     try:
-        g = r.CurPosition.Group(1, 0)
-        try:
-            g.Refresh()
-        except Exception:  # noqa: BLE001
-            pass
-        f = g.Formats(9)
-        j = [round(float(f.Item(i)), 4) for i in range(1, 7)]
-        c = g.Formats(2)
-        xyz = [round(float(getattr(c, a)), 4) for a in ("X", "Y", "Z")]
-        wpr = [round(float(getattr(c, a)), 4) for a in ("W", "P", "R")]
-        print(f"    j={j}  xyz={xyz} wpr={wpr} cfg={str(c.Config)!r}")
+        rb = _channel_for(r).readback()
+        j = [round(v, 4) for v in rb["j_deg"]]
+        f2 = rb.get("xyzwpr_f2") or [None] * 6
+        print(f"    j={j}  xyz={[round(v,4) for v in f2[:3]]} "
+              f"wpr={[round(v,4) for v in f2[3:]]} cfg={rb.get('xyzwpr_f2_config')!r}")
     except Exception as e:  # noqa: BLE001
         print("    READ FAIL:", str(e)[:120])
         print("PREFLIGHT: NOT-READY（读不到位姿 ⇒ 不能采）")
@@ -668,61 +652,20 @@ def preflight(r) -> int:
 _RB_ERR_SHOWN: list = []
 
 
-class ControllerConn:
-    """COM 连接**复用器**（2026-11-30 修进程泄漏）。
-
-    为什么要有它：旧写法每次回读都 `Dispatch` 一条新连接
-    （`readback(_reconnect())`）⇒ 每站（到位窗口 30s、1s 一次回读 + 等静止
-    窗口 40s）能攒出几十条连接，跑 1000 点就是几万条 ⇒ 机器上会留下一堆
-    `frrobot.exe`（实测跑完剩 9 个，handoff §十八 已记为待修）。
-
-    口径：
-      - **一条连接跑完整批**，回读直接复用；
-      - 读失败（连接被后台线程的 CoUninitialize 弄失效是已知情形）才**重建**
-        一次再读 ⇒ 既不复用死连接，也不每次都新建；
-      - `close()` 显式释放（收尾时调用，别让进程留在机器上）。
-
-    工厂可注入（`factory=`）⇒ 能在**不接控制器**的情况下测（见
-    `scripts/test_com_conn_reuse.py`）。
-    """
-
-    def __init__(self, factory=None):
-        self._factory = factory or _default_conn_factory
-        self._conn = None
-        self.created = 0
-
-    def get(self):
-        """当前连接（没有就建一条）。"""
-        if self._conn is None:
-            self._conn = self._factory()
-            self.created += 1
-        return self._conn
-
-    def invalidate(self):
-        """丢弃当前连接（下次 get 会重建）。"""
-        conn, self._conn = self._conn, None
-        release_conn(conn)
-
-    def close(self):
-        """显式释放（收尾用）。"""
-        self.invalidate()
+# 通道层的会话复用器已搬进 `calib_channel.ComChannel`（连接复用语义原样保留：
+# 一条连接跑完整批、读失败才重建、close 显式释放）。留别名是为了让编排层的
+# `CONN = ControllerConn()` 与既有测试（test_com_conn_reuse.py）都不用改。
+ControllerConn = calib_channel.ComChannel
 
 
 def _default_conn_factory():
-    """默认连接工厂：连本机虚拟控制器（COM 入口见 scripts/rgx_com.py）。"""
-    return rgx_com.connect()
+    """默认连接工厂（COM 入口仍是 scripts/rgx_com.py）。"""
+    return calib_channel._default_factory()
 
 
 def release_conn(conn) -> None:
     """尽最大努力释放一条 COM 连接（best-effort，不抛）。"""
-    if conn is None:
-        return
-    try:
-        ole = getattr(conn, "_oleobj_", None)
-        if ole is not None:
-            ole.Release()
-    except Exception:  # noqa: BLE001
-        pass
+    calib_channel._release(conn)
 
 
 # 批内共享的一条连接（run_all 用它；测试里另建自己的实例）。
@@ -730,12 +673,7 @@ CONN = ControllerConn()
 
 
 def _reconnect():
-    """新建一条 COM 连接（主线程那条可能已被后台线程的 CoUninitialize 弄失效）。
-
-    ⚠ **新代码请用 `readback_safe(CONN)`**：这个函数每次都新建连接，
-    反复调用会漏进程（见 `ControllerConn` 的说明）。它只留给「确实要一条
-    全新连接」的场景。
-    """
+    """新建一条 COM 连接（新代码请用 `readback_safe(CONN)`；它会漏进程）。"""
     return _default_conn_factory()
 
 
@@ -755,45 +693,17 @@ def readback_safe(conn, retries: int = 1) -> dict | None:
 
 
 def readback(r) -> dict:
-    """关节 + 两种笛卡尔口径全记（Formats(2/6) 具体语义差异留给差分侧）。
+    """读一次位姿（关节 + 两种笛卡尔口径 + 帧上下文）。
+
+    **实现已搬进 `calib_channel.ComChannel.readback()`**（通道层）。这里保留
+    这个模块级函数只是为了让编排层的既有调用点（`readback_safe` 等）不动；
+    它同样接受一个已连上的 COM 对象，行为与原实现逐字一致。
 
     ⚠ xyzwpr 数组口径（2026-11-28 确认，issue #2 §十.5.4）：写出顺序 = COM 属性序
     `[X, Y, Z, W, P, R]`，但仓库 `rgx kin selrate` 按 `--sample-wpr r-p-w` 读
-    （array[3]→仓库 R、array[5]→仓库 W）——**两侧数据咬合**（等效模型自检
-    51/51 过 0.05mm/0.01° 门，按 w-p-r 读腕部族差 180°）。字段名的历史歧义
-    （谁叫 W 谁叫 R）已由 scripts/rg_pose.py 单点解释；**线格式不动**，
-    采集侧/仓库侧勿单边改序（改则两边同步改）。
+    （array[3]→仓库 R、array[5]→仓库 W）——**两侧数据咬合**。
     """
-    g = r.CurPosition.Group(1, 0)
-    try:
-        g.Refresh()
-    except Exception:  # noqa: BLE001
-        pass
-    out: dict = {}
-    # 关节：IJoint 下标容器 Item(1..6)。
-    f = g.Formats(9)
-    out["j_deg"] = [float(f.Item(i)) for i in range(1, 7)]
-    # 笛卡尔：Formats(2/6) 返回 IXyzWpr —— 是属性对象（X/Y/Z/W/P/R + Config），
-    # 没有 .Item（2026-11-26 实测 AttributeError；别再猜下标容器）。
-    for tag, fid in (("xyzwpr_f2", 2), ("xyzwpr_f6", 6)):
-        try:
-            c = g.Formats(fid)
-            out[tag] = [float(getattr(c, a)) for a in ("X", "Y", "Z", "W", "P", "R")]
-            out[tag + "_config"] = str(c.Config)
-        except Exception as e:  # noqa: BLE001
-            out[tag] = None
-            out[tag + "_err"] = str(e)[:80]
-    # 帧上下文 best-effort（$UTOOL/$MNUFRAME 读通道在 VRC 有盲区前科，
-    # COM 属性名以实测为准；读不到就记 None，不造假）。
-    fx: dict = {}
-    for obj_name, obj in (("group", g), ("robot", r)):
-        for attr in ("UToolNum", "UFrameNum", "ToolNum", "FrameNum"):
-            try:
-                fx[f"{obj_name}.{attr}"] = int(getattr(obj, attr))
-            except Exception:  # noqa: BLE001
-                pass
-    out["frame_ctx"] = fx or None
-    return out
+    return _channel_for(r).readback()
 
 
 _WEB_PORT_CACHE: int | None = None
@@ -879,22 +789,16 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
     targets = [t for t in dict.fromkeys(tasks) if t.upper() not in builtin]
     # 3) 名单兜底：把本批程序名也带上（PRGSTATE 读不到时至少清本批）
     targets += [p for p in prog_names if p not in targets]
-    # 4) 逐个 ABORT + RESET（**一条连接**搞定：每站新建连接既慢又容易失败）
+    # 4) 逐个 ABORT + RESET
+    # 走通道层的 `abort()`（一条连接做完）——编排层不再直接碰 `r.KCL`。
+    # RESET 仍在通道层之外由 `controller_reset()` 负责（它是固定前置，不是 ABORT 的一部分）。
     n = 0
     try:
         rgx_com.init()
         try:
-            r = rgx_com.connect()
-            for name in dict.fromkeys(targets):
-                try:
-                    r.KCL(f"ABORT {name}", 3.0)
-                    n += 1
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                r.KCL("RESET", 3.0)
-            except Exception:  # noqa: BLE001
-                pass
+            n = _channel_for(None).abort(targets)
+            # 清扫后的 RESET：清掉被 ABORT 留下的错误态（否则下一个 MOVE 直接 INTP-313）
+            controller_reset(None)
         finally:
             rgx_com.fini()
     except Exception as e:  # noqa: BLE001
@@ -1063,93 +967,24 @@ def _log_fatal(diag: list[str]) -> list[str]:
 
 def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
              run_name: str | None = None) -> None:
-    """fresh COM connection per attempt (main-thread object is apartment-bound).
+    """摆一个姿态（ABORT→DELETE→COPY→RESET→SET VAR→Run）。
 
-    配方 = g23_com_run.py 原方：ABORT 前任务（不杀则占运动组 → 后续 MOVE TO
-    报 INTP-313）→ DELETE MD: 旧件 → COPY → Run。"Task is not found" 是
-    ABORT 的常态回包，不是错误。
-
-    ⚠ **2026-11-28 本机实测补的三条**（都是“看起来像控制器坏了”的坑）：
-      1. **RESET 必须在每次 Run 之前**：控制器一旦进 `MCTL-003 system is in
-         error status`，运动语句被直接拒（`INTP-313`），且不会自愈。
-      2. **COPY 之后不能立刻 Run**：新注册的 .pc 还没装载完，立刻 Run 会
-         `PROG-040 Already locked by other task` ⇒ 需要等一拍（~1.5s）。
-      3. **不能有 PAUSED 的残留任务**：任务 PAUSED 就占着运动组 ⇒ 下一个
-         程序必 INTP-313。（PAUSED 的成因：程序里的 `WRITE` 打在死壳控制台
-         上 ⇒ 程序不 END。TEMPLATE 已去掉 WRITE。）
+    **实现已搬进 `calib_channel.ComChannel.run()`**（通道层）。本函数保留是为了
+    让编排层（`run_all` 里的线程 target）与既有测试的调用签名不变。
+    六步 KCL 的由来与每一坑的实测出处见 `calib_channel.ComChannel.run` 的 docstring。
     """
     import pythoncom
-    t_entry = time.time()
-    log.append(f"[entry@{t_entry:.3f}]")
     pythoncom.CoInitialize()
-    t_step = time.time()
-
-    def _mark(msg: str) -> None:
-        nonlocal t_step
-        now = time.time()
-        log.append(f"[{now - t_step:5.2f}s] {msg}")
-        t_step = now
-
     try:
-        r2 = rgx_com.connect()
-        _mark("dispatch")
-        _mark("connect")
-        cmds = [f"ABORT {prog_name}"]
-        if prev_prog and prev_prog != prog_name:
-            cmds.append(f"ABORT {prev_prog}")
-        # ⚠ **必须按「注册名」ABORT**（2026-11-30 实测）：控制器注册的是
-        # `PROGRAM` 行里的名字（无下划线），而 `prog_name` 是 **.pc 文件名**
-        # ⇒ `ABORT <文件名>` 回 “Task is not found” ⇒ **上一个程序永远停在
-        # PAUSED** ⇒ 运动组一直被占 ⇒ 下一站随时 INTP-313。
-        cmds.append(f"ABORT {tp_name(run_name or prog_name)}")
-        # ⚠ **三个名字必须解耦**（2026-11-28 实测踩出来的）：
-        #   - 清单 id（可读、带下划线）：boundary_001
-        #   - **.pc 文件名**：跟 .KL 同名 ⇒ boundary_001.pc（ktrans 按**文件名**落盘，
-        #     不按程序名！）⇒ COPY 用它
-        #   - **控制器注册名**：程序内部名 ⇒ BOUNDARY001（FANUC TP 不允许下划线，
-        #     ktrans 遇到下划线直接报 `Id expected.`）⇒ Programs.Item 用它
-        # 之前把后两者混成一个 ⇒ COPY 报 "File not found" + Run 报
-        # "Program does not exist"，看着像「控制器不认程序」。
-        # ⚠ **两个名字**（2026-11-28 实测）：
-        #   - `prog_name` = **.pc 文件名**（COPY 用它，来自 .KL 文件名）
-        #   - `run_name`  = **控制器注册名**（= .pc 内部程序名，来自 .KL 的
-        #     `PROGRAM` 行）⇒ 两者不同！实测：文件 sem_arm_down_0000.pc 的
-        #     内部程序名是 SEMARMDO0000 ⇒ 用文件名去 Run ⇒
-        #     "Program does not exist"。
-        pc_file = prog_name.lower()
-        run_name = run_name or prog_name
-        # ⚠ KCL 语法：`DELETE FILE MD:<x>.pc`（**不是** `DELETE MD:<x>.pc` ——
-        # 后者是 "Undefined parse syntax error." ⇒ 旧程序没被删 ⇒
-        # `COPY ... OVERWRITE` 也不替换 ⇒ 控制器**一直跑旧程序** ⇒
-        # 症状是「程序发了但不动 / 动到别处 / 参数不生效」。
-        # 2026-11-28 本机实测：控制器里 KC01 的 size=236 字节，而 UD1 的
-        # kc01.pc=247 字节 ⇒ 跑的是旧版本（差的 11 字节正是去掉 WRITE）。
-        cmds += [f"DELETE FILE MD:{pc_file}.pc",
-                 f"COPY UD1:{pc_file}.pc MD: OVERWRITE",
-                 "RESET",            # ← 清 MCTL-003，否则 MOVE 直接 INTP-313
-                 "SET VAR $RMT_MASTER=1"]
-        for cmd in cmds:
-            try:
-                r2.KCL(cmd, 3.0)
-                log.append(f"KCL {cmd!r} ok")
-            except Exception as e:  # noqa: BLE001
-                log.append(f"KCL {cmd!r} note {str(e)[:60]}")
-        _mark("kcl-batch")
-        time.sleep(3.0)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
-        #   ⚠ 1.5s 实测不够（间歇性失败：同一目标有时成有时败）⇒ 3.0s
-        _mark("sleep3")
-        try:
-            invoke_method(r2.Programs.Item(tp_name(run_name)), "Run", -1, 1, 0)
-            log.append(f"Run {run_name} fired")
-        except Exception as e:  # noqa: BLE001
-            log.append(f"Run {prog_name} FAIL {str(e)[:80]}")
-        _mark("run")
+        log.extend(_channel_for(None, fresh=True).run(prog_name, prev_prog, run_name))
     except Exception as e:  # noqa: BLE001
         log.append(f"fire FAIL {type(e).__name__} {str(e)[:80]}")
     finally:
-        # 释放这条连接（每次发射一条 ⇒ 跑 1000 点就是 1000 条 ⇒ 会漏进程）
-        release_conn(locals().get("r2"))
-        rgx_com.fini()
+        try:
+            import rgx_com
+            rgx_com.fini()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def smoke(r) -> int:
@@ -1226,15 +1061,14 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         """
         if not reg_name:
             return False
+        # 走通道层（编排层不再直接持有/操作 COM 会话；`CONN` 本身就是
+        # `calib_channel.ComChannel` 的实例）。
+        # ⚠ 两个名字都要 ABORT：`reg_name` 与 `tp_name(reg_name)`（注册名口径），
+        # 只杀一个会留下占运动组的那个（2026-11-30 实测）。
         try:
-            conn = CONN.get()
+            CONN.abort([reg_name, tp_name(reg_name)])
         except Exception:  # noqa: BLE001
             return False
-        for cand in (reg_name, tp_name(reg_name)):
-            try:
-                conn.KCL(f"ABORT {cand}", 3.0)
-            except Exception:  # noqa: BLE001
-                pass
         want = tp_name(reg_name)
         t0 = time.time()
         while time.time() - t0 < max_s:
@@ -1384,13 +1218,11 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     # HOME 程序常卡在 `PAUSED`（第 23 行 = MOVE）⇒ 机器人虽已到零位，
                     # 但**任务仍占着运动组** ⇒ 紧接着的目标程序被 `PROG-040` 拒
                     # ⇒ 整批 0 到位。⇒ 到位后立刻 ABORT 释放。
+                    # ⚠ 两个名字都要 ABORT：`home_name` 是 .pc 文件名、
+                    # `tp_name(home_name)` 是控制器注册名 —— 只杀一个会留下占运动组的那个
+                    # （2026-11-30 实测）。走通道层，编排层不再碰 `KCL`。
                     try:
-                        rr = rgx_com.connect()
-                        for nm in (home_name, tp_name(home_name)):
-                            try:
-                                rr.KCL(f"ABORT {nm}", 3.0)
-                            except Exception:  # noqa: BLE001
-                                pass
+                        _channel_for(None).abort([home_name, tp_name(home_name)])
                     except Exception:  # noqa: BLE001
                         pass
                     break
@@ -1715,9 +1547,9 @@ def main() -> int:
         if not check_model_gate(args.expect_model, ident) and not args.force:
             return 2
     if args.preflight:
-        r = rgx_com.connect()
-        print("connected:", bool(r.IsConnected), flush=True)
-        return preflight(r)
+        _ch = _channel_for(None)
+        print("connected:", _ch.is_connected(), flush=True)
+        return preflight(None)
     if args.smoke or args.run:
         # ⚠ **单实例锁**（2026-11-30 新增）：同一台控制器同时只能有一个采集进程
         # ⇒ 否则两个进程抢运动组 ⇒ INTP-313 ⇒ 整个批次假失败。
@@ -1727,8 +1559,9 @@ def main() -> int:
             # ⚠ **采集前自动 stage .pc 进 UD1**：UD1 缺件 ⇒ `COPY UD1:…` 报
             # `File not found` ⇒ **回零位程序根本没跑** ⇒ 起点随机 ⇒ 整批失败。
             stage_ud1(poses_file=(Path(args.poses) if args.poses else None))
-            r = rgx_com.connect()
-            print("connected:", bool(r.IsConnected), flush=True)
+            _ch = _channel_for(None)
+            print("connected:", _ch.is_connected(), flush=True)
+            r = None
             if args.smoke:
                 return smoke(r)
             ds = Path(args.out) if args.out else None
@@ -1741,3 +1574,31 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# ---------------------------------------------------------------------------
+# 通道层接入（2026-12-01 抽出）：编排层只通过这四个动作跟控制器打交道
+# ---------------------------------------------------------------------------
+
+
+# 批内共享的一个通道实例（对应原来的 `CONN`，读复用一条连接）。
+_CHANNEL: "calib_channel.ComChannel | None" = None
+
+
+def _channel_for(robot, fresh: bool = False):
+    """拿到通道实例。
+
+    - `robot` 非空 ⇒ 包一个**专用**通道（保留原 `readback(r)` 的语义：
+      调用方已经有权柄，直接用它读，不碰批内共享那条）；
+    - `fresh=True` ⇒ 每次新建（`fire_run` 的语义：发射不复用连接，
+      因为后台线程里复用主线程 COM 对象会跨 apartment 失效，11-28 实测）；
+    - 其余 ⇒ 批内共享那条（读复用）。
+    """
+    if robot is not None:
+        return calib_channel.ComChannel(conn_factory=lambda: robot)
+    if fresh:
+        return calib_channel.ComChannel()
+    global _CHANNEL
+    if _CHANNEL is None:
+        _CHANNEL = calib_channel.ComChannel()
+    return _CHANNEL
