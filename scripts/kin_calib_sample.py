@@ -1162,9 +1162,10 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 "xyzwpr_f6": rb.get("xyzwpr_f6"),
                 "xyzwpr_f6_config": rb.get("xyzwpr_f6_config"),
                 # `cfg` 别名：仓库侧 `rgx kin selrate` 读 `cfg` 字段（字符串）。
-                # ⚠ 口径：控制器给的是 `N U T, 0, 0, 1` 这种带逗号的串 ⇒ 取前三段。
-                "cfg": (str(rb.get("xyzwpr_f2_config") or "").split(",")[0].strip()
-                        or None),
+                # ⚠ 口径：**要带完整的三段 turn**（`N U T, 0, 0, 0`）——
+                #   只截前三段字母会让 selrate 直接拒收
+                #   （`bad config turns: missing turn 1`）⇒ 采集出来的文件喂不进选解判据。
+                "cfg": (str(rb.get("xyzwpr_f2_config") or "").strip() or None),
                 "arrived": arrived,
                 "frame_ctx": rb.get("frame_ctx"),
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
