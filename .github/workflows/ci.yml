@@ -82,3 +82,40 @@ jobs:
             fi
           done
           echo "MCP smoke test OK (protocolVersion + parse_ls present)"
+
+      # 门禁脚本本身也要在 CI 里活着（2026-12-01 自查发现的缺口）：
+      # `preflight.sh` / `def_coverage_gate.sh` / `g31_2_holdout.sh` 都是**只在本地跑**的，
+      # 而如果脚本自己坏了（写错路径、断言恒假、引用了不存在的文件），本地跑的人
+      # 只会看到一个"提醒"就过去了 ⇒ 等于没有门。
+      # 这里只做**语法 + 可执行性 + 自我一致性**的冒烟（真跑需要数据真源，CI 没有）：
+      - name: Gate scripts smoke (syntax + must not silently pass when inputs are missing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in scripts/preflight.sh scripts/def_coverage_gate.sh scripts/g31_2_holdout.sh; do
+            test -f "$f" || { echo "::error::missing $f"; exit 1; }
+            bash -n "$f" || { echo "::error::$f has a syntax error"; exit 1; }
+          done
+
+          # 关键判据：**缺输入时必须非零退出**，不许静默 PASS。
+          # 这正是「假通过」的形态——脚本看着绿，实际什么都没验。
+          echo "--- def_coverage_gate.sh must FAIL without a robot library ---"
+          if LIB_DIR=/nonexistent bash scripts/def_coverage_gate.sh >/dev/null 2>&1; then
+            echo "::error::def_coverage_gate.sh silently PASSED with a missing library (must exit non-zero)"
+            exit 1
+          fi
+
+          echo "--- g31_2_holdout.sh must FAIL without samples ---"
+          if SAMPLES=/nonexistent.jsonl bash scripts/g31_2_holdout.sh >/dev/null 2>&1; then
+            echo "::error::g31_2_holdout.sh silently PASSED with missing samples (must exit non-zero)"
+            exit 1
+          fi
+
+          # preflight.sh 在没有 rust 工具链的干净环境里可以有提醒，但**不许崩**
+          bash scripts/preflight.sh >/dev/null 2>&1 || rc=$?
+          rc=${rc:-0}
+          if [ "$rc" -gt 1 ]; then
+            echo "::error::preflight.sh crashed (exit $rc) — it must only return 0/1"
+            exit 1
+          fi
+          echo "gate scripts smoke OK"
