@@ -51,8 +51,27 @@
   `read_cf`，但**没有**「批量摆姿 + 到位回读 + 续跑」这套编排；而 `kin_calib_sample.py` 内含
   G13X 实测出来的**六个坑**（静止后取值 / 回零位容差 / 限位跳过 / 续跑 / 机型身份读
   `$FEATURE` / cfg 带三段 turn），每条都对应一个真 bug 的修复 ⇒ 整文件迁移会把六个坑重踩。
-- **需要 mcp 侧的状态**：这六个坑是否已被 mcp 侧某个工具覆盖（哪怕分散在几个工具里）。
-  如果覆盖了，rgx 侧就只改 `rgx_com.connect()` 一个函数切过去。
+- **✅ 2026-12-01 已逐条查完**，报告在 rgx 仓
+  [`docs/six-pitfalls-coverage.md`](six-pitfalls-coverage.md)。结论摘要：
+
+  | 坑 | 本仓覆盖 | 归属 |
+  |---|---|---|
+  | 1a 一次读里关节/笛卡尔分两次取 | ❌ `get_position` 内部**12 次独立读** | 通道缺口（编排层可兜住） |
+  | 1b 程序跑完 ≠ 机器人到了 | ❌ 不校验位姿（`run_program` 只状态/握手） | 编排层 |
+  | 2 回零位容差 | ❌ 无此概念 | 编排层 |
+  | 3 限位跳过（MOTN-017 确定性） | 🟡 `read_alarms` 读得到（带 DPREAD 文案），不判该不该重试 | 编排层 |
+  | 4 续跑 | ❌ 无作业/断点抽象 | 编排层 |
+  | 5 机型身份 | 🟡 `robot_info` 同源读 `$FEATURE` 但**当选项计数用、不解析机型**；`connect` 不校验工位身份 | **双方共有** |
+  | 6 cfg 三段 turn | ❌ **通道读不到 cfg**（`$MOR_GRP[1].$CURRENT_CFG`/`$SCR_GRP[1].$CFG`/`$MOR_GRP[1].$CFG` 全 `0x100007`，实测） | 通道缺口 |
+
+  ⇒ **本仓可选的补强（不阻塞搬迁）**：
+  ① `robot_info` 把 `$FEATURE` 解析成机型 + `connect` 校验工位 pid（坑 5）；
+  ② 给一个能读出 cfg 的位置接口（坑 6；或搬迁后这一项继续走 COM）。
+
+  ⚠ **搬迁本身不减少这六个坑的代码** —— 4 条编排纪律搬不搬都要留在 rgx 侧。
+  搬迁前该先做的是**把 `kin_calib_sample.py` 切成"通道层 / 编排层"**
+  （现在两层混着：`rgx_com.connect()` 只收了 COM 入口，`readback`/静止判定还贴在 COM 对象上）。
+
 - **验收判据**：`grep -c 'Dispatch("FRRobot' scripts/*.py` 从 1 变成 0。
 
 ### 3. `$MNUFRAME`/`$MNUTOOL` 帧数据 —— ✅ **已闭合（2026-12-01，rgx 侧自己收的）**
