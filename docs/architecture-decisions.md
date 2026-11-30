@@ -132,6 +132,50 @@
 条款，若后续实测证据推翻（例如拿到 M-900iB 真机的 CNT 混合数据），按 SOP §6 提 PR 改本节
 并在 issue #2 写清「哪条判据因此变化」。
 
+## ADR-005：Python 占比的**硬规则**（在线 vs 离线）+ 已知违例清单
+
+**背景**：`scripts/*.py` 已长到 **9347 行** vs `crates/*.rs` **22531 行**（**29%**）。
+外部评审提醒：`config_fit.py` / `selection_report.py` 这类拟合/分析脚本再长下去，
+双仓边界会重新模糊。
+
+**规则（按「能不能在离线机上重跑」分，不按语言分）**：
+
+| 类别 | 定义 | 归哪里 | 允许增长？ |
+|---|---|---|---|
+| **在线采集** | 必须连控制器（COM / KCL / 端口）才能出数据的。**例：`kin_calib_sample.py`（1753 行，22 处 `Dispatch("FRRobot.FRCRobot")`）** | `roboguide-mcp`（ADR-001） | ❌ rgx 侧**不许再新建** |
+| **离线拟合/分析** | 输入是已落盘 jsonl/json，不需要控制器（`fit_equiv_model.py` / `config_fit.py` / `selection_report.py` / `gen_bulk_poses.py`） | `rgx/scripts/` | ✅ 但**只降不升** |
+| **离线判据** | 一命令一结论、要进 CI/门禁的 | **`rgx` CLI（Rust）** | ✅ 唯一的正确方向 |
+
+**下沉路线（「只降不升」的具象化）**：任何 `scripts/*.py` 一旦满足下面两条，就必须搬进 Rust：
+
+1. 输入输出是**稳定 schema**（jsonl/json），不依赖 numpy 的模糊数值优化；
+2. 被**不止一个** session 或门禁脚本用到。
+
+已满足但待搬（按价值排）：
+
+| 脚本 | 行数 | 为什么该搬 |
+|---|---|---|
+| `config_fit.py` | 682 | 构型约定拟合产出的 `LetterRule` **已经是 `rgx-kin::config` 的类型** ⇒ 拟合器留在 Python 等于把同一套类型写两遍 |
+| `gen_bulk_poses.py` | 786 | 采样计划生成 + 可达域过滤，已依赖 `rgx kin selrate` 的结论 ⇒ 判据在 Rust、规划在 Python 是错位的 |
+| `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入 ⇒ schema 已稳定、被门禁用 |
+| `selection_report.py` | ~200 | 只是把 `rgx kin selrate --json` 渲染成人读 ⇒ 纯展示层 |
+
+**已知违例（不假称已还）**：`kin_calib_sample.py`（1753 行）**当前自己在 rgx 侧连 COM**，
+违反 ADR-001。它占 rgx 侧 Python 的 19%，且是采集链的唯一真源（G3.1①② 的数据都从它出）。
+迁移不是「搬家」：它内含 G13X 实测出来的六个坑（静止后取值 / 回零位容差 / 限位跳过 /
+续跑 / 机型身份读 `$FEATURE` / cfg 带三段 turn），每条都对应一个真 bug 的修复，
+且 `roboguide-mcp` 现有工具面（`get_position` / `run_program` / `read_var` / `read_cf`）
+**还没有**「批量摆姿 + 到位回读 + 续跑」这套编排。
+⇒ 不假称已迁；以「先在 roboguide-mcp 里长出等价能力、再切过去」的方式还债，
+期间**禁止**在 `kin_calib_sample.py` 上新增 COM 调用面。
+
+**怎么判**：
+
+- CI **不卡 LOC**（会诱发拆文件凑数），改为卡**位置与方向**：新增 `scripts/*.py`
+  必须在提交说明里写清属于上表哪一类；在线采集类一律在 review 里退回。
+- 每次落卷报一次比值（`scripts/*.py` 行数 / `crates/*.rs` 行数）；**连续两次上升**要解释。
+- `kin_calib_sample.py` 的 COM 调用点数作为**减债指标**（当前 **22**），只能降。
+
 ## 受影响的判据（不放松）
 
 | 门 | 影响 |
