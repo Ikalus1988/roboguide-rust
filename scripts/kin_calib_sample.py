@@ -424,12 +424,15 @@ def controller_identity() -> dict:
     身份来源（都不写死）：
       - 工位目录：按 `Robot_1/services.txt` 的 `ROBOGUIDE (pid)` 认领
         ⇒ pid 与运行中的 RGCore 对上 ⇒ 那个工位就是当前控制器的主人。
-      - 机型：工位的 `*.frw` 里 `ModelName="..."`（厂商签发，权威）。
+      - 机型：**控制器自己的 `$FEATURE`**（`/MD/ERRHIST.LS` 里那行 `M-900iB/330L`）
+        为**权威**（它就是这台控制器装着的选项 ⇒ 就是这台机器的机型）；
+        工位的 `*.frw` 里 `ModelName="..."` 作为**交叉记录**（两者不一致时说明
+        工位元数据过期 ⇒ **记进数据行**，不静默取一个）。
 
     读不到就如实标 None（**不猜**），由闸门决定放不放行。
     """
     ident: dict = {"workcell": None, "model_name": None, "controller_pid": None,
-                   "services": None}
+                   "services": None, "model_frw": None, "model_source": None}
     pid = None
     try:
         out = subprocess.run(
@@ -474,31 +477,98 @@ def controller_identity() -> dict:
                     continue
                 mm = re.search(rb'ModelName="([^"]+)"', raw)
                 if mm:
-                    ident["model_name"] = mm.group(1).decode("utf-8", "replace")
+                    ident["model_frw"] = mm.group(1).decode("utf-8", "replace")
             break
         if ident["workcell"]:
             break
+    # **机型（权威）= 控制器自己的 $FEATURE**；`.frw` 只是交叉记录。
+    feat = controller_feature_model(ident.get("services"))
+    if feat:
+        ident["model_name"] = feat
+        ident["model_source"] = "controller $FEATURE"
+    elif ident.get("model_frw"):
+        ident["model_name"] = ident["model_frw"]
+        ident["model_source"] = "workcell .frw"
+    if ident.get("model_frw") and ident.get("model_name") and \
+            ident["model_frw"] != ident["model_name"]:
+        print(f"  ⚠ 工位元数据过期：.frw 说 {ident['model_frw']}，"
+              f"控制器说 {ident['model_name']} ⇒ 以**控制器**为准，差异记进数据行",
+              flush=True)
     return ident
+
+
+# 机型名在 $FEATURE 里的形态：`M-900iB/330L` / `R-2000iC/165F` / `ARC Mate 100iD` …
+_MODEL_FEATURE_RE = re.compile(r"^[A-Z]{1,2}-\d{3,4}[A-Za-z]+(/[A-Za-z0-9]+)?$")
+
+
+def controller_feature_model(services_path) -> str | None:
+    """读控制器 `$FEATURE` 里的机型行（**控制器自报** ⇒ 机型权威来源）。
+
+    为什么要它（2026-11-30 实测）：
+    - `.frw` 的 `ModelName` 是**工位元数据**（厂商签发，但会被旧工位带着走）：
+      本机克隆体 `.frw` 写 280L、控制器实际是 330L ⇒ 只信 `.frw` 会把数据贴错机型。
+    - `$FEATURE` 是**这台控制器装着的选项**（`/MD/ERRHIST.LS` 里 `$FEATURE[104]: M-900iB/330L`）
+      ⇒ 它就是这台机器的机型。
+
+    读不到就返回 None（**不猜**）⇒ 退到 `.frw`。
+    """
+    if not services_path:
+        return None
+    try:
+        svc = Path(services_path)
+        txt = svc.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+    port = 80
+    for ln in txt.splitlines():
+        if ln.lower().startswith("web server"):
+            mm = re.search(r":\s*(\d+)", ln)
+            if mm:
+                port = int(mm.group(1))
+            break
+    try:
+        import urllib.request
+        url = f"http://127.0.0.1:{port}/MD/ERRHIST.LS"
+        with urllib.request.urlopen(
+                urllib.request.Request(url, headers={"User-Agent": "x"}), timeout=20) as r:
+            body = r.read().decode("latin-1", "replace")
+    except Exception:  # noqa: BLE001
+        return None
+    body = re.sub(r"(?s)<script.*?</script>", " ", body)
+    text = re.sub(r"<[^>]+>", " ", body)
+    for m in re.finditer(r"\$FEATURE\[\d+\]:\s*(.+)$", text, re.M):
+        val = m.group(1).strip()
+        if _MODEL_FEATURE_RE.match(val):
+            return val
+    return None
 
 
 def check_model_gate(expect: str | None, ident: dict) -> bool:
     """机型闸门：期望机型与当前控制器机型不符 ⇒ 拒跑（除非显式 --force）。
 
-    口径：`expect` 形如 `M-900iB/330L`；与 `ModelName` 做**子串双向匹配**
-    （`ModelName` 可能是 `M-900iB/280L` 这种带机型族前缀的形式）。
+    口径（2026-11-30 改）：机型以**控制器自报的 `$FEATURE`** 为准（`model_name`），
+    `.frw` 的 `ModelName` 只作交叉记录（`model_frw`）⇒ 工位元数据过期时不会把
+    数据贴错机型。`expect` 形如 `M-900iB/330L`；与机型名做**子串双向匹配**
+    （`M-900iB/280L` 这种带机型族前缀的形式也能匹配上）。
     """
     if not expect:
         return True
     got = ident.get("model_name") or ""
     ok = expect.lower() in got.lower() or (got and got.lower() in expect.lower())
     if ok:
-        print(f"MODEL-GATE OK: 当前控制器机型 = {got}（期望 {expect}）")
+        src = ident.get("model_source") or "?"
+        print(f"MODEL-GATE OK: 当前控制器机型 = {got}（期望 {expect}；来源={src}）")
+        if ident.get("model_frw") and ident["model_frw"] != got:
+            print(f"  note: 工位 .frw 写的是 {ident['model_frw']}（过期元数据）"
+                  f"⇒ 以控制器为准，两者都写进数据行")
         return True
     print(f"MODEL-GATE FAIL: 当前控制器机型 = {got or '(未识别)'}，期望 {expect}",
           file=sys.stderr)
     print("  ⇒ 采到的数据会被当成期望机型的证据用（最坏的一类错：不报错、只是错）。",
           file=sys.stderr)
     print(f"  ⇒ 工位 = {ident.get('workcell')}，控制器 pid = {ident.get('controller_pid')}",
+          file=sys.stderr)
+    print(f"  ⇒ 工位 .frw 写的是 {ident.get('model_frw')}（若与控制器不同 ⇒ 以控制器为准）",
           file=sys.stderr)
     print("  ⇒ 要么换到正确机型的工位，要么显式 --force（并在文档里写明用的是哪台）。",
           file=sys.stderr)
