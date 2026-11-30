@@ -160,8 +160,15 @@ def evaluate(samples, params, order):
         r4 = rot_axis(j4["dir"], j4["sign"] * t4)
         q5 = rot_about(q5, tcp, r4)
         # J5：轴过当前 J5 点
+        # ⚠⚠ **位置链里 J5 轴方向要随上游转**（2026-11-30 修正，与
+        # crates/rgx-kin/src/equiv.rs 的 forward() 同步）：
+        # 腕俯仰轴**长在前臂上** ⇒ J3/J4 转了以后它也跟着转 ⇒ 臂系里的方向是
+        # R3·R4·j5.dir ⇒ 绕**固定**的 j5.dir 转会把 J4≠0 ∧ J5≠0 的姿态位置
+        # 算错最多 ~0.5m（实测本机 499.8mm），而姿态仍然对 ⇒ 极隐蔽。
         r5 = rot_axis(j5["dir"], j5["sign"] * t5)
-        tcp = rot_about(tcp, q5, r5)
+        j5_axis = r3 @ r4 @ np.array(j5["dir"], dtype=float)
+        r5_arm = rot_axis(j5_axis, j5["sign"] * t5)
+        tcp = rot_about(tcp, q5, r5_arm)
         # J6：轴过当前 TCP（TCP 不动）
         r6 = rot_axis(j6["dir"], j6["sign"] * t6)
         rot = rot_axis([0, 0, 1], j1["sign"] * t1) @ r3 @ r4 @ r5 @ r6 @ a0

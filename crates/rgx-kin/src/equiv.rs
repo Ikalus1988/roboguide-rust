@@ -309,8 +309,23 @@ impl EquivModel {
         j5_point = rotate_about(j5_point, tcp, &rot4);
 
         // J5：轴过当前 J5 点 ⇒ TCP 绕它画圆。
+        //
+        // ⚠⚠ **位置链里轴方向必须随上游转**（2026-11-30 本机 330L 1000 点对拍
+        // 抓到的真 bug）：腕部的 J5（俯仰）轴**长在前臂上** ⇒ J3/J4 转了以后
+        // J5 轴也跟着转 ⇒ 位置链要绕 `R3·R4·j5.dir`（臂系里的方向）转，
+        // **不是**绕臂系里固定的 (0,1,0)。
+        // 原来绕固定轴 ⇒ **J4≠0 且 J5≠0** 的姿态位置全错（实测本机最大 **499.8mm**，
+        // 而**姿态仍然是对的** ⇒ 姿态链 R3·R4·rot5 本来就对 ⇒ 只有位置链错）
+        // ⇒ 症状极隐蔽：拟合集 27/27 过门、单轴姿态全过、批量对拍才炸。
+        // ⇒ 判据：同一批数据里 J4=0 或 J5=0 的行残差 ≤0.0014mm，
+        //   而 J4≠0 ∧ J5≠0 的行残差可达 0.5m ⇒ 就是这个病。
+        //
+        // ⚠ **姿态链不能跟着改**：姿态用 `rot5`（局部系里的俯仰，矩阵连乘
+        // R3·R4·rot5·R6 本来就是物理口径）；位置另用臂系里的 `rot5_arm`。
         let rot5 = rodrigues(self.j5.dir, self.j5.sign * joints[4].to_radians());
-        tcp = rotate_about(tcp, j5_point, &rot5);
+        let j5_axis = apply_rot(&rot3, apply_rot(&rot4, self.j5.dir));
+        let rot5_arm = rodrigues(j5_axis, self.j5.sign * joints[4].to_radians());
+        tcp = rotate_about(tcp, j5_point, &rot5_arm);
 
         // J6：轴过当前 TCP ⇒ TCP 不动。
         let rot6 = rodrigues(self.j6.dir, self.j6.sign * joints[5].to_radians());
@@ -528,6 +543,30 @@ mod tests {
             + (moved.tcp_position()[1] - zero.tcp_position()[1]).abs()
             + (moved.tcp_position()[2] - zero.tcp_position()[2]).abs();
         assert!(d > 1.0, "J5 must move the TCP (d={d})");
+    }
+
+    #[test]
+    fn the_wrist_pitch_axis_follows_the_forearm_roll() {
+        // 回归测试（2026-11-30）：腕俯仰轴（J5）**长在前臂上** ⇒ J4 转了以后
+        // 它跟着转 ⇒ 位置链里必须绕 `R3·R4·j5.dir` 转。
+        // 原来绕**臂系里固定的** j5.dir 转 ⇒ J4≠0 ∧ J5≠0 的姿态位置全错
+        // （实测本机 330L 错到 499.8mm，而**姿态仍然是对的** ⇒ 只有位置链错）。
+        // ⇒ 判据：J4 转 90° 后再做 J5 俯仰 ⇒ TCP 必须**离开臂平面**（y ≠ 0）。
+        let m = model();
+        // J5 单独动 ⇒ 只在臂平面里动（y 仍是 0）
+        let mut only5 = [0.0; 6];
+        only5[4] = 45.0;
+        let p5 = m.forward(&only5).expect("FK must solve").tcp_position();
+        assert!(p5[1].abs() < 1e-9, "J5 单独动时 TCP 仍在臂平面：{p5:?}");
+        // J4 转 90°（前臂翻滚）后 J5 俯仰 ⇒ 俯仰轴已转出臂平面 ⇒ TCP 必须有 y 分量
+        let mut q = [0.0; 6];
+        q[3] = 90.0;
+        q[4] = 45.0;
+        let p = m.forward(&q).expect("FK must solve").tcp_position();
+        assert!(
+            p[1].abs() > 1.0,
+            "J4 转 90° 后 J5 俯仰必须把 TCP 带离臂平面（y≠0）：{p:?}"
+        );
     }
 
     #[test]
