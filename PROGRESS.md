@@ -6,8 +6,8 @@
 ## 当前任务
 
 - **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构
-- **进度**: G3.1 两半均闭合；ADR-005 减债三轮（Python 22.1%）；泛化门 117/156
-- **下一步**: ADR-004 条款① `parry3d` 可选后端（缺口真实：无穿透深度/连续距离）
+- **进度**: G3.1 两半均闭合；ADR-005 减债三轮（Python 21.8%）；泛化门 117/156；**ADR-004 落地 2/4**
+- **下一步**: ADR-004 条款③ `rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子，优先级最低）
 - **上次更新**: 2026-12-01
 - **交接文档**: `docs/handoff-2026-12-01.md`（12-01）+ `docs/handoff-2026-11-30.md`（11-30，到 §六）
 
@@ -23,13 +23,16 @@
 - ✅ ADR-005 减债三轮：`config_fit` / `gen_bulk_poses` / `fit_equiv_model` 下沉 Rust；
   Python 占比 29.3% → **22.1%**；仓内 COM 入口 59 → **1**
 - ✅ ADR-004 条款②落地：`ik::SingularFace` 奇异面分类
+- ✅ **ADR-004 条款①落地**：`rgx-geom/parry_backend.rs` + `--features parry-backend`
+  —— 只补「分离时连续最小距离」；**TriMesh×TriMesh 拿不到穿透深度**
+  （单列 `OverlappingNoDepth`，不给 0.0）；G2.1 20/20 两配置下都走自研
 
 ### 待办
 
-- [ ] **ADR-004 条款①**：`parry3d` 可选后端（`--features parry-backend`）
-  —— 纪律：G2.1 的 20/20 仍走自研窄相，parry 只出「最小距离/穿透深度」，两路同夹具对拍
 - [ ] **`$PR[n]` 结构化读取**（等 roboguide-mcp；真程序体检 12/13 → 13/13）
 - [ ] ADR-004 条款③：`rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子，优先级最低）
+- [ ] （可选）凸包穿透深度：若规划需要「穿多深」，把连杆网格当 `ConvexPolyhedron`
+      近似 —— 先评估「凹面被凸包住」的误差是否可接受
 - [ ] 构型字母的真机语义（要真机手册/真机样本，**虚拟控制器证不了**）
 - [ ] `kin_calib_sample.py`（1743 行）迁移 roboguide-mcp（**已知违例**，等 mcp 长出
       「批量摆姿 + 到位回读 + 续跑」编排）
@@ -43,12 +46,14 @@
 - **2026-12-01 复核**：泛化门 **117 通过 / 38 按轴数拒绝 / 1 结构缺失 / 0 未归类失败**
 - **2026-12-01 复核**：`scripts/*.py` 7709 行 vs `crates/*.rs` 27650 行（**21.8%**）；
   COM 入口 = 1（`scripts/rgx_com.py`）
-- ⚠ **真金标准 `D:oboguide-rust-data\golden` 本机不存在**（真源在采集机）
+- ⚠ **真金标准 `D:
+oboguide-rust-data\golden` 本机不存在**（真源在采集机）
   ⇒ 「真金标准差分」本机跑不了，只能跑 `golden_synth.json` 管道自检 + 真数据 FK
 
 ## 关键文件与备份
 
-- 数据真源（**永不入库**）：`D:oboguide-rust-data\`
+- 数据真源（**永不入库**）：`D:
+oboguide-rust-data\`
   - `kin_calib/`：330L 1226 点到位集、280L 76 点、等效模型 JSON
   - `workcells_backup/`：ROBOGUIDE 工位备份与真产线 `.LS`
 - 机器人库（厂商数据，不入库）：`C:\ProgramData\FANUC\ROBOGUIDE\Robot Library\`（156 个 def）
@@ -86,5 +91,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
 
 ## 进度时间线
-
-- 2026-12-01: 初始化 PROGRESS.md
+- 2026-12-01 01:22: ADR-004 条款①落地：parry3d 可选后端（parry_backend.rs + --features）；TriMesh×TriMesh 拿不到穿透深度 ⇒ 单列 OverlappingNoDepth 不给 0.0；G2.1 20/20 两配置下都走自研
