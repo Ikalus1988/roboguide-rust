@@ -51,6 +51,10 @@ pub mod bvh;
 pub mod collide;
 pub mod import;
 pub mod mesh;
+/// **可选后端**（ADR-004 条款①）：只补「最小距离 / 最小平移深度」，判据仍走自研。
+/// 启用：`--features parry-backend`。
+#[cfg(feature = "parry-backend")]
+pub mod parry_backend;
 pub mod rig;
 pub mod transform;
 pub mod tri_tri;

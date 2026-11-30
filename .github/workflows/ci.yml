@@ -47,6 +47,15 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+      # ADR-004 条款①：`parry-backend` 是**可选特性**，默认配置编不到它的代码
+      # ⇒ 不单独跑一遍的话，那个后端会在 CI 里完全失明（只在有人手动 --features 时才编）。
+      # 判据纪律：**G2.1 的 20/20 必须在两种配置下都过**（判据走自研，parry 只是附加量）。
+      - name: Clippy with parry-backend (optional feature must also be warning-free)
+        run: cargo clippy -p rgx-geom --all-targets --features parry-backend -- -D warnings
+
+      - name: Tests with parry-backend (G2.1 20/20 must still pass on the self-developed path)
+        run: cargo test -p rgx-geom --features parry-backend
+
       - name: MCP smoke test (rgx mcp stdio)
         shell: bash
         run: |

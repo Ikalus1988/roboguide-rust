@@ -73,6 +73,27 @@
   两条路径在同批夹具上对拍（自研 = ground truth），差异必须归档不许静默。
 - ⇒ **不许**用 parry 替换自研窄相：判据口径会被第三方版本的浮点行为绑架（见「怎么判」）。
 
+**落地时的实测结论（2026-12-01，比原评估更具体）**：
+
+1. **`parry 0.31` 用的是 glam 不是 nalgebra**（`Pose3 { rotation: Rot3(=Quat), translation: Vec3 }`）。
+   网上很多示例还是 0.27 的 `Isometry/Point` 写法，照抄会编译不过。
+2. **`TriMesh × TriMesh` 拿不到穿透深度**：`contact()` 恒返回 `dist = 0`
+   （它只做三角对相交测试、不做 EPA）。同样位姿换成 `Cuboid × Cuboid`（凸体）
+   就给 `-0.5 / -2.0` ⇒ 是**网格形态的限制**。
+   ⇒ 实现里单列 `Separation::OverlappingNoDepth`，**不给 0.0**
+   ——`0.0` 会被读成「刚好相触」（可以走），而真相是「撞了」（不能走），
+   两者对规划的含义完全相反。
+3. **`closest_points` 的第 4 个参数是 `max_dist` 不是 margin**：给 `0.0` 时连重叠的网格
+   都返回 `None`，`Intersecting` 出不来。而且它的 `WithinMargin` 点距**不是表面距离**
+   （实测真实间距 3.0 时它给 2.0）⇒ **只用它的枚举分支，不用它的数值**。
+4. **`distance()` 只在分离时有效**（重叠时返回 0）；穿透深度只能从 `contact().dist`
+   的负值取反，而那条路受第 2 点限制。
+5. **精度**：parry 默认 `f32`，与自研的 `f64` 全程不同口径 ⇒ 这**正是**它不能当判据的原因。
+
+**因此这个后端的实际可用面比原评估窄**：它能给「分离时的连续最小距离」（这是自研确实没有的），
+但**给不了网格对网格的穿透深度**。要深度就得把连杆网格当凸包近似（`ConvexPolyhedron`），
+那是另一件事（会引入「凸包包住了凹面」的误差），本轮不做、已记账。
+
 ### ② `rs-opw-kinematics`（运动学）：**只借「奇异点族」的清单，不借它的耦合模型**
 
 - **不能直接用**（实测，本机 330L）：它的平行连杆（`parallelogram.rs`）是**线性缩放**
@@ -138,7 +159,7 @@ ADR-004 写的是「该借什么 / 不该借什么」。**写完之后有一条�
 | 条款 | 2026-12-01 前 | 现在 |
 |---|---|---|
 | ② 借 `singularity/` 的几何分类当 `IkError` 分诊 | **没做**（0 处） | ✅ **已落地**：`ik::SingularFace` + `classify_singular_faces`（腕部 J5≈0/±180 按 `cos` 符号分开、肘部用模型的 `elbow_angle_deg` 而非 `J3≈0` 代理）；`NotConverged`/`Unreachable` 都带 `faces`；CLI 输出具体处方（commit `23d1781`） |
-| ① `parry3d` 可选后端 | **没做** | ⏳ 未做（缺口真实存在：无穿透深度/连续距离） |
+| ① `parry3d` 可选后端 | **没做** | ✅ **已落地**（`2026-12-01`）：`rgx-geom/parry_backend.rs` + `--features parry-backend`。**G2.1 的 20/20 在两种配置下都仍走自研**（默认 45 测试 / 开 parry 49 测试，判据不变）。**实测发现一条真限制**：`TriMesh × TriMesh` 上 parry 恒报 `dist = 0`（只做三角对相交、不做 EPA）⇒ 单列 `OverlappingNoDepth` 态，不给 0.0 |
 | ③ RUKUS 语法清单当尺子（`rgx fmt syntax-coverage`） | **没做** | ⏳ 未做（判据已过门，优先级最低） |
 | ④ `fanuc_motion_program_exec` 验 CNT | 结论（借不到）仍成立 | ✅ 不变（它是执行器不是插补模型） |
 

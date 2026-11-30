@@ -8,3 +8,16 @@ repository.workspace = true
 description = "Geometry and collision: link meshes, BVH, contact + exhaustive dual-mode checks (P2)"
 
 [dependencies]
+# ADR-004 条款①：**可选后端**，只出「最小距离 / 穿透深度 / 连续净空」。
+#
+# ⚠ 纪律（不许忘）：**G2.1 的 20/20 判据仍走自研窄相**（`collide.rs` 的
+# Möller tri-tri + 最近元距离）。理由见 ADR-004：1mm 间隙边界三连钉死
+# （0.999 撞 / 1.000 不撞 / 1.001 不撞）是我们自己控制的浮点口径，
+# 交给第三方版本的浮点行为会把判据口径绑架。
+#
+# 这个后端只补我们**没有**的东西：`min_distance` 的连续场、穿透深度（EPA）。
+# 启用方式：`--features parry-backend`；默认不编（零额外依赖是 ADR-002 的承诺）。
+parry3d = { version = "0.31", optional = true }
+
+[features]
+parry-backend = ["parry3d"]
