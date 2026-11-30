@@ -106,6 +106,15 @@ pub trait KinematicModel {
     fn geometry(&self, _name: &str, _joints: &[f64]) -> Option<f64> {
         None
     }
+    /// **位姿分辨不出的关节组**（机器自带的歧义，如 J4/J6 共轴）。
+    ///
+    /// 为什么需要：这类机器上「位姿只定下两根轴的**和**」⇒ 支里混着一整条
+    /// 「拆分流形」⇒ 严格关节值是**约定**不是事实 ⇒ 门禁要按「等价类口径」比。
+    ///
+    /// 默认实现：不知道 ⇒ 空（调用方退化成严格口径，**必须**在输出里说明）。
+    fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
+        Vec::new()
+    }
 }
 
 impl KinematicModel for RobotModel {
@@ -115,6 +124,41 @@ impl KinematicModel for RobotModel {
 
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
         Ok(forward(self, joints)?.tcp_pose())
+    }
+
+    fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
+        // **数值判据**（通用，不靠机型硬编码）：在零位姿态下，把 δ 从一根轴
+        // **换到**另一根轴，若 TCP 位姿不变 ⇒ 这两根轴**可互换** ⇒ 机器自带歧义。
+        // ⇒ M-900iB 的 J4/J6 共轴 ⇒ 命中 [3,5]（实测）。
+        // ⚠ J2/J3 虽然**轴向平行**，但不**共线** ⇒ 换 δ 会改变位姿 ⇒ 不命中 ✓。
+        let n = self.joint_count();
+        if n == 0 {
+            return Vec::new();
+        }
+        let base = vec![0.0f64; n];
+        let Ok(zero) = forward(self, &base) else {
+            return Vec::new();
+        };
+        let delta = 1.0f64;
+        let mut groups = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let mut q = base.clone();
+                q[i] = delta;
+                q[j] = -delta;
+                let Ok(p) = forward(self, &q) else { continue };
+                let dp = pose::translation(&p.tcp)
+                    .iter()
+                    .zip(pose::translation(&zero.tcp).iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                let da = pose::rotation_angle_deg_mat(&p.tcp, &zero.tcp);
+                if dp < 1e-6 && da < 1e-6 {
+                    groups.push(vec![i, j]);
+                }
+            }
+        }
+        groups
     }
 }
 
@@ -374,6 +418,25 @@ mod tests {
         let pt = turned.tcp_position();
         assert!((pt[0] - 3394.2227305247307).abs() < 1e-6, "{pt:?}");
         assert!((pt[2] - 627.0734752295898).abs() < 1e-6, "{pt:?}");
+    }
+
+    /// def 链也要能报出**机器自带的歧义**（M-900iB 的 J4/J6 共轴 ⇒ [3,5]）
+    /// ⇒ 否则「等价类口径」的选解一致率会退化成严格口径（说不清是模型好还是口径松）。
+    #[test]
+    fn the_def_chain_reports_the_j4_j6_ambiguity() {
+        let Ok(_lib) = std::env::var("RGX_ROBOT_LIB") else {
+            eprintln!("skip: 没设 RGX_ROBOT_LIB");
+            return;
+        };
+        let Ok(m) = crate::model::load_robot_def("M-900iB_330L") else {
+            eprintln!("skip: 读不到 def");
+            return;
+        };
+        let groups = KinematicModel::indistinguishable_joint_groups(&m);
+        assert!(
+            groups.iter().any(|g| g == &vec![3usize, 5usize]),
+            "J4/J6 共轴必须被报出来：{groups:?}"
+        );
     }
 
     use crate::model::{Link, ParallelLink, PxyzRxyz, RobotModel};

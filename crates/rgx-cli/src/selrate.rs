@@ -99,7 +99,8 @@ impl KinModel {
     /// 位姿分辨不出的关节组（空 = 没有）。
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
         match self {
-            KinModel::Def(_) => Vec::new(),
+            // def 链：数值判据自己算（M-900iB 的 J4/J6 共轴 ⇒ [3,5]）
+            KinModel::Def(m) => rgx_kin::fk::KinematicModel::indistinguishable_joint_groups(m),
             KinModel::Equiv(m) => m.indistinguishable_joint_groups(),
         }
     }
