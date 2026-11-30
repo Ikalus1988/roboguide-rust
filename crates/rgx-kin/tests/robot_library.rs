@@ -47,13 +47,26 @@ fn golden_model_parses_and_solves_fk() {
 
     let chain = fk::forward(&model, &[0.0; 6]).expect("zero pose must solve");
     let tcp = chain.tcp_pose();
-    // 零位自洽：θ=0 ⇒ TCP = 法兰节的 CAD 零位放置。
-    let flange_zero = pose::translation(&model.links[model.links.len() - 1].zero_placement());
+    // 零位自洽：θ=0 ⇒ TCP = 法兰节的零位放置 **换到控制器基座系**。
+    //
+    // ⚠ **这条断言原先写错了**（2026-12-01 修正）：`zero_placement()` 是 **CAD 系**
+    // （原点 = 底座安装面），而 `fk::forward` 的输出在**控制器基座系**（J1 轴在原点，
+    // 见 fk.rs 的「基座偏置」段）。两者差一个 `base_offset()`。
+    // M10iA_12 的 Axis1 是 `Pz=450` ⇒ CAD 系 z=1250、控制器系 z=800，差正好 450 ——
+    // 旧断言把这两个系混着比，于是**长期失败**（而且它是 `#[ignore]`，CI 不跑，
+    // 所以没人发现；同一份误写让全库测试报了 114 个 `zero pose != CAD placement`）。
+    let base = model.base_offset();
+    let flange_cad = pose::translation(&model.links[model.links.len() - 1].zero_placement());
+    let flange_zero = [
+        flange_cad[0] - base[0],
+        flange_cad[1] - base[1],
+        flange_cad[2] - base[2],
+    ];
     let tcp_mm = chain.tcp_position();
     for i in 0..3 {
         assert!(
             (tcp_mm[i] - flange_zero[i]).abs() <= 1e-9,
-            "zero pose must equal the CAD placement: {tcp_mm:?} vs {flange_zero:?}"
+            "zero pose must equal the CAD placement shifted into the controller base frame:              tcp={tcp_mm:?} vs flange_cad={flange_cad:?} - base_offset={base:?} = {flange_zero:?}"
         );
     }
     // 合理性弱校验：零位 TCP 到基座原点的距离应与臂展同量级（M-10iA/12 = 1.42m 级）。
@@ -119,13 +132,20 @@ fn whole_library_parse_rate_is_reported() {
                 let joints = model.joint_count();
                 if joints == 6 {
                     joints_6 += 1;
-                    // 零位自洽恒等式：θ=0 ⇒ TCP = 末节 CAD 零位放置。
+                    // 零位自洽恒等式：θ=0 ⇒ TCP = 末节零位放置 **换到控制器基座系**。
+                    // ⚠ 必须减 `base_offset()`：`zero_placement()` 在 CAD 系、`forward()`
+                    // 在控制器基座系（2026-12-01 修正；旧写法没减 ⇒ 134/156 全被判失败，
+                    // 而它是 `#[ignore]` 所以长期没人发现）。
                     let flange = model.links[model.links.len() - 1].zero_placement();
+                    let base = model.base_offset();
                     if let Ok(chain) = fk::forward(&model, &[0.0; 6]) {
                         let a = chain.tcp_position();
-                        let b = pose::translation(&flange);
-                        if (0..3).any(|i| (a[i] - b[i]).abs() > 1e-6) {
-                            failures.push(format!("{name}: zero pose != CAD placement"));
+                        let f = pose::translation(&flange);
+                        let want = [f[0] - base[0], f[1] - base[1], f[2] - base[2]];
+                        if (0..3).any(|i| (a[i] - want[i]).abs() > 1e-6) {
+                            failures.push(format!(
+                                "{name}: zero pose != CAD placement - base_offset                                  (tcp={a:?} want={want:?})"
+                            ));
                         }
                     }
                 }
