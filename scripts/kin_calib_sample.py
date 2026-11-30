@@ -1427,7 +1427,23 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 if rb and rb.get("j_deg") and len(rb["j_deg"]) == 6 and all(
                         abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
                     arrived = True
-                    good_rb = rb        # ← 记下**判定成功那一刻**的读数
+                    # ⚠⚠ **到位后先等机器人「静止」再取最终读数**（2026-11-30 实测）：
+                    # 一次 `readback()` 里**关节先读、笛卡尔后读** ⇒ 机器人还在微动时
+                    # 两者来自**不同时刻** ⇒ 位置残差假大（本机实测：关节回读差 0.003°
+                    # × 2100mm 半径 ⇒ 假残差 0.11mm，直接把 0.05mm 门顶穿）。
+                    # ⇒ 判据：连续两次回读的关节**逐轴差 ≤2e-4°**（已静止）才取最终值。
+                    settled = None
+                    t_settle = time.time()
+                    while time.time() - t_settle < 3.0:
+                        time.sleep(0.25)
+                        rb2 = readback_safe(CONN)
+                        j2 = (rb2 or {}).get("j_deg")
+                        if not j2 or len(j2) != 6:
+                            continue
+                        if all(abs(a - b) <= 2e-4 for a, b in zip(j2, rb["j_deg"])):
+                            settled = rb2
+                            break
+                    good_rb = settled or rb     # ← 最终读数（静止优先）
                     break
                 # ⚠ **快速失败**（2026-11-30 新增）：控制器**拒运动**时
                 # （限位 MOTN-017 / 路径 INTP-313），日志里会**当场**出现错误行
