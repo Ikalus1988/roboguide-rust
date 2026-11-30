@@ -73,10 +73,15 @@ other=$(git branch -a --format='%(refname:short)' | grep -v -E '^\*|^main$|origi
 [ -n "$other" ] && note "还有别的分支/worktree（确认没有未收的活）：$(echo "$other" | tr '\n' ' ')"
 
 sec "④ SOP §1.5 任务认领（挂载 issue）"
-if git log --oneline -20 2>/dev/null | grep -qE '#[0-9]+'; then
-    ok "最近 20 笔提交里有 issue 号"
+# 查 **trailer**（`Refs: #2`），不是查 subject —— subject 里不写 issue 号是正常的，
+# 约定见 docs/commit-convention.md。只查 subject 会把这个检查变成恒假的噪音。
+# 用「消息里出现 Refs: #N」判，而不是 `%(trailers:...)`：后者只认**消息末尾**的
+# trailer 块，写在正文中间的会返回空（2026-12-01 自己踩过）⇒ 会变成恒假噪音。
+recent_with_refs=$(git log -20 --format='%B' 2>/dev/null | grep -cE '^Refs: *#[0-9]+' || true)
+if [ "${recent_with_refs:-0}" -gt 0 ]; then
+    ok "最近 20 笔里有 $recent_with_refs 笔带 Refs trailer"
 else
-    note "最近 20 笔提交**都没有 issue 号** ⇒ SOP §1.5/§2 要求先认领挂载 issue 再动手"
+    note "最近 20 笔都**没有 Refs trailer** ⇒ 改 crates/ 的提交要带 \`Refs: #2\`（docs/commit-convention.md）"
 fi
 
 sec "⑤ AGENTS.md 记忆约定（三条都要有实体文件）"
@@ -132,7 +137,7 @@ if [ "$CLOSING" = "1" ]; then
     if echo "$changed" | grep -qE '^crates/'; then
         base_hint="${BASE_HINT:-eccb79e}"
         missing=$(git log --format='%H' "$base_hint"..HEAD -- crates/ 2>/dev/null | while read -r c; do
-            if ! git log -1 --format='%(trailers:key=Refs)' "$c" | grep -q .; then
+            if ! git log -1 --format='%B' "$c" | grep -qE '^Refs: *#[0-9]+'; then
                 git log -1 --format='      %h %s' "$c"
             fi
         done)
