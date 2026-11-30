@@ -478,6 +478,7 @@ mod tests {
         RobotModel {
             name: "TRAJ6".into(),
             cad_file: "traj6-3d.csb".into(),
+            parallel_crank: None,
             links: vec![
                 mk("LinkBase", -1, 0.0),
                 mk("Axis1", 0, 0.0),
@@ -510,6 +511,7 @@ mod tests {
         RobotModel {
             name: "PLANAR".into(),
             cad_file: "planar-3d.csb".into(),
+            parallel_crank: None,
             links: vec![
                 mk("LinkBase", -1, PxyzRxyz::default()),
                 mk("Axis1", 0, PxyzRxyz::default()),

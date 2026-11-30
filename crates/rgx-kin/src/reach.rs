@@ -192,6 +192,7 @@ mod tests {
         RobotModel {
             name: "REACH6".into(),
             cad_file: "reach6-3d.csb".into(),
+            parallel_crank: None,
             links: vec![
                 mk("LinkBase", -1, PxyzRxyz::default()),
                 mk("Axis1", 0, PxyzRxyz::default()),

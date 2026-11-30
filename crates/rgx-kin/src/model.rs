@@ -118,6 +118,13 @@ pub struct RobotModel {
     /// 追加进 `links`，导致 M-900iB/330L 的零位 TCP 变成推杆位置 `(70, 0, 850)`
     /// 而不是法兰 `(2435, 0, 2100)`（issue #2）。
     pub rods: Vec<Link>,
+    /// 四杆（平行连杆）的**曲柄向量**（在**被耦合的那个关节坐标系**里），
+    /// 来自 def 的 `WorkEnvelope/JointFrame[@Name="LowerArmOffset"]`。
+    ///
+    /// 为什么必须有（2026-11-30 实测）：M-900iB 系列的 J2 是**平行四边形** ⇒
+    /// J2 转 θ 时平台是**平移**（曲柄弧）而不是旋转 ⇒ 没有这个向量就没法算 FK。
+    /// 缺它 ⇒ def 链在 J2 族上错到 **2.8m**（实测本机 330L）。
+    pub parallel_crank: Option<[f64; 3]>,
 }
 
 impl RobotModel {
@@ -134,6 +141,19 @@ impl RobotModel {
     /// 是否存在平行连杆耦合（真机上存在时 FK 需耦合项，见 [`crate::fk`]）。
     pub fn has_parallel_link(&self) -> bool {
         self.links.iter().any(|l| l.parallel_link.is_some())
+    }
+
+    /// **基座偏置**：J1 轴在 def 系里的位置（mm）。
+    ///
+    /// 含义：def 的坐标系原点 = 机器人底座安装面，而**控制器基座系**把 J1 轴放在原点
+    /// ⇒ 两者的差就是这个向量 ⇒ FK 输出要减掉它（见 [`crate::fk::forward`]）。
+    /// 实测本机 330L：`(0, 0, 850)`（def 链零位 TCP `(2435,0,2100)` ⇒ 控制器 `(2435,0,1250)`）。
+    pub fn base_offset(&self) -> [f64; 3] {
+        self.links
+            .iter()
+            .find(|l| l.joint_axis_index == 0)
+            .map(|l| crate::pose::translation(&l.zero_placement()))
+            .unwrap_or([0.0; 3])
     }
 }
 
@@ -238,12 +258,41 @@ pub fn parse_robot_def(xml: &str) -> Result<RobotModel, ModelError> {
     if links.is_empty() {
         return Err(ModelError::NoLinks);
     }
+    // 四杆的曲柄向量（`WorkEnvelope/JointFrame[@Name="LowerArmOffset"]`）。
+    let parallel_crank = parse_joint_frame_offset(unit, "LowerArmOffset");
     Ok(RobotModel {
         name,
         cad_file,
         links,
         rods,
+        parallel_crank,
     })
+}
+
+/// 从 `WorkEnvelope` 里取一个 `JointFrame[@Name=...]` 的平移量（mm）。
+///
+/// 口径：`JointFrame` 的 `PxyzRxyzDegree` 里的 Px/Py/Pz ⇒ 就是该关节帧里的偏置向量
+/// （M-900iB：`LowerArmOffset Px=1050` = 四杆曲柄长；`UpperArmOffset Px=1965 Pz=200` = 上臂）。
+fn parse_joint_frame_offset(unit: &str, frame_name: &str) -> Option<[f64; 3]> {
+    let env = element_body(unit, "WorkEnvelope")?;
+    let mut rest = env;
+    while let Some(start) = rest.find("<JointFrame") {
+        let tail = &rest[start..];
+        let tag_end = tail.find('>')?;
+        let tag = &tail[..tag_end];
+        let body_start = &tail[tag_end + 1..];
+        let close = body_start.find("</JointFrame>")?;
+        let body = &body_start[..close];
+        if attr(tag, "Name").as_deref() == Some(frame_name) {
+            let deg = open_tag(body, "PxyzRxyzDegree")?;
+            let px = f64_attr(deg, "Px", "PxyzRxyzDegree").unwrap_or(0.0);
+            let py = f64_attr(deg, "Py", "PxyzRxyzDegree").unwrap_or(0.0);
+            let pz = f64_attr(deg, "Pz", "PxyzRxyzDegree").unwrap_or(0.0);
+            return Some([px, py, pz]);
+        }
+        rest = &body_start[close + "</JointFrame>".len()..];
+    }
+    None
 }
 
 fn parse_link(tag: &str, body: &str) -> Result<Link, ModelError> {

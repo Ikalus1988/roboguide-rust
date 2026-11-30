@@ -33,6 +33,7 @@ use std::process::ExitCode;
 use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak};
 use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
+use serde_json::Value;
 
 /// 加载的运动学模型：**厂商 def 链**（给法兰）或**等效模型**（直接给 TCP）。
 ///
@@ -81,10 +82,25 @@ impl KinModel {
         }
     }
 
+    /// 关节角 → TCP 的**齐次阵**（姿态比较用原始阵）。
+    ///
+    /// ⚠ 为什么不用 `tcp_pose`：那是 `Mat4 → WPR → Mat4` 的**往返** ⇒
+    /// **万向锁（P = ±90°）时失真**（`Pose::from_mat4` 在万向锁强制 R = 0）
+    /// ⇒ 姿态残差会假大（本机 330L 实测：位置 1e-4mm 的行报 29°~91°）。
+    fn tcp_mat(&self, joints: &[f64]) -> Result<rgx_kin::pose::Mat4, String> {
+        match self {
+            KinModel::Def(m) => rgx_kin::fk::forward(m, joints)
+                .map(|c| c.tcp)
+                .map_err(|e| e.to_string()),
+            KinModel::Equiv(m) => m.forward(joints).map(|c| c.tcp).map_err(|e| e.to_string()),
+        }
+    }
+
     /// 位姿分辨不出的关节组（空 = 没有）。
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
         match self {
-            KinModel::Def(_) => Vec::new(),
+            // def 链：数值判据自己算（M-900iB 的 J4/J6 共轴 ⇒ [3,5]）
+            KinModel::Def(m) => rgx_kin::fk::KinematicModel::indistinguishable_joint_groups(m),
             KinModel::Equiv(m) => m.indistinguishable_joint_groups(),
         }
     }
@@ -188,6 +204,14 @@ struct Opts {
     /// IK 与择一是另一件事（选解一致率）⇒ 批量对拍不必为每个点跑一遍 IK
     /// （1000+ 点 × 76 颗种子 ⇒ 慢十几倍，且与判据无关）。
     model_only: bool,
+    /// **只算「到位」的采样行**（`arrived` 字段为 true）。
+    ///
+    /// 为什么需要它（2026-11-30 新增）：采集端会留下**没到位**的行
+    /// （`arrived=false`，姿态没到 ⇒ 记录的是**起点**位姿）。
+    /// 不过滤 ⇒ 这些行会进「模型自检」的分母 ⇒ **分母被灌水**
+    /// （FK 在起点位姿上当然对得上 ⇒ 白送过门）⇒ 门禁就名不副实了。
+    /// ⇒ 批量对拍必须带这个开关 ⇒ 门禁分母 = **真正采到的独立点**。
+    require_arrived: bool,
     /// 采样 `xyzwpr_f2` 的后三个分量是不是 **(R, P, W)**（S4 回读的真口径）。
     ///
     /// 回读对象给的是 `[X, Y, Z, R, P, W]`——**W 与 R 互换**。按 `[W, P, R]` 读，
@@ -214,6 +238,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         model_tol_deg: 0.01,
         tool: None,
         model_only: false,
+        require_arrived: false,
         sample_wpr_rpw: true,
         json: false,
     };
@@ -374,6 +399,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
             "--model-only" => opts.model_only = true,
+            "--require-arrived" => opts.require_arrived = true,
             "--json" => opts.json = true,
             other => {
                 eprintln!("unknown flag {other}");
@@ -461,15 +487,21 @@ pub fn run(args: &[&str]) -> ExitCode {
         ),
     };
 
-    let samples = match load_samples(Path::new(&samples_path), opts.sample_wpr_rpw) {
-        Ok(s) => s,
+    let (samples, arrived_skipped, arrived_unknown) = match load_samples(
+        Path::new(&samples_path),
+        opts.sample_wpr_rpw,
+        opts.require_arrived,
+    ) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
     if samples.is_empty() {
-        eprintln!("{samples_path}: no samples");
+        eprintln!(
+            "{samples_path}: no samples（未到位行被跳过 {arrived_skipped} 条、缺 arrived 字段 {arrived_unknown} 条）"
+        );
         return ExitCode::from(2);
     }
 
@@ -632,6 +664,9 @@ pub fn run(args: &[&str]) -> ExitCode {
             "model_calibrated": model.calibrated(),
             "sample_wpr_order": if opts.sample_wpr_rpw { "r-p-w" } else { "w-p-r" },
             "model_only": opts.model_only,
+            "require_arrived": opts.require_arrived,
+            "arrived_skipped": arrived_skipped,
+            "arrived_unknown": arrived_unknown,
             "convention_source": conv_src,
             "convention_synthetic": conv.synthetic,
             "convention": conv.describe(),
@@ -714,6 +749,15 @@ pub fn run(args: &[&str]) -> ExitCode {
             conv_src
         );
         println!("  约定：{}", conv.describe());
+        if opts.require_arrived || arrived_skipped > 0 || arrived_unknown > 0 {
+            println!(
+                "  到位过滤：{}（未到位行 {} 条已跳过、缺 arrived 字段 {} 条照常计入）⇒ 参与判据的行 = {}",
+                if opts.require_arrived { "开" } else { "关" },
+                arrived_skipped,
+                arrived_unknown,
+                total
+            );
+        }
         if opts.model_only {
             println!(
                 "  模型自检（--model-only）：位置过门 {}/{}（≤{}mm）、姿态过门 {}/{}（≤{}°）⇒ {}",
@@ -851,7 +895,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> (--model <label|def> | --equiv <json>) \
-    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs|wrist-single]     [--model-tol-mm mm] [--tool <json>] [--json]";
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs|wrist-single]     [--model-tol-mm mm] [--tool <json>] [--model-only] [--require-arrived] [--json]";
 
 /// 把 `extra` 的字段并进 `base`（都是对象）。
 fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
@@ -863,10 +907,19 @@ fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
 }
 
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
-fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
+///
+/// 返回 `(采样, 被跳过的未到位行数, 没有 arrived 字段的行数)`。
+/// `require_arrived=true` 时：**`arrived=false` 的行不进评估**（见 `Opts::require_arrived`）。
+fn load_samples(
+    path: &Path,
+    wpr_rpw: bool,
+    require_arrived: bool,
+) -> Result<(Vec<Sample>, usize, usize), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut out = Vec::new();
+    let mut skipped = 0usize;
+    let mut unknown = 0usize;
     for (lineno, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -874,6 +927,18 @@ fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
         }
         let v: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| format!("{}:{}: not JSON: {e}", path.display(), lineno + 1))?;
+        // **到位标记**：采集端写 `arrived`。缺这个字段的旧数据集 ⇒ 不判定，
+        // 但要**报出来**（不许悄悄混进分母）。
+        match v.get("arrived") {
+            Some(Value::Bool(false)) => {
+                skipped += 1;
+                if require_arrived {
+                    continue;
+                }
+            }
+            Some(Value::Bool(true)) => {}
+            _ => unknown += 1,
+        }
         let j: Vec<f64> = v
             .get("j_deg")
             .and_then(|x| x.as_array())
@@ -928,7 +993,7 @@ fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
             config,
         });
     }
-    Ok(out)
+    Ok((out, skipped, unknown))
 }
 
 /// 一条样本的评估。
@@ -977,19 +1042,22 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     };
     // **模型自检**：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
     // 不能 ⇒ 关节级比较（一致率）在这行上不可解释（先修模型，别归咎选解）。
-    let (model_pos_err_mm, model_ori_err_deg) = match (model.tcp_pose(&s.joints), measured) {
-        (Ok(flange), Some(meas)) => {
-            let predicted = match tool {
-                Some(t) => rgx_kin::pose::compose(&flange, &t),
-                None => flange,
+    let (model_pos_err_mm, model_ori_err_deg) = match (model.tcp_mat(&s.joints), measured) {
+        (Ok(flange_mat), Some(meas)) => {
+            // 工具变换：法兰 ∘ T（矩阵级）⇒ 位置与姿态都用**原始阵**
+            let predicted_mat = match tool {
+                Some(t) => rgx_kin::pose::mat4_mul(flange_mat, t.to_mat4()),
+                None => flange_mat,
             };
-            let d = ((predicted.x - meas.x).powi(2)
-                + (predicted.y - meas.y).powi(2)
-                + (predicted.z - meas.z).powi(2))
-            .sqrt();
+            let p = rgx_kin::pose::translation(&predicted_mat);
+            let d = ((p[0] - meas.x).powi(2) + (p[1] - meas.y).powi(2) + (p[2] - meas.z).powi(2))
+                .sqrt();
             (
                 Some(d),
-                Some(rgx_kin::pose::rotation_angle_deg(&predicted, &meas)),
+                Some(rgx_kin::pose::rotation_angle_deg_mat(
+                    &predicted_mat,
+                    &meas.to_mat4(),
+                )),
             )
         }
         _ => (None, None),

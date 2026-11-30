@@ -187,7 +187,7 @@ POSES = [
     ("KC60", [0.0, 30.0, 90.0, 0.0, 0.0, 0.0]),          # J2+J3=120 异组合
 ]
 
-TEMPLATE = """PROGRAM {name}
+TEMPLATE = """PROGRAM {prog}
 %COMMENT = 'S4 kin calib {name} -> [{j1}, {j2}, {j3}, {j4}, {j5}, {j6}]'
 %NOBUSYLAMP
 %NOLOCKGROUP
@@ -209,7 +209,7 @@ BEGIN
   ra[6] = {j6}
   CNV_REL_JPOS(ra, jp, st)
   MOVE TO jp
-END {name}
+END {prog}
 """
 # ⚠ **不要加 WRITE**：2026-11-28 本机实测（L10SIM_PNS02）——
 # 控制台是**死壳**（从未配 KCL/CRT ⇒ `SHOW PROGRAM` 无回显）⇒ `WRITE` 把程序
@@ -320,7 +320,7 @@ def gen(out: Path) -> None:
         name = f"{_HOME_POSE}{i:03d}"
         src = out / f"{name}.KL"
         src.write_text(
-            TEMPLATE.format(name=name, j1="0.00", j2="0.00", j3="0.00",
+            TEMPLATE.format(name=name, prog=tp_name(name), j1="0.00", j2="0.00", j3="0.00",
                             j4="0.00", j5="0.00", j6="0.00"),
             encoding="ascii")
         print(f"wrote {src} (home pose)")
@@ -331,12 +331,23 @@ def gen(out: Path) -> None:
         if isinstance(it, dict):
             name = str(it.get("kl") or it.get("id"))
             j = it.get("j_deg") or it.get("target_j_deg")
+            # ⚠⚠ **PROGRAM 行用「注册名」，不是文件名**（2026-11-30 实测）：
+            # 批量清单的 `kl`（文件名）是 `axis_j1_m10_0000`（**带下划线、15 字符**）
+            # ⇒ 把它写进 `PROGRAM` 行 ⇒ 控制器注册出来的程序名与 `prog`
+            # （AXISJ1M10000）对不上 ⇒ `Programs.Item(...)` 报
+            # **"Program does not exist"** ⇒ 机器人**纹丝不动**、无报警
+            # （ktrans 仍然 rc=0！⇒ 不看控制器侧根本发现不了）。
+            # ⇒ PROGRAM 行必须用 `prog` 字段（tp 规则：无下划线、≤12 字符）。
+            prog = tp_name(str(it.get("prog") or name))
         else:
-            name, j = str(it[0]), it[1]
+            name = str(it[0])
+            j = it[1]
+            prog = tp_name(name)
         src = out / f"{name}.KL"
         src.write_text(
             TEMPLATE.format(
                 name=name,
+                prog=prog,
                 j1=fmt(j[0]), j2=fmt(j[1]), j3=fmt(j[2]),
                 j4=fmt(j[3]), j5=fmt(j[4]), j6=fmt(j[5]),
             ),
@@ -785,8 +796,20 @@ def readback(r) -> dict:
     return out
 
 
+_WEB_PORT_CACHE: int | None = None
+
+
 def _web_port() -> int:
-    """当前工位的 Web Server 端口（从 services.txt 取，不写死）。"""
+    """当前工位的 Web Server 端口（从 services.txt 取，不写死）。
+
+    ⚠ **要缓存**（2026-11-30 实测的性能坑）：原来每次调用都重新
+    `controller_identity()`（读 services.txt + 一次 HTTP）⇒ **0.6s**；
+    而回读窗口**每秒**调一次 `active_tasks()` ⇒ 每站白花好几秒
+    ⇒ 1000 点要额外几小时。⇒ 端口在一次运行里**不会变** ⇒ 缓存。
+    """
+    global _WEB_PORT_CACHE
+    if _WEB_PORT_CACHE is not None:
+        return _WEB_PORT_CACHE
     try:
         ident = controller_identity()
         svc = ident.get("services")
@@ -794,10 +817,12 @@ def _web_port() -> int:
             txt = Path(svc).read_text(encoding="utf-8", errors="replace")
             m = re.search(r"Web Server\s*:\s*(\d+)", txt)
             if m:
-                return int(m.group(1))
+                _WEB_PORT_CACHE = int(m.group(1))
+                return _WEB_PORT_CACHE
     except Exception:  # noqa: BLE001
         pass
-    return 80
+    _WEB_PORT_CACHE = 80
+    return _WEB_PORT_CACHE
 
 
 def _http_prgstate(host: str, port: int, timeout: float = 8.0) -> str:
@@ -884,6 +909,161 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
     return n
 
 
+_DIAG_RE = re.compile(r"(MOTN-\d+|INTP-\d+|DIAG-\d+|SRVO-\d+|MCTL-\d+|MCR-\d+)")
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程还在吗（**Windows 安全版**）。
+
+    ⚠ 不用 `os.kill(pid, 0)`：Windows 上那会**真的发信号/杀进程**。
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _lock_file() -> Path:
+    return OUT_DIR / "kin_calib.lock"
+
+
+def _acquire_lock(tag: str) -> bool:
+    """**单实例锁**：同一台控制器同时只能有**一个**采集进程。
+
+    为什么必须（2026-11-30 本机实测踩到）：两个采集进程同时跑 ⇒
+    一个的运动组被另一个占住 ⇒ 症状是 `INTP-313 Motion statement failed`
+    ⇒ 看着像「这个姿态不可达」⇒ 其实只是**两个进程在打架**
+    ⇒ 会把整个批次判成失败，浪费几小时。
+
+    ⇒ 锁文件存 pid；pid 还活着就**拒跑**（并告诉你是哪个 pid）。
+    """
+    lock = _lock_file()
+    if lock.exists():
+        pid = 0
+        old_tag = "?"
+        try:
+            old = json.loads(lock.read_text(encoding="utf-8"))
+            pid = int(old.get("pid", 0))
+            old_tag = str(old.get("tag", "?"))
+        except Exception:  # noqa: BLE001
+            pid = 0
+        if pid and pid != os.getpid() and _pid_alive(pid):
+            print(
+                f"FAIL 已有采集进程在跑（pid={pid}，标签={old_tag}）"
+                f" ⇒ 同一台控制器**只能有一个**采集进程（否则 INTP-313）",
+                file=sys.stderr,
+            )
+            return False
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "tag": tag,
+                "ts": datetime.now().isoformat(timespec="seconds"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return True
+
+
+def _release_lock() -> None:
+    lock = _lock_file()
+    try:
+        old = json.loads(lock.read_text(encoding="utf-8"))
+        if int(old.get("pid", 0)) == os.getpid():
+            lock.unlink()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+
+def _log_path(ident: dict | None) -> Path | None:
+    """控制器日志（`<工位>/Robot_1/logfile.txt`）—— 失败归因的**一手证据**。
+
+    为什么需要它（2026-11-30 本机 330L 实测）：`arrived=false` 本身**不说明
+    为什么**。控制器日志里写着
+
+        MOTN-017 Limit error (G:1, A:2,3)
+
+    ⇒ 是**限位**（不是脚本坏了）⇒ 而限位是**确定性**的 ⇒ 重试没有意义
+    ⇒ 每次重试白花 ~40s。⇒ 先看日志再决定要不要重试。
+
+    ⚠ 日志是**全工位共享**的 ⇒ 只能读「本次尝试之后新增的部分」⇒
+    用字节偏移量取增量（`_log_size` / `_log_diag`）。
+    """
+    if not ident:
+        return None
+    wc = ident.get("workcell")
+    if not wc:
+        return None
+    p = Path(wc) / "Robot_1" / "logfile.txt"
+    try:
+        return p if p.exists() else None
+    except OSError:
+        return None
+
+
+def _log_size(p: Path | None) -> int:
+    try:
+        return p.stat().st_size if p else 0
+    except OSError:
+        return 0
+
+
+def _log_diag(p: Path | None, offset: int) -> list[str]:
+    """读日志增量里带错误码的行（去重、限长）⇒ 失败归因。
+
+    ⚠ **DIAG-xxx 不是失败**（2026-11-30 实测）：`DIAG-005 Reducer load excess`
+    在**成功到位**的站也会出现（旁路负载偏高）⇒ 不能拿它判失败。
+    """
+    if not p:
+        return []
+    try:
+        size = p.stat().st_size
+        if size < offset:          # 日志被截断/重建 ⇒ 从头读
+            offset = 0
+        with p.open("rb") as f:
+            f.seek(offset)
+            data = f.read(200_000).decode("utf-8", "replace")
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in data.splitlines():
+        s = line.strip()
+        if s and _DIAG_RE.search(s) and s not in out:
+            out.append(s)
+    return out[-12:]
+
+
+def _log_fatal(diag: list[str]) -> list[str]:
+    """从诊断行里挑出**真失败**的那些（`INTP-` / `MOTN-` / `SRVO-` / `MCTL-`）。
+
+    `DIAG-xxx` 是**警告**（如减速机负载偏高）⇒ 成功到位时也会出现 ⇒ 不算失败。
+    """
+    return [d for d in diag if re.search(r"(INTP-\d+|MOTN-\d+|SRVO-\d+|MCTL-\d+)", d)]
+
+
 def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
              run_name: str | None = None) -> None:
     """fresh COM connection per attempt (main-thread object is apartment-bound).
@@ -902,13 +1082,30 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
          上 ⇒ 程序不 END。TEMPLATE 已去掉 WRITE。）
     """
     import pythoncom
+    t_entry = time.time()
+    log.append(f"[entry@{t_entry:.3f}]")
     pythoncom.CoInitialize()
+    t_step = time.time()
+
+    def _mark(msg: str) -> None:
+        nonlocal t_step
+        now = time.time()
+        log.append(f"[{now - t_step:5.2f}s] {msg}")
+        t_step = now
+
     try:
         r2 = __import__("win32com.client", fromlist=["Dispatch"]).Dispatch("FRRobot.FRCRobot")
+        _mark("dispatch")
         r2.ConnectEx("localhost", False, 5, 2.0)
+        _mark("connect")
         cmds = [f"ABORT {prog_name}"]
         if prev_prog and prev_prog != prog_name:
             cmds.append(f"ABORT {prev_prog}")
+        # ⚠ **必须按「注册名」ABORT**（2026-11-30 实测）：控制器注册的是
+        # `PROGRAM` 行里的名字（无下划线），而 `prog_name` 是 **.pc 文件名**
+        # ⇒ `ABORT <文件名>` 回 “Task is not found” ⇒ **上一个程序永远停在
+        # PAUSED** ⇒ 运动组一直被占 ⇒ 下一站随时 INTP-313。
+        cmds.append(f"ABORT {tp_name(run_name or prog_name)}")
         # ⚠ **三个名字必须解耦**（2026-11-28 实测踩出来的）：
         #   - 清单 id（可读、带下划线）：boundary_001
         #   - **.pc 文件名**：跟 .KL 同名 ⇒ boundary_001.pc（ktrans 按**文件名**落盘，
@@ -941,13 +1138,16 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
                 log.append(f"KCL {cmd!r} ok")
             except Exception as e:  # noqa: BLE001
                 log.append(f"KCL {cmd!r} note {str(e)[:60]}")
+        _mark("kcl-batch")
         time.sleep(3.0)  # ← COPY 后等一拍：否则 PROG-040（.pc 未装载完）
         #   ⚠ 1.5s 实测不够（间歇性失败：同一目标有时成有时败）⇒ 3.0s
+        _mark("sleep3")
         try:
             invoke_method(r2.Programs.Item(tp_name(run_name)), "Run", -1, 1, 0)
             log.append(f"Run {run_name} fired")
         except Exception as e:  # noqa: BLE001
             log.append(f"Run {prog_name} FAIL {str(e)[:80]}")
+        _mark("run")
     except Exception as e:  # noqa: BLE001
         log.append(f"fire FAIL {type(e).__name__} {str(e)[:80]}")
     finally:
@@ -966,7 +1166,8 @@ def smoke(r) -> int:
 
 
 def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None = None,
-            ident: dict | None = None) -> int:
+            ident: dict | None = None, skip_existing: bool = False,
+            home_each: bool = False) -> int:
     import win32com.client  # noqa: F401  (parent already imported via Dispatch)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     dataset = dataset or (OUT_DIR / "kin_calib.jsonl")
@@ -974,6 +1175,27 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
 
     only_set = {s.strip() for s in only.split(",")} if only else None
     prev_prog: str | None = None
+    log_path = _log_path(ident)
+    # ⚠ **续跑**：已采到（arrived=true）的点**直接跳过**（2026-11-30 新增）。
+    # 为什么必须：采集是**长时段**作业 ⇒ 中途控制器要重启（TP 使能 / 断电）
+    # ⇒ 续跑若重采已有点 ⇒ 每个点 ~10s ⇒ 白花几小时。
+    done_ids: set[str] = set()
+    limit_ids: set[str] = set()
+    if skip_existing and dataset and dataset.exists():
+        for ln in dataset.read_text(encoding="utf-8").splitlines():
+            try:
+                it = json.loads(ln)
+            except Exception:  # noqa: BLE001
+                continue
+            if it.get("arrived"):
+                done_ids.add(str(it.get("id")))
+            elif any("MOTN-017" in d for d in (it.get("diag") or [])):
+                # ⚠ **限位失败是确定性的**（2026-11-30 新增）：`MOTN-017 Limit error`
+                # ⇒ 这个姿态**到不了** ⇒ 重试只是白花时间（实测每个 ~22s：
+                # 回零位 + 一次失败尝试）⇒ 续跑时**直接跳过**。
+                limit_ids.add(str(it.get("id")))
+        print(f"续跑：已到位 {len(done_ids)} 个点、限位到不了 {len(limit_ids)} 个点将被跳过",
+              flush=True)
     todo = poses()
     if max_n is not None and max_n >= 0:
         todo = todo[:max_n]
@@ -995,32 +1217,98 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 out.append(mm.group(1))
         return out
 
-    def wait_still(max_s: float = 40.0) -> bool:
-        """换站前等**没有活跃任务 + 机器人静止**。
+    def release_program(reg_name: str, max_s: float = 5.0) -> bool:
+        """**释放运动组**：按**注册名** ABORT 掉刚跑完的程序，并等它真的消失。
 
-        为什么必须（2026-11-28 本机实测踩出来的）：控制器是**异步**的 ——
-        本站指令发出去后，机器人可能还在走上一站的路；此时发下一站，
-        新指令会被无视（运动组被占）⇒ 症状是「停在上一站的中途姿态」
-        （实测停在 [122.8, 58.8, -58.8, …]、[92.2, 52.1, -52.1, …]）。
-        ⇒ 判据：**PRGSTATE 里没有我们的活跃任务**（这是权威判据，比回读猜
-        靠得住）+ **连续两次回读一致**（机器人确实不动了）。
+        为什么必须（2026-11-30 本机实测）：
+        控制器上**每个程序跑完都停在 PAUSED**（`… PAUSED @ 23`，即 MOVE 那一行）
+        ⇒ 程序不 END ⇒ **运动组一直被占** ⇒ 控制器随即进入「TP 已使能」状态
+        ⇒ 下一站的运动被拒：`INTP-313 Motion statement failed` +
+        **`MCTL-001 TP is enabled`** ⇒ 看着像「姿态不可达」，其实是**上一站没释放**。
+
+        ⇒ 每站到位后立刻：ABORT（按注册名）→ 等 PRGSTATE 里不再有它。
+        """
+        if not reg_name:
+            return False
+        try:
+            conn = CONN.get()
+        except Exception:  # noqa: BLE001
+            return False
+        for cand in (reg_name, tp_name(reg_name)):
+            try:
+                conn.KCL(f"ABORT {cand}", 3.0)
+            except Exception:  # noqa: BLE001
+                pass
+        want = tp_name(reg_name)
+        t0 = time.time()
+        while time.time() - t0 < max_s:
+            tasks = tasks_or_none()
+            if tasks is None or not any(t.upper() == want for t in tasks):
+                return True
+            time.sleep(0.3)
+        return False
+
+    def tasks_or_none() -> list[str] | None:
+
+        """PRGSTATE 里的活跃任务；**读不到时返回 None**（≠「没有任务」）。
+
+        为什么必须区分（2026-11-30 新增）：「快速失败」判据靠
+        「目标程序已经不在跑 ⇒ 控制器拒了这次运动」⇒ 若把「PRGSTATE 读失败」
+        当成「没有任务」⇒ 会把**正在运动**的站误判成失败 ⇒ 白白重试。
+        """
+        builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM"}
+        try:
+            body = _http_prgstate("127.0.0.1", _web_port())
+        except Exception:  # noqa: BLE001
+            return None
+        out = []
+        pat = chr(92) + "b([A-Za-z][A-Za-z0-9_]{1,15})" + chr(92) + "s+(PAUSED|RUNNING)" + chr(92) + "b"
+        for mm in re.finditer(pat, body):
+            if mm.group(1).upper() not in builtin:
+                out.append(mm.group(1))
+        return out
+
+    def wait_still(max_s: float = 40.0) -> bool:
+        """等**机器人静止**（连续两帧回读一致，容差 1e-3°）。
+
+        ⚠ **不要再等「PRGSTATE 里没有活跃任务」**（2026-11-30 本机实测）：
+        控制器上**每个程序跑完都停在 PAUSED**（`… PAUSED @ 23`，即 MOVE 那一行）
+        ⇒ PRGSTATE 里**永远**有上一个程序 ⇒ 旧判据**每站都等满 40s 超时**
+        ⇒ 1176 站光这一项就多花 **13 小时**。
+        ⇒ 权威判据 = **机器人不动了**（回读稳定）；
+        运动组由 `ABORT <注册名>` 释放（见 fire_run）。
         """
         t0 = time.time()
         last = None
+        stable = 0
         while time.time() - t0 < max_s:
-            if not active_tasks():
-                try:
-                    j = (readback_safe(CONN) or {}).get("j_deg")
-                except Exception:  # noqa: BLE001
-                    j = None
-                if j and last is not None and j == last:
+            try:
+                j = (readback_safe(CONN) or {}).get("j_deg")
+            except Exception:  # noqa: BLE001
+                j = None
+            # ⚠ **比容差，不比相等**：回读带噪声（0.0 与 -4.4e-06 交替）
+            # ⇒ `j == last` 永远为假。
+            if j and last is not None and len(j) == len(last) and all(
+                    abs(a - b) <= 1e-3 for a, b in zip(j, last)):
+                stable += 1
+                if stable >= 2:
                     return True
-                if j:
-                    last = j
-            time.sleep(1.0)
+            else:
+                stable = 0
+            if j:
+                last = j
+            time.sleep(0.5)
         return False
 
     home_seq = 0
+    t_run = time.time()
+    # ⚠ **这两个标志要跨站保持**（2026-11-30 实测的性能坑）：
+    # 原来它们在**站循环里面**被重新初始化成 True ⇒ **每站都回零位**
+    # ⇒ 每站多 ~4.5s（零位程序一次发射）⇒ 1176 站多花 **1.5 小时**；
+    # 而且回零位会把起点姿态改掉（多一个变量）。
+    # ⇒ 语义按注释来：首站回一次；之后**只在上一站没到位时**回。
+    need_home = True
+    prev_failed = True   # 首站先清一次
     for item in todo:
         if isinstance(item, dict):
             prog_name = str(item["id"])
@@ -1033,12 +1321,16 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             run_name = prog_name
         if only_set and prog_name not in only_set:
             continue
+        if prog_name in done_ids:
+            continue
+        if prog_name in limit_ids:
+            continue
         # 换站守卫：先确认机器人已静止
+        t_pre = time.time()
         wait_still()
+        t_wait = time.time() - t_pre
         arrived, rb, good_rb = False, None, None
-        # 上一站是否需要先回零位：首站要；上一站没到位也要（起点可能已跑飞）
-        need_home = True
-        prev_failed = True   # 首站先清一次
+        tp_enabled = False
         for attempt in range(1, 5):
             # **每站前都清扫**：上一站若卡在 PAUSED（占着运动组），后面全灭。
             # 只在开局清一次是不够的（2026-11-28 实测：93 站里只有 2 站到位，
@@ -1062,7 +1354,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # ⚠ **只在「上一站没到位」时回零位**（2026-11-28 定案）：
             # 每站都回零位会多花 ~15s/站，且回零位本身可能因起点姿态被拒
             # ⇒ 反而更容易失败。正常连拍时上一站的终点就是合法起点。
-            if attempt == 1 and target != [0.0] * 6 and need_home:
+            if attempt == 1 and target != [0.0] * 6 and (need_home or home_each):
                 home = [0.0] * 6
                 home_name = f"{_HOME_POSE}{home_seq % _HOME_COPIES:03d}"
                 home_seq += 1
@@ -1072,6 +1364,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 th2.join(timeout=30)
                 # ⚠ **回零位必须确认到位**：没到位就发下一指令 ⇒ 起点不对 ⇒
                 # 运动被拒（INTP-313，无其它信息）⇒ 表现为「间歇性失败」。
+                home_ok = False
                 for _try in range(2):
                     t_home = time.time()
                     while time.time() - t_home < 15:
@@ -1079,8 +1372,14 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                             rb_h = readback_safe(CONN)
                         except Exception:  # noqa: BLE001
                             rb_h = None
+                        # ⚠ **回零位的容差要宽**（2026-11-30 实测）：这台机器的**零位本身
+                        # 就有 ~0.005° 的偏移**（回读零位：J1=-0.003°、J5=-0.0045°…）
+                        # ⇒ 用 0.005° 判「已回零」⇒ 常常**永远不满足** ⇒
+                        # 每站白等 2×15s（回零位确认超时）⇒ 单站从 10s 涨到 23s。
+                        # ⇒ 回零位的目的是「到一个已知起点」，不是「精确到 0」⇒ 容差 0.05°。
                         if rb_h and rb_h.get("j_deg") and all(
-                                abs(a - b) <= 0.005 for a, b in zip(rb_h["j_deg"], home)):
+                                abs(a - b) <= 0.05 for a, b in zip(rb_h["j_deg"], home)):
+                            home_ok = True
                             break
                         time.sleep(0.8)
                     else:
@@ -1101,20 +1400,35 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     except Exception:  # noqa: BLE001
                         pass
                     break
+                if not home_ok:
+                    # ⚠ **回零位没成功 ⇒ 这一站不能做**（2026-11-30 新增）：
+                    # 起点不确定 ⇒ 这一站的失败会被**误归因**（看着像「姿态不可达」，
+                    # 其实是起点不对）⇒ 实测把 J3 的负向限位探歪了。
+                    # ⇒ 直接跳过本站（记下来），不猜。
+                    print(f"  [skip] {prog_name}: 回零位未确认（起点不可信）⇒ 跳过本站", flush=True)
+                    break
+            t_home_done = time.time() - t_pre
             # 记下**尝试前**的姿态 ⇒ 之后能判「纹丝不动」
             try:
                 last_j = (readback_safe(CONN) or {}).get("j_deg")
             except Exception:  # noqa: BLE001
                 last_j = None
             log: list[str] = []
+            log_off = _log_size(log_path)
             th = threading.Thread(target=fire_run, args=(kl_name, log, prev_prog, run_name),
                                   daemon=True)
+            t_launch = time.time()
             th.start()
             th.join(timeout=30)
+            t_fire = time.time() - t_pre
+            print(f"    launch->join {time.time()-t_launch:.2f}s", flush=True)
             for ln in log:
                 print("  ", ln, flush=True)
             t0 = time.time()
             last_j = None
+            idle = 0           # 连续「目标程序不在跑」的次数
+            fail_fast = False  # 控制器**拒了这次运动**（快速失败）
+            diag: list[str] = []
             # ⚠ **回读窗口要够长**（2026-11-28 实测）：10 秒不够 —— 慢速大角
             # 运动未完成就判「没到位」⇒ 重试又打断它 ⇒ 永远到不了（症状：停在
             # 中途姿态）。⇒ 30s。
@@ -1135,21 +1449,82 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 if rb and rb.get("j_deg") and len(rb["j_deg"]) == 6 and all(
                         abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
                     arrived = True
-                    good_rb = rb        # ← 记下**判定成功那一刻**的读数
+                    # ⚠⚠ **到位后先等机器人「静止」再取最终读数**（2026-11-30 实测）：
+                    # 一次 `readback()` 里**关节先读、笛卡尔后读** ⇒ 机器人还在微动时
+                    # 两者来自**不同时刻** ⇒ 位置残差假大（本机实测：关节回读差 0.003°
+                    # × 2100mm 半径 ⇒ 假残差 0.11mm，直接把 0.05mm 门顶穿）。
+                    # ⇒ 判据：连续两次回读的关节**逐轴差 ≤2e-4°**（已静止）才取最终值。
+                    settled = None
+                    t_settle = time.time()
+                    while time.time() - t_settle < 3.0:
+                        time.sleep(0.25)
+                        rb2 = readback_safe(CONN)
+                        j2 = (rb2 or {}).get("j_deg")
+                        if not j2 or len(j2) != 6:
+                            continue
+                        if all(abs(a - b) <= 2e-4 for a, b in zip(j2, rb["j_deg"])):
+                            settled = rb2
+                            break
+                    good_rb = settled or rb     # ← 最终读数（静止优先）
                     break
+                # ⚠ **快速失败**（2026-11-30 新增）：控制器**拒运动**时
+                # （限位 MOTN-017 / 路径 INTP-313），日志里会**当场**出现错误行
+                # ⇒ 看到就停 ⇒ 不必把 30s 窗口等满（一个不可达姿态重试 4 次
+                # 要 ~2.5 分钟 ⇒ 跑 1000 点会浪费几小时）。
+                # ⚠ **只看 INTP-/MOTN-/SRVO-/MCTL-**：`DIAG-xxx`（减速机负载偏高）
+                # 在**成功到位**时也会出现 ⇒ 不能当失败判据。
+                diag = _log_diag(log_path, log_off)
+                if _log_fatal(diag):
+                    fail_fast = True
+                    break
+                tasks = tasks_or_none()
+                if tasks is not None and not tasks and (time.time() - t0) > 8:
+                    idle += 1
+                    if idle >= 3:
+                        fail_fast = True
+                        break
+                else:
+                    idle = 0
                 time.sleep(1.0)
             # ⚠ **不要在这里判「不可达」**：2026-11-28 实测，这个判据会**误杀**
             # 正在运动的站（回读恰好与尝试前一致的一瞬 ⇒ 被判成「没动」⇒ 放弃）。
             # ⇒ 不可达只由**离线**判据（生成器的 reach_ok）负责；采集端老老实实
             # 重试到位。
+            if not diag:
+                diag = _log_diag(log_path, log_off)
+            t_win = time.time() - t0
+            print(f"    窗口 {t_win:.1f}s（回零位+前置 {t_home_done:.1f}s）", flush=True)
             print(f"[{prog_name}] attempt {attempt}: arrived={arrived} "
-                  f"j={rb.get('j_deg') if rb else None} ({time.time()-t0:.1f}s)", flush=True)
+                  f"j={rb.get('j_deg') if rb else None} ({time.time()-t0:.1f}s) "
+                  f"fail_fast={fail_fast} diag={diag[-2:] if diag else []}", flush=True)
             if arrived:
+                release_program(run_name)
+                break
+            # ⚠ **限位错误不重试**（2026-11-30 新增）：MOTN-017 = 关节限位 ⇒
+            # **确定性** ⇒ 重试 4 次也是同一个结果 ⇒ 每次白花 ~40s。
+            # ⇒ 记下证据、跳过剩余重试（姿态进「不可达名单」）。
+            if any("MOTN-017" in d for d in diag):
+                print(f"  [skip-retry] {prog_name}: 限位错误（MOTN-017）⇒ 不重试", flush=True)
+                break
+            # ⚠ **TP 使能（MCTL-001）⇒ 整批停**（2026-11-30 新增）：
+            # 控制器进了「TP 已使能」⇒ **所有**远程运动都被拒 ⇒ 再跑下去
+            # 每一站都是同样的失败（实测：整个批次全灭）。
+            # ⇒ 这种状态**只能重启工位**才能清（关 IE 面板/杀 GUI 都不够）
+            # ⇒ 这里停下、留好现场（已采到的行已落盘）⇒ 重启后 `--skip-existing` 续跑。
+            if any("MCTL-001" in d for d in diag):
+                print(f"  [FATAL] {prog_name}: MCTL-001 TP is enabled ⇒ 控制器进入 TP 使能态，"
+                      f"远程运动全被拒 ⇒ **停批**（已采到的已落盘；重启工位后用 --skip-existing 续跑）",
+                      flush=True)
+                tp_enabled = True
                 break
             # ⚠ **等上一站真正停下**：控制器是异步的 ⇒ 本站发指令时上一站
             # 还在运动 ⇒ 表现为「停在别的姿态」（2026-11-28 实测：停在
             # [122.8, 58.8, -58.8, …] 这种上一站的中途姿态）。
             # ⇒ 换站前连续两次回读一致（= 已静止）才继续。
+
+        # ⚠ **TP 使能 ⇒ 停批**（见上）：剩下每一站都会被同样地拒 ⇒ 不再浪费时段
+        if tp_enabled:
+            break
 
         # 下一站是否需要回零位：这一站没到位 ⇒ 起点可疑 ⇒ 先回零位
         need_home = not arrived
@@ -1160,7 +1535,11 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         # 行 ⇒ 事后对拍会出现莫名其妙的 12mm 残差（2026-11-28 实测）。
         if good_rb:
             rb = good_rb
-        if rb:
+        if rb or not arrived:
+            # ⚠ **没到位的站也要留记录**（2026-11-30 新增）：不留 ⇒ 事后看不出
+            # 「这个点试过、失败了、为什么失败」⇒ 不悬空。
+            # （`j_deg` 取最后一次读数；到位判据看 `arrived`，门禁用 `--require-arrived` 过滤。）
+            rb = rb or {}
             rec = {
                 "id": prog_name,
                 "target_j_deg": target,
@@ -1175,6 +1554,8 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 #   （`bad config turns: missing turn 1`）⇒ 采集出来的文件喂不进选解判据。
                 "cfg": (str(rb.get("xyzwpr_f2_config") or "").strip() or None),
                 "arrived": arrived,
+                "diag": diag if not arrived else [],
+                "fail_fast": bool(fail_fast),
                 "frame_ctx": rb.get("frame_ctx"),
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "source": "FRRobot.FRCRobot COM CurPosition.Group(1)",
@@ -1205,7 +1586,11 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         dataset.write_text(
             "\n".join(json.dumps(merged[k], ensure_ascii=False) for k in sorted(merged)) + "\n",
             encoding="utf-8")
-        prev_prog = prog_name
+        prev_prog = run_name   # ⚠ 要**注册名**（不是清单 id）⇒ 下一站才能 ABORT 掉它
+        print(f"  [{len(results)}/{len(todo)}] {prog_name} 用时 {time.time()-t_run:.1f}s"
+              f"（累计 {time.time()-t_run:.0f}s，均 {((time.time()-t_run)/max(1,len(results))):.1f}s/站；"
+              f"等静止 {t_wait:.1f}s + 发射 {t_fire:.1f}s）",
+              flush=True)
 
     # 合并进数据集（已有 id 保留旧记录，append-only 另存本次）
     old: dict[str, dict] = {}
@@ -1260,6 +1645,16 @@ def main() -> int:
         default=None,
         help="姿态表 JSONL（每行 id + j_deg[6]）；给了就用文件替掉内置 POSES 表 —— "
              "批量对拍点用 scripts/gen_bulk_poses.py 产的 index.jsonl",
+    )
+    ap.add_argument(
+        "--home-each",
+        action="store_true",
+        help="每站前都**回零位并确认**（限位探针用：起点必须确定，否则失败会误归因）",
+    )
+    ap.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="续跑：已采到（arrived=true）的点直接跳过（长时段作业重启后用）",
     )
     ap.add_argument(
         "--expect-model",
@@ -1332,17 +1727,25 @@ def main() -> int:
         print("connected:", bool(r.IsConnected), flush=True)
         return preflight(r)
     if args.smoke or args.run:
-        # ⚠ **采集前自动 stage .pc 进 UD1**：UD1 缺件 ⇒ `COPY UD1:…` 报
-        # `File not found` ⇒ **回零位程序根本没跑** ⇒ 起点随机 ⇒ 整批失败。
-        stage_ud1(poses_file=(Path(args.poses) if args.poses else None))
-        import win32com.client
-        r = win32com.client.Dispatch("FRRobot.FRCRobot")
-        r.ConnectEx("localhost", False, 5, 2.0)
-        print("connected:", bool(r.IsConnected), flush=True)
-        if args.smoke:
-            return smoke(r)
-        ds = Path(args.out) if args.out else None
-        return run_all(r, args.only, ds, args.max, ident)
+        # ⚠ **单实例锁**（2026-11-30 新增）：同一台控制器同时只能有一个采集进程
+        # ⇒ 否则两个进程抢运动组 ⇒ INTP-313 ⇒ 整个批次假失败。
+        if not _acquire_lock("run" if args.run else "smoke"):
+            return 3
+        try:
+            # ⚠ **采集前自动 stage .pc 进 UD1**：UD1 缺件 ⇒ `COPY UD1:…` 报
+            # `File not found` ⇒ **回零位程序根本没跑** ⇒ 起点随机 ⇒ 整批失败。
+            stage_ud1(poses_file=(Path(args.poses) if args.poses else None))
+            import win32com.client
+            r = win32com.client.Dispatch("FRRobot.FRCRobot")
+            r.ConnectEx("localhost", False, 5, 2.0)
+            print("connected:", bool(r.IsConnected), flush=True)
+            if args.smoke:
+                return smoke(r)
+            ds = Path(args.out) if args.out else None
+            return run_all(r, args.only, ds, args.max, ident, skip_existing=args.skip_existing,
+                           home_each=args.home_each)
+        finally:
+            _release_lock()
     return 0
 
 

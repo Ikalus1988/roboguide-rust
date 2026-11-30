@@ -64,6 +64,8 @@ pub enum FkError {
     JointCountMismatch { need: usize, got: usize },
     /// `PxyzRxyzIndex` 取值未校准，拒绝猜测。
     UnsupportedRotationIndex { link: String, index: i32 },
+    /// def 里有平行连杆耦合，但**没有四杆曲柄向量**（`LowerArmOffset`）⇒ 算不出 FK。
+    MissingParallelCrank { link: String },
 }
 
 impl fmt::Display for FkError {
@@ -75,6 +77,10 @@ impl fmt::Display for FkError {
             FkError::UnsupportedRotationIndex { link, index } => write!(
                 f,
                 "link {link}: PxyzRxyzIndex={index} is not calibrated yet (only 5 = Z is, see issue #2 S4)"
+            ),
+            FkError::MissingParallelCrank { link } => write!(
+                f,
+                "link {link}: parallel link needs the four-bar crank (def WorkEnvelope/LowerArmOffset)"
             ),
         }
     }
@@ -100,6 +106,15 @@ pub trait KinematicModel {
     fn geometry(&self, _name: &str, _joints: &[f64]) -> Option<f64> {
         None
     }
+    /// **位姿分辨不出的关节组**（机器自带的歧义，如 J4/J6 共轴）。
+    ///
+    /// 为什么需要：这类机器上「位姿只定下两根轴的**和**」⇒ 支里混着一整条
+    /// 「拆分流形」⇒ 严格关节值是**约定**不是事实 ⇒ 门禁要按「等价类口径」比。
+    ///
+    /// 默认实现：不知道 ⇒ 空（调用方退化成严格口径，**必须**在输出里说明）。
+    fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
+        Vec::new()
+    }
 }
 
 impl KinematicModel for RobotModel {
@@ -110,9 +125,93 @@ impl KinematicModel for RobotModel {
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
         Ok(forward(self, joints)?.tcp_pose())
     }
+
+    fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
+        // **数值判据**（通用，不靠机型硬编码）：在零位姿态下，把 δ 从一根轴
+        // **换到**另一根轴，若 TCP 位姿不变 ⇒ 这两根轴**可互换** ⇒ 机器自带歧义。
+        // ⇒ M-900iB 的 J4/J6 共轴 ⇒ 命中 [3,5]（实测）。
+        // ⚠ J2/J3 虽然**轴向平行**，但不**共线** ⇒ 换 δ 会改变位姿 ⇒ 不命中 ✓。
+        let n = self.joint_count();
+        if n == 0 {
+            return Vec::new();
+        }
+        let base = vec![0.0f64; n];
+        let Ok(zero) = forward(self, &base) else {
+            return Vec::new();
+        };
+        let delta = 1.0f64;
+        let mut groups = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let mut q = base.clone();
+                q[i] = delta;
+                q[j] = -delta;
+                let Ok(p) = forward(self, &q) else { continue };
+                let dp = pose::translation(&p.tcp)
+                    .iter()
+                    .zip(pose::translation(&zero.tcp).iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                let da = pose::rotation_angle_deg_mat(&p.tcp, &zero.tcp);
+                if dp < 1e-6 && da < 1e-6 {
+                    groups.push(vec![i, j]);
+                }
+            }
+        }
+        groups
+    }
 }
 
 /// 关节旋转（**待 S4 校准**：只认实测本体机型出现的 `5` = 绕该节 Z 轴）。
+/// 平移阵（只改平移列）。
+fn translation_mat4(t: [f64; 3]) -> Mat4 {
+    let mut m = pose::IDENTITY;
+    m[0][3] = t[0];
+    m[1][3] = t[1];
+    m[2][3] = t[2];
+    m
+}
+
+/// 取 4x4 的**旋转部分**（3x3）。
+fn zero_rotation(m: &Mat4) -> [[f64; 3]; 3] {
+    let mut r = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = m[i][j];
+        }
+    }
+    r
+}
+
+/// 旋转向量（3x3 阵 × 向量）。
+fn rot_apply(r: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+/// 绕任意轴的旋转阵（Rodrigues，角度制）。
+fn rodrigues3(axis: [f64; 3], deg: f64) -> [[f64; 3]; 3] {
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if n < 1e-12 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+    let a = deg.to_radians();
+    let (s, c) = a.sin_cos();
+    let k = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
+    let mut out = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let k2 = k[i][0] * k[0][j] + k[i][1] * k[1][j] + k[i][2] * k[2][j];
+            out[i][j] = if i == j { 1.0 } else { 0.0 } + s * k[i][j] + (1.0 - c) * k2;
+        }
+    }
+    out
+}
+
 fn joint_rotation(link: &Link, joints_deg: &[f64]) -> Result<Mat4, FkError> {
     const ROTATION_INDEX_Z: i32 = 5;
     if link.pxyz_rxyz_index != ROTATION_INDEX_Z {
@@ -127,6 +226,20 @@ fn joint_rotation(link: &Link, joints_deg: &[f64]) -> Result<Mat4, FkError> {
 }
 
 /// 跑一条链的正运动学。
+///
+/// **平行连杆（四杆）耦合**（2026-11-30 实测补上）：M-900iB 系列的 J2 是平行四边形 ⇒
+/// J2 转 θ 时平台**平移**（曲柄弧）而不是旋转 ⇒ 不能当普通串联链算。
+/// def 里用 `<ParallelLink JointAxisIndex="1"/>` 标出「本节坐标系由 J2 的四杆决定」，
+/// 曲柄长在 `WorkEnvelope/JointFrame[@Name="LowerArmOffset"]`（M-900iB = 1050mm）。
+///
+/// 公式：普通串联 `T_i = T_{i-1} · Z_{i-1}^-1 · Z_i · R_i`；
+/// 四杆耦合时**把父关节的旋转换成平移**：
+/// `T_i = T_{i-1} · R_{i-1}^-1 · Z_{i-1}^-1 · Trans(d) · Z_i · R_i`，
+/// `d` = 曲柄端点位移（在父关节的父系里）`d = Rot(axis, sign·θ)·c − c`。
+///
+/// **基座偏置**：def 的坐标系原点 = 机器人底座安装面，而**控制器基座系**把 J1 轴放在原点
+/// ⇒ 整条链左乘 `Translate(−J1 轴在 def 系里的位置)` ⇒ 输出的 TCP 落在控制器口径
+/// （实测本机 330L：零位 TCP `(2435, 0, 1250)`，def 链给 `(2435, 0, 2100)`，差 `(0,0,850)`）。
 pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError> {
     let need = model.joint_count();
     if joints_deg.len() != need {
@@ -139,27 +252,68 @@ pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError>
     let mut acc = pose::IDENTITY;
     let mut prev_zero = pose::IDENTITY;
     let mut frames = Vec::with_capacity(model.links.len());
-    let mut unmodeled = Vec::new();
+    let unmodeled: Vec<String> = Vec::new();
+
+    // 基座偏置：J1 轴在 def 系里的位置（控制器基座系把 J1 轴放在原点）。
+    let j1_zero = model
+        .links
+        .iter()
+        .find(|l| l.joint_axis_index == 0)
+        .map(|l| pose::translation(&l.zero_placement()))
+        .unwrap_or([0.0; 3]);
+    acc = pose::mat4_mul(
+        acc,
+        translation_mat4([-j1_zero[0], -j1_zero[1], -j1_zero[2]]),
+    );
+
+    // 上一节的**关节**（轴号、旋转阵、角度符号）—— 四杆耦合要用。
+    let mut prev_joint: Option<(usize, Mat4, f64)> = None;
 
     for link in &model.links {
         let zero = link.zero_placement();
+        // 四杆耦合：本节坐标系由**四杆**决定 ⇒ 父关节的旋转换成平移。
+        let mut parallel: Option<([f64; 3], Mat4)> = None;
+        if let Some(pl) = link.parallel_link
+            && pl.joint_axis_index >= 0
+            && let Some((k, r_prev, sign)) = prev_joint
+            && k as i32 == pl.joint_axis_index
+        {
+            let crank = model
+                .parallel_crank
+                .ok_or_else(|| FkError::MissingParallelCrank {
+                    link: link.name.clone(),
+                })?;
+            // 曲柄在**被耦合关节的坐标系**里 ⇒ 转到「父关节的父系」（Axis1 系）
+            let rz = zero_rotation(&prev_zero);
+            let c1 = rot_apply(&rz, crank);
+            let axis = rot_apply(&rz, [0.0, 0.0, 1.0]);
+            let theta = sign * joints_deg[pl.joint_axis_index as usize];
+            let d = rot_apply(&rodrigues3(axis, theta), c1);
+            parallel = Some(([d[0] - c1[0], d[1] - c1[1], d[2] - c1[2]], r_prev));
+        }
         // T_i = T_{i-1} · Z_{i-1}^-1 · Z_i · R
+        if let Some((_, r_prev)) = parallel {
+            // 先把父关节的旋转摘掉（它会被平移取代）
+            acc = pose::mat4_mul(acc, pose::inverse_rigid(&r_prev));
+        }
         acc = pose::mat4_mul(acc, pose::inverse_rigid(&prev_zero));
+        if let Some((d, _)) = parallel {
+            acc = pose::mat4_mul(acc, translation_mat4(d));
+        }
         acc = pose::mat4_mul(acc, zero);
         if link.is_joint() {
-            acc = pose::mat4_mul(acc, joint_rotation(link, joints_deg)?);
+            let r = joint_rotation(link, joints_deg)?;
+            acc = pose::mat4_mul(acc, r);
+            prev_joint = Some((
+                link.joint_axis_index as usize,
+                r,
+                if link.neg_direction { -1.0 } else { 1.0 },
+            ));
+        } else {
+            prev_joint = None;
         }
         prev_zero = zero;
 
-        if let Some(parallel) = link.parallel_link {
-            unmodeled.push(format!(
-                "{}: parallel link couples to joint {} (neg_direction={}, offset={}°)",
-                link.name,
-                parallel.joint_axis_index,
-                parallel.neg_direction,
-                parallel.offset_angle_deg
-            ));
-        }
         frames.push(acc);
     }
 
@@ -236,6 +390,55 @@ pub fn tcp_deviation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 真机 def 链的交叉核对（**本机有 ROBOGUIDE 时才跑**）：
+    /// 零位 TCP 必须是法兰 `(2435, 0, 1250)`（控制器基座系），J2 转 66° 时平台
+    /// **平移**（四杆）而不是旋转 ⇒ 零位 TCP 不动、但 TCP 高度/半径变。
+    #[test]
+    fn real_def_chain_matches_the_330l_flange() {
+        let Ok(_lib) = std::env::var("RGX_ROBOT_LIB") else {
+            eprintln!("skip: 没设 RGX_ROBOT_LIB（本机没装 ROBOGUIDE）");
+            return;
+        };
+        let m = match crate::model::load_robot_def("M-900iB_330L") {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("skip: 读不到 M-900iB_330L def（{e}）");
+                return;
+            }
+        };
+        assert_eq!(m.base_offset(), [0.0, 0.0, 850.0]);
+        assert_eq!(m.parallel_crank, Some([1050.0, 0.0, 0.0]));
+        let zero = forward(&m, &[0.0; 6]).expect("fk");
+        let p0 = zero.tcp_position();
+        assert!((p0[0] - 2435.0).abs() < 1e-6, "{p0:?}");
+        assert!((p0[1]).abs() < 1e-6, "{p0:?}");
+        assert!((p0[2] - 1250.0).abs() < 1e-6, "{p0:?}");
+        // J2 转 66°：四杆 ⇒ 平台平移（曲柄弧）⇒ TCP 高度下降、X 增大
+        let turned = forward(&m, &[0.0, 66.0, 0.0, 0.0, 0.0, 0.0]).expect("fk");
+        let pt = turned.tcp_position();
+        assert!((pt[0] - 3394.2227305247307).abs() < 1e-6, "{pt:?}");
+        assert!((pt[2] - 627.0734752295898).abs() < 1e-6, "{pt:?}");
+    }
+
+    /// def 链也要能报出**机器自带的歧义**（M-900iB 的 J4/J6 共轴 ⇒ [3,5]）
+    /// ⇒ 否则「等价类口径」的选解一致率会退化成严格口径（说不清是模型好还是口径松）。
+    #[test]
+    fn the_def_chain_reports_the_j4_j6_ambiguity() {
+        let Ok(_lib) = std::env::var("RGX_ROBOT_LIB") else {
+            eprintln!("skip: 没设 RGX_ROBOT_LIB");
+            return;
+        };
+        let Ok(m) = crate::model::load_robot_def("M-900iB_330L") else {
+            eprintln!("skip: 读不到 def");
+            return;
+        };
+        let groups = KinematicModel::indistinguishable_joint_groups(&m);
+        assert!(
+            groups.iter().any(|g| g == &vec![3usize, 5usize]),
+            "J4/J6 共轴必须被报出来：{groups:?}"
+        );
+    }
+
     use crate::model::{Link, ParallelLink, PxyzRxyz, RobotModel};
 
     fn link(name: &str, joint: i32, neg: bool, zero: PxyzRxyz) -> Link {
@@ -271,6 +474,7 @@ mod tests {
             name: "PLANAR".to_string(),
             cad_file: "planar-3d.csb".to_string(),
             rods: vec![],
+            parallel_crank: None,
             links: vec![
                 link("LinkBase", -1, false, PxyzRxyz::default()),
                 link("Axis1", 0, false, PxyzRxyz::default()),
@@ -314,16 +518,18 @@ mod tests {
 
     #[test]
     fn elevated_j1_keeps_the_height_and_the_radius() {
-        // 真实机型形态：J1 垫高 450，臂展仍在基座系里绕 Z 转。
+        // 真实机型形态：J1 垫高 450（def 系），臂展仍在基座系里绕 Z 转。
+        // ⚠ **FK 输出在控制器基座系**（J1 轴在原点）⇒ 垫高体现在 `base_offset()` 里。
         let mut model = planar_chain();
         model.links[1] = link("Axis1", 0, false, at(0.0, 450.0));
         model.links[2] = link("Axis2", 1, false, at(1000.0, 450.0));
+        assert_eq!(model.base_offset(), [0.0, 0.0, 450.0]);
         let zero = forward(&model, &[0.0, 0.0]).expect("chain must solve");
-        assert!(close(zero.tcp_position(), [1000.0, 0.0, 450.0], 1e-9));
+        assert!(close(zero.tcp_position(), [1000.0, 0.0, 0.0], 1e-9));
 
         let turned = forward(&model, &[90.0, 0.0]).expect("chain must solve");
         let p = turned.tcp_position();
-        assert!(close(p, [0.0, 1000.0, 450.0], 1e-9), "{p:?}");
+        assert!(close(p, [0.0, 1000.0, 0.0], 1e-9), "{p:?}");
     }
 
     #[test]
@@ -356,17 +562,28 @@ mod tests {
     }
 
     #[test]
-    fn parallel_link_is_named_not_swallowed() {
+    fn parallel_link_is_modeled_with_the_four_bar_crank() {
+        // 2026-11-30：平行连杆（四杆）**不再是「未建模」** ⇒ FK 要算它
+        // （M-900iB 系列的 J2 是平行四边形：不建模 ⇒ J2 族错到 2.8m）。
         let mut model = planar_chain();
         model.links[2].parallel_link = Some(ParallelLink {
             joint_axis_index: 0,
             neg_direction: false,
             offset_angle_deg: 0.0,
         });
+        // 没有曲柄向量 ⇒ 拒绝猜（红线）
+        assert!(matches!(
+            forward(&model, &[0.0, 0.0]),
+            Err(FkError::MissingParallelCrank { .. })
+        ));
+        // 有了曲柄 ⇒ 算得出来，且**不再**报「未建模」
+        model.parallel_crank = Some([1000.0, 0.0, 0.0]);
         let chain = forward(&model, &[0.0, 0.0]).expect("chain must solve");
-        assert_eq!(chain.unmodeled.len(), 1);
-        assert!(chain.unmodeled[0].contains("Axis2"));
-        assert!(chain.unmodeled[0].contains("parallel link"));
+        assert!(chain.unmodeled.is_empty(), "{:?}", chain.unmodeled);
+        // J1 转 90° ⇒ 平台**平移**（曲柄弧）而不是绕基座旋转
+        let turned = forward(&model, &[90.0, 0.0]).expect("chain must solve");
+        let p = turned.tcp_position();
+        assert!(close(p, [0.0, 1000.0, 0.0], 1e-9), "{p:?}");
     }
 
     #[test]

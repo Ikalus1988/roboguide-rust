@@ -49,7 +49,8 @@ fn json_bool(text: &str, key: &str) -> Option<bool> {
     }
 }
 
-const POSE: &str = "465,0,365,180,-90,0";
+// ⚠ Z 已按「def 系 → 控制器基座系」换算（合成夹具 Axis1 零位高度 250）
+const POSE: &str = "465,0,115,180,-90,0";
 
 /// 合成约定（与 `ConfigConvention::synthetic_default` 同形）：F/N ← J1>0，U/D ← J3>0，T/B ← J5>0。
 const CONVENTION_SYNTH: &str = r#"{
