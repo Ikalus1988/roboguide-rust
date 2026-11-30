@@ -444,10 +444,18 @@ def controller_identity() -> dict:
     except Exception:  # noqa: BLE001
         pid = None
     ident["controller_pid"] = pid
-    roots = [Path(r"C:\Users\Eric Jia\OneDrive\Documents\My Workcells")]
+    # 工位根目录**不写死用户名**（2026-11-30 修正：原先硬编码某台机器的
+    # `C:\Users\Eric Jia\...`，换机就「认领不到工位」）。顺序：显式环境变量
+    # > 各用户标准位置 > D:\Documents\My Workcells。
+    roots: list[Path] = []
     wc_env = os.environ.get("RGX_WORKCELLS")
     if wc_env:
         roots.append(Path(wc_env))
+    _users = Path(r"C:\Users")
+    if _users.exists():
+        roots += sorted(p / "Documents" / "My Workcells"
+                        for p in _users.iterdir() if p.is_dir())
+    roots.append(Path(r"D:\Documents\My Workcells"))
     for root in roots:
         if not root.exists():
             continue

@@ -2,8 +2,9 @@
 """Moveto 直驱采集：不经过 KAREL 程序/文件系统，直接「设关节→运动→回读」。
 
 背景（2026-11-29 实测）：
-- FRRobot COM 有**直接运动 API**：CreateIndependentPosition(0) → ip.Record() 以当前
+- FRRobot COM 有**直接运动 API**：CreateIndependentPosition(1) → ip.Record() 以当前
   位初始化 → ip.Group(1).Formats(9).SetItem(i, v) 写关节 → ip.Moveto()。
+  （GroupBitMask 必须=1：传 0 把未初始化的枪组也编进去 ⇒ "Can't encode arguments"）
 - 它与 KAREL 路线的唯一共同前置 = 控制器 TEMP 存储区可用（Moveto 内部也要过它）；
   但**不落任何文件** ⇒ 无 -BCKED 堆积、不消耗 MD 文件系统。
 - IJoint.SetItem 是 (JointNum:int, value:double)；写未初始化的位置会报
@@ -28,10 +29,30 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-LIMITS = {  # G13W 虚拟控制器真值（g13w_virtual_limits.json）
+LIMITS = {  # G13W 虚拟控制器真值（g13w_virtual_limits.json）——仅作缺省
     "j1": (-170, 170), "j2": (-100, 145), "j3": (-140.21, 280),
     "j4": (-190, 190), "j5": (-125, 125), "j6": (-360, 360),
 }
+
+
+def load_limits(path: str | None) -> dict:
+    """--limits <json>：{"j1": [lo, hi], ...}，缺哪轴补哪轴（缺省=LIMITS）。"""
+    out = {k: tuple(v) for k, v in LIMITS.items()}
+    if path:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        for k, v in data.items():
+            out[k] = (float(v[0]), float(v[1]))
+    return out
+
+
+def at_target(rb_j: list, target: list, tol: float = 0.005) -> bool:
+    """到点判定：J4/J6 **共轴**（同一旋转线，只有 j4+j6 的和有运动学意义）——
+    伺服会在和不变的等价类里自由落点（实测 j4 稳定偏 -0.0315°、j6 补偿），
+    所以这两轴比「和」，其余轴逐轴比（2026-11-30 G13X 实测口径）。"""
+    for i in (0, 1, 2, 4):
+        if abs(rb_j[i] - target[i]) > tol:
+            return False
+    return abs((rb_j[3] + rb_j[5]) - (target[3] + target[5])) <= 0.01
 
 
 def readback(r) -> dict:
@@ -60,7 +81,12 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--max", type=int, default=None)
     ap.add_argument("--settle", type=float, default=2.0, help="到点判定轮询秒数上限内的静置")
+    ap.add_argument("--limits", default=None,
+                    help="限位 json（{\"j1\":[lo,hi],...}）；不给=内置 G13W 表。"
+                         "⚠ 各实例限位不同（G13X=真机 J2[-75,76] J3[-133.7,30]），"
+                         "喂错表=控制器 Limit error 拒动（2026-11-30）")
     args = ap.parse_args()
+    limits = load_limits(args.limits)
 
     poses = [json.loads(l) for l in open(args.poses, encoding="utf-8") if l.strip()]
     if args.max is not None:
@@ -70,7 +96,7 @@ def main() -> int:
     todo = []
     for p in poses:
         j = p["j_deg"]
-        bad = [ax for ax, v in zip(LIMITS, j) if not (LIMITS[ax][0] - 1e-6 <= v <= LIMITS[ax][1] + 1e-6)]
+        bad = [ax for ax, v in zip(limits, j) if not (limits[ax][0] - 1e-6 <= v <= limits[ax][1] + 1e-6)]
         if bad:
             print(f"[skip] {p['id']} 超限位: {bad}", flush=True)
             continue
@@ -92,12 +118,29 @@ def main() -> int:
         name, target = p["id"], [float(v) for v in p["j_deg"]]
         t0 = time.time()
         try:
-            ip = r.CreateIndependentPosition(0)
-            ip.Record()                      # 以当前位初始化（必须）
-            fj = ip.Group(1).Formats(9)
-            for i, v in enumerate(target, start=1):
-                fj.SetItem(i, v)
-            ip.Moveto()
+            last_err = None
+            for attempt in range(4):
+                try:
+                    # GroupBitMask=1 = 只带 Group 1；传 0 会把未初始化的枪组（Group 2）
+                    # 一起编组，服务器报 "Can't encode arguments"（2026-11-30 G13X 实测）
+                    ip = r.CreateIndependentPosition(1)
+                    ip.Record()                  # 以当前位初始化（必须）
+                    fj = ip.Group(1).Formats(9)
+                    for i, v in enumerate(target, start=1):
+                        fj.SetItem(i, v)
+                    ip.Moveto()
+                    last_err = None
+                    break
+                except Exception as e2:  # noqa: BLE001
+                    last_err = e2
+                    if "Program already exists" in str(e2) and attempt < 3:
+                        # Moveto 内部临时程序的清理是异步的：发太快会撞名，等几秒自愈
+                        # （2026-11-30 G13X 8 连发实测：2.5s 间隔仍撞，5-7s 自愈）
+                        time.sleep(4.0)
+                        continue
+                    raise
+            if last_err is not None:
+                raise last_err
         except Exception as e:  # noqa: BLE001
             msg = str(e)
             print(f"[{name}] MOVETO FAIL {msg[:120]}", flush=True)
@@ -114,8 +157,7 @@ def main() -> int:
                 rb = readback(r)
             except Exception:  # noqa: BLE001
                 rb = None
-            if rb and rb.get("j_deg") and all(
-                    abs(a - b) <= 0.005 for a, b in zip(rb["j_deg"], target)):
+            if rb and rb.get("j_deg") and at_target(rb["j_deg"], target):
                 arrived = True
                 break
             time.sleep(0.5)

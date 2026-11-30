@@ -96,12 +96,17 @@ def load(path: Path, order: str):
 
 
 def family(samples, axis: int):
-    """只动一根轴的样本族（其余轴全 0）。"""
+    """只动一根轴的样本族（其余轴视为 0）。
+
+    容差 0.1°（2026-11-30 修正）：真实控制器回读带伺服残差——J4/J6 共轴
+    漂移 ±0.03°、引导残差 ~0.04° 是常态（G13X 实测），1e-9 的理想过滤会把
+    **全部样本**滤光。拟合数学仍用真实回读 j，只有「算不算 0」放宽。
+    """
     return [
         s
         for s in samples
-        if abs(s["j"][axis]) > 1e-9
-        and all(abs(s["j"][k]) < 1e-9 for k in range(6) if k != axis)
+        if abs(s["j"][axis]) > 0.1
+        and all(abs(s["j"][k]) < 0.1 for k in range(6) if k != axis)
     ]
 
 
@@ -177,7 +182,7 @@ def evaluate(samples, params, order):
 
 def build_params(samples, order):
     """从采样反解参数（结构固定，数值由单轴族拟合）。"""
-    zero = [s for s in samples if np.abs(s["j"]).max() < 1e-9]
+    zero = [s for s in samples if np.abs(s["j"]).max() < 0.1]  # 见 family() 容差说明
     if not zero:
         raise SystemExit("no zero pose in the samples")
     z = zero[0]
