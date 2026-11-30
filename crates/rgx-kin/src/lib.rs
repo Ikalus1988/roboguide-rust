@@ -13,6 +13,7 @@
 //!   未校准处一律报错或点名（`Chain::unmodeled`），不静默近似；
 //! - [`equiv`] **等效模型**：用标定采样反解出来的一台机器（厂商 def 不可信时的
 //!   第二条路，见 `docs/kin-model.md` §3.5–§3.6）；
+//! - [`equiv_fit`] 从 S4 采样**反解**那台等效模型（复用 `equiv` 的前向链算残差）；
 //! - [`traj`] 轨迹层：关节 / 直线 / 圆弧插补与采样（`CNT` 转角混合未建模，默认报错）；
 //! - [`ik`] 逆解（数值阻尼最小二乘 + 确定性多种子）：返回全部收敛解，不可达显式报错，
 //!   构型（N/F·U/D·T/B）暂不映射（需与 ROBOGUIDE 对拍）。
@@ -32,6 +33,7 @@
 pub mod config;
 pub mod config_fit;
 pub mod equiv;
+pub mod equiv_fit;
 pub mod fk;
 pub mod ik;
 pub mod limits;

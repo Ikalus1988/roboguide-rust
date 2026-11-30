@@ -50,7 +50,7 @@ def main():
         "--equiv",
         default=None,
         help="等效模型 JSON（推荐！厂商 def 链在 M-900iB 上不可信：FK 差到米级 ⇒ "
-             "用 scripts/fit_equiv_model.py 拟合的等效模型）",
+             "用 `rgx kin efit` 拟合的等效模型）",
     )
     ap.add_argument("--out-dir", help="where to write the convention file (default: samples dir)")
     ap.add_argument(

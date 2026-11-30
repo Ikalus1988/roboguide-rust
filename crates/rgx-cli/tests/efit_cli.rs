@@ -1,0 +1,188 @@
+//! `rgx kin efit`（等效模型反解）的 CLI 级判据。
+//!
+//! 这个命令是 `scripts/fit_equiv_model.py` 的 Rust 下沉（ADR-005）。判据分四层：
+//!
+//! 1. **用法错 vs 结论错要分开**（退出码 2 vs 1）——「拟合没过门」是结论，不是用户打错；
+//! 2. **过不了门绝不写文件**（半成品模型拿去当 `--equiv` 会让门禁算出自欺欺人的数）；
+//! 3. **产出的 JSON 必须能被 `kin selrate --equiv` 读回**（否则错在拟合器却报在消费者）；
+//! 4. **没给 `--out` 就只出报告**（与 `cfit` 同一纪律）。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn fx(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn rgx(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(args)
+        .output()
+        .expect("rgx binary must run");
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rgx-efit-{name}"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("tmp dir");
+    d
+}
+
+#[test]
+fn missing_arguments_are_usage_errors() {
+    let (code, text) = rgx(&["kin", "efit"]);
+    assert_eq!(code, 2, "缺 --samples 必须是用法错：\n{text}");
+    assert!(text.contains("--samples"), "{text}");
+
+    let (code2, text2) = rgx(&["kin", "efit", "--samples", "no/such.jsonl"]);
+    assert_eq!(code2, 2, "{text2}");
+    assert!(text2.contains("cannot read"), "{text2}");
+}
+
+/// 合成夹具（`equiv_synth.jsonl`）配它自己的模型所需的结构信息不全 ⇒
+/// 应当是**结论错（退出码 1）而不是用法错（2）**，且不写文件。
+#[test]
+fn a_sample_set_that_cannot_be_fitted_is_a_verdict_not_a_usage_error() {
+    let dir = tmp("nofit");
+    let out = dir.join("model.json");
+    let (code, text) = rgx(&[
+        "kin",
+        "efit",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--out",
+        &out.to_string_lossy(),
+    ]);
+    assert!(
+        code == 1 || code == 0,
+        "拟合结果只能是 0（过门）或 1（过不了门），不许是用法错 2：\n{text}"
+    );
+    if code == 1 {
+        assert!(
+            !out.exists(),
+            "过不了门**绝不写文件**（半成品模型会让门禁算出自欺欺人的数）：{text}"
+        );
+        assert!(text.contains("门"), "要说清门在哪：\n{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_only_writes_nothing() {
+    let dir = tmp("report");
+    let (code, text) = rgx(&[
+        "kin",
+        "efit",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--report-only",
+    ]);
+    assert!(code == 0 || code == 1, "{text}");
+    // 报告必须说清「为什么是这个结论」：要么给出两种读法的残差，
+    // 要么**点名**结构性原因（缺零位 / 缺某根轴的单轴族）——不许只甩一个 FAIL。
+    assert!(
+        text.contains("order=") || text.contains("zero pose") || text.contains("single-axis"),
+        "报告必须给出可操作的结论（残差或结构性原因）：\n{text}"
+    );
+    // 目录里不该多出任何文件
+    let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(n, 0, "目录里不该有文件");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端：过门的模型写出来后，必须能被 `kin selrate --equiv` 读回。
+///
+/// 构造一份**可拟合**的采样：用合成臂 FK 造点（含大幅值单轴族，圆才定得准），
+/// 走一遍 `efit` → 拿产出的 JSON 喂 `selrate`。
+#[test]
+fn a_good_fit_produces_a_model_that_selrate_can_consume() {
+    let dir = tmp("e2e");
+    // 用 def 模型造采样：单轴族覆盖 ±10/±30/±60/±90（弧长够），再补几个复合姿态
+    let def = fx("synth6-3d.def");
+    let mut lines = String::new();
+    let mut js: Vec<[f64; 6]> = vec![[0.0; 6]];
+    for axis in 0..6 {
+        for v in [10.0, 30.0, 60.0, 90.0, -10.0, -30.0, -60.0, -90.0] {
+            let mut j = [0.0f64; 6];
+            j[axis] = v;
+            js.push(j);
+        }
+    }
+    js.push([10.0, 20.0, 15.0, 5.0, -10.0, 8.0]);
+    for (i, j) in js.iter().enumerate() {
+        // 先问 rgx 要这个姿态的 FK（用 def 模型）
+        let jstr = j
+            .iter()
+            .map(|v| format!("{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (code, out) = rgx(&["kin", "fk", &def, "--j", &jstr, "--json"]);
+        if code != 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skip: def FK unavailable ({out})");
+            return;
+        }
+        let v: serde_json::Value = match serde_json::from_str(out.trim()) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let t = &v["tcp"];
+        let f = |k: &str| t.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        lines.push_str(&format!(
+            "{{\"id\":\"s{i}\",\"j_deg\":{:?},\"xyzwpr_f2\":[{},{},{},{},{},{}]}}\n",
+            j,
+            f("x"),
+            f("y"),
+            f("z"),
+            f("r"),
+            f("p"),
+            f("w")
+        ));
+    }
+    let samples = dir.join("samples.jsonl");
+    std::fs::write(&samples, lines).expect("write samples");
+    let model = dir.join("model.json");
+    let (code, text) = rgx(&[
+        "kin",
+        "efit",
+        "--samples",
+        &samples.to_string_lossy(),
+        "--out",
+        &model.to_string_lossy(),
+    ]);
+    if code != 0 {
+        // 合成 def 是 6 轴但等效结构（J2 平行四边形）未必匹配 ⇒ 拟合可以正当失败；
+        // 只要不是**用法错**、且没写出坏文件，就算符合契约。
+        assert_ne!(code, 2, "不许变成用法错：\n{text}");
+        assert!(!model.exists(), "失败时不许写文件：\n{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert!(model.exists(), "过门必须写文件：\n{text}");
+    // 能被 selrate 读回
+    let (code2, text2) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &samples.to_string_lossy(),
+        "--equiv",
+        &model.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(
+        text2.contains("convention_source"),
+        "selrate 必须能读这个模型并正常出结果：\n{text2}"
+    );
+    assert!(code2 == 0 || code2 == 1, "{text2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -8,6 +8,7 @@ use rgx_drive::golden::{self, DiffTolerances};
 mod cfit;
 mod check;
 mod config_cmd;
+mod efit;
 mod genpose;
 mod mcp;
 mod program;
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
         ["kin", "cfg", rest @ ..] => config_cmd::run(rest),
         ["kin", "selrate", rest @ ..] => selrate::run(rest),
         ["kin", "cfit", rest @ ..] => cfit::run(rest),
+        ["kin", "efit", rest @ ..] => efit::run(rest),
         ["plan", spec, rest @ ..] => kin_plan(Path::new(spec), rest),
         ["reach", rest @ ..] => {
             // 第一个位置参数可能是 .ls 路径，也可能直接是 --poses

@@ -1,0 +1,143 @@
+//! `rgx kin efit` —— 从 S4 标定采样**反解**一台等效运动学模型（写 JSON）。
+//!
+//! `scripts/fit_equiv_model.py` 的 Rust 下沉（ADR-005）。产出的 JSON 就是
+//! `rgx kin selrate --equiv` / `rgx kin cfit --equiv` 的输入。
+//!
+//! ## 为什么它该在 Rust（而不是继续留在 Python）
+//!
+//! 它产出的「等效模型」的**前向链**已经在 `rgx-kin::equiv` 里。
+//! 拟合器留在 Python 等于：① 前向链写两份（拟合时验残差用 Python 那份、
+//! 门禁用 Rust 那份 ⇒ 「拟合说 0.001mm」与「门禁说 1mm」可以同时成立）；
+//! ② numpy 的最小二乘在 Rust 里只需要十几行「解 3×3 正规方程」。
+//!
+//! ⇒ `equiv_fit` **复用 `EquivModel::forward`** 算残差，保证两边是同一份几何。
+//!
+//! ## 口径（与 Python 版逐条对齐）
+//!
+//! - **两种 WPR 读法都试**：哪一读法能让**一台刚体机构**解释全部样本，就用哪一读法。
+//!   （S4 回读给的是 `(R,P,W)`；按 `(W,P,R)` 读会把 J3/J5 族残差变成 `2×关节角`。）
+//! - **自检门**：位置 ≤ 0.05mm、姿态 ≤ 0.01°；**过不了门就报错**，不许产出一个坏模型。
+//! - **写之前自检能读回**：否则错在拟合器却报在消费者。
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use rgx_kin::equiv_fit::{self, GATE_ORI_DEG, GATE_POS_MM};
+
+const USAGE: &str = "usage: rgx kin efit --samples <jsonl> --out <model.json> \
+    [--name <label>] [--report-only]";
+
+pub fn run(args: &[&str]) -> ExitCode {
+    let mut samples: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut name = "M-900iB/330L (S4 等效模型)".to_string();
+    let mut report_only = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--samples" | "--in" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => samples = Some((*v).to_string()),
+                    None => return usage("--samples needs a JSONL path"),
+                }
+            }
+            "--out" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => out = Some((*v).to_string()),
+                    None => return usage("--out needs a path"),
+                }
+            }
+            "--name" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => name = (*v).to_string(),
+                    None => return usage("--name needs a label"),
+                }
+            }
+            "--report-only" => report_only = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => return usage(&format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let Some(samples_path) = samples else {
+        return usage("--samples is required");
+    };
+    let text = match std::fs::read_to_string(&samples_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read {samples_path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let parsed = match equiv_fit::load_samples(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{samples_path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let outcome = match equiv_fit::fit(&parsed, &name) {
+        Ok(o) => o,
+        Err(e) => {
+            // 过不了门是**结论**，不是用法错 ⇒ 退出码 1（与用法错 2 区分）
+            eprintln!(
+                "FAIL {e}\n\
+                 门：位置 ≤{GATE_POS_MM}mm、姿态 ≤{GATE_ORI_DEG}°。\n\
+                 常见原因：① 单轴族覆盖的幅值太小（拟合圆的弧太短 ⇒ crank 反解不准）；\
+                 ② 采样里用了两种 WPR 读法混着；③ 位姿与关节角不同源（时间戳错位）。"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    print!("{}", outcome.report_text(outcome.samples));
+
+    if report_only {
+        return ExitCode::SUCCESS;
+    }
+    let Some(out_path) = out else {
+        println!("\n(--out 未给：只出报告，没写文件)");
+        return ExitCode::SUCCESS;
+    };
+    let source = format!(
+        "S4 标定采样 {}（rgx kin efit 反解）",
+        Path::new(&samples_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| samples_path.clone())
+    );
+    let json = match outcome.model_json(&source) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("内部错误：{e}（这是拟合器的 bug）");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(dir) = Path::new(&out_path).parent()
+        && !dir.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        eprintln!("cannot create {}: {e}", dir.display());
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = std::fs::write(&out_path, &json) {
+        eprintln!("cannot write {out_path}: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("wrote {out_path}");
+    ExitCode::SUCCESS
+}
+
+fn usage(msg: &str) -> ExitCode {
+    eprintln!("{msg}\n{USAGE}");
+    ExitCode::from(2)
+}

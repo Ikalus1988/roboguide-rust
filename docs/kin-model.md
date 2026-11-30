@@ -261,7 +261,7 @@ D:\roboguide-rust-data\kin_calib\model_m900ib330l.json
 重新拟合（脚本在仓库，数据不进库）：
 
 ```bash
-python scripts/fit_equiv_model.py \
+rgx kin efit \
     --samples D:/roboguide-rust-data/kin_calib/kin_calib_51poses.jsonl \
     --out     D:/roboguide-rust-data/kin_calib/model_m900ib330l.json
 # 输出：两种 WPR 读法各跑一遍 ⇒ 选残差小的；并打印自检残差（门：0.05mm / 0.01°）

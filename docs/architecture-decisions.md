@@ -135,11 +135,11 @@
 ## ADR-005：Python 占比的**硬规则**（在线 vs 离线）+ 已知违例清单
 
 **背景**：`scripts/*.py` 曾长到 **9347 行** vs `crates/*.rs` **22531 行**（**29.3%**）。
-**2026-12-01 两轮减债后**：**8034 行 vs 26002 行（23.6%）**——`config_fit.py`（682）
+**2026-12-01 三轮减债后**：**7709 行 vs 27209 行（22.1%）**——`config_fit.py`（682）
 下沉为 `rgx-kin::config_fit` + `rgx kin cfit`，`gen_bulk_poses.py`（786）下沉为
 `rgx-kin::posegen` + `rgx gen poses`；仓内 COM 调用点 **59 → 1**（唯一入口
-`scripts/rgx_com.py`）。**下一步**只剩 `fit_equiv_model.py`（325）与
-`kin_readback_probe.py`（414）。
+`scripts/rgx_com.py`）。**三轮之后**（含 `fit_equiv_model.py` 325 → `rgx-kin::equiv_fit`
++ `rgx kin efit`）：**见下方指标表**；剩余大头只有 `kin_calib_sample.py`（待 mcp）。
 外部评审提醒：`config_fit.py` / `selection_report.py` 这类拟合/分析脚本再长下去，
 双仓边界会重新模糊。
 
@@ -148,7 +148,7 @@
 | 类别 | 定义 | 归哪里 | 允许增长？ |
 |---|---|---|---|
 | **在线采集** | 必须连控制器（COM / KCL / 端口）才能出数据的。**例：`kin_calib_sample.py`（1753 行，22 处 `Dispatch("FRRobot.FRCRobot")`）** | `roboguide-mcp`（ADR-001） | ❌ rgx 侧**不许再新建** |
-| **离线拟合/分析** | 输入是已落盘 jsonl/json，不需要控制器（`fit_equiv_model.py` / `config_fit.py` / `selection_report.py` / `gen_bulk_poses.py`） | `rgx/scripts/` | ✅ 但**只降不升** |
+| **离线拟合/分析** | 输入是已落盘 jsonl/json，不需要控制器（`kin_calib_sample.py` / `selection_report.py`（其余已下沉）） | `rgx/scripts/` | ✅ 但**只降不升** |
 | **离线判据** | 一命令一结论、要进 CI/门禁的 | **`rgx` CLI（Rust）** | ✅ 唯一的正确方向 |
 
 **下沉路线（「只降不升」的具象化）**：任何 `scripts/*.py` 一旦满足下面两条，就必须搬进 Rust：
@@ -160,8 +160,8 @@
 
 | ~~`config_fit.py`（682）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::config_fit` + `rgx kin cfit`；`selection_report.py` 改调 CLI；Python 版已删除 |
 | ~~`gen_bulk_poses.py`（786）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::posegen` + `rgx gen poses`；顺带把它的 `Equiv` 几何复刻（`tool_axes`/`tcp_pos`/`reach_ok`/`elbow_angle_deg`）**合并**到 `equiv::sampleable`（此前同一套几何写了两份）；69 个确定性点与 Python 版**逐点对拍 0 差异**，`sampleable` 与 `reach_ok` 在 418 个点上 **0 分歧** |
-| `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入（**下一顺位**） |
-| `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入 ⇒ schema 已稳定、被门禁用 |
+
+| ~~`fit_equiv_model.py`（325）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::equiv_fit` + `rgx kin efit`；**复用 `equiv::forward` 算残差**（此前 Python 版自己实现前向链 ⇒ 「拟合说 0.001mm」与「门禁说 1mm」可同时成立）；与 Python 版逐位对拍（0.001396mm / 0.000031°，46 字段中 44 个全同、2 个是万向锁等价位姿） |
 | `selection_report.py` | ~200 | 只是把 `rgx kin selrate --json` 渲染成人读 ⇒ 纯展示层 |
 
 **已知违例（不假称已还，但已把入口收拢）**：`kin_calib_sample.py`（1743 行）仍是采集链的
