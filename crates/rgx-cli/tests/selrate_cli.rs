@@ -408,3 +408,37 @@ fn only_arrived_rows_count_towards_the_gate() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 门禁口径 = **等价类**（owner 2026-11-28 拍板）：`pass` / 退出码跟等价类走，
+/// 严格口径照旧报出来（`rate` / `pass_strict`），不许藏。
+///
+/// 为什么钉这条（2026-11-30）：M-900iB/280L 上等价类已 76/76 = 100%（门 ≥95%），
+/// 而 `pass` 当时判的是严格口径（76.3%）⇒ 报 false。门禁两处口径打架
+/// （`scripts/selection_report.py` 按等价类、CLI 按严格）⇒ CLI 必须与门禁一致。
+#[test]
+fn the_gate_follows_the_equiv_class_rate_but_still_reports_the_strict_one() {
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("selrate_synth.jsonl"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{text}");
+    // 两个口径都要出现在输出里（缺一不可：门禁按等价类，但严格口径是证据）
+    assert!(text.contains("\"rate_equiv\":"), "缺等价类一致率：\n{text}");
+    assert!(
+        text.contains("\"pass_strict\":"),
+        "缺严格口径判定：\n{text}"
+    );
+    assert!(text.contains("\"rate\":"), "缺严格口径一致率：\n{text}");
+    // 合成夹具无歧义行 ⇒ 两个口径相同、结论相同
+    assert_eq!(json_int(&text, "ambiguous_rows"), Some(0), "{text}");
+    assert_eq!(
+        json_bool(&text, "pass"),
+        json_bool(&text, "pass_strict"),
+        "无歧义行时两个口径必须一致：\n{text}"
+    );
+}

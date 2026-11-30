@@ -559,6 +559,18 @@ pub fn run(args: &[&str]) -> ExitCode {
                 && r.pos_err_mm.map(|e| e <= opts.pos_tol_mm).unwrap_or(false)
         })
         .count();
+    // **门禁口径 = 等价类**（owner 2026-11-28 拍板，见 docs/acceptance-gates.md G3.1 ②）：
+    // 位姿分辨不出的关节组（J4/J6 共轴）按**和**比 ⇒ 严格口径的残差是机器自带歧义、
+    // 不是我方缺陷。**严格口径照样报出来、不许藏**（`rate` / `pass_strict`）。
+    //
+    // 为什么 `pass` 必须跟它走（2026-11-30 修）：此前 `pass`/退出码判的是**严格**口径 ⇒
+    // M-900iB/280L 上等价类已经 76/76 = 100%（门 ≥95%），`pass` 却报 false
+    // ⇒ 门禁两处口径打架（`scripts/selection_report.py` 按等价类判、CLI 按严格判）。
+    let rate_gate = if total == 0 {
+        0.0
+    } else {
+        matched_equiv as f64 / total as f64
+    };
     // 择一质量：分两层报。
     // - `tiebreak_*`：**模型无关**——支里有解的行里，我们选的是不是离真值最近的那个
     //   （这是择一规则本身的质量，不受 FK 模型对错影响）；
@@ -691,7 +703,10 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "min_rate": opts.min_rate,
                 "branch_seed": opts.branch_seed,
                 "max_seeds": opts.max_seeds,
-                "pass": rate >= opts.min_rate,
+                // 门禁口径（等价类）的一致率与判定；严格口径见 `rate` / `pass_strict`。
+                "rate_equiv": rate_gate,
+                "pass": rate_gate >= opts.min_rate,
+                "pass_strict": rate >= opts.min_rate,
                 "model_known": model_known,
                 "model_ok": model_ok,
                 "model_ori_ok": model_ori_ok,
@@ -887,7 +902,8 @@ pub fn run(args: &[&str]) -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    if rate >= opts.min_rate {
+    // 退出码跟门禁口径（等价类）走；严格口径的结果已单列（`rate` / `pass_strict`）。
+    if rate_gate >= opts.min_rate {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
