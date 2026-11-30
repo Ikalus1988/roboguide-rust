@@ -25,7 +25,19 @@ cd "$REPO" || exit 2
 CLOSING=0
 [ "${1:-}" = "--closing" ] && CLOSING=1
 
-HOME_DIR="$(cd "$REPO/.." && pwd)"
+# ⚠ "家目录"的两种算法都会错，所以认 AGENTS.md 的实体位置（2026-12-01 修）：
+# - 主仓里跑：AGENTS.md 在 repo 之外的 workspace 根（= $HOME）
+# - **worktree 里跑**：`$REPO/..` 是 `.cindy-worktrees/`，**不是家目录**
+#   ⇒ 原实现每个 worktree 会话都报「缺今日笔记」，而笔记其实写在仓内。
+# 判据取"哪个目录真的有 AGENTS.md"，找不到才退回 $HOME。
+HOME_DIR=""
+for d in "$HOME" "$(cd "$REPO/.." && pwd)" "$REPO"; do
+    if [ -f "$d/AGENTS.md" ]; then
+        HOME_DIR="$d"
+        break
+    fi
+done
+[ -n "$HOME_DIR" ] || HOME_DIR="$HOME"
 DATE_SH="$(date +%F)"
 fail=0
 warn=0
@@ -84,22 +96,44 @@ else
     note "最近 20 笔都**没有 Refs trailer** ⇒ 改 crates/ 的提交要带 \`Refs: #2\`（docs/commit-convention.md）"
 fi
 
-sec "⑤ AGENTS.md 记忆约定（三条都要有实体文件）"
-if [ -f "$HOME_DIR/memory/$DATE_SH.md" ]; then
-    ok "今日笔记 memory/$DATE_SH.md"
+sec "⑤ 记忆约定（三条都要有实体文件）"
+# ⚠ 路径口径（2026-12-01 修）：原实现用 `$REPO/..` 当"家目录"，
+# **在 worktree 里会算成 `.cindy-worktrees/`** ⇒ 每个 worktree 会话都报
+# 「缺今日笔记」，而那本笔记就写在仓内。假失败与假通过一样危险
+# （handoff 十六/§十二 都踩过这个道理），所以这条必须两个位置都认：
+#   ① 仓内 `memory/`（rgx 的 CLAUDE.md 口径：笔记随仓走，worktree 也有）
+#   ② 工作区根 `memory/`（AGENTS.md 口径：家目录 = 仓库之外的 workspace）
+# 任一存在即算有；两处都缺才提醒 -- 并在提醒里写明**查过哪两个位置**。
+found_note=""
+for d in "$REPO" "$HOME_DIR"; do
+    if [ -f "$d/memory/$DATE_SH.md" ]; then
+        found_note="$d/memory/$DATE_SH.md"
+        break
+    fi
+done
+if [ -n "$found_note" ]; then
+    ok "今日笔记 ${found_note#"$REPO"/}"
 else
-    note "缺今日笔记 memory/$DATE_SH.md（AGENTS.md: daily notes = 当天发生了什么）"
+    note "缺今日笔记 memory/$DATE_SH.md（查过：$REPO/memory/ 与 $HOME_DIR/memory/）"
 fi
 if [ -f "$REPO/PROGRESS.md" ]; then
     ok "PROGRESS.md"
 else
     note "缺 PROGRESS.md（AGENTS.md: 由 skill progress-memory 维护，会话启动 status / 收尾 checkpoint）"
 fi
-if [ -d "$HOME_DIR/memory/lessons" ]; then
-    n=$(ls -1 "$HOME_DIR/memory/lessons"/*.md 2>/dev/null | wc -l | tr -d ' ')
+# lessons 同理：仓内优先，其次工作区
+lessons_dir=""
+for d in "$REPO" "$HOME_DIR"; do
+    if [ -d "$d/memory/lessons" ]; then
+        lessons_dir="$d/memory/lessons"
+        break
+    fi
+done
+if [ -n "$lessons_dir" ]; then
+    n=$(ls -1 "$lessons_dir"/*.md 2>/dev/null | wc -l | tr -d ' ')
     ok "memory/lessons/（$n 个 lesson）"
 else
-    note "缺 memory/lessons/"
+    note "缺 memory/lessons/（查过：$REPO/memory/ 与 $HOME_DIR/memory/）"
 fi
 
 sec "⑥ 仓内 COM 调用点（ADR-001/ADR-005 减债指标；只降不升）"

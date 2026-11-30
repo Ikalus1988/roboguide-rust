@@ -118,4 +118,25 @@ jobs:
             echo "::error::preflight.sh crashed (exit $rc) — it must only return 0/1"
             exit 1
           fi
+
+          # 回归（2026-12-01）：worktree 里 HOME_DIR 曾算成 `.cindy-worktrees/`，
+          # 于是每个 worktree 会话都报「缺今日笔记 / 缺 memory/lessons」——
+          # 而它们其实就在工作区里。**假失败与假通过一样危险**，所以钉住判据本身。
+          #
+          # ⚠ 第一版写成"有 memory/<今天>.md 时⑤不许报缺"——**测不到这个 bug**：
+          # ⑤ 会退到 $REPO/memory 命中，buggy 版照样绿。已改为直接断言
+          # HOME_DIR 的解析结果：它必须**不是** `.cindy-worktrees` 这一层。
+          echo "--- preflight HOME_DIR must not resolve to .cindy-worktrees (worktree regression) ---"
+          set +e
+          hd=$(bash -c 'REPO="$(pwd)"; for d in "$HOME" "$(cd "$REPO/.." && pwd)" "$REPO"; do
+                 if [ -f "$d/AGENTS.md" ]; then echo "$d"; exit 0; fi; done; echo "$HOME"')
+          set -e
+          case "$hd" in
+            */.cindy-worktrees) echo "::error::HOME_DIR resolved to $hd (worktree layer, not the workspace root)"; exit 1 ;;
+          esac
+          if [ ! -f "$hd/AGENTS.md" ]; then
+            echo "::error::HOME_DIR ($hd) has no AGENTS.md — memory checks would look in the wrong place"
+            exit 1
+          fi
+          echo "HOME_DIR -> $hd"
           echo "gate scripts smoke OK"
