@@ -66,12 +66,15 @@ def load_rows(path):
                 obj = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise SystemExit(f"{path}:{lineno}: not JSON: {exc}")
-            if "j_deg" not in obj or "cfg" not in obj:
-                raise SystemExit(f"{path}:{lineno}: needs j_deg and cfg")
+            # cfg 字段两形态都收：selrate 的 schema 是 "cfg"，采集脚本历史产物写
+            # "xyzwpr_f2_config"（runbook §0.② 直接喂 kin_calib_51poses.jsonl）。
+            cfg_text = obj.get("cfg") if obj.get("cfg") is not None else obj.get("xyzwpr_f2_config")
+            if "j_deg" not in obj or cfg_text is None:
+                raise SystemExit(f"{path}:{lineno}: needs j_deg and cfg (或 xyzwpr_f2_config)")
             j = obj["j_deg"]
             if not isinstance(j, list) or len(j) != 6:
                 raise SystemExit(f"{path}:{lineno}: j_deg must have 6 numbers")
-            letters, turns = parse_cfg(obj["cfg"])
+            letters, turns = parse_cfg(cfg_text)
             rows.append(
                 {
                     "id": obj.get("id", f"line{lineno}"),
