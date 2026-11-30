@@ -9,6 +9,7 @@ mod cfit;
 mod check;
 mod config_cmd;
 mod efit;
+mod frames;
 mod genpose;
 mod mcp;
 mod program;
@@ -1995,6 +1996,7 @@ fn moves_from_ls(
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
     prs: Option<&rgx_fmt::va::PrTable>,
+    frames: Option<&frames::FrameSet>,
 ) -> Result<LsMoves, String> {
     use rgx_fmt::ls::{MotionType, StatementKind};
     use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
@@ -2027,6 +2029,9 @@ fn moves_from_ls(
     let mut unresolved: Vec<Unresolved> = Vec::new();
     let mut prev: Option<EndState> = None;
     let mut framed_positions = 0usize;
+    // 帧表已应用 / 想应用但缺表 的条数（两者必须能分开报，不能合并成一句「未应用」）
+    let mut frames_applied = 0usize;
+    let mut frames_missing: Vec<(&'static str, u32)> = Vec::new();
     let mut pending_via: Option<rgx_fmt::ls::PosRef> = None;
     let mut assumed = 0usize;
 
@@ -2176,9 +2181,38 @@ fn moves_from_ls(
                 )
             })
         };
-        let to_rec = record_of(to_ref)?;
+        let mut to_rec = record_of(to_ref)?;
         if to_rec.uf != 0 || to_rec.ut != 0 {
             framed_positions += 1;
+            // 帧表：`.ls` 记的是**按该帧表达**的位姿，rgx 全链路要的是基座系。
+            // 语义来自 2026-12-01 的控制器 A/B 实测（见 `frames` 模块文档）：
+            //   用户系 ⇒ 基座系：`p_base = UF ∘ p_user`
+            //   工具点 ⇒ 法兰：  `p_flange = p_tcp ∘ T⁻¹`（沿用 selrate 已验语义）
+            // 缺表时**不许当零帧**：那等于把「不知道」当成「没影响」。
+            if let Some(fs) = frames {
+                let refs = frames::FrameRefs {
+                    uf: to_rec.uf,
+                    ut: to_rec.ut,
+                };
+                match fs.to_base(pose_of_rec(&to_rec), refs) {
+                    frames::FrameOutcome::Applied(p) => {
+                        // 关节表示原样保留：帧变换只改笛卡尔目标，关节本来就是基座系口径。
+                        if to_rec.joints.is_none() {
+                            to_rec.xyzwpr = Some([p.x, p.y, p.z, p.w, p.p, p.r]);
+                        }
+                        frames_applied += 1;
+                    }
+                    frames::FrameOutcome::Unchanged => {}
+                    frames::FrameOutcome::MissingFrame { which, index } => {
+                        if !frames_missing
+                            .iter()
+                            .any(|(w, i)| *w == which && *i == index)
+                        {
+                            frames_missing.push((which, index));
+                        }
+                    }
+                }
+            }
         }
         let to_rec = &to_rec;
 
@@ -2347,9 +2381,28 @@ fn moves_from_ls(
             "{calls} 条 CALL 子程序未展开（子程序在别的 .ls 里）⇒ 采样到的轨迹不完整"
         ));
     }
-    if framed_positions > 0 {
+    // 帧表：**已应用**与**缺表**必须分开说 —— 合并成一句「未应用」会让
+    // 「本来是零帧所以不用应用」和「缺表所以没法应用」看起来一样。
+    if frames_applied > 0 {
         notes.push(format!(
-            "{framed_positions} 个位置记录了非零 UF/UT：当前按原始 XYZWPR 采样，未应用用户/工具帧（需要 $MNUFRAME/$MNUTOOL 数据）"
+            "{frames_applied} 个位置记录了非零 UF/UT：已按 --frames 表换算到基座系（用户系 ⇒ 基座系 `p_base = UF ∘ p_user`；工具点 ⇒ 法兰 `p_tcp ∘ T⁻¹`）"
+        ));
+    }
+    if !frames_missing.is_empty() {
+        let list: Vec<String> = frames_missing
+            .iter()
+            .map(|(which, i)| format!("{which}[{i}]"))
+            .collect();
+        notes.push(format!(
+            "**{} 个帧在 --frames 表里不存在**：{} ⇒ 这些位置仍按原始 XYZWPR 采样、             **未应用**帧变换（缺表时不当零帧处理：那样等于把「不知道」当成「没影响」）",
+            frames_missing.len(),
+            list.join("、")
+        ));
+    }
+    // 既没应用、也没缺表、但确实有非零 UF/UT ⇒ 那是没给 --frames
+    if framed_positions > 0 && frames_applied == 0 && frames_missing.is_empty() {
+        notes.push(format!(
+            "{framed_positions} 个位置记录了非零 UF/UT：当前按原始 XYZWPR 采样，未应用用户/工具帧             （需要 --frames 表：`$MNUFRAME`/`$MNUTOOL` 回读，见 rgx check 的用法）"
         ));
     }
     if frame_switches > 0 && framed_positions == 0 {
@@ -2466,6 +2519,161 @@ fn fk_pose_of(
         .map_err(|e| format!("FK 失败（{}）：{e}", stmt.trim()))
 }
 
+/// 读帧表：控制器回读的 `$MNUFRAME` / `$MNUTOOL` 块（原文或 JSON）。
+///
+/// 文本形态（控制器 `read_var('$MNUFRAME[1,n]')` 的原样回读，一行一条就够）：
+/// ```text
+/// $MNUFRAME[1]  X: 100.000  Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000
+/// $MNUTOOL[1]   X: 10.000   Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000
+/// ```
+/// JSON 形态：`{"user": {"1": [x,y,z,w,p,r]}, "tool": {"1": [...]}}`
+/// （也接受 `{"1": {...}}` 单表 + `--frames-kind`）。
+///
+/// ⚠ **`.va` 块的 `W:` / `R:` 前缀名与轴序相反**（实测定案，见 `frames` 模块文档）：
+/// 这里用 [`frames::frame_pose`] 构造，**不能**直接 `Pose::new`。
+fn load_frames(path: &Path) -> Result<frames::FrameSet, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let is_json = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json {
+        return load_frames_json(path, &text);
+    }
+    let mut set = frames::FrameSet::new();
+    let mut saw = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let (table, index, body) = parse_frame_line(t)
+            .ok_or_else(|| format!("INVALID {}: 这行读不出表名/号：{t:?}", path.display()))?;
+        let p = frame_from_va(body).ok_or_else(|| {
+            format!(
+                "INVALID {}: {table}[{index}] 缺 X/Y/Z/W/P/R 六个分量（不许用 0 补齐冒充）",
+                path.display()
+            )
+        })?;
+        match table {
+            "user" => set.user.insert(index, p),
+            _ => set.tool.insert(index, p),
+        }
+        saw += 1;
+    }
+    if saw == 0 {
+        return Err(format!("INVALID {}: 没读到任何帧条目", path.display()));
+    }
+    Ok(set)
+}
+
+/// 一行 `$MNUFRAME[1] …` / `$MNUTOOL[2] …` / `user[1] …` / `tool[1] …`。
+fn parse_frame_line(t: &str) -> Option<(&'static str, u32, &str)> {
+    let lower = t.to_ascii_lowercase();
+    let (table, rest) = if let Some(r) = lower.strip_prefix("$mnuframe") {
+        ("user", &t[t.len() - r.len()..])
+    } else if let Some(r) = lower.strip_prefix("$mnutool") {
+        ("tool", &t[t.len() - r.len()..])
+    } else if let Some(r) = lower.strip_prefix("user") {
+        ("user", &t[t.len() - r.len()..])
+    } else {
+        let r = lower.strip_prefix("tool")?;
+        ("tool", &t[t.len() - r.len()..])
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    // `$MNUFRAME[1,3]` 与 `$MNUFRAME[3]` 两种写法：取最后一个数当帧号
+    let idx: u32 = rest[..close].split(',').next_back()?.trim().parse().ok()?;
+    Some((table, idx, rest[close + 1..].trim()))
+}
+
+/// `.va` 块里的 `X: … Y: … Z: … W: … P: … R: …` → 位姿（六个都得有）。
+fn frame_from_va(s: &str) -> Option<rgx_kin::pose::Pose> {
+    let num = |label: &str| -> Option<f64> {
+        let at = s.find(label)?;
+        let after = s[at + label.len()..].trim_start();
+        let after = after
+            .strip_prefix(':')
+            .or_else(|| after.strip_prefix('='))
+            .unwrap_or(after)
+            .trim_start();
+        let tok: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+            .collect();
+        tok.parse().ok()
+    };
+    Some(frames::frame_pose(
+        num("X")?,
+        num("Y")?,
+        num("Z")?,
+        num("W")?,
+        num("P")?,
+        num("R")?,
+    ))
+}
+
+fn load_frames_json(path: &Path, text: &str) -> Result<frames::FrameSet, String> {
+    let doc: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("INVALID {}: 不是合法 JSON：{e}", path.display()))?;
+    let mut set = frames::FrameSet::new();
+    let six = |v: &serde_json::Value| -> Option<[f64; 6]> {
+        let a = v.as_array()?;
+        if a.len() != 6 {
+            return None;
+        }
+        let mut out = [0.0; 6];
+        for (i, x) in a.iter().enumerate() {
+            out[i] = x.as_f64()?;
+        }
+        Some(out)
+    };
+    let mut saw = 0usize;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| format!("INVALID {}: 顶层必须是对象", path.display()))?;
+    let has_tables = obj.contains_key("user") || obj.contains_key("tool");
+    for (key, val) in obj {
+        let (table, entries) = if has_tables {
+            match key.as_str() {
+                "user" => ("user", val.as_object()),
+                "tool" => ("tool", val.as_object()),
+                _ => continue,
+            }
+        } else {
+            ("user", val.as_object())
+        };
+        let Some(entries) = entries else {
+            return Err(format!("INVALID {}: {key} 必须是对象", path.display()));
+        };
+        for (idx_s, v) in entries {
+            let idx: u32 = idx_s.parse().map_err(|_| {
+                format!("INVALID {}: {key} 的键 '{idx_s}' 不是帧号", path.display())
+            })?;
+            let arr = six(v).ok_or_else(|| {
+                format!(
+                    "INVALID {}: {key}[{idx}] 要 6 个数 [x,y,z,w,p,r]",
+                    path.display()
+                )
+            })?;
+            // JSON 里就按**物理语义**给（`[x,y,z,w,p,r]` 是 FANUC 标准 WPR），
+            // 与 `.va` 块那个反序字段名不同 —— 这条差别写在文档里。
+            let p = rgx_kin::pose::Pose::new(arr[0], arr[1], arr[2], arr[3], arr[4], arr[5]);
+            if table == "user" {
+                set.user.insert(idx, p);
+            } else {
+                set.tool.insert(idx, p);
+            }
+            saw += 1;
+        }
+    }
+    if saw == 0 {
+        return Err(format!("INVALID {}: 没读到任何帧条目", path.display()));
+    }
+    Ok(set)
+}
+
 /// 读 PR 表：`.va` 文本块（控制器 `read_reg(n,'PR')` 原样）或 JSON。
 ///
 /// JSON 契约形态（跨仓交接面 §二.1，也接受 `{"prs":[…]}` 与 `joints`）：
@@ -2579,6 +2787,15 @@ fn pr_to_record(e: &rgx_fmt::va::PrEntry) -> rgx_fmt::ls::PosRecord {
     }
 }
 
+/// 位置记录 → 位姿（笛卡尔表示优先；只有关节表示的记录返回零位姿，
+/// 调用方此时不该用它做帧变换 —— 见 `moves_from_ls` 里 `joints.is_none()` 的判断）。
+fn pose_of_rec(rec: &rgx_fmt::ls::PosRecord) -> rgx_kin::pose::Pose {
+    match rec.xyzwpr {
+        Some(p) => pose_of(&p),
+        None => rgx_kin::pose::Pose::ZERO,
+    }
+}
+
 fn pose_of(xyzwpr: &[f64; 6]) -> rgx_kin::pose::Pose {
     rgx_kin::pose::Pose::new(
         xyzwpr[0], xyzwpr[1], xyzwpr[2], xyzwpr[3], xyzwpr[4], xyzwpr[5],
@@ -2601,18 +2818,20 @@ fn load_moves(
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
 ) -> Result<LoadedMoves, String> {
-    load_moves_with_prs(spec, assume_seconds, model, None)
+    load_moves_full(spec, assume_seconds, model, None, None)
 }
 
 /// 同上，但可以喂进控制器回读的 **PR 表**（`--pr-table`）。
 ///
 /// 有了它，`J PR[n]` / `L PR[n]` 与 `P[n]` 完全等价：真值在控制器，
 /// 但 `.va` 块里已经是 `{xyz,wpr,config}`，不需要再"猜"。
-fn load_moves_with_prs(
+/// 最完整的那一层：PR 表 + 帧表都能喂。
+fn load_moves_full(
     spec: &Path,
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
     prs: Option<&rgx_fmt::va::PrTable>,
+    frames: Option<&frames::FrameSet>,
 ) -> Result<LoadedMoves, String> {
     let is_ls = spec
         .extension()
@@ -2622,7 +2841,7 @@ fn load_moves_with_prs(
             std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
         let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
-        let conv = moves_from_ls(&ls, assume_seconds, model, prs)
+        let conv = moves_from_ls(&ls, assume_seconds, model, prs, frames)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
         return Ok((conv.moves, conv.notes, conv.unresolved));
     }
@@ -3492,7 +3711,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let conv = moves_from_ls(&ls, None, None, None).expect("joint program must convert");
+        let conv = moves_from_ls(&ls, None, None, None, None).expect("joint program must convert");
         assert_eq!(conv.moves.len(), 2);
         match &conv.moves[1].segment {
             rgx_kin::traj::Segment::Joint { from, to } => {
@@ -3513,7 +3732,8 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let conv = moves_from_ls(&ls, None, None, None).expect("cartesian program must convert");
+        let conv =
+            moves_from_ls(&ls, None, None, None, None).expect("cartesian program must convert");
         assert_eq!(conv.moves.len(), 2);
         assert!(matches!(
             conv.moves[0].segment,
@@ -3537,11 +3757,11 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err =
-            moves_from_ls(&ls, None, None, None).expect_err("percent speed must not be guessed");
+        let err = moves_from_ls(&ls, None, None, None, None)
+            .expect_err("percent speed must not be guessed");
         assert!(err.contains("速度包络"), "{err}");
-        let conv =
-            moves_from_ls(&ls, Some(1.5), None, None).expect("explicit assumption is allowed");
+        let conv = moves_from_ls(&ls, Some(1.5), None, None, None)
+            .expect("explicit assumption is allowed");
         assert_eq!(conv.moves[0].speed, rgx_kin::traj::Speed::Seconds(1.5));
         assert!(conv.notes.iter().any(|n| n.contains("assume-seconds")));
     }
@@ -3554,7 +3774,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None, None, None).expect_err("J to XYZWPR needs IK");
+        let err = moves_from_ls(&ls, None, None, None, None).expect_err("J to XYZWPR needs IK");
         assert!(err.contains("IK"), "{err}");
     }
 
@@ -3594,10 +3814,11 @@ mod tests {
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
 
         // 不给模型：必须报错并指明 --model
-        let err = moves_from_ls(&ls, None, None, None).expect_err("needs a model for IK");
+        let err = moves_from_ls(&ls, None, None, None, None).expect_err("needs a model for IK");
         assert!(err.contains("--model"), "{err}");
 
-        let conv = moves_from_ls(&ls, None, Some(&model), None).expect("IK conversion must work");
+        let conv =
+            moves_from_ls(&ls, None, Some(&model), None, None).expect("IK conversion must work");
         assert_eq!(conv.moves.len(), 1);
         assert!(
             conv.notes.iter().any(|n| n.contains("跨形态转换")),
@@ -3628,10 +3849,11 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None, None, None).expect_err("needs a model for FK");
+        let err = moves_from_ls(&ls, None, None, None, None).expect_err("needs a model for FK");
         assert!(err.contains("--model"), "{err}");
 
-        let conv = moves_from_ls(&ls, None, Some(&model), None).expect("FK conversion must work");
+        let conv =
+            moves_from_ls(&ls, None, Some(&model), None, None).expect("FK conversion must work");
         assert_eq!(conv.moves.len(), 2);
         assert!(matches!(
             conv.moves[1].segment,
@@ -3658,7 +3880,8 @@ mod tests {
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
 
         // ① 没表 ⇒ 照旧跳过并记账
-        let none = moves_from_ls(&ls, None, None, None).expect("PR without a table is not fatal");
+        let none =
+            moves_from_ls(&ls, None, None, None, None).expect("PR without a table is not fatal");
         assert_eq!(none.moves.len(), 1);
         assert_eq!(none.unresolved.len(), 1);
         assert!(
@@ -3676,7 +3899,7 @@ mod tests {
 ",
         )
         .expect("parse pr table");
-        let conv = moves_from_ls(&ls, None, Some(&model), Some(&table))
+        let conv = moves_from_ls(&ls, None, Some(&model), Some(&table), None)
             .expect("PR with a table must work");
         assert_eq!(conv.moves.len(), 2, "两条都要算进来");
         assert_eq!(conv.unresolved.len(), 0, "有值就不该再记 unresolved");
@@ -3698,7 +3921,7 @@ mod tests {
 ",
         )
         .expect("parse table");
-        let conv = moves_from_ls(&ls, None, None, Some(&table)).expect("not fatal");
+        let conv = moves_from_ls(&ls, None, None, Some(&table), None).expect("not fatal");
         assert_eq!(conv.moves.len(), 1, "没值的 PR 不许当成一个可算的目标");
         assert_eq!(conv.unresolved.len(), 1);
         assert!(
@@ -3719,12 +3942,137 @@ mod tests {
 ",
         )
         .expect("parse table");
-        let conv2 = moves_from_ls(&ls, None, None, Some(&other)).expect("not fatal");
+        let conv2 = moves_from_ls(&ls, None, None, Some(&other), None).expect("not fatal");
         assert!(
             conv2.unresolved[0].reason.contains("不在 --pr-table"),
             "缺条目要说「表里没有」：{}",
             conv2.unresolved[0].reason
         );
+    }
+
+    /// 给了帧表，非零 UF/UT 就必须**真的被应用**（而不是照旧打「未应用」）。
+    #[test]
+    fn a_frame_table_actually_converts_a_framed_position() {
+        // CART_POS 里 UF:0 UT:1 ⇒ 工具 1 生效
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+
+        // 没表 ⇒ 说「未应用」（并告诉用户缺什么）
+        let none = moves_from_ls(&ls, None, None, None, None).expect("no frames is not fatal");
+        assert!(
+            none.notes.iter().any(|n| n.contains("未应用用户/工具帧")),
+            "{:?}",
+            none.notes
+        );
+
+        // 有表（工具 1 = 法兰前方 10mm）⇒ 应用后位姿要沿 X 少 10mm
+        let mut fs = frames::FrameSet::new();
+        fs.tool
+            .insert(1, rgx_kin::pose::Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let with = moves_from_ls(&ls, None, None, None, Some(&fs)).expect("frames must not break");
+        assert!(
+            with.notes
+                .iter()
+                .any(|n| n.contains("已按 --frames 表换算")),
+            "{:?}",
+            with.notes
+        );
+        assert!(
+            !with.notes.iter().any(|n| n.contains("未应用用户/工具帧")),
+            "应用了就不许再说未应用：{:?}",
+            with.notes
+        );
+        match &with.moves[0].segment {
+            rgx_kin::traj::Segment::Linear { to, .. } => {
+                // 工具偏移在**法兰系**里是 +10mm（沿法兰 X）。夹具姿态 P=-90 ⇒
+                // 法兰 X 指向世界 −Z ⇒ 退掉这个工具会让世界 Z 减 10（365 → 355），
+                // 而世界 X 不变。**这正是「按法兰系变换，不是按世界系平移」的证据**：
+                // 若错写成世界系直接减 10，X 会变 455 而 Z 不动。
+                assert!((to.x - 465.0).abs() < 1e-6, "世界 X 不该变：{to:?}");
+                assert!(
+                    (to.z - 355.0).abs() < 1e-6,
+                    "法兰 X→世界 -Z，退偏后 Z=355：{to:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 帧表里**没有**这个号 ⇒ 必须明说缺哪个，且**不许**当零帧混过去。
+    #[test]
+    fn a_missing_frame_entry_is_reported_and_not_treated_as_zero() {
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        // 只给 user，不给 tool 1 ⇒ UT:1 缺表
+        let mut fs = frames::FrameSet::new();
+        fs.user.insert(1, rgx_kin::pose::Pose::ZERO);
+        let conv =
+            moves_from_ls(&ls, None, None, None, Some(&fs)).expect("missing frame is not fatal");
+        assert!(
+            conv.notes.iter().any(|n| n.contains("$MNUTOOL[1]")),
+            "要点名缺哪张表哪一号：{:?}",
+            conv.notes
+        );
+        assert!(
+            conv.notes.iter().any(|n| n.contains("不当零帧")),
+            "要说明为什么不拿 0 顶替：{:?}",
+            conv.notes
+        );
+        // 位姿必须**保持原样**（没被偷偷改）
+        match &conv.moves[0].segment {
+            rgx_kin::traj::Segment::Linear { to, .. } => {
+                assert!((to.x - 465.0).abs() < 1e-9, "缺表时不许动位姿：{to:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 帧表的文本解析：`$MNUFRAME[n]` 与 `$MNUTOOL[n]` 分开进两张表，
+    /// 且 `.va` 块里 W/R 的反序必须被正确处理（实测定案的钉子）。
+    #[test]
+    fn the_frame_table_text_parser_separates_the_two_tables() {
+        let dir = std::env::temp_dir().join("rgx_frames_parse_test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("frames.txt");
+        std::fs::write(
+            &path,
+            "$MNUFRAME[1]  X: 100.000 Y: 0.000 Z: 0.000 W: 0.000 P: 0.000 R: 0.000
+             $MNUTOOL[2]   X: 10.000  Y: 0.000 Z: 0.000 W: 0.000 P: 0.000 R: 0.000
+",
+        )
+        .expect("write");
+        let fs = load_frames(&path).expect("parse frames");
+        assert_eq!(fs.user.len(), 1);
+        assert_eq!(fs.tool.len(), 1);
+        assert!((fs.user.get(1).unwrap().x - 100.0).abs() < 1e-9);
+        assert!((fs.tool.get(2).unwrap().x - 10.0).abs() < 1e-9);
+        assert!(fs.user.get(2).is_none(), "两表不许串号");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 缺分量的一行必须报错，不许用 0 补齐冒充。
+    #[test]
+    fn a_frame_line_with_missing_components_is_rejected() {
+        let dir = std::env::temp_dir().join("rgx_frames_bad_test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("frames.txt");
+        std::fs::write(
+            &path,
+            "$MNUFRAME[1]  X: 1.000 Y: 2.000 Z: 3.000 W: 0.000
+",
+        )
+        .expect("write");
+        let err = load_frames(&path).expect_err("partial line must be rejected");
+        assert!(err.contains("缺 X/Y/Z/W/P/R"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 可达性取点也必须认 PR（否则「N/M 点可达」的分母和运动语句数对不上）。
@@ -3785,7 +4133,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, None, None).expect("PR target must not be fatal");
+        let conv = moves_from_ls(&ls, None, None, None, None).expect("PR target must not be fatal");
         assert_eq!(conv.moves.len(), 1, "只有第 2 条能算");
         assert_eq!(conv.unresolved.len(), 1, "跳过的必须逐条记账");
         assert_eq!(conv.unresolved[0].line_no, Some(1), "要能回指源文件行号");
@@ -3808,7 +4156,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, None, None).expect("offset must not be fatal");
+        let conv = moves_from_ls(&ls, None, None, None, None).expect("offset must not be fatal");
         assert!(
             conv.unresolved.iter().any(|u| u.reason.contains("偏移")),
             "{:?}",
@@ -3825,7 +4173,8 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None, None, None).expect_err("nothing samplable must error");
+        let err =
+            moves_from_ls(&ls, None, None, None, None).expect_err("nothing samplable must error");
         assert!(err.contains("没有可采样的运动语句"), "{err}");
     }
 
@@ -3868,8 +4217,8 @@ P[10]{{
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv =
-            moves_from_ls(&ls, None, Some(&model), None).expect("unreachable must not be fatal");
+        let conv = moves_from_ls(&ls, None, Some(&model), None, None)
+            .expect("unreachable must not be fatal");
         assert_eq!(conv.moves.len(), 1, "可达的那条必须被采到");
         assert_eq!(conv.unresolved.len(), 1, "不可达的必须逐条记账");
         assert_eq!(conv.unresolved[0].line_no, Some(1), "要能回指源文件行号");
@@ -3895,7 +4244,8 @@ P[10]{{
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, None, None).expect("call must not block sampling");
+        let conv =
+            moves_from_ls(&ls, None, None, None, None).expect("call must not block sampling");
         assert!(
             conv.notes.iter().any(|n| n.contains("CALL")),
             "{:?}",
@@ -4044,8 +4394,8 @@ P[10]{{
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err =
-            moves_from_ls(&ls, None, None, None).expect_err("mixed representations must error");
+        let err = moves_from_ls(&ls, None, None, None, None)
+            .expect_err("mixed representations must error");
         assert!(err.contains("需要起点位姿") || err.contains("FK"), "{err}");
     }
 

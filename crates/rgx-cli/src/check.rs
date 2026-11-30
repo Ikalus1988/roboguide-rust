@@ -35,6 +35,8 @@ struct CheckOpts {
     assume_seconds: Option<f64>,
     /// 控制器回读的 PR 表（`.va` 文本或 JSON）；有它 `J PR[n]` 就能算。
     pr_table: Option<String>,
+    /// 控制器回读的帧表（`$MNUFRAME`/`$MNUTOOL`）；有它非零 UF/UT 才会被应用。
+    frames: Option<String>,
     json: bool,
 }
 
@@ -51,6 +53,7 @@ impl Default for CheckOpts {
             limits_file: None,
             assume_seconds: None,
             pr_table: None,
+            frames: None,
             json: false,
         }
     }
@@ -141,14 +144,30 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
         },
         None => None,
     };
-    let (moves, notes, unresolved) =
-        match crate::load_moves_with_prs(spec, opts.assume_seconds, Some(&model), prs.as_ref()) {
-            Ok(v) => v,
+    // 帧表：非零 UF/UT 的位姿要换算到基座系（语义来自控制器 A/B 实测）。
+    let frames = match &opts.frames {
+        Some(path) => match crate::load_frames(std::path::Path::new(path)) {
+            Ok(f) => Some(f),
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::from(2);
             }
-        };
+        },
+        None => None,
+    };
+    let (moves, notes, unresolved) = match crate::load_moves_full(
+        spec,
+        opts.assume_seconds,
+        Some(&model),
+        prs.as_ref(),
+        frames.as_ref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let dt_s = opts.dt_ms / 1000.0;
     if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -663,6 +682,14 @@ fn parse_args(args: &[&str]) -> Result<CheckOpts, String> {
                 opts.pr_table = Some(
                     args.get(i)
                         .ok_or("--pr-table needs a path (.va text or .json)")?
+                        .to_string(),
+                );
+            }
+            "--frames" => {
+                i += 1;
+                opts.frames = Some(
+                    args.get(i)
+                        .ok_or("--frames needs a path (.va text or .json)")?
                         .to_string(),
                 );
             }
