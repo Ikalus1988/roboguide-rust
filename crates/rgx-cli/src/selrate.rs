@@ -82,6 +82,20 @@ impl KinModel {
         }
     }
 
+    /// 关节角 → TCP 的**齐次阵**（姿态比较用原始阵）。
+    ///
+    /// ⚠ 为什么不用 `tcp_pose`：那是 `Mat4 → WPR → Mat4` 的**往返** ⇒
+    /// **万向锁（P = ±90°）时失真**（`Pose::from_mat4` 在万向锁强制 R = 0）
+    /// ⇒ 姿态残差会假大（本机 330L 实测：位置 1e-4mm 的行报 29°~91°）。
+    fn tcp_mat(&self, joints: &[f64]) -> Result<rgx_kin::pose::Mat4, String> {
+        match self {
+            KinModel::Def(m) => rgx_kin::fk::forward(m, joints)
+                .map(|c| c.tcp)
+                .map_err(|e| e.to_string()),
+            KinModel::Equiv(m) => m.forward(joints).map(|c| c.tcp).map_err(|e| e.to_string()),
+        }
+    }
+
     /// 位姿分辨不出的关节组（空 = 没有）。
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
         match self {
@@ -1027,19 +1041,22 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     };
     // **模型自检**：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
     // 不能 ⇒ 关节级比较（一致率）在这行上不可解释（先修模型，别归咎选解）。
-    let (model_pos_err_mm, model_ori_err_deg) = match (model.tcp_pose(&s.joints), measured) {
-        (Ok(flange), Some(meas)) => {
-            let predicted = match tool {
-                Some(t) => rgx_kin::pose::compose(&flange, &t),
-                None => flange,
+    let (model_pos_err_mm, model_ori_err_deg) = match (model.tcp_mat(&s.joints), measured) {
+        (Ok(flange_mat), Some(meas)) => {
+            // 工具变换：法兰 ∘ T（矩阵级）⇒ 位置与姿态都用**原始阵**
+            let predicted_mat = match tool {
+                Some(t) => rgx_kin::pose::mat4_mul(flange_mat, t.to_mat4()),
+                None => flange_mat,
             };
-            let d = ((predicted.x - meas.x).powi(2)
-                + (predicted.y - meas.y).powi(2)
-                + (predicted.z - meas.z).powi(2))
-            .sqrt();
+            let p = rgx_kin::pose::translation(&predicted_mat);
+            let d = ((p[0] - meas.x).powi(2) + (p[1] - meas.y).powi(2) + (p[2] - meas.z).powi(2))
+                .sqrt();
             (
                 Some(d),
-                Some(rgx_kin::pose::rotation_angle_deg(&predicted, &meas)),
+                Some(rgx_kin::pose::rotation_angle_deg_mat(
+                    &predicted_mat,
+                    &meas.to_mat4(),
+                )),
             )
         }
         _ => (None, None),

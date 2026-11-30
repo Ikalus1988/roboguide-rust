@@ -178,14 +178,22 @@ pub fn slerp_pose(a: &Pose, b: &Pose, s: f64) -> Pose {
 ///
 /// 口径：`acos((tr(Ra^T Rb) - 1)/2)`，与金标准差分的姿态测地角一致。
 pub fn rotation_angle_deg(a: &Pose, b: &Pose) -> f64 {
-    let ra = a.to_mat4();
-    let rb = b.to_mat4();
-    let mut tr = 0.0;
-    for i in 0..3 {
-        for k in 0..3 {
-            tr += ra[k][i] * rb[k][i];
-        }
-    }
+    rotation_angle_deg_mat(&a.to_mat4(), &b.to_mat4())
+}
+
+/// 两个**齐次阵**之间的旋转夹角（度）。
+///
+/// ⚠ **为什么要有这个**（2026-11-30 实测）：`Pose::from_mat4` 在**万向锁**
+/// （P = ±90°）时强制 `R = 0`、把偏航全记到 `W` ⇒ `Mat4 → Pose → Mat4` 的
+/// **往返会失真** ⇒ 用它做姿态比较会得到假的大残差（本机 330L 实测：
+/// 位置残差 1e-4mm 的行，姿态残差却报 29°~91°）。
+/// ⇒ 姿态比较必须走**原始阵**（`KinematicModel::tcp_mat`）。
+pub fn rotation_angle_deg_mat(a: &Mat4, b: &Mat4) -> f64 {
+    // tr(Aᵀ·B) = Σ_i Σ_k a[k][i]·b[k][i]（⚠ 别写成 a[i][j]·b[j][i] ⇒ 那是 tr(A·Bᵀ) ⇒
+    // 同一阵也会算出 180°）
+    let tr = (0..3)
+        .map(|i| (0..3).map(|k| a[k][i] * b[k][i]).sum::<f64>())
+        .sum::<f64>();
     ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
