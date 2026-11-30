@@ -80,6 +80,118 @@ impl Default for IkOptions {
     }
 }
 
+/// **奇异面分类**（借鉴 `rs-opw-kinematics` 的 `singularity/` 分法，2026-12-01）。
+///
+/// ## 为什么需要它
+///
+/// 现在的失败桶只有 `Unreachable` / `NotConverged` / `OutsideLimits`，**说不清
+/// 「为什么不收敛」**。而「离奇异面多近」是决定性信息：
+///
+/// - 在**腕部奇异**（J5 ≈ 0 或 ±180°）上，目标姿态只固定 **J4 + J6** 或 **J4 − J6**
+///   ⇒ 剩下一个自由度 ⇒ 阻尼最小二乘会在这个方向上「漂」，残差压不下去；
+/// - 在**肩奇异**（腕心落在 J1 轴上）上，J1 可自由转；
+/// - 在**肘奇异**（臂完全伸直/折叠）上，J2/J3 出现无穷多解。
+///
+/// ⇒ 不分类就只能报「不收敛」，分类之后调用方知道**该往哪个方向放开自由度**。
+///
+/// ## 判据是几何的，不是数值的
+///
+/// opw 的做法值得抄：它用**姿态矩阵的上左块**（`R_arm^T · R_target`）在
+/// `atan2` 对失效时仍然良态的和/差项来恢复腕部相位。我们这里只做**分类**
+/// （不做恢复），所以用更直接的判据：
+///
+/// | 面 | 判据 |
+/// |---|---|
+/// | 腕部 `J5 ≈ 0` | `\|sin(J5)\| < tol` 且 `cos(J5) > 0` ⇒ J4+J6 固定 |
+/// | 腕部 `J5 ≈ ±180°` | `\|sin(J5)\| < tol` 且 `cos(J5) < 0` ⇒ J4−J6 固定 |
+/// | 肘部 | 有效肘角 `\|elbow\| < tol`（完全伸展）或 `\|elbow\| > 180−tol`（完全折叠） |
+///
+/// ⚠ **肘奇异的判据必须用实测肘角量**（`geometry("elbow_angle_deg")`），不能用
+/// 「J3 ≈ 0」这种关节角近似：M-900iB 的 J2 是四杆，J3=0 时手臂未必直（实测差 163mm）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SingularFace {
+    /// 腕部奇异：J5 ≈ 0（J4 与 J6 同向）⇒ 只有 `J4 + J6` 被位姿固定。
+    WristPoleZero,
+    /// 腕部奇异：J5 ≈ ±180°（J4 与 J6 反向）⇒ 只有 `J4 − J6` 被位姿固定。
+    WristPolePi,
+    /// 肘部奇异：手臂**完全伸展**（有效肘角 ≈ 0）。
+    ElbowExtended,
+    /// 肘部奇异：手臂**完全折叠**（有效肘角 ≈ ±180°）。
+    ElbowFolded,
+}
+
+impl SingularFace {
+    /// 人读名字（写进 JSON / 报告）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SingularFace::WristPoleZero => "wrist_pole_j5_zero",
+            SingularFace::WristPolePi => "wrist_pole_j5_pi",
+            SingularFace::ElbowExtended => "elbow_extended",
+            SingularFace::ElbowFolded => "elbow_folded",
+        }
+    }
+
+    /// 这个面上**被位姿固定住的那一组关节**（其余自由度可自由动）。
+    ///
+    /// 腕部 `J5≈0` ⇒ `[3,5]`（J4、J6 只定下和）；`J5≈±180°` 同理只定下差。
+    /// 肘部奇异不产生「关节组合」歧义，而是 J2/J3 沿臂方向连续解 ⇒ 返回 `None`。
+    pub fn coupled_joints(self) -> Option<[usize; 2]> {
+        match self {
+            SingularFace::WristPoleZero | SingularFace::WristPolePi => Some([3, 5]),
+            _ => None,
+        }
+    }
+
+    /// 该面上需要**放开几个自由度**才能定出唯一解。
+    pub fn lost_dof(self) -> usize {
+        match self {
+            SingularFace::WristPoleZero | SingularFace::WristPolePi => 1,
+            _ => 1,
+        }
+    }
+}
+
+/// 奇异面的判定阈值（度）：`|sin(J5)|` 或 `|肘角|` 小于它就认为「在这个面上」。
+///
+/// 为什么是 0.5°：真机伺服回读本身就有 ±0.03° 级抖动（G13X 实测），
+/// 取太小会把「正常姿态」误判成奇异；取太大又会漏掉真正的奇异。
+/// 0.5° 对应 `sin` 值 0.0087，比伺服噪声高两个量级。
+pub const SINGULAR_TOL_DEG: f64 = 0.5;
+
+/// 判定一个关节姿态落在哪些奇异面上（可能同时落多个，如肩+腕同时奇异）。
+///
+/// `elbow_deg` 由调用方从模型取（`geometry("elbow_angle_deg")`）；
+/// 给 `None` 就只判腕部（不猜肘部）。
+pub fn classify_singular_faces(
+    joints: &[f64],
+    elbow_deg: Option<f64>,
+    tol_deg: f64,
+) -> Vec<SingularFace> {
+    let mut out = Vec::new();
+    if joints.len() >= 5 {
+        // 归一化到 (-180,180] 后再取 sin：J5=180 与 J5=-180 是同一个面
+        let j5 = crate::normalize_deg(joints[4]);
+        let s = j5.to_radians().sin().abs();
+        if s < (tol_deg.to_radians().sin()) {
+            // sin≈0 ⇒ J5 在 0 或 ±180；用 cos 的符号区分这两个面
+            if j5.to_radians().cos() > 0.0 {
+                out.push(SingularFace::WristPoleZero);
+            } else {
+                out.push(SingularFace::WristPolePi);
+            }
+        }
+    }
+    if let Some(e) = elbow_deg {
+        let e = crate::normalize_deg(e).abs();
+        if e < tol_deg {
+            out.push(SingularFace::ElbowExtended);
+        } else if e > 180.0 - tol_deg {
+            out.push(SingularFace::ElbowFolded);
+        }
+    }
+    out
+}
+
 /// 一个收敛解。
 #[derive(Debug, Clone, PartialEq)]
 pub struct IkSolution {
@@ -97,12 +209,23 @@ pub enum IkError {
         seeds_tried: usize,
         best_pos_mm: f64,
         best_ori_deg: f64,
+        /// **残差最小的那颗种子落在哪些奇异面上**（空 = 不在任何面上）。
+        ///
+        /// 与 [`IkError::NotConverged::faces`] 同一口径。为什么 `Unreachable` 也要：
+        /// 这是**实际最常出现的失败**（全部种子都炸），不带面信息的话调用方仍然
+        /// 只知道「不可达」，分不出「真够不着」与「够得着但卡在奇异上」。
+        faces: Vec<SingularFace>,
     },
     /// 迭代没有把残差压下去（多半是模型病态/奇异附近）。
     NotConverged {
         iterations: usize,
         pos_err_mm: f64,
         ori_err_deg: f64,
+        /// **最近的种子落在哪些奇异面上**（空 = 不在任何面上，那就是真的病态）。
+        ///
+        /// 为什么带出来：不同奇异面要**放开不同自由度**才对——腕部奇异只固定
+        /// `J4±J6`，肘奇异是 J2/J3 沿臂方向连续。不分类就只能报「不收敛」。
+        faces: Vec<SingularFace>,
     },
     /// 收敛了，但**每个解都超出关节限位**（真机上不可用）。
     ///
@@ -119,18 +242,44 @@ impl fmt::Display for IkError {
                 seeds_tried,
                 best_pos_mm,
                 best_ori_deg,
-            } => write!(
-                f,
-                "no seed converged ({seeds_tried} tried); best residual {best_pos_mm:.3}mm / {best_ori_deg:.3}deg"
-            ),
+                faces,
+            } => {
+                write!(
+                    f,
+                    "no seed converged ({seeds_tried} tried); best residual {best_pos_mm:.3}mm / {best_ori_deg:.3}deg"
+                )?;
+                if faces.is_empty() {
+                    Ok(())
+                } else {
+                    let names: Vec<&str> = faces.iter().map(|x| x.as_str()).collect();
+                    write!(
+                        f,
+                        " (best seed sits on singular face(s): {})",
+                        names.join(", ")
+                    )
+                }
+            }
             IkError::NotConverged {
                 iterations,
                 pos_err_mm,
                 ori_err_deg,
-            } => write!(
-                f,
-                "not converged after {iterations} iterations; residual {pos_err_mm:.3}mm / {ori_err_deg:.3}deg"
-            ),
+                faces,
+            } => {
+                write!(
+                    f,
+                    "not converged after {iterations} iterations; residual {pos_err_mm:.3}mm / {ori_err_deg:.3}deg"
+                )?;
+                if faces.is_empty() {
+                    write!(f, " (no singular face — ill-conditioned model)")
+                } else {
+                    let names: Vec<&str> = faces.iter().map(|x| x.as_str()).collect();
+                    write!(
+                        f,
+                        " (on singular face(s): {} — release the DOF these faces lose)",
+                        names.join(", ")
+                    )
+                }
+            }
             IkError::OutsideLimits { found } => write!(
                 f,
                 "{found} solution(s) converged but all violate the joint limits"
@@ -157,6 +306,8 @@ pub fn solve(
     let seeds = seed_grid(options);
     let mut solutions: Vec<IkSolution> = Vec::new();
     let mut best = (f64::INFINITY, f64::INFINITY);
+    // 残差最小的那颗种子落在哪个奇异面上（跟着 best 一起更新）
+    let mut best_faces: Vec<SingularFace> = Vec::new();
 
     for seed in &seeds {
         // **一颗种子失败 ≠ 整个位姿无解**：位置残差已经压到 0、但姿态卡在 180° 的
@@ -167,10 +318,12 @@ pub fn solve(
             Err(IkError::NotConverged {
                 pos_err_mm,
                 ori_err_deg,
+                faces,
                 ..
             }) => {
                 if pos_err_mm < best.0 {
                     best = (pos_err_mm, ori_err_deg);
+                    best_faces = faces;
                 }
                 continue;
             }
@@ -178,6 +331,8 @@ pub fn solve(
         };
         if residual.0 < best.0 {
             best = residual;
+            // 这颗种子也失败 ⇒ 用它的面；成功了就不需要面信息
+            best_faces = Vec::new();
         }
         if let Some(sol) = maybe {
             let near = solutions
@@ -194,6 +349,7 @@ pub fn solve(
             seeds_tried: seeds.len(),
             best_pos_mm: best.0,
             best_ori_deg: best.1,
+            faces: best_faces,
         });
     }
     // 关节限位：收敛解逐条筛（不 clamp，避免在边界造出假解）。
@@ -285,6 +441,8 @@ pub fn solve_from_with_residual(
                 iterations: iteration,
                 pos_err_mm: pos_err,
                 ori_err_deg: ori_err,
+                // 这里拿不到模型（solve6 只看到 6×6 线性系统）⇒ 不猜面
+                faces: Vec::new(),
             });
         };
         for i in 0..6 {
@@ -300,6 +458,12 @@ pub fn solve_from_with_residual(
             iterations: options.max_iterations,
             pos_err_mm: last.0,
             ori_err_deg: last.1,
+            // 用**收敛到的最好那个姿态**判面：它离奇异越近，说明卡住的原因就是它
+            faces: classify_singular_faces(
+                &q,
+                model.geometry("elbow_angle_deg", &q),
+                SINGULAR_TOL_DEG,
+            ),
         })
     }
 }
@@ -625,5 +789,118 @@ mod tests {
         }
         // 奇异矩阵
         assert!(solve6([[0.0; 6]; 6], b).is_none());
+    }
+}
+
+#[cfg(test)]
+mod singular_tests {
+    use super::*;
+
+    /// 判据必须**用几何量**分开两个腕部奇异面：J5≈0 定 `J4+J6`、J5≈±180 定 `J4−J6`。
+    ///
+    /// 这两个面在数值求解器里表现一样（都压不下残差），只有几何判据能区分——
+    /// 而它们要**放开的方向不同**（和 vs 差）⇒ 分类错了就等于给错处方。
+    #[test]
+    fn wrist_poles_are_split_by_the_sign_of_cos_j5() {
+        // J5 = 0 ⇒ J4/J6 同向 ⇒ 只有和固定
+        let f =
+            classify_singular_faces(&[0.0, 30.0, 20.0, 10.0, 0.0, 40.0], None, SINGULAR_TOL_DEG);
+        assert!(f.contains(&SingularFace::WristPoleZero), "{f:?}");
+        assert!(!f.contains(&SingularFace::WristPolePi), "{f:?}");
+
+        // J5 = 180（-180 是同一个面）⇒ J4/J6 反向 ⇒ 只有差固定
+        for j5 in [180.0, -180.0, 179.8] {
+            let f =
+                classify_singular_faces(&[0.0, 30.0, 20.0, 10.0, j5, 40.0], None, SINGULAR_TOL_DEG);
+            assert!(
+                f.contains(&SingularFace::WristPolePi),
+                "J5={j5} 必须判成 pi 面：{f:?}"
+            );
+            assert!(!f.contains(&SingularFace::WristPoleZero), "{f:?}");
+        }
+
+        // 远离奇异 ⇒ 一个面都不该命中
+        let f =
+            classify_singular_faces(&[0.0, 30.0, 20.0, 10.0, 45.0, 40.0], None, SINGULAR_TOL_DEG);
+        assert!(f.is_empty(), "J5=45 不该判成奇异：{f:?}");
+    }
+
+    /// 腕部奇异的两个面都**只丢一个自由度**，且耦合的是 [J4, J6]。
+    #[test]
+    fn wrist_pole_faces_couple_j4_and_j6() {
+        for face in [SingularFace::WristPoleZero, SingularFace::WristPolePi] {
+            assert_eq!(face.coupled_joints(), Some([3, 5]), "{face:?}");
+            assert_eq!(face.lost_dof(), 1, "{face:?}");
+        }
+        // 肘部奇异不是「关节组合」歧义，而是沿臂方向的连续解
+        assert_eq!(SingularFace::ElbowExtended.coupled_joints(), None);
+        assert_eq!(SingularFace::ElbowFolded.coupled_joints(), None);
+    }
+
+    /// 肘奇异必须**用模型给的肘角**判，不能只看 J3≈0。
+    ///
+    /// M-900iB 的 J2 是四杆：J3=0 时手臂未必伸直（实测 def 链差 163mm）。
+    #[test]
+    fn elbow_faces_use_the_model_quantity_not_a_joint_angle_proxy() {
+        // J3=0 但模型说肘角 90°（臂是弯的）⇒ 不该判成肘奇异
+        let f = classify_singular_faces(
+            &[0.0, 0.0, 0.0, 0.0, 45.0, 0.0],
+            Some(90.0),
+            SINGULAR_TOL_DEG,
+        );
+        assert!(f.is_empty(), "肘角 90° 不是奇异：{f:?}");
+
+        // 模型说肘角 ≈0（完全伸展）⇒ 判伸展
+        let f = classify_singular_faces(
+            &[0.0, 0.0, 0.0, 0.0, 45.0, 0.0],
+            Some(0.2),
+            SINGULAR_TOL_DEG,
+        );
+        assert!(f.contains(&SingularFace::ElbowExtended), "{f:?}");
+
+        // 模型说肘角 ≈180（完全折叠）⇒ 判折叠
+        let f = classify_singular_faces(
+            &[0.0, 0.0, 0.0, 0.0, 45.0, 0.0],
+            Some(-179.8),
+            SINGULAR_TOL_DEG,
+        );
+        assert!(f.contains(&SingularFace::ElbowFolded), "{f:?}");
+
+        // 不给肘角 ⇒ 只判腕部，**不猜**肘部
+        let f = classify_singular_faces(&[0.0, 0.0, 0.0, 0.0, 45.0, 0.0], None, SINGULAR_TOL_DEG);
+        assert!(f.is_empty(), "没给肘角时不许猜肘奇异：{f:?}");
+    }
+
+    /// 多个面可以同时命中（肩/腕同时奇异是真实存在的姿态）。
+    #[test]
+    fn several_faces_can_apply_at_once() {
+        let f =
+            classify_singular_faces(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0], Some(0.1), SINGULAR_TOL_DEG);
+        assert!(f.contains(&SingularFace::WristPoleZero), "{f:?}");
+        assert!(f.contains(&SingularFace::ElbowExtended), "{f:?}");
+        assert_eq!(f.len(), 2, "{f:?}");
+    }
+
+    /// `NotConverged` 的 Display 必须把面写出来（否则「不收敛」还是糊涂账）。
+    #[test]
+    fn the_not_converged_message_names_the_face() {
+        let e = IkError::NotConverged {
+            iterations: 200,
+            pos_err_mm: 12.0,
+            ori_err_deg: 3.0,
+            faces: vec![SingularFace::WristPoleZero],
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("wrist_pole_j5_zero"), "{msg}");
+        assert!(msg.contains("release the DOF"), "{msg}");
+
+        // 不在任何面上 ⇒ 必须说「病态」而不是甩锅给奇异
+        let e2 = IkError::NotConverged {
+            iterations: 200,
+            pos_err_mm: 12.0,
+            ori_err_deg: 3.0,
+            faces: Vec::new(),
+        };
+        assert!(e2.to_string().contains("ill-conditioned"), "{e2}");
     }
 }

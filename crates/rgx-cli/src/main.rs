@@ -3186,7 +3186,32 @@ fn kin_ik(args: &[&str]) -> ExitCode {
                         return ExitCode::SUCCESS;
                     }
                     Ok(None) => {
-                        eprintln!("IK FAILED from the given seed (no convergence)");
+                        // `(None, residual)` = 残差明显大于容差 ⇒ 这颗种子够不着。
+                        // **必须把残差与奇异面报出来**：只说「no convergence」等于不给处方。
+                        // 奇异面由 `ik::classify_singular_faces` 按几何判（腕部 J5≈0/±180、
+                        // 肘部完全伸展/折叠），不同面要放开不同自由度。
+                        // 只判**腕部**（种子是我们自己给的关节角，不依赖模型）；
+                        // 肘部判据需要模型给的 `elbow_angle_deg` ⇒ 这里传 None 就**不猜**。
+                        let faces = rgx_kin::ik::classify_singular_faces(
+                            &seed,
+                            None,
+                            rgx_kin::ik::SINGULAR_TOL_DEG,
+                        );
+                        let names: Vec<&str> = faces.iter().map(|f| f.as_str()).collect();
+                        eprintln!(
+                            "IK FAILED from the given seed: residual too large to be a numerical miss (seed=[{:.3}, {:.3}, {:.3}, {:.3}, {:.3}, {:.3}])",
+                            seed[0], seed[1], seed[2], seed[3], seed[4], seed[5]
+                        );
+                        if names.is_empty() {
+                            eprintln!(
+                                "  seed is not on a singular face ⇒ genuinely out of reach from this branch (try another seed or check the pose)"
+                            );
+                        } else {
+                            eprintln!(
+                                "  seed sits on singular face(s): {} ⇒ one DOF is lost there; nudge J5 off 0/±180 (wrist pole) or move off the arm line (elbow) before solving",
+                                names.join(", ")
+                            );
+                        }
                         return ExitCode::FAILURE;
                     }
                     Err(e) => {
