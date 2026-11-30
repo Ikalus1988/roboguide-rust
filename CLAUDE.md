@@ -3,12 +3,26 @@
 > 多 agent / 多会话协作细则见 **[docs/agent-sop.md](docs/agent-sop.md)**（SOP 手册）。
 > 本文件只放硬规则；细则、流程、速查表都在 SOP 里。
 
-## 动手前必读（顺序固定）
+## 动手前必读（顺序固定）—— **跑一遍 `scripts/preflight.sh`，不要只靠读**
+
+```bash
+bash scripts/preflight.sh              # 开工：三件套/最新 handoff/git 状态/issue 认领/记忆约定
+bash scripts/preflight.sh --closing    # 收尾：多查「改了 crates ⇒ 该跑哪道门」+ handoff 日期 + Refs
+```
+
+> **为什么写成一个脚本**（2026-12-01 自曝）：这些约定原先只写在文档里，结果那一轮会话
+> 连续漏了五件——14 笔提交 0 次带 issue 号、改了 13 个 `rgx-kin` 文件一次没跑运动学门、
+> `memory/YYYY-MM-DD.md` 与 `PROGRESS.md` 都不存在、MisakaNet 遇错一次没查。
+> 根因不是记性，是**没有任何机器检查**：光读文档，人和 agent 都会在第一个具体技术问题
+> 出现后把它挤到背景里。⇒ 凡是要"记得做"的事，必须有能跑出 PASS/FAIL 的检查点。
 
 1. [docs/plan.md](docs/plan.md) —— P0-P3 时间线与里程碑
 2. [docs/acceptance-gates.md](docs/acceptance-gates.md) —— 门禁判据（G0-G3）真源
 3. [docs/repo-boundaries.md](docs/repo-boundaries.md) —— 边界协议（真源唯一）：
    pc2kl3 / tp_sm / tpLs.js 均为**引用不合并**，各有归属仓库
+
+**提交要挂载 issue**：改 `crates/` 的提交在 body 末尾带 `Refs: #2`
+（[docs/commit-convention.md](docs/commit-convention.md)）。`preflight.sh --closing` 第 ⑨ 项会查。
 
 ## 红线（违者回滚）
 

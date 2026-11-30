@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# 开工自检（SOP §1 开场五步 + AGENTS.md 的三条记忆约定）—— **可执行，不靠记性**。
+#
+# ## 为什么要有这个脚本（2026-12-01 自曝）
+#
+# 那一轮会话里我连续漏了五件事，全是「文档写了、但没人检查」：
+#   1. SOP §1.5「认领任务：在挂载 issue 下留一行」—— 14 笔提交，0 次带 issue 号；
+#   2. SOP §1.1「读 CLAUDE.md → plan → gates → boundaries」—— 没读，凭记忆干；
+#   3. CLAUDE.md「改运动学 → 必跑金标准差分」—— 改了 13 个 rgx-kin 文件，0 次跑；
+#   4. AGENTS.md「Daily notes: memory/YYYY-MM-DD.md」—— 当天笔记不存在；
+#   5. AGENTS.md「Progress: PROGRESS.md」—— 文件不存在；
+#   6. AGENTS.md「misakanet 遇错先查」—— 多次报错，一次没查。
+#
+# 根因不是「忘了」，是**这些约定没有任何机器检查**：光读一遍文档，
+# 人（和 agent）都会在第一个具体问题出现后把它挤到背景里。
+# ⇒ 把「开工/收尾要确认的事」变成一个能跑出 PASS/FAIL 的脚本。
+#
+# 用法：
+#   bash scripts/preflight.sh            # 开工前
+#   bash scripts/preflight.sh --closing  # 收尾前（多查提交/落卷/handoff 日期）
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO" || exit 2
+CLOSING=0
+[ "${1:-}" = "--closing" ] && CLOSING=1
+
+HOME_DIR="$(cd "$REPO/.." && pwd)"
+DATE_SH="$(date +%F)"
+fail=0
+warn=0
+
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; fail=$((fail + 1)); }
+note() { printf '  \033[33m!\033[0m %s\n' "$*"; warn=$((warn + 1)); }
+sec()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+sec "① SOP §1.1 三件套 + 硬规则入口（存在性；读没读只有自己知道，但先确认文件在）"
+for f in CLAUDE.md docs/plan.md docs/acceptance-gates.md docs/repo-boundaries.md docs/agent-sop.md; do
+    if [ -f "$f" ]; then ok "$f"; else bad "$f 缺失"; fi
+done
+
+sec "② SOP §1.2 最新 handoff（必须是**当日或最近**的那一份）"
+latest=$(ls -1 docs/handoff-*.md 2>/dev/null | sort | tail -1)
+if [ -n "$latest" ]; then
+    ok "最新 handoff: $latest"
+    # handoff 日期与今天差几天
+    hd=$(basename "$latest" .md | sed 's/handoff-//')
+    if [ "$hd" = "$DATE_SH" ]; then
+        ok "handoff 日期 = 今天（$DATE_SH）"
+    else
+        note "最新 handoff 是 $hd，今天 $DATE_SH ⇒ 本会话的活要么写进 $latest 的续节，要么新建 docs/handoff-$DATE_SH.md（SOP §7）"
+    fi
+else
+    bad "docs/ 里没有 handoff 文件"
+fi
+
+sec "③ SOP §1.3 git 状态（有没有别人未推/未收的活）"
+# ⚠ 本脚本常在 WSL 里跑（Rust 工具链只在 WSL），而 WSL 的 git 会把 CRLF/权限
+# 判成「134 个修改」—— Windows 侧同一条命令只报 1 个。**用 `-c core.autocrlf=false`
+# + 只数真实差异**，否则每次开工都会误报「工作区脏」，久而久之提醒就被无视了
+# （这正是 2026-12-01 那次漏检的一个同源毛病：假信号会训练人忽略真信号）。
+dirty=$(git -c core.autocrlf=false -c core.fileMode=false status --porcelain 2>/dev/null | grep -v '^?? ' | wc -l | tr -d ' ')
+if [ "$dirty" = "0" ]; then ok "工作区干净"; else note "工作区有 $dirty 个未提交变更："; git status --short | head -5 | sed 's/^/      /'; fi
+up=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)
+if [ -n "$up" ]; then
+    ab=$(git rev-list --left-right --count HEAD..."$up" 2>/dev/null | awk '{print "ahead="$1" behind="$2}')
+    ok "跟踪 $up（$ab）"
+else
+    note "当前分支没有 upstream"
+fi
+other=$(git branch -a --format='%(refname:short)' | grep -v -E '^\*|^main$|origin/HEAD' | head -5)
+[ -n "$other" ] && note "还有别的分支/worktree（确认没有未收的活）：$(echo "$other" | tr '\n' ' ')"
+
+sec "④ SOP §1.5 任务认领（挂载 issue）"
+if git log --oneline -20 2>/dev/null | grep -qE '#[0-9]+'; then
+    ok "最近 20 笔提交里有 issue 号"
+else
+    note "最近 20 笔提交**都没有 issue 号** ⇒ SOP §1.5/§2 要求先认领挂载 issue 再动手"
+fi
+
+sec "⑤ AGENTS.md 记忆约定（三条都要有实体文件）"
+if [ -f "$HOME_DIR/memory/$DATE_SH.md" ]; then
+    ok "今日笔记 memory/$DATE_SH.md"
+else
+    note "缺今日笔记 memory/$DATE_SH.md（AGENTS.md: daily notes = 当天发生了什么）"
+fi
+if [ -f "$REPO/PROGRESS.md" ]; then
+    ok "PROGRESS.md"
+else
+    note "缺 PROGRESS.md（AGENTS.md: 由 skill progress-memory 维护，会话启动 status / 收尾 checkpoint）"
+fi
+if [ -d "$HOME_DIR/memory/lessons" ]; then
+    n=$(ls -1 "$HOME_DIR/memory/lessons"/*.md 2>/dev/null | wc -l | tr -d ' ')
+    ok "memory/lessons/（$n 个 lesson）"
+else
+    note "缺 memory/lessons/"
+fi
+
+sec "⑥ 仓内 COM 调用点（ADR-001/ADR-005 减债指标；只降不升）"
+com=$(grep -rc 'Dispatch("FRRobot' scripts/*.py 2>/dev/null | grep -v ':0' | wc -l | tr -d ' ')
+if [ "$com" -le 1 ]; then ok "COM 入口 = $com（基线 1）"; else bad "COM 入口 = $com > 1（ADR-005 要求只降不升）"; fi
+
+sec "⑦ Python 占比（ADR-005：只降不升）"
+py=$(find scripts -name '*.py' -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')
+rs=$(find crates -name '*.rs' -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')
+if [ "$rs" -gt 0 ]; then
+    printf '  python=%s rust=%s → 占比 %.1f%%（基线 22.1%%）\n' "$py" "$rs" "$(awk -v a="$py" -v b="$rs" 'BEGIN{print a*100/(a+b)}')"
+fi
+
+if [ "$CLOSING" = "1" ]; then
+    sec "⑧ 收尾：本轮改过什么、该跑哪道门（CLAUDE.md 门禁底线）"
+    # 基准：给出了 BASE 就用它，否则用**上一个 tag/远端分支合并基**
+    # ⚠ 不要用 `origin/main...HEAD` 当默认：未提交时它恒为空 ⇒ 「本轮没改 crates/」
+    # 会假绿（2026-12-01 实测踩到，脚本当场报了一句错的「不触发门」）。
+    base="${BASE:-$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~10)}"
+    changed=$( { git diff --name-only "$base"...HEAD 2>/dev/null || true;                  git diff --name-only HEAD 2>/dev/null || true;                  git diff --cached --name-only 2>/dev/null || true; } | sort -u )
+    if echo "$changed" | grep -q '^crates/rgx-fmt/'; then
+        note "改了 rgx-fmt ⇒ **必跑 tpLs.js 对拍**（G1.1 零丢失口径）"
+    fi
+    if echo "$changed" | grep -q '^crates/rgx-kin/'; then
+        note "改了 rgx-kin ⇒ **必跑金标准差分**（rgx golden selfcheck）+ 真数据 FK 复验"
+    fi
+    if echo "$changed" | grep -q '^crates/rgx-geom/'; then
+        note "改了 rgx-geom ⇒ **必跑 G2.1 的 20/20**（自研窄相仍然是判据真源）"
+    fi
+    if ! echo "$changed" | grep -qE '^crates/'; then
+        ok "本轮没改 crates/ ⇒ 不触发运动学/格式门"
+    fi
+
+    sec "⑨ 收尾：改 crates/ 的提交有没有带 Refs 挂载 issue（docs/commit-convention.md）"
+    if echo "$changed" | grep -qE '^crates/'; then
+        base_hint="${BASE_HINT:-eccb79e}"
+        missing=$(git log --format='%H' "$base_hint"..HEAD -- crates/ 2>/dev/null | while read -r c; do
+            if ! git log -1 --format='%(trailers:key=Refs)' "$c" | grep -q .; then
+                git log -1 --format='      %h %s' "$c"
+            fi
+        done)
+        if [ -n "$missing" ]; then
+            note "以下提交改了 crates/ 但**没带 Refs 挂载 issue**（docs/commit-convention.md）："
+            echo "$missing" | head -8
+        else
+            ok "改 crates/ 的提交都带了 Refs"
+        fi
+    else
+        ok "本轮没改 crates/ ⇒ 不要求 Refs"
+    fi
+
+    sec "⑩ 收尾：handoff 是否按当日日期落卷"
+    if [ -f "docs/handoff-$DATE_SH.md" ]; then
+        ok "docs/handoff-$DATE_SH.md 存在"
+    else
+        note "缺 docs/handoff-$DATE_SH.md（SOP §7：文件按**当日**日期；跨零点要拆）"
+    fi
+fi
+
+sec "结果"
+if [ "$fail" -gt 0 ]; then
+    printf '  \033[31mFAIL\033[0m：%d 条硬缺失、%d 条提醒\n' "$fail" "$warn"
+    exit 1
+fi
+if [ "$warn" -gt 0 ]; then
+    printf '  \033[33mPASS（带 %d 条提醒）\033[0m：没有硬缺失，但提醒项要看一眼再开工/收尾\n' "$warn"
+else
+    printf '  \033[32mPASS\033[0m：开工/收尾清单全过\n'
+fi

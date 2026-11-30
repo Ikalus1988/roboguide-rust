@@ -1,0 +1,50 @@
+# 行尾统一（2026-12-01 加，原因见下）
+#
+# ## 为什么需要这个文件
+#
+# 本仓的 Rust 工具链**只在 WSL**（Windows 侧没有 cargo），而编辑/提交主要在 Windows。
+# 没有 `.gitattributes` 时行尾完全由各机 `core.autocrlf` 决定：
+#
+#   · Windows 侧 `autocrlf=true` ⇒ 工作区是 CRLF、仓库是 LF；
+#   · WSL 侧 `autocrlf=false`  ⇒ 工作区是 LF。
+#
+# ⇒ 同一个 commit，在 Windows 看工作区干净、在 WSL 看**133 个文件都"改了"**
+#   （`git diff --numstat` 里每个文件增删行数完全相同，如 `52 52` = 纯行尾转换）。
+#
+# 危害不是"报错"而是**噪音训练**：开工自检每次都报一堆假变更，久了提醒就被无视 ——
+# 而真变更也混在里面（2026-12-01 自曝那次漏检的一部分同源毛病）。
+#
+# ⇒ 显式声明：**仓库里一律 LF**，Windows 侧也按 LF checkout。
+#   这样两侧一致，`git status` 在哪儿看都一样。
+* text=auto eol=lf
+
+# 二进制/生成物明确排除（避免被当文本转换）
+*.csb   binary
+*.glb   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.xlsx  binary
+*.docx  binary
+*.pptx  binary
+*.pdf   binary
+Cargo.lock linguist-generated=true
+
+# ----- 数据政策兜底（真源在 D:\roboguide-rust-data\，永不入库）-----
+# 这里只做"万一被 add 了也标成二进制、别做行尾转换"的兜底；
+# 真正的拦截是 .gitignore + 提交前横扫，不靠这几行。
+*.sv   binary
+*.pc   binary
+*.tp   binary
+*.vr   binary
+*.cmosimg binary
+*.frw  binary
+
+# ----- Windows 脚本要 CRLF -----
+# .ps1 / .bat / .cmd 在 PowerShell 里对 LF 容忍但个别工具会出怪问题；
+# 这几个扩展名显式保留 CRLF（它们不是 Rust 侧文件，不参与 WSL 工具链）。
+*.ps1  text eol=crlf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf

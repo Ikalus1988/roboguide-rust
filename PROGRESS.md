@@ -1,0 +1,90 @@
+# PROGRESS — rgx（roboguide-rust）
+
+> 进度记忆单一真相源，由 **progress-memory 外挂**（`.agents/skills/progress-memory-1.0.0/`）维护。
+> 约定：**会话启动读本文件恢复进度；会话收尾用 `scripts/progress_memory.py checkpoint` 追加时间线。**
+
+## 当前任务
+
+- **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构
+- **进度**: G3.1 两半均闭合；ADR-005 减债三轮（Python 22.1%）；泛化门 117/156
+- **下一步**: ADR-004 条款① `parry3d` 可选后端（缺口真实：无穿透深度/连续距离）
+- **上次更新**: 2026-12-01
+- **交接文档**: `docs/handoff-2026-12-01.md`（12-01）+ `docs/handoff-2026-11-30.md`（11-30，到 §六）
+
+## 里程碑
+
+### 已完成 ✅
+
+- ✅ G1.1/G1.2 格式层（1162 对 .ls、527 个 .tp 对拍零丢失）
+- ✅ G2.1 碰撞判对 20/20（自研窄相）
+- ✅ **G3.1① FK 精度**：def 链零拟合参数，1226 个独立点 **1226/1226** 过门
+- ✅ **G3.1② 选解一致率**：**独立留出** train 44 拟合 → test 32 验，**32/32 = 100%**（8/8 切分稳定）
+- ✅ 多机型泛化门：**117/156** 零位 FK 通过、0 未归类失败（基线脚本 `scripts/def_coverage_gate.sh`）
+- ✅ ADR-005 减债三轮：`config_fit` / `gen_bulk_poses` / `fit_equiv_model` 下沉 Rust；
+  Python 占比 29.3% → **22.1%**；仓内 COM 入口 59 → **1**
+- ✅ ADR-004 条款②落地：`ik::SingularFace` 奇异面分类
+
+### 待办
+
+- [ ] **ADR-004 条款①**：`parry3d` 可选后端（`--features parry-backend`）
+  —— 纪律：G2.1 的 20/20 仍走自研窄相，parry 只出「最小距离/穿透深度」，两路同夹具对拍
+- [ ] **`$PR[n]` 结构化读取**（等 roboguide-mcp；真程序体检 12/13 → 13/13）
+- [ ] ADR-004 条款③：`rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子，优先级最低）
+- [ ] 构型字母的真机语义（要真机手册/真机样本，**虚拟控制器证不了**）
+- [ ] `kin_calib_sample.py`（1743 行）迁移 roboguide-mcp（**已知违例**，等 mcp 长出
+      「批量摆姿 + 到位回读 + 续跑」编排）
+
+## 关键状态快照（2026-12-01）
+
+- **2026-12-01 复核**：`cargo test --workspace` **282 passed / 21 套件**；
+  fmt + clippy `-D warnings` 全绿
+- **2026-12-01 复核**：G3.1① 真数据 **1226/1226**（def 链，`kin selrate --model-only`）；
+  G3.1② 独立留出 **32/32**
+- **2026-12-01 复核**：泛化门 **117 通过 / 38 按轴数拒绝 / 1 结构缺失 / 0 未归类失败**
+- **2026-12-01 复核**：`scripts/*.py` 7709 行 vs `crates/*.rs` 27650 行（**21.8%**）；
+  COM 入口 = 1（`scripts/rgx_com.py`）
+- ⚠ **真金标准 `D:oboguide-rust-data\golden` 本机不存在**（真源在采集机）
+  ⇒ 「真金标准差分」本机跑不了，只能跑 `golden_synth.json` 管道自检 + 真数据 FK
+
+## 关键文件与备份
+
+- 数据真源（**永不入库**）：`D:oboguide-rust-data\`
+  - `kin_calib/`：330L 1226 点到位集、280L 76 点、等效模型 JSON
+  - `workcells_backup/`：ROBOGUIDE 工位备份与真产线 `.LS`
+- 机器人库（厂商数据，不入库）：`C:\ProgramData\FANUC\ROBOGUIDE\Robot Library\`（156 个 def）
+- 构建缓存：`CARGO_TARGET_DIR=/mnt/d/rgx-target`（**C 盘紧张，别建在仓内**）
+
+## 恢复指引（快速回到工作状态）
+
+```bash
+# ① 开工自检（SOP §1 + AGENTS.md 三条记忆约定，可执行）
+bash scripts/preflight.sh
+
+# ② 两道真数据门（改 rgx-kin 后必跑）
+RGX_BIN=/mnt/d/rgx-target/debug/rgx bash scripts/def_coverage_gate.sh   # 泛化门 117
+RGX_BIN=/mnt/d/rgx-target/debug/rgx bash scripts/g31_2_holdout.sh        # G3.1② 独立留出
+
+# ③ 全量门禁
+cd /mnt/c/Users/Eric\ Jia/roboguide-rust
+export CARGO_TARGET_DIR=/mnt/d/rgx-target
+cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings   && cargo test --workspace
+
+# ④ 收尾
+bash scripts/preflight.sh --closing
+python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘要>"
+```
+
+## 环境与坑（踩过的，必读）
+
+- **Rust 工具链只在 WSL**（Windows 侧没有 cargo）⇒ 跨 shell 传参会被吃掉，
+  命令一律写进脚本文件再跑，别用 `$VAR` 穿过两层 shell
+- **WSL 的 git 会误报 133 个文件"已修改"**（纯 CRLF↔LF）⇒ 已在 2026-12-01 加
+  `.gitattributes`（`* text=auto eol=lf`）固定为 LF；`preflight.sh` 已按此口检验
+- **`cargo build` 别用仓内 `target/`**：一次全量构建 4.3G，C 盘曾因此只剩 3G
+  ⇒ 用 `CARGO_TARGET_DIR=/mnt/d/rgx-target`
+- **假失败与假通过一样危险**：`#[ignore]` 的真源测试若断言写错，会长期报假失败
+  ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
+
+## 进度时间线
+
+- 2026-12-01: 初始化 PROGRESS.md
