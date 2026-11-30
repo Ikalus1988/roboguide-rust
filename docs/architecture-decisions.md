@@ -157,7 +157,7 @@
 已满足但待搬（按价值排）：
 
 | ~~`config_fit.py`（682）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::config_fit` + `rgx kin cfit`；`selection_report.py` 改调 CLI；Python 版已删除 |
-| `gen_bulk_poses.py` | 786 | 采样计划生成 + 可达域过滤，已依赖 `rgx kin selrate` 的结论 ⇒ 判据在 Rust、规划在 Python 是错位的 |
+| `gen_bulk_poses.py` | 786 | 采样计划生成 + 可达域过滤，已依赖 `rgx kin selrate` 的结论 ⇒ 判据在 Rust、规划在 Python 是错位的（**下一顺位**） |
 | `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入 ⇒ schema 已稳定、被门禁用 |
 | `selection_report.py` | ~200 | 只是把 `rgx kin selrate --json` 渲染成人读 ⇒ 纯展示层 |
 
