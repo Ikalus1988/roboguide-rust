@@ -126,13 +126,14 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (moves, notes) = match crate::load_moves(spec, opts.assume_seconds, Some(&model)) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-    };
+    let (moves, notes, unresolved) =
+        match crate::load_moves(spec, opts.assume_seconds, Some(&model)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        };
 
     let dt_s = opts.dt_ms / 1000.0;
     if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -429,6 +430,10 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             "exit_code": exit,
             "calibrated": false,
             "notes": notes,
+            // 取值在控制器（PR/偏移）而被跳过的运动语句：结论只覆盖剩下那些条。
+            "unresolved": unresolved.iter().map(|u| serde_json::json!({
+                "line": u.line_no, "raw": u.raw, "reason": u.reason,
+            })).collect::<Vec<_>>(),
             "sections": {
                 "reach": {
                     "status": reach.status.as_str(),

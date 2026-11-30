@@ -417,6 +417,8 @@ struct SampleRun {
     bbox_min: [f64; 3],
     bbox_max: [f64; 3],
     notes: Vec<String>,
+    /// 取值在控制器（PR/偏移）而被跳过的运动语句（见 `crate::Unresolved`）。
+    unresolved: Vec<crate::Unresolved>,
     points: Vec<[f64; 3]>,
 }
 
@@ -436,7 +438,8 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
         Some(m) => Some(crate::kin_resolve_model(m)?),
         None => None,
     };
-    let (moves, notes) = crate::load_moves(std::path::Path::new(&path), assume, model.as_ref())?;
+    let (moves, notes, unresolved) =
+        crate::load_moves(std::path::Path::new(&path), assume, model.as_ref())?;
     let cnt = match args.get("cnt").and_then(|v| v.as_str()).unwrap_or("reject") {
         "stop" => rgx_kin::traj::CntPolicy::StopAtTarget,
         "reject" => rgx_kin::traj::CntPolicy::Reject,
@@ -478,6 +481,7 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
         bbox_min,
         bbox_max,
         notes,
+        unresolved,
         points,
     })
 }
@@ -492,6 +496,9 @@ fn tool_sample_program(args: &Value) -> Result<Value, String> {
         "first_sample": run.rows.first(),
         "last_sample": run.rows.last(),
         "notes": run.notes,
+        "unresolved": run.unresolved.iter().map(|u| json!({
+            "line": u.line_no, "raw": u.raw, "reason": u.reason,
+        })).collect::<Vec<_>>(),
         "fk_calibrated": false,
     }))
 }

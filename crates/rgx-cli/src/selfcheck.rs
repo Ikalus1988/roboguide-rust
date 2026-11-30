@@ -252,7 +252,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (moves, notes) = match crate::load_moves(spec, assume_seconds, Some(&model)) {
+    let (moves, notes, unresolved) = match crate::load_moves(spec, assume_seconds, Some(&model)) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -261,6 +261,13 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
     };
     for note in &notes {
         println!("note: {note}");
+    }
+    for u in &unresolved {
+        let at = match u.line_no {
+            Some(n) => format!("line {n}"),
+            None => "line ?".to_string(),
+        };
+        println!("unresolved: {at}: {} ({})", u.raw, u.reason);
     }
 
     // 逐段采样，并保证每个采样都有 joints（L/C 段用 IK 补，种子取上一段末端）。
@@ -327,6 +334,10 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             "check_adjacent": check_adjacent,
             "ik_filled_samples": ik_filled,
             "clear": report.is_clear(),
+            // 取值在控制器（PR/偏移）而被跳过的运动语句：结论只覆盖剩下那些条。
+            "unresolved": unresolved.iter().map(|u| serde_json::json!({
+                "line": u.line_no, "raw": u.raw, "reason": u.reason,
+            })).collect::<Vec<_>>(),
             "hits": report.hits.iter().map(|h| serde_json::json!({
                 "a_link": h.a_link, "b_link": h.b_link,
                 "samples": h.samples, "first_sample": h.first_sample,

@@ -1738,7 +1738,7 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
         },
         None => None,
     };
-    let (moves, notes) = match load_moves(spec, assume_seconds, model.as_ref()) {
+    let (moves, notes, unresolved) = match load_moves(spec, assume_seconds, model.as_ref()) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -1815,6 +1815,13 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
     );
     if model.is_some() {
         println!("note: J 运动的 TCP 由 FK 推出，运动学尚未与 ROBOGUIDE 校准（issue #2 S4）");
+    }
+    for u in &unresolved {
+        let at = match u.line_no {
+            Some(n) => format!("line {n}"),
+            None => "line ?".to_string(),
+        };
+        println!("unresolved: {at}: {} ({})", u.raw, u.reason);
     }
     ExitCode::SUCCESS
 }
@@ -1944,7 +1951,31 @@ fn kin_resolve_model(spec: &str) -> Result<rgx_kin::model::RobotModel, String> {
 struct LsMoves {
     moves: Vec<rgx_kin::traj::Move>,
     notes: Vec<String>,
+    /// 因**取值在控制器**而无法定位目标的运动语句（`PR[n]` / `Tool_Offset`）。
+    ///
+    /// 这些不是解析失败：`.ls` 里根本没有那个值（`$PR` 在控制器）。
+    /// 为什么**跳过而不是整程序报错**（2026-11-30 实测真实产线程序）：
+    /// `PICK_MP01F.LS`（M-900iB/280L，13 条运动）里**只有第 1 条**用 `J PR[10]`，
+    /// 剩下 12 条全都能算 —— 一条报错就把整个程序挡在门外，Agent 拿不到任何
+    /// 可达性/碰撞结论，也就无法自己闭环。⇒ 跳过并**逐条列出**，
+    /// 让“没算的部分”和“算了的部分”在报告里分得开（同 `rgx-geom` 的
+    /// `frames_missing_link` 纪律：没算要说清）。
+    unresolved: Vec<Unresolved>,
 }
+
+/// 一条「取值在控制器」而算不了的运动语句。
+#[derive(Debug, Clone)]
+struct Unresolved {
+    /// 程序里的行号（`/MN` 段里的编号，未知时 `None`）。
+    line_no: Option<u32>,
+    /// 原文（两侧空白裁掉）。
+    raw: String,
+    /// 为什么算不了（`PR` 寄存器号 / 偏移类型）。
+    reason: String,
+}
+
+/// `load_moves` 的返回：(运动段, notes, 被跳过的语句)。
+type LoadedMoves = (Vec<rgx_kin::traj::Move>, Vec<String>, Vec<Unresolved>);
 
 /// 前一条运动留下的末端状态。
 #[derive(Clone, Copy)]
@@ -1986,6 +2017,7 @@ fn moves_from_ls(
 
     let mut moves = Vec::new();
     let mut notes = Vec::new();
+    let mut unresolved: Vec<Unresolved> = Vec::new();
     let mut prev: Option<EndState> = None;
     let mut framed_positions = 0usize;
     let mut pending_via: Option<rgx_fmt::ls::PosRef> = None;
@@ -1995,21 +2027,33 @@ fn moves_from_ls(
         let StatementKind::Motion(m) = &st.kind else {
             continue;
         };
-        // 位置寄存器：值在控制器（$PR），.ls 里没有 → 不猜
+        // 位置寄存器：值在控制器（$PR），.ls 里没有 ⇒ **这一条跳过并记账**，
+        // 不因为一条就丢掉整个程序（真实产线里 `J PR[n]` 常只占第一条）。
         if let Some(pr) = m.pos_refs.iter().find(|r| r.reg) {
-            return Err(format!(
-                "位置寄存器 PR[{}] 的值不在 .ls 里（需要控制器读 $PR），无法定位目标：{}",
-                pr.index,
-                st.raw.trim()
-            ));
+            unresolved.push(Unresolved {
+                line_no: stmts_line_no(st),
+                raw: st.raw.trim().to_string(),
+                reason: format!(
+                    "位置寄存器 PR[{}] 的值在控制器（$PR），.ls 里没有",
+                    pr.index
+                ),
+            });
+            // 圆弧续行状态不能跨过被跳过的语句继续生效
+            pending_via = None;
+            prev = None;
+            continue;
         }
-        // 目标偏移（Tool_Offset/Offset 带 PR）会改位姿，偏移量同样拿不到
+        // 目标偏移（Tool_Offset/Offset 带 PR）会改位姿，偏移量同样拿不到 ⇒ 同样跳过。
         let tail = m.rest.to_ascii_uppercase();
         if tail.contains("TOOL_OFFSET") || tail.contains("OFFSET") {
-            return Err(format!(
-                "运动语句带偏移（Tool_Offset/Offset，值来自 PR），无法定位目标：{}",
-                st.raw.trim()
-            ));
+            unresolved.push(Unresolved {
+                line_no: stmts_line_no(st),
+                raw: st.raw.trim().to_string(),
+                reason: "运动语句带偏移（Tool_Offset/Offset），偏移量来自 PR".to_string(),
+            });
+            pending_via = None;
+            prev = None;
+            continue;
         }
 
         // FANUC 的圆弧写成两行：`C P[3]` + `C P[4] speed term ;`。
@@ -2099,16 +2143,39 @@ fn moves_from_ls(
             framed_positions += 1;
         }
 
+        // 跨形态 IK 失败（位姿不可达/超限）**不中止整条链**：这恰恰是 `check`
+        // 要报出来的结论。实测真实产线程序 `PICK_MP01F.LS`（280L）里
+        // `P[6]=(3176.6,-515.7,1990.2)` 要求 3784mm 伸展，而 280L 的 def 链极限
+        // 只有 ~3300mm ⇒ 两套模型（def + 等价）都解不出。一条不可达就把 13 条
+        // 全丢掉，等于「体检报告因为一个病灶而整份作废」。
+        // ⇒ 记进 `unresolved`（带 IK 的最好残差当证据）并继续下一条。
+        macro_rules! try_ik {
+            ($target:expr, $hint:expr) => {{
+                let m = require_model(model, st.raw.trim(), "IK")?;
+                conversions += 1;
+                match ik_joints_near(m, $target, $hint) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        unresolved.push(Unresolved {
+                            line_no: stmts_line_no(st),
+                            raw: st.raw.trim().to_string(),
+                            reason: format!("IK 反解不出目标位姿（{e}）"),
+                        });
+                        // 跳过的位置未知 ⇒ 下一段的起点也不能假定是它。
+                        pending_via = None;
+                        prev = None;
+                        continue;
+                    }
+                }
+            }};
+        }
+
         let segment = match m.motion {
             MotionType::Joint => {
                 // 目标关节：位置记录自带关节就直接用；只有 XYZWPR 时用 IK 转（目标位姿）。
                 let to = match (to_rec.joints, to_rec.xyzwpr) {
                     (Some(j), _) => j,
-                    (None, Some(p)) => {
-                        let m = require_model(model, st.raw.trim(), "IK")?;
-                        conversions += 1;
-                        ik_joints_near(m, &pose_of(&p), prev_hint(prev, [0.0; 6]))?
-                    }
+                    (None, Some(p)) => try_ik!(&pose_of(&p), prev_hint(prev, [0.0; 6])),
                     (None, None) => {
                         return Err(format!("位置 P[{}] 既无关节也无 XYZWPR", to_rec.index));
                     }
@@ -2117,11 +2184,7 @@ fn moves_from_ls(
                 // 保证连续、不跳关节）。
                 let from = match prev {
                     Some(EndState::Joints(j)) => j,
-                    Some(EndState::Pose(p)) => {
-                        let m = require_model(model, st.raw.trim(), "IK")?;
-                        conversions += 1;
-                        ik_joints_near(m, &p, to)?
-                    }
+                    Some(EndState::Pose(p)) => try_ik!(&p, to),
                     None => {
                         notes.push(format!(
                             "第一条运动 {} 没有起点记录，按零长度处理（from = 目标）",
@@ -2254,7 +2317,29 @@ fn moves_from_ls(
             "程序里有 {frame_switches} 处 UTOOL_NUM/UFRAME_NUM 切换，但位置记录都是 UF0/UT0"
         ));
     }
-    Ok(LsMoves { moves, notes })
+    // 被跳过的语句必须**逐条**报出来（没算的部分不许默不作声）。
+    if !unresolved.is_empty() {
+        let mut lines = String::new();
+        for u in &unresolved {
+            let at = match u.line_no {
+                Some(n) => format!("第 {n} 行"),
+                None => "（行号未知）".to_string(),
+            };
+            lines.push_str(&format!("\n  · {at}：{}（{}）", u.raw, u.reason));
+        }
+        notes.push(format!(
+            "**{} 条运动语句被跳过**——取值在控制器（PR/偏移），.ls 里没有数字 ⇒ \
+             它们的目标位置未知，轨迹在跳过的位置前后**不连续**（本报告的可达性/碰撞结论 \
+             只覆盖剩下 {} 条）：{lines}",
+            unresolved.len(),
+            moves.len()
+        ));
+    }
+    Ok(LsMoves {
+        moves,
+        notes,
+        unresolved,
+    })
 }
 
 /// 跨形态转换需要模型；没给就报错并指明怎么给。
@@ -2269,6 +2354,22 @@ fn require_model<'a>(
             stmt.trim()
         )
     })
+}
+
+/// 从 `/MN` 语句原文里取行号（行首形如 `  16:`，或已裁过的 `16:`）。
+///
+/// 为什么要它：被跳过的运动语句要在报告里能**回指到源文件的那一行**，
+/// 否则 Agent 拿到的是一句原文、却不知道去程序里哪里找。
+fn stmts_line_no(st: &rgx_fmt::ls::Statement) -> Option<u32> {
+    let s = st.raw.trim_start();
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    if !s[digits.len()..].trim_start().starts_with(':') {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// 关节连续性提示：上一段是关节就用它，否则用回退值。
@@ -2346,7 +2447,7 @@ fn load_moves(
     spec: &Path,
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
-) -> Result<(Vec<rgx_kin::traj::Move>, Vec<String>), String> {
+) -> Result<LoadedMoves, String> {
     let is_ls = spec
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
@@ -2357,14 +2458,14 @@ fn load_moves(
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
         let conv = moves_from_ls(&ls, assume_seconds, model)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
-        return Ok((conv.moves, conv.notes));
+        return Ok((conv.moves, conv.notes, conv.unresolved));
     }
     let text = std::fs::read_to_string(spec)
         .map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
     let doc: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
     let moves = parse_moves(&doc).map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
-    Ok((moves, Vec::new()))
+    Ok((moves, Vec::new(), Vec::new()))
 }
 
 /// 障碍物网格：`{"vertices":[[x,y,z]...],"triangles":[[i,j,k]...]}` 或
@@ -2583,7 +2684,7 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
         },
         None => None,
     };
-    let (moves, notes) = match load_moves(spec, assume_seconds, model.as_ref()) {
+    let (moves, notes, unresolved) = match load_moves(spec, assume_seconds, model.as_ref()) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -2711,6 +2812,13 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                 })),
             })),
             "notes": notes,
+            // 取值在控制器（PR/偏移）而被跳过的运动语句：没算的部分要说清，
+            // 否则 Agent 会把「只验了 12/13 条」当成「13 条都过了」。
+            "unresolved": unresolved.iter().map(|u| serde_json::json!({
+                "line": u.line_no,
+                "raw": u.raw,
+                "reason": u.reason,
+            })).collect::<Vec<_>>(),
         });
         println!("{manifest}");
     } else {
@@ -3337,25 +3445,119 @@ mod tests {
         ));
     }
 
+    /// `PR[n]` / 偏移的目标在控制器里 ⇒ **这一条跳过并记账**，不中止整条链。
+    ///
+    /// 为什么要这么改（2026-11-30 真实产线实测）：`PICK_MP01F.LS`（280L，13 条运动）
+    /// 里只有第 1 条是 `J PR[10]`，其余 12 条都能算。原先一条就返回 `Err`
+    /// ⇒ 整份体检报告作废、Agent 拿不到任何可达性结论，闭环走不下去。
     #[test]
-    fn ls_position_register_and_offset_are_rejected() {
+    fn ls_position_register_and_offset_are_skipped_and_recorded_not_fatal() {
+        // 位置寄存器：跳过 + 记账，剩下的运动照算
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L PR[1] 200mm/sec FINE    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let conv = moves_from_ls(&ls, None, None).expect("PR target must not be fatal");
+        assert_eq!(conv.moves.len(), 1, "只有第 2 条能算");
+        assert_eq!(conv.unresolved.len(), 1, "跳过的必须逐条记账");
+        assert_eq!(conv.unresolved[0].line_no, Some(1), "要能回指源文件行号");
+        assert!(
+            conv.unresolved[0].reason.contains("PR[1]"),
+            "{}",
+            conv.unresolved[0].reason
+        );
+        assert!(
+            conv.notes.iter().any(|n| n.contains("1 条运动语句被跳过")),
+            "跳过的条数必须进 notes：{:?}",
+            conv.notes
+        );
+
+        // 偏移：同样跳过 + 记账（带一条能算的，证明不会中止整条链）
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L P[3] 200mm/sec FINE Tool_Offset,PR[2]    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let conv = moves_from_ls(&ls, None, None).expect("offset must not be fatal");
+        assert!(
+            conv.unresolved.iter().any(|u| u.reason.contains("偏移")),
+            "{:?}",
+            conv.unresolved
+                .iter()
+                .map(|u| &u.reason)
+                .collect::<Vec<_>>()
+        );
+
+        // 全被跳过 ⇒ 仍然要报错（一条能算的都没有，不该假装有结论）
         let src = synth_ls(
             CART_POS,
             "   1:  L PR[1] 200mm/sec FINE    ;
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("PR target must be rejected");
-        assert!(err.contains("PR[1]"), "{err}");
+        let err = moves_from_ls(&ls, None, None).expect_err("nothing samplable must error");
+        assert!(err.contains("没有可采样的运动语句"), "{err}");
+    }
 
+    /// Agent 实战闭环的核心行为：**一条不可达不许废掉整份体检报告**。
+    ///
+    /// 真实场景（2026-11-30 实测 `PICK_MP01F.LS`，M-900iB/280L，13 条运动）：
+    /// `P[6]=(3176.6,-515.7,1990.2)` 要求 3784mm 伸展，而 280L 极限 ~3300mm ⇒
+    /// **def 链与等效模型都解不出**。原先一条 IK 失败就 `?` 冒泡成 `Err`
+    /// ⇒ `rgx check` 直接退出、Agent 拿不到「11/13 可达」这个结论，闭环断在第一步。
+    /// ⇒ 现在记进 `unresolved`（带 IK 的最好残差当证据）并继续。
+    #[test]
+    fn an_unreachable_target_is_recorded_not_fatal_so_the_report_survives() {
+        let model = synth6_model();
+        // 可达点：由 FK 造（同一模型 ⇒ 一定有解）
+        let ok_pose = rgx_kin::fk::forward(&model, &[5.0, 10.0, -6.0, 8.0, -4.0, 12.0])
+            .expect("fk")
+            .tcp_pose();
+        // 不可达点：推到 100m 外（远超任何合成臂的臂展）
+        let pos = format!(
+            "P[9]{{
+   GP1:
+   UF : 0, UT : 0,
+   X = {:.6}, Y = {:.6}, Z = {:.6},
+   W = {:.6}, P = {:.6}, R = {:.6}
+}};
+P[10]{{
+   GP1:
+   UF : 0, UT : 0,
+   X = 100000.0, Y = 0.0, Z = 0.0,
+   W = 0.0, P = 0.0, R = 0.0
+}};
+",
+            ok_pose.x, ok_pose.y, ok_pose.z, ok_pose.w, ok_pose.p, ok_pose.r
+        );
+        // 第 1 条不可达、第 2 条可达：整条链必须活下来
         let src = synth_ls(
-            CART_POS,
-            "   1:  L P[3] 200mm/sec FINE Tool_Offset,PR[2]    ;
+            &pos,
+            "   1:  J P[10] 0.5sec FINE    ;
+   2:  J P[9] 0.5sec FINE    ;
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("offset must be rejected");
-        assert!(err.contains("偏移"), "{err}");
+        let conv = moves_from_ls(&ls, None, Some(&model)).expect("unreachable must not be fatal");
+        assert_eq!(conv.moves.len(), 1, "可达的那条必须被采到");
+        assert_eq!(conv.unresolved.len(), 1, "不可达的必须逐条记账");
+        assert_eq!(conv.unresolved[0].line_no, Some(1), "要能回指源文件行号");
+        assert!(
+            conv.unresolved[0].reason.contains("IK"),
+            "理由要说明是 IK 解不出：{}",
+            conv.unresolved[0].reason
+        );
+        // 证据必须带残差（「到底差多远」是判「真不可达」还是「模型错」的关键）
+        assert!(
+            conv.unresolved[0].reason.contains("residual"),
+            "要带 IK 的最好残差：{}",
+            conv.unresolved[0].reason
+        );
     }
 
     #[test]
