@@ -16,15 +16,25 @@
 //! `tests/robot_library.rs`。这条只是「与 CAD 数据自洽」，**不是**与 ROBOGUIDE 动起来的
 //! 一致性——那需要 S4 的控制器时段采样校准。
 //!
+//! ## 口径：`PxyzRxyzIndex` 不是旋转轴（2026-12-01 查清）
+//!
+//! 它表示「这一节的零位摆放用哪些字段」：
+//!
+//! - `5` = 只有 `Pz`（纯 Z 平移）—— 绝大多数直立机型；
+//! - `1`/`2`/`4` = 完整 3D 摆放（`Px/Pz/Rx/Ry/Rz`）—— 底座带姿态的机型（MT/行走轴系列）；
+//! - `-1` = 非关节节。
+//!
+//! **旋转始终绕该节局部 Z**；`index≠5` 只是 `ToZeroMul` 里带了旋转，把局部 Z 摆到了
+//! 别的方向。实测 M-710iC/50T 的 Axis1（`Rz(0)·Ry(−90)·Rx(180)`）把局部 Z 映射到
+//! 世界 **+X** ⇒ 它转起来像「绕 X 转」，但它本来就是个翻转/行走轴。
+//!
+//! 早期版本把 `index≠5` 判成「未校准」是**过度保守**，白挡掉 3 个机型
+//! （M-710iC_50T / M20iA_20MT / M20iA_35MT）。撤掉后泛化门 114 → **117**。
+//!
 //! ## 明确未校准的部分
 //!
-//! 1. **关节轴向**：`PxyzRxyzIndex` 只认实测本体机型出现的 `5`（按绕该节 Z 轴处理），
-//!    其它取值（如 `M20iA_*MT`、`M-710iC_50T` 的 Axis1 = 1）直接
-//!    [`FkError::UnsupportedRotationIndex`]，不猜；
-//! 2. **平行连杆**：M-10iA 系列 J3↔J2 机械耦合按未建模处理，在 [`Chain::unmodeled`]
-//!    逐条点名，调用方无法视而不见。
-//!
-//! 校准后要改的只有 [`joint_rotation`] 与平行连杆项；解析与位姿口径不动。
+//! - **平行连杆**：J3↔J2 机械耦合按未建模处理，在 [`Chain::unmodeled`] 逐条点名，
+//!   调用方无法视而不见。
 
 use std::fmt;
 
@@ -212,14 +222,27 @@ fn rodrigues3(axis: [f64; 3], deg: f64) -> [[f64; 3]; 3] {
     out
 }
 
+/// 一个关节的旋转：**绕该节局部 Z 轴**，角度按 `NegDirection` 取符号。
+///
+/// ## `PxyzRxyzIndex` 到底是什么（2026-12-01 查清，此前误以为是「绕哪个轴」）
+///
+/// 它**不是**旋转轴的选择器，而是**这一节的零位摆放用哪些字段描述**：
+///
+/// | 取值 | 含义 | 例子 |
+/// |---|---|---|
+/// | `5` | 只有 `Pz`（纯 Z 平移）—— 绝大多数直立机型 | M-900iB/330L 的 Axis1 = `Pz=850` |
+/// | `1`/`2`/`4` | 完整 3D 摆放（`Px/Pz/Rx/Ry/Rz`）—— 底座带姿态的机型 | M-710iC/50T 的 Axis1 = `Rx=180 Ry=−90` |
+/// | `-1` | 非关节节（Base/FacePlate/推杆） | — |
+///
+/// 关键：**旋转始终绕局部 Z**，`index≠5` 只是说明该节的 `ToZeroMul` 带旋转，
+/// 把局部 Z 摆到了别的方向。实测 M-710iC/50T 的 Axis1：`Rz(0)·Ry(−90)·Rx(180)`
+/// 把局部 Z 映射到世界 **+X**（行走/翻转轴）—— 所以它转起来像「绕 X 转」，
+/// 但代码里仍然是 `rot_z`，只是**坐标系已经被摆过去了**。
+///
+/// ⇒ 早期版本把 `index≠5` 直接判成「未校准」是**过度保守**：白白挡掉 3 个机型
+/// （M-710iC_50T / M20iA_20MT / M20iA_35MT），而它们的几何其实完全能算。
+/// `zero_placement` 早就正确组合了完整的 `ToZero`，只是这里多了一道没必要的门。
 fn joint_rotation(link: &Link, joints_deg: &[f64]) -> Result<Mat4, FkError> {
-    const ROTATION_INDEX_Z: i32 = 5;
-    if link.pxyz_rxyz_index != ROTATION_INDEX_Z {
-        return Err(FkError::UnsupportedRotationIndex {
-            link: link.name.clone(),
-            index: link.pxyz_rxyz_index,
-        });
-    }
     let raw = joints_deg[link.joint_axis_index as usize];
     let signed = if link.neg_direction { -raw } else { raw };
     Ok(pose::rot_z(signed.to_radians()))
@@ -551,14 +574,29 @@ mod tests {
         );
     }
 
+    /// `PxyzRxyzIndex ≠ 5` **不该被拒绝**（2026-12-01 查清语义后撤掉了这道门）。
+    ///
+    /// 它表示「这一节的零位摆放用完整 3D 字段（Px/Pz/Rx/Ry/Rz）」而不是只 `Pz`，
+    /// **不是**「绕哪个轴转」——旋转永远绕该节**局部 Z**，只是 `ToZeroMul` 的旋转
+    /// 把局部 Z 摆到了别的方向（实测 M-710iC/50T 的 Axis1：局部 Z → 世界 +X）。
+    ///
+    /// 早期把 `index≠5` 判成「未校准」是过度保守：白挡掉 3 个机型
+    /// （M-710iC_50T / M20iA_20MT / M20iA_35MT），而它们的几何完全能算。
     #[test]
-    fn uncalibrated_rotation_index_refuses_to_guess() {
+    fn a_non_z_placement_index_is_computed_not_refused() {
         let mut model = planar_chain();
+        // 给轴 1 一个 index≠5（真实机型里这是 Axis1，对应 MT 系列的翻转/行走轴）
         model.links[1].pxyz_rxyz_index = 1;
-        assert!(matches!(
-            forward(&model, &[0.0, 0.0]),
-            Err(FkError::UnsupportedRotationIndex { index: 1, .. })
-        ));
+        // 不再报错：零位几何照算（这道门撤掉后 index 不参与 joint_rotation）
+        let chain = forward(&model, &[0.0, 0.0]).expect("index≠5 不该拒绝");
+        assert!(chain.tcp_position().iter().all(|v| v.is_finite()));
+        // 而且关节仍然真的会动（转轴 1：它带动后面 1000mm 处的轴 2）
+        let a = forward(&model, &[0.0, 0.0]).expect("fk").tcp_position();
+        let b = forward(&model, &[30.0, 0.0]).expect("fk").tcp_position();
+        assert!(
+            (0..3).any(|i| (a[i] - b[i]).abs() > 1.0),
+            "关节必须真的改变位姿：{a:?} vs {b:?}"
+        );
     }
 
     #[test]

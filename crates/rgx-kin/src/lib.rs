@@ -25,7 +25,8 @@
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
-//! - `PxyzRxyzIndex` 只校准了 `5`（= 绕 Z），其它取值 [`fk::FkError::UnsupportedRotationIndex`]；
+//! - `PxyzRxyzIndex` **不是旋转轴**（旋转恒绕局部 Z）；它是「零位摆放用哪些字段」，
+//!   `1/2/4` 都能算（2026-12-01 撤掉过度保守的拒绝，泛化门 +3 机型）；
 //! - 平行连杆（M-10iA 系列 J3↔J2 耦合）按未建模处理并在 [`fk::Chain::unmodeled`] 里点名；
 //! - 金标准里 `robot_model` 是采集 CLI 标签（非真机名），模型文件名对照见
 //!   `docs/g23-sampling.md` 一类协议文档。

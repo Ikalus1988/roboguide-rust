@@ -172,3 +172,83 @@ fn whole_library_parse_rate_is_reported() {
     );
     let _ = Path::new(&dir);
 }
+
+/// `PxyzRxyzIndex ≠ 5` 的机型必须能算 FK，且几何必须**合理**（不是「不报错就行」）。
+///
+/// 这三个机型（M-710iC/50T、M20iA/20MT、M20iA/35MT）此前被「index≠5 ⇒ 未校准」
+/// 这道过度保守的门挡掉（泛化门卡在 114/156）。
+/// 2026-12-01 查清语义后撤掉：`PxyzRxyzIndex` 表示「零位摆放用哪些字段」，
+/// **不是**旋转轴；旋转恒绕该节局部 Z，`ToZeroMul` 的旋转把局部 Z 摆到别的方向。
+/// 实测这三个机型的 Axis1 局部 Z → 世界 **+X**（MT 系列的翻转/行走轴）。
+///
+/// 判据（三条都要，防止「只是不再报错」被当成修好了）：
+/// 1. 零位 FK 出得了有限值；
+/// 2. 零位 TCP 到基座的距离在**机器人臂展的合理量级**（0.3~3m）——
+///    行走轴机型的臂展不会小于 0.3m、也不会大于 3m；
+/// 3. **J1 转动真的改变位姿**（而且因为局部 Z 映射到世界 X，转动时 X 分量基本不变）——
+///    这条区分「翻转轴」与「回转轴」：回转轴转起来 X/Y 都变，翻转轴转起来主要变 Y/Z。
+#[test]
+#[ignore = "needs the ROBOGUIDE robot library on disk (vendor data, never committed)"]
+fn non_z_placement_index_models_solve_and_are_geometrically_sane() {
+    let Some(dir) = library_dir() else {
+        panic!(
+            "robot library not found at {} — set RGX_ROBOT_LIB",
+            robot_library_dir().display()
+        );
+    };
+    let cases = [
+        "M-710iC_50T-3d.def",
+        "M20iA_20MT-3d.def",
+        "M20iA_35MT-3d.def",
+    ];
+    let mut checked = 0usize;
+    for name in cases {
+        let path = dir.join(name);
+        if !path.is_file() {
+            println!("skip {name}: not in this library");
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("def readable");
+        let model = parse_robot_def(&text).expect("def must parse");
+        // 这三个机型确实有 index≠5 的关节节（否则这条测试没测到东西）
+        assert!(
+            model
+                .links
+                .iter()
+                .any(|l| l.is_joint() && l.pxyz_rxyz_index != 5),
+            "{name}: 预期有 PxyzRxyzIndex≠5 的关节节"
+        );
+
+        let zero = fk::forward(&model, &[0.0; 6]).expect("index≠5 不该拒绝 FK");
+        let p0 = zero.tcp_position();
+        assert!(
+            p0.iter().all(|v| v.is_finite()),
+            "{name}: 零位 TCP 必须有限：{p0:?}"
+        );
+        let reach = (p0[0] * p0[0] + p0[1] * p0[1] + p0[2] * p0[2]).sqrt();
+        assert!(
+            (300.0..3000.0).contains(&reach),
+            "{name}: 零位 TCP 到基座 {reach:.0}mm 不像机器人臂展（期望 0.3~3m）；tcp={p0:?}"
+        );
+
+        // J1 转 30° 必须真的动；且 X 分量基本不变（局部 Z 已映射到世界 X）
+        let turned = fk::forward(&model, &[30.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .expect("fk")
+            .tcp_position();
+        let moved = (0..3).any(|i| (p0[i] - turned[i]).abs() > 10.0);
+        assert!(
+            moved,
+            "{name}: J1 转 30° 后位姿必须变：{p0:?} vs {turned:?}"
+        );
+        let dx = (turned[0] - p0[0]).abs();
+        let dyz = ((turned[1] - p0[1]).powi(2) + (turned[2] - p0[2]).powi(2)).sqrt();
+        assert!(
+            dx < 1.0,
+            "{name}: Axis1 的局部 Z 应已映射到世界 X ⇒ 转它时 X 几乎不变；\
+             实测 dx={dx:.2}mm, dyz={dyz:.2}mm，p0={p0:?} turned={turned:?}"
+        );
+        println!("{name}: tcp0={p0:?} reach={reach:.0}mm dx={dx:.3}mm dyz={dyz:.0}mm");
+        checked += 1;
+    }
+    assert!(checked > 0, "一个 case 都没跑到 ⇒ 库路径不对");
+}
