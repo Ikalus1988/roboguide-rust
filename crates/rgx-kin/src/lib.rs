@@ -20,6 +20,7 @@
 //! - [`limits`] 机型关节限位表（机制在仓库，**数据在手册**，不内置猜的数值）。
 //! - [`config`] FANUC 构型串（`N U T, 0, 0, 0`）：解析/比较是确定的，**推导**走显式约定参数。
 //! - [`config_fit`] 从 `(关节角, 构型串)` 监督信号**拟合**那套约定（`calibrated` 要证据）。
+//! - [`posegen`] **独立对拍姿态生成器**：排除拟合集、覆盖关节空间、按实测采样域过滤。
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
@@ -36,6 +37,7 @@ pub mod ik;
 pub mod limits;
 pub mod model;
 pub mod pose;
+pub mod posegen;
 pub mod reach;
 pub mod traj;
 

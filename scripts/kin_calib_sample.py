@@ -224,7 +224,7 @@ END {prog}
 
 
 def load_poses(path: Path) -> list[tuple[str, list[float]]]:
-    """从 JSONL 读姿态表（`scripts/gen_bulk_poses.py` 产的 index.jsonl 即可）。
+    """从 JSONL 读姿态表（`rgx gen poses` 产的 index.jsonl 即可）。
 
     格式：每行至少有 `id` 与 `j_deg`（6 个数）。批量对拍用：1000+ 个点，
     硬编码在 POSES 表里不现实 ⇒ 走文件。
@@ -1638,7 +1638,7 @@ def main() -> int:
         "--poses",
         default=None,
         help="姿态表 JSONL（每行 id + j_deg[6]）；给了就用文件替掉内置 POSES 表 —— "
-             "批量对拍点用 scripts/gen_bulk_poses.py 产的 index.jsonl",
+             "批量对拍点用 `rgx gen poses` 产的 index.jsonl",
     )
     ap.add_argument(
         "--home-each",

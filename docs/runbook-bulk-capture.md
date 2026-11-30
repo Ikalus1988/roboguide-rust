@@ -11,10 +11,9 @@
 ## 0. 前置（5 分钟，别跳）
 
 ```bash
-# ① 工具在位
-python scripts/gen_bulk_poses.py --self-test \
-    --rgx-bin <rgx 可执行> --model D:/roboguide-rust-data/kin_calib/model_m900ib330l.json
-#    期望：SELF-TEST OK（…；交叉核对 OK（Python ↔ Rust：肘角最大差 ~1e-14°、工具 Z 方向最大差 ~1e-16））
+# ① 工具在位（生成器已在 Rust 里，无 Python ↔ Rust 交叉核对的需要 —— 只有一份实现）
+rgx gen poses --out /tmp/probe --groups semantic --count 0 --dry-run \
+#    期望：打印「生成 8 个独立点（分组：semantic=8）」与时段估算，不写文件
 
 # ② 约定文件用「脚本产出的」那份（**不要手改**）
 rgx kin cfit \
@@ -29,7 +28,7 @@ rgx kin cfit \
 若手册给的限位更紧，喂一份限位 JSON 重新生成（越界的点会被夹住并单独点名）：
 
 ```bash
-python scripts/gen_bulk_poses.py ... --limits D:/roboguide-rust-data/kin_calib/joint_limits.json
+rgx gen poses ... --limits D:/roboguide-rust-data/kin_calib/joint_limits.json
 # 格式：{"j1": [-180, 180], "j2": [-90, 155], ...}
 ```
 
@@ -38,7 +37,7 @@ python scripts/gen_bulk_poses.py ... --limits D:/roboguide-rust-data/kin_calib/j
 ## 1. Slot 1：判定组（94 姿 ≈ 4~15 分钟）— 先跑这个
 
 ```bash
-python scripts/gen_bulk_poses.py --out D:/roboguide-rust-data/kin_calib/bulk_slot1 --count 1000 \
+rgx gen poses --out D:/roboguide-rust-data/kin_calib/bulk_slot1 --count 1000 \
     --model D:/roboguide-rust-data/kin_calib/model_m900ib330l.json \
     --fit-set D:/roboguide-rust-data/kin_calib/kin_calib_51poses.jsonl \
     --groups semantic,boundary,ud,tb,j1combo
@@ -74,7 +73,7 @@ rgx kin selrate --samples D:/roboguide-rust-data/kin_calib/bulk_slot1.jsonl \
 ## 2. Slot 2：主体（1000+ 姿，分批）
 
 ```bash
-python scripts/gen_bulk_poses.py --out D:/roboguide-rust-data/kin_calib/bulk_slot2 --count 1000 \
+rgx gen poses --out D:/roboguide-rust-data/kin_calib/bulk_slot2 --count 1000 \
     --model D:/roboguide-rust-data/kin_calib/model_m900ib330l.json \
     --fit-set D:/roboguide-rust-data/kin_calib/kin_calib_51poses.jsonl \
     --groups axis,pair,bulk

@@ -1,0 +1,221 @@
+//! `rgx gen poses`（独立对拍姿态生成器）的 CLI 级判据。
+//!
+//! 这个命令是 `scripts/gen_bulk_poses.py` 的 Rust 下沉（ADR-005）。判据分四层：
+//!
+//! 1. **输出契约**：`index.jsonl` 的字段（`id/group/j_deg/prog/kl`）与 `.KL` 文件数
+//!    —— 采集链（`kin_calib_sample.py`）按这个契约读；
+//! 2. **程序名铁律**：无下划线 + 带序号 + 唯一（两条都是实测血债）；
+//! 3. **可复现**：同种子同输出；
+//! 4. **不猜**：没给 `--model` 就**不做**可达过滤，且必须明说。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+fn rgx(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(args)
+        .output()
+        .expect("rgx binary must run");
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rgx-genpose-{name}"));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+#[test]
+fn missing_arguments_are_usage_errors() {
+    let (code, text) = rgx(&["gen", "poses"]);
+    assert_eq!(code, 2, "缺 --out 必须是用法错：\n{text}");
+    assert!(text.contains("--out"), "{text}");
+
+    let (code2, text2) = rgx(&["gen", "poses", "--out", "/tmp/x", "--groups", "nope"]);
+    assert_eq!(code2, 2, "未知组名必须是用法错：\n{text2}");
+    assert!(text2.contains("nope"), "{text2}");
+    assert!(text2.contains("semantic"), "要列出已知组名：\n{text2}");
+}
+
+#[test]
+fn the_index_and_kl_files_follow_the_collection_contract() {
+    let dir = tmp("contract");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "semantic,ud,tb",
+        "--count",
+        "0",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("生成"), "{text}");
+
+    let index = std::fs::read_to_string(dir.join("index.jsonl")).expect("index.jsonl");
+    let lines: Vec<&str> = index.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!lines.is_empty(), "index 不能空");
+    for line in &lines {
+        let v: serde_json::Value = serde_json::from_str(line).expect("index line must be JSON");
+        // 采集链依赖这四个字段
+        assert!(v.get("id").and_then(|x| x.as_str()).is_some(), "{line}");
+        assert!(v.get("group").and_then(|x| x.as_str()).is_some(), "{line}");
+        assert_eq!(
+            v.get("j_deg").and_then(|x| x.as_array()).map(|a| a.len()),
+            Some(6),
+            "{line}"
+        );
+        assert!(v.get("prog").and_then(|x| x.as_str()).is_some(), "{line}");
+        assert!(v.get("kl").and_then(|x| x.as_str()).is_some(), "{line}");
+    }
+    // 每个点都要有对应的 .KL
+    let kl_count = std::fs::read_dir(&dir)
+        .expect("dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "KL"))
+        .count();
+    assert_eq!(kl_count, lines.len(), "每个点必须有一个 .KL");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn program_names_are_underscore_free_indexed_and_unique() {
+    // 两条实测血债：① TP 程序名不许下划线（ktrans 报 Id expected.）；
+    // ② 必须带序号且唯一（同名 COPY OVERWRITE 不一定替换 ⇒ 会跑到别的程序）
+    let dir = tmp("prognames");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "semantic,j1combo",
+        "--count",
+        "0",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    let index = std::fs::read_to_string(dir.join("index.jsonl")).expect("index");
+    let mut seen = std::collections::HashSet::new();
+    for line in index.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).expect("json");
+        let prog = v["prog"].as_str().expect("prog");
+        assert!(!prog.contains('_'), "程序名不许下划线：{prog}");
+        assert!(prog.len() <= 12, "程序名 ≤12 字符：{prog}");
+        assert!(
+            prog.chars().any(|c| c.is_ascii_digit()),
+            "程序名必须带序号：{prog}"
+        );
+        assert!(seen.insert(prog.to_string()), "程序名必须唯一：{prog}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_same_seed_reproduces_the_same_poses() {
+    let mk = |dir: &PathBuf| {
+        std::fs::create_dir_all(dir).expect("dir");
+        rgx(&[
+            "gen",
+            "poses",
+            "--out",
+            &dir.to_string_lossy(),
+            "--groups",
+            "bulk",
+            "--count",
+            "30",
+            "--seed",
+            "12345",
+        ])
+    };
+    let a = tmp("seed-a");
+    let b = tmp("seed-b");
+    let (c1, t1) = mk(&a);
+    let (c2, t2) = mk(&b);
+    assert_eq!(c1, 0, "{t1}");
+    assert_eq!(c2, 0, "{t2}");
+    let ia = std::fs::read_to_string(a.join("index.jsonl")).expect("a");
+    let ib = std::fs::read_to_string(b.join("index.jsonl")).expect("b");
+    assert_eq!(ia, ib, "同种子必须逐字节复现");
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[test]
+fn without_a_model_no_reachability_filtering_is_claimed() {
+    // 没模型 ⇒ 不做可达过滤，**且必须明说**（否则「采回来没到位」会归错因）
+    let dir = tmp("nomodel");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "bulk",
+        "--count",
+        "40",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("没做可达性过滤"),
+        "必须明说没做可达过滤：\n{text}"
+    );
+    assert!(
+        text.contains("物理不可达被丢弃：0"),
+        "没模型时不该有丢弃计数：\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_fit_set_excludes_those_points_from_the_independent_batch() {
+    // 「独立」的定义：不许出现在拟合集里
+    let dir = tmp("fitset");
+    let samples = fixture("selrate_synth.jsonl");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "axis",
+        "--count",
+        "0",
+        "--fit-set",
+        &samples.to_string_lossy(),
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("拟合集排除"),
+        "必须报出排除了多少个拟合点：\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dry_run_writes_nothing() {
+    let dir = tmp("dryrun");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "semantic",
+        "--count",
+        "0",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!dir.exists(), "--dry-run 不许写任何文件：{text}");
+}

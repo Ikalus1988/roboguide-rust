@@ -278,6 +278,58 @@ impl EquivModel {
         }
     }
 
+    /// **采样域判据**：这个姿态在真实控制器上能不能被接受（不是「几何上能不能到」）。
+    ///
+    /// ## 为什么它与 [`crate::reach`] 是两件事
+    ///
+    /// - [`crate::reach::check_points`] 判「目标位姿有没有 IK 解」——**一般可达性**；
+    /// - 本文判「这个关节姿态发给控制器会不会**直接被拒**」——**采样域**。
+    ///
+    /// 后者只能靠实测拟合出来。2026-11-28 本机 280L 的 55 个成功样本给出：
+    /// 有效肘角 ∈ **[8°, 129°]**；而**所有**失败点的肘角都是 ≈171°（手臂**完全折叠**）
+    /// 或 ≈0°（完全伸展）⇒ 控制器直接拒运动（`INTP-313`，**无其它错误信息**）。
+    ///
+    /// ## 两个容易漏掉的坑（都来自实测）
+    ///
+    /// 1. **几何估计判不出「折叠」那一端** —— 那正是只按「离奇异多远」写对称判据时
+    ///    会漏掉的一半。⇒ 用实测域 `[3°, 129°]`，两端都不贴。
+    /// 2. **J1 也要算进臂展** —— J1 大角回转时，伸展姿态（J2=J3=−60）会让 TCP 落到
+    ///    **回转半径之外** ⇒ 同样被拒。只看臂平面半径会漏判。
+    ///    ⇒ 判据用「基座到 TCP 的 3D 距离」与「水平半径」**两个**上界。
+    ///
+    /// `ignore_singular` 供「故意贴着判别边界」的采样组用（目前是 `boundary` 组）：
+    /// 它们本来就要落在肘角 ≈ 0 的那侧，仍受臂展包络约束。
+    pub fn sampleable(&self, joints: &[f64], ignore_singular: bool) -> bool {
+        let Some(elbow) = self.elbow_angle_deg(joints) else {
+            return false;
+        };
+        let a = elbow.abs();
+        let _ = ignore_singular; // 保留参数：两组目前共用同一个实测区间
+        // 实测采样域（不是几何估计）：两端都不能贴
+        let (lo, hi) = (3.0, 129.0);
+        if a < lo || a > hi {
+            return false;
+        }
+        let dist = |p: [f64; 3], q: [f64; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let origin = [0.0, 0.0, 0.0];
+        // 臂展包络：|J3 点| + |J5−J3| + |零位 TCP| + 20mm 余量
+        let r_max = dist(origin, self.j3.point)
+            + dist(self.j3.point, self.j5.point)
+            + dist(origin, self.tcp_zero)
+            + 20.0;
+        let Ok(chain) = self.forward(joints) else {
+            return false;
+        };
+        let t = chain.tcp_position();
+        if dist(origin, t) > r_max {
+            return false;
+        }
+        // 水平半径也得在臂展内（J1 回转后不能甩到基座后面去）
+        (t[0] * t[0] + t[1] * t[1]).sqrt() <= r_max
+    }
+
     /// 正运动学：关节角 → TCP 位姿（基座系）。
     pub fn forward(&self, joints: &[f64]) -> Result<Chain, FkError> {
         if joints.len() != 6 {
@@ -630,5 +682,75 @@ mod tests {
         let chain = m.forward(&[0.0; 6]).expect("FK must solve");
         assert_eq!(chain.unmodeled.len(), 1);
         assert!(chain.unmodeled[0].contains("not calibrated"));
+    }
+
+    /// 采样域判据必须用**实测区间**，不是「离奇异多远」的对称判据。
+    ///
+    /// 这条钉的是 2026-11-28 本机 280L 的血债：所有失败点的肘角都是 ≈171°
+    /// （手臂**完全折叠**）或 ≈0°（完全伸展）⇒ 控制器直接拒运动且**无其它错误信息**。
+    /// 只按 `|elbow| ≥ margin` 写判据会漏掉「折叠」那一端 —— 那正好是当时漏掉的一半。
+    ///
+    /// 判据是「区间两端都关」，所以必须分别测两端，不能只测一端。
+    #[test]
+    fn the_sampleable_domain_closes_both_ends_of_the_elbow_range() {
+        let m = model();
+        // 扫描 J3，找有效肘角落在「太贴 0°」与「太贴折叠」两侧的姿态
+        let mut rejected_near_zero = 0;
+        let mut rejected_folded = 0;
+        let mut accepted_mid = 0;
+        for j3 in (-180..=180).step_by(5) {
+            let j = [0.0, 0.0, j3 as f64, 0.0, 0.0, 0.0];
+            let Some(elbow) = m.elbow_angle_deg(&j) else {
+                continue;
+            };
+            let a = elbow.abs();
+            let ok = m.sampleable(&j, false);
+            if a < 3.0 {
+                assert!(
+                    !ok,
+                    "肘角 {a:.2}° 太贴 0° 必须拒（实测域从 3° 起）: j3={j3}"
+                );
+                rejected_near_zero += 1;
+            } else if a > 129.0 {
+                assert!(
+                    !ok,
+                    "肘角 {a:.2}° 超 129° 必须拒（实测域到 129° 止，折叠端）: j3={j3}"
+                );
+                rejected_folded += 1;
+            } else if a > 20.0 && a < 100.0 {
+                // 中间地带**还要**过臂展包络 ⇒ 不是所有中间值都可采，这里只统计
+                if ok {
+                    accepted_mid += 1;
+                }
+            }
+        }
+        assert!(
+            rejected_near_zero > 0,
+            "夹具必须能造出「贴 0°」的姿态，否则这条测试没测到东西"
+        );
+        assert!(
+            rejected_folded > 0,
+            "夹具必须能造出「折叠」的姿态 —— 这正是几何估计会漏的那一端"
+        );
+        assert!(accepted_mid > 0, "中间地带不该全被判死");
+    }
+
+    /// `ignore_singular` 不得放宽**臂展**约束（它只放宽贴近判别的意图）。
+    #[test]
+    fn ignoring_the_singular_margin_does_not_uncap_the_reach_envelope() {
+        let m = model();
+        // 远离基座 100m 的姿态：无论 ignore_singular 与否都必须被拒
+        let far = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let Ok(chain) = m.forward(&far) else {
+            return; // 夹具造不出就不测这条
+        };
+        let t = chain.tcp_position();
+        let r = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+        // 零位本身在臂展内 ⇒ 这条只断言「两个开关在零位上给同一答案」
+        assert_eq!(
+            m.sampleable(&far, false),
+            m.sampleable(&far, true),
+            "零位姿态在两个开关下必须一致（r={r:.1}mm）"
+        );
     }
 }

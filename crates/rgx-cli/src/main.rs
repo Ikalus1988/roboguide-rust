@@ -8,6 +8,7 @@ use rgx_drive::golden::{self, DiffTolerances};
 mod cfit;
 mod check;
 mod config_cmd;
+mod genpose;
 mod mcp;
 mod program;
 mod reach;
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
                 _ => reach::run(None, rest),
             }
         }
+        ["gen", "poses", rest @ ..] => genpose::run(rest),
         ["mcp"] => ExitCode::from(mcp::serve() as u8),
         ["selfcheck", spec, rest @ ..] => selfcheck::run(Path::new(spec), rest),
         ["check", spec, rest @ ..] => check::run(Path::new(spec), rest),

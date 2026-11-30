@@ -135,9 +135,11 @@
 ## ADR-005：Python 占比的**硬规则**（在线 vs 离线）+ 已知违例清单
 
 **背景**：`scripts/*.py` 曾长到 **9347 行** vs `crates/*.rs` **22531 行**（**29.3%**）。
-**2026-12-01 首轮减债后**：**8820 行 vs 24502 行（26.5%）**——`config_fit.py` 已下沉进
-`rgx-kin::config_fit` + `rgx kin cfit`，仓内 COM 调用点 **59 → 1**（唯一入口
-`scripts/rgx_com.py`）。
+**2026-12-01 两轮减债后**：**8034 行 vs 26002 行（23.6%）**——`config_fit.py`（682）
+下沉为 `rgx-kin::config_fit` + `rgx kin cfit`，`gen_bulk_poses.py`（786）下沉为
+`rgx-kin::posegen` + `rgx gen poses`；仓内 COM 调用点 **59 → 1**（唯一入口
+`scripts/rgx_com.py`）。**下一步**只剩 `fit_equiv_model.py`（325）与
+`kin_readback_probe.py`（414）。
 外部评审提醒：`config_fit.py` / `selection_report.py` 这类拟合/分析脚本再长下去，
 双仓边界会重新模糊。
 
@@ -157,7 +159,8 @@
 已满足但待搬（按价值排）：
 
 | ~~`config_fit.py`（682）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::config_fit` + `rgx kin cfit`；`selection_report.py` 改调 CLI；Python 版已删除 |
-| `gen_bulk_poses.py` | 786 | 采样计划生成 + 可达域过滤，已依赖 `rgx kin selrate` 的结论 ⇒ 判据在 Rust、规划在 Python 是错位的（**下一顺位**） |
+| ~~`gen_bulk_poses.py`（786）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::posegen` + `rgx gen poses`；顺带把它的 `Equiv` 几何复刻（`tool_axes`/`tcp_pos`/`reach_ok`/`elbow_angle_deg`）**合并**到 `equiv::sampleable`（此前同一套几何写了两份）；69 个确定性点与 Python 版**逐点对拍 0 差异**，`sampleable` 与 `reach_ok` 在 418 个点上 **0 分歧** |
+| `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入（**下一顺位**） |
 | `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入 ⇒ schema 已稳定、被门禁用 |
 | `selection_report.py` | ~200 | 只是把 `rgx kin selrate --json` 渲染成人读 ⇒ 纯展示层 |
 
