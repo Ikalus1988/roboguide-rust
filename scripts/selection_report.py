@@ -4,8 +4,9 @@
 采集侧手里有：S4 采的样本 jsonl（教点关节角 + 教点位姿 + 控制器构型串）、该机型的
 `-3d.def`（留在本机数据目录，不入库）。本脚本把三步串起来：
 
-1. `scripts/config_fit.py` 从样本反解构型约定（逐字母报证据；证据不足的字母写 `null`
-   ⇒ 不参与支比较，绝不写占位规则）；
+1. `rgx kin cfit` 从样本反解构型约定（逐字母报证据；证据不足的字母写 `null`
+   ⇒ 不参与支比较，绝不写占位规则）——**拟合器已在 Rust 里**（ADR-005：
+   它产出的就是 `rgx_kin::config::ConfigConvention`，同一套类型不该写两份）；
 2. `rgx kin selrate` 用该约定跑「笛卡尔 IK → 按支筛 → 与教点关节角比对」；
 3. 汇总一页：约定里哪些字母可用、一致率多少、离闭合判据还差多少。
 
@@ -26,17 +27,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Windows GBK 控制台打不出 UTF-8 报告字符会崩（config_fit 同款，2026-11-28）。
+# Windows GBK 控制台打不出 UTF-8 报告字符会崩（2026-11-28 实测过）。
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = Path(__file__).resolve().parent
-FIT = HERE / "config_fit.py"
 
 
 def run(cmd):
-    # 子进程输出统一按 UTF-8 收（config_fit 侧已强制 UTF-8 输出；locale=GBK 时
+    # 子进程输出统一按 UTF-8 收（`rgx` 与遗留脚本都按 UTF-8 输出；locale=GBK 时
     # text=True 默认编码会把中文/⚠ 解花）。
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return proc.returncode, proc.stdout, proc.stderr
@@ -94,15 +94,19 @@ def main():
         print("=" * 72)
         print(f"约定文件：{conv_path}")
     else:
+        # 拟合器在 Rust 里（`rgx kin cfit`）：同一套 `LetterRule` 类型不该有两份实现。
         cmd1 = [
-            sys.executable,
-            str(FIT),
+            args.rgx,
+            "kin",
+            "cfit",
             "--in",
             str(samples),
             "--allow-partial",
             "--out",
             str(conv_path),
         ]
+        if args.equiv:
+            cmd1 += ["--equiv", args.equiv]
         code, out1, err1 = run(cmd1)
         sys.stdout.write(out1)
         if err1.strip():

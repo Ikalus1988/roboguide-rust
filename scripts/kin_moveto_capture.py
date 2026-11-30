@@ -26,6 +26,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rgx_com  # noqa: E402  COM 入口唯一（ADR-001/ADR-005）
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -103,14 +106,17 @@ def main() -> int:
         todo.append(p)
     print(f"poses: {len(todo)}/{len(poses)} 在限位内", flush=True)
 
-    import pythoncom
-    import win32com.client
-    pythoncom.CoInitialize()
-    r = win32com.client.Dispatch("FRRobot.FRCRobot")
-    r.ConnectEx("localhost", False, 5, 2.0)
-    if not r.IsConnected:
-        print("COM 未连接", file=sys.stderr)
+    rgx_com.init()
+    try:
+        r = rgx_com.connect(require=False)
+    except RuntimeError as e:
+        rgx_com.fini()
+        print(f"COM 未连接：{e}", file=sys.stderr)
         return 2
+    if not r.IsConnected:
+        rgx_com.fini()
+        print(f"COM 未连接：{rgx_com._troubleshoot()}", file=sys.stderr)
+        return 1
 
     out_path = Path(args.out)
     ok = 0
@@ -146,6 +152,7 @@ def main() -> int:
             print(f"[{name}] MOVETO FAIL {msg[:120]}", flush=True)
             if "memory(TEMP)" in msg or "No more available memory" in msg:
                 print("TEMP 满：停，别烧轮次", file=sys.stderr)
+                rgx_com.fini()
                 return 3
             continue
 
@@ -180,6 +187,7 @@ def main() -> int:
         print(f"[{name}] arrived={arrived} j={rec['j_deg']} ({time.time()-t0:.1f}s)", flush=True)
 
     print(f"done: {ok}/{len(todo)} arrived -> {out_path}", flush=True)
+    rgx_com.fini()
     return 0 if ok == len(todo) else 1
 
 

@@ -322,6 +322,7 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
             "solutions_total": sols.len(),
             "convention_source": conv_src,
             "convention_synthetic": conv.synthetic,
+            "convention_source_kind": conv.source.as_str(),
             "calibrated": false,
             "config_mapping": "branch only (F/N U/D T/B); turn labels are not compared",
         }));

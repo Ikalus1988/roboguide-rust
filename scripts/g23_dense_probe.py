@@ -16,7 +16,9 @@ RGXDIR = Path(r"D:\roboguide-rust")
 OUT = RGXDIR / "build" / "dense"
 OUT.mkdir(exist_ok=True)
 
-import win32com.client  # noqa: E402
+# COM 入口唯一（ADR-001/ADR-005）：连接口径与迁移债务见 scripts/rgx_com.py
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rgx_com  # noqa: E402
 
 
 def invoke_method(obj, name, *args):
@@ -31,8 +33,7 @@ def invoke_method(obj, name, *args):
 
 
 def main() -> int:
-    r = win32com.client.Dispatch("FRRobot.FRCRobot")
-    r.ConnectEx("localhost", False, 5, 2.0)
+    r = rgx_com.connect()
     print("connected:", bool(r.IsConnected), flush=True)
 
     def read(mode):
@@ -51,23 +52,19 @@ def main() -> int:
     print("t-pre  cart  =", read("cart"), flush=True)
 
     def fire():
-        import pythoncom
-        pythoncom.CoInitialize()
-        try:
-            r2 = win32com.client.Dispatch("FRRobot.FRCRobot")
-            r2.ConnectEx("localhost", False, 5, 2.0)
-            for cmd in ("ABORT G23SEQ", "COPY UD1:g23seq.pc MD: OVERWRITE",
-                        "SET VAR $RMT_MASTER=1"):
-                try:
-                    r2.KCL(cmd, 3.0)
-                except Exception:  # noqa: BLE001
-                    pass
-            invoke_method(r2.Programs.Item("G23SEQ"), "Run", -1, 1, 0)
-            print("Run fired", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print("fire FAIL:", type(e).__name__, str(e)[:150], flush=True)
-        finally:
-            pythoncom.CoUninitialize()
+        with rgx_com.CoInit():
+            try:
+                r2 = rgx_com.connect()
+                for cmd in ("ABORT G23SEQ", "COPY UD1:g23seq.pc MD: OVERWRITE",
+                            "SET VAR $RMT_MASTER=1"):
+                    try:
+                        r2.KCL(cmd, 3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                invoke_method(r2.Programs.Item("G23SEQ"), "Run", -1, 1, 0)
+                print("Run fired", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print("fire FAIL:", type(e).__name__, str(e)[:150], flush=True)
 
     th = threading.Thread(target=fire, daemon=True)
     th.start()

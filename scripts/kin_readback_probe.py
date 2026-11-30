@@ -31,6 +31,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rgx_com  # noqa: E402  COM 入口唯一（ADR-001/ADR-005）
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
@@ -265,13 +268,9 @@ def readback_full(robot):
 
 def fire_run(prog_name, log, prev_prog=None):
     """一姿一连接（apartment-bound）＋ ABORT 前置链（原方照搬，勿改顺序）。"""
-    import pythoncom
-    import win32com.client
-
-    pythoncom.CoInitialize()
+    rgx_com.init()
     try:
-        r2 = win32com.client.Dispatch("FRRobot.FRCRobot")
-        r2.ConnectEx("localhost", False, 5, 2.0)
+        r2 = rgx_com.connect()
         cmds = [f"ABORT {prog_name}"]
         if prev_prog and prev_prog != prog_name:
             cmds.append(f"ABORT {prev_prog}")
@@ -291,7 +290,7 @@ def fire_run(prog_name, log, prev_prog=None):
     except Exception as e:  # noqa: BLE001
         log.append(f"fire FAIL {type(e).__name__} {str(e)[:100]}")
     finally:
-        pythoncom.CoUninitialize()
+        rgx_com.fini()
 
 
 def run_probe(robot, ids, out_path):
@@ -404,10 +403,7 @@ def main():
     if args.plan:
         return plan()
 
-    import win32com.client  # 只有真跑才需要（Windows + ROBOGUIDE）
-
-    robot = win32com.client.Dispatch("FRRobot.FRCRobot")
-    robot.ConnectEx("localhost", False, 5, 2.0)
+    robot = rgx_com.connect()
     print("connected:", bool(robot.IsConnected), flush=True)
     if args.read_only:
         return read_only(robot)

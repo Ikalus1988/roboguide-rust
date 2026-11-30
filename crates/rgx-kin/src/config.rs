@@ -386,8 +386,40 @@ pub struct ConfigConvention {
     pub turn_zero_deg: [f64; 6],
     /// turn 符号（FANUC 是右手系；这里显式给，避免和关节方向混在一起）。
     pub turn_sign: f64,
-    /// 这套约定是**合成值**（`false` = 已与 ROBOGUIDE 对拍）。
+    /// 这套约定**未与 ROBOGUIDE 对拍**（`false` = 已对拍）。
+    ///
+    /// ⚠ 语义是「没验过」，**不是**「编造的」：从真实数据拟合但证据不足的约定
+    /// 也是 `synthetic = true`，同时 `source = Fitted`。两者别混。
     pub synthetic: bool,
+    /// 这套约定**从哪来**（`Synthetic` = 代码里的占位默认值；`Fitted` = 从样本拟合；
+    /// `Calibrated` = 拟合且证据充分、已对拍）。
+    ///
+    /// 为什么需要单独的字段：`synthetic` 只有两态，而「来源」有三态——
+    /// 把「拟合出来但没对拍」显示成「合成」是**误导**（2026-12-01 在
+    /// `rgx kin cfit` 的端到端测试里抓到）。
+    pub source: ConventionSource,
+}
+
+/// 约定的来源（三态；见 [`ConfigConvention::source`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConventionSource {
+    /// 代码里的占位默认值（[`ConfigConvention::synthetic_default`]）——**不是**数据。
+    Synthetic,
+    /// 从 `(关节角, 构型串)` 样本拟合出来的（可能证据不足 ⇒ `calibrated: false`）。
+    Fitted,
+    /// 拟合 + 证据充分 + 留出过关 ⇒ 已与控制器对拍。
+    Calibrated,
+}
+
+impl ConventionSource {
+    /// JSON/人读用的名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConventionSource::Synthetic => "synthetic_default",
+            ConventionSource::Fitted => "fitted_from_samples",
+            ConventionSource::Calibrated => "calibrated",
+        }
+    }
 }
 
 impl ConfigConvention {
@@ -401,6 +433,7 @@ impl ConfigConvention {
             turn_zero_deg: [0.0; 6],
             turn_sign: 1.0,
             synthetic: true,
+            source: ConventionSource::Synthetic,
         }
     }
 
@@ -440,9 +473,13 @@ impl ConfigConvention {
     /// - `axis` 是**关节号（1..6）**，不是下标（1 = J1）。
     /// - 缺字段就报错并点名（不默默用默认值）。
     ///
-    /// **缺 `calibrated` 或 `calibrated: false` ⇒ 载入的约定仍标记 synthetic**
-    /// （未与 ROBOGUIDE 对拍）。只有显式写 `"calibrated": true` 才解除标记——
-    /// 「解除了」是一个需要证据的断言，不是默认值。
+    /// **缺 `calibrated` 或 `calibrated: false` ⇒ 载入的约定仍标记 `synthetic`**
+    /// （语义 = **未与 ROBOGUIDE 对拍**，不是「人工编造」）。只有显式写
+    /// `"calibrated": true` 才解除标记——「解除了」是需要证据的断言，不是默认值。
+    ///
+    /// ⚠ **`synthetic` 与「这条约定是不是拟合出来的」是两件事**（2026-12-01 修）：
+    /// 从真实数据拟合出来、但证据不够的约定（`calibrated: false`）**仍然是拟合产物**，
+    /// 把它显示成 `synthetic` 会让人误以为那些规则是占位编的。区分用 [`ConfigConvention::source`]。
     pub fn from_json(text: &str) -> Result<ConfigConvention, ConfigError> {
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|e| ConfigError::BadConvention(e.to_string()))?;
@@ -585,6 +622,13 @@ impl ConfigConvention {
             turn_zero_deg,
             turn_sign,
             synthetic: !calibrated,
+            // 从 JSON 载入 = 一定是**拟合/对拍产物**（不是代码里的占位默认值）。
+            // 证据够不够由 `calibrated` 决定，与「来源」是两件事。
+            source: if calibrated {
+                ConventionSource::Calibrated
+            } else {
+                ConventionSource::Fitted
+            },
         })
     }
 

@@ -2,7 +2,7 @@
 
 > 关联 [kin-model.md](kin-model.md)（FK 口径）、[reach.md](reach.md)（可达性）、
 > [program-check.md](program-check.md)（程序体检）。代码：`rgx-kin::config`、`rgx kin cfg`、
-> `rgx kin ik --config`；拟合脚本：`scripts/config_fit.py`。
+> `rgx kin ik --config`；拟合器：`rgx kin cfit`（Rust，ADR-005 从 Python 下沉）。
 
 ## 1. FANUC 的形态
 
@@ -215,10 +215,10 @@ rgx kin selrate --samples kin_calib_51poses.jsonl --model M-900iB_330L-3d.def \
 
 ## 5. 与 S4 数据的接法：拟合脚本
 
-`scripts/config_fit.py` 把 (j_deg, cfg) 当监督信号反解约定：
+`rgx kin cfit` 把 (j_deg, cfg) 当监督信号反解约定：
 
 ```bash
-python scripts/config_fit.py --in D:\roboguide-rust-data\kin_calib\kin_calib.jsonl \
+rgx kin cfit --in D:\roboguide-rust-data\kin_calib\kin_calib.jsonl \
     --out D:\roboguide-rust-data\kin_calib\config_convention.json
 ```
 
@@ -240,7 +240,7 @@ python scripts/config_fit.py --in D:\roboguide-rust-data\kin_calib\kin_calib.jso
 
 ### 留出验证：规则必须泛化，才许写进约定
 
-`scripts/config_fit.py` 默认做**分层留出**（每个字母的少数类先各留若干条，再按比例留多数类——
+`rgx kin cfit` 默认做**分层留出**（每个字母的少数类先各留若干条，再按比例留多数类——
 U/D 只有 3 个 D 样本，随机留出会把少数类全留走）：训练集拟合 ⇒ 留出集评估。
 
 **留出不通过 ⇒ 该字母写 `null`**（不进约定文件）。实测（51 姿）：

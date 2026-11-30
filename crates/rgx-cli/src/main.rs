@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use rgx_drive::golden::{self, DiffTolerances};
 
+mod cfit;
 mod check;
 mod config_cmd;
 mod mcp;
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
         ["kin", "ik", rest @ ..] => kin_ik(rest),
         ["kin", "cfg", rest @ ..] => config_cmd::run(rest),
         ["kin", "selrate", rest @ ..] => selrate::run(rest),
+        ["kin", "cfit", rest @ ..] => cfit::run(rest),
         ["plan", spec, rest @ ..] => kin_plan(Path::new(spec), rest),
         ["reach", rest @ ..] => {
             // 第一个位置参数可能是 .ls 路径，也可能直接是 --poses
@@ -3091,6 +3093,7 @@ fn kin_ik(args: &[&str]) -> ExitCode {
                 "solutions_total": sols.len(),
                 "convention_source": conv_src,
                 "convention_synthetic": conv.synthetic,
+                "convention_source_kind": conv.source.as_str(),
                 "calibrated": false,
                 "config_mapping": "branch only (F/N U/D T/B); turn labels are not compared",
             });

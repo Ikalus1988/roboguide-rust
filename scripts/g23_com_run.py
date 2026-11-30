@@ -20,7 +20,8 @@ from pathlib import Path
 RGXDIR = Path(r"D:\roboguide-rust")
 sys.path.insert(0, str(RGXDIR / "scripts"))
 
-import win32com.client  # noqa: E402
+# COM 入口唯一（ADR-001/ADR-005）：见 scripts/rgx_com.py
+import rgx_com  # noqa: E402
 
 STOPS = [
     ("P2", 30.0, [40.0, 15.0, 0.0, 0.0, -90.0, 0.0], ["G23-01", "G23-03", "G23-04"]),
@@ -155,8 +156,7 @@ def main() -> int:
     out = Path(args.out)
     manifest_path = Path(args.manifest)
 
-    r = win32com.client.Dispatch("FRRobot.FRCRobot")
-    r.ConnectEx("localhost", False, 5, 2.0)
+    r = rgx_com.connect()
     print("connected:", bool(r.IsConnected), flush=True)
     read_joints = crack_readback(r)
     j0 = read_joints()
@@ -171,8 +171,7 @@ def main() -> int:
             try:
                 # the main thread's Dispatch object is apartment-bound and
                 # unusable here (RPC_E_DISCONNECTED) - this thread builds its own
-                r2 = win32com.client.Dispatch("FRRobot.FRCRobot")
-                r2.ConnectEx("localhost", False, 5, 2.0)
+                r2 = rgx_com.connect()
                 # each KCL is independent: KCL errors raise as com_error
                 # ("Task is not found" from ABORT is NORMAL when nothing runs)
                 for cmd in ("ABORT G23SEQ",

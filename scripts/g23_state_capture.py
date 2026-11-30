@@ -19,7 +19,8 @@ from pathlib import Path
 RGXDIR = Path(r"D:\roboguide-rust")
 sys.path.insert(0, str(RGXDIR / "scripts"))
 
-import win32com.client  # noqa: E402
+# COM 入口唯一（ADR-001/ADR-005）：见 scripts/rgx_com.py
+import rgx_com  # noqa: E402
 
 # Order matters: every hop must be a REAL move. The VRC swallows moves below
 # ~0.05 deg (P2->P3 is 0.01 deg and never executes) and refuses P4's exact
@@ -105,8 +106,7 @@ def fire_run(prog_name: str, log: list[str]) -> None:
     import pythoncom
     pythoncom.CoInitialize()
     try:
-        r2 = win32com.client.Dispatch("FRRobot.FRCRobot")
-        r2.ConnectEx("localhost", False, 5, 2.0)
+        r2 = rgx_com.connect()
         for cmd in (f"COPY UD1:{prog_name.lower()}.pc MD: OVERWRITE",
                     "SET VAR $RMT_MASTER=1"):
             try:
@@ -129,8 +129,7 @@ def main() -> int:
     out = Path(r"D:\roboguide-rust-data\g23")
     manifest_path = out / "manifest.jsonl"
 
-    r = win32com.client.Dispatch("FRRobot.FRCRobot")
-    r.ConnectEx("localhost", False, 5, 2.0)
+    r = rgx_com.connect()
     print("connected:", bool(r.IsConnected), flush=True)
 
     def read_joints():

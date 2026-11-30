@@ -17,7 +17,7 @@ python scripts/gen_bulk_poses.py --self-test \
 #    期望：SELF-TEST OK（…；交叉核对 OK（Python ↔ Rust：肘角最大差 ~1e-14°、工具 Z 方向最大差 ~1e-16））
 
 # ② 约定文件用「脚本产出的」那份（**不要手改**）
-python scripts/config_fit.py \
+rgx kin cfit \
     --in  D:/roboguide-rust-data/kin_calib/kin_calib_51poses.jsonl \
     --model D:/roboguide-rust-data/kin_calib/model_m900ib330l.json \
     --out  D:/roboguide-rust-data/kin_calib/config_convention.json --allow-partial

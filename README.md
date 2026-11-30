@@ -59,6 +59,6 @@ rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.j
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
 rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）
-python scripts/config_fit.py --in <kin_calib.jsonl>      # 从 (关节角,构型串) 反解构型约定（留出验证把门）
+rgx kin cfit --in <kin_calib.jsonl>                     # 从 (关节角,构型串) 反解构型约定（留出验证把门）
 python scripts/selection_report.py --samples <jsonl> --model <def>   # 约定+一致率一条命令（采集侧用）
 ```

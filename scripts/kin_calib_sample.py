@@ -37,6 +37,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rgx_com  # noqa: E402  COM 入口唯一（ADR-001/ADR-005）
+
 # Windows 控制台默认 GBK ⇒ 打印非 ASCII 会 UnicodeEncodeError（2026-11-28 实测，
 # 脚本里一个「⚠」就让 preflight 崩在最后一行）。其它脚本早就 reconfigure 过，
 # 这里漏了 ⇒ 补上（errors="replace" 保证任何字符都不会把采集链打断）。
@@ -706,11 +709,8 @@ class ControllerConn:
 
 
 def _default_conn_factory():
-    """默认连接工厂：连本机虚拟控制器。"""
-    import win32com.client
-    r = win32com.client.Dispatch("FRRobot.FRCRobot")
-    r.ConnectEx("localhost", False, 5, 2.0)
-    return r
+    """默认连接工厂：连本机虚拟控制器（COM 入口见 scripts/rgx_com.py）。"""
+    return rgx_com.connect()
 
 
 def release_conn(conn) -> None:
@@ -882,12 +882,9 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
     # 4) 逐个 ABORT + RESET（**一条连接**搞定：每站新建连接既慢又容易失败）
     n = 0
     try:
-        import pythoncom
-        import win32com.client
-        pythoncom.CoInitialize()
+        rgx_com.init()
         try:
-            r = win32com.client.Dispatch("FRRobot.FRCRobot")
-            r.ConnectEx("localhost", False, 5, 2.0)
+            r = rgx_com.connect()
             for name in dict.fromkeys(targets):
                 try:
                     r.KCL(f"ABORT {name}", 3.0)
@@ -899,7 +896,7 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 pass
         finally:
-            pythoncom.CoUninitialize()
+            rgx_com.fini()
     except Exception as e:  # noqa: BLE001
         if log is not None:
             log.append(f"sweep ERR {str(e)[:60]}")
@@ -1094,9 +1091,8 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
         t_step = now
 
     try:
-        r2 = __import__("win32com.client", fromlist=["Dispatch"]).Dispatch("FRRobot.FRCRobot")
+        r2 = rgx_com.connect()
         _mark("dispatch")
-        r2.ConnectEx("localhost", False, 5, 2.0)
         _mark("connect")
         cmds = [f"ABORT {prog_name}"]
         if prev_prog and prev_prog != prog_name:
@@ -1153,7 +1149,7 @@ def fire_run(prog_name: str, log: list[str], prev_prog: str | None = None,
     finally:
         # 释放这条连接（每次发射一条 ⇒ 跑 1000 点就是 1000 条 ⇒ 会漏进程）
         release_conn(locals().get("r2"))
-        pythoncom.CoUninitialize()
+        rgx_com.fini()
 
 
 def smoke(r) -> int:
@@ -1168,7 +1164,7 @@ def smoke(r) -> int:
 def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None = None,
             ident: dict | None = None, skip_existing: bool = False,
             home_each: bool = False) -> int:
-    import win32com.client  # noqa: F401  (parent already imported via Dispatch)
+    # COM 入口已收拢到 scripts/rgx_com.py（ADR-001/ADR-005）
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     dataset = dataset or (OUT_DIR / "kin_calib.jsonl")
     results: dict[str, dict] = {}
@@ -1389,9 +1385,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     # 但**任务仍占着运动组** ⇒ 紧接着的目标程序被 `PROG-040` 拒
                     # ⇒ 整批 0 到位。⇒ 到位后立刻 ABORT 释放。
                     try:
-                        import win32com.client
-                        rr = win32com.client.Dispatch("FRRobot.FRCRobot")
-                        rr.ConnectEx("localhost", False, 5, 2.0)
+                        rr = rgx_com.connect()
                         for nm in (home_name, tp_name(home_name)):
                             try:
                                 rr.KCL(f"ABORT {nm}", 3.0)
@@ -1721,9 +1715,7 @@ def main() -> int:
         if not check_model_gate(args.expect_model, ident) and not args.force:
             return 2
     if args.preflight:
-        import win32com.client
-        r = win32com.client.Dispatch("FRRobot.FRCRobot")
-        r.ConnectEx("localhost", False, 5, 2.0)
+        r = rgx_com.connect()
         print("connected:", bool(r.IsConnected), flush=True)
         return preflight(r)
     if args.smoke or args.run:
@@ -1735,9 +1727,7 @@ def main() -> int:
             # ⚠ **采集前自动 stage .pc 进 UD1**：UD1 缺件 ⇒ `COPY UD1:…` 报
             # `File not found` ⇒ **回零位程序根本没跑** ⇒ 起点随机 ⇒ 整批失败。
             stage_ud1(poses_file=(Path(args.poses) if args.poses else None))
-            import win32com.client
-            r = win32com.client.Dispatch("FRRobot.FRCRobot")
-            r.ConnectEx("localhost", False, 5, 2.0)
+            r = rgx_com.connect()
             print("connected:", bool(r.IsConnected), flush=True)
             if args.smoke:
                 return smoke(r)

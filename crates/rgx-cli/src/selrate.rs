@@ -680,7 +680,10 @@ pub fn run(args: &[&str]) -> ExitCode {
             "arrived_skipped": arrived_skipped,
             "arrived_unknown": arrived_unknown,
             "convention_source": conv_src,
+            // `synthetic` = 未与 ROBOGUIDE 对拍；`source` = 从哪来（三态）。
+            // 两者别混：拟合出来但证据不足的约定是 `synthetic:true` + `fitted_from_samples`。
             "convention_synthetic": conv.synthetic,
+            "convention_source_kind": conv.source.as_str(),
             "convention": conv.describe(),
             "joint_tol_deg": opts.joint_tol_deg,
             "pos_tol_mm": opts.pos_tol_mm,

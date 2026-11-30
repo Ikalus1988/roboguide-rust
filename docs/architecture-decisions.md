@@ -134,7 +134,10 @@
 
 ## ADR-005：Python 占比的**硬规则**（在线 vs 离线）+ 已知违例清单
 
-**背景**：`scripts/*.py` 已长到 **9347 行** vs `crates/*.rs` **22531 行**（**29%**）。
+**背景**：`scripts/*.py` 曾长到 **9347 行** vs `crates/*.rs` **22531 行**（**29.3%**）。
+**2026-12-01 首轮减债后**：**8820 行 vs 24502 行（26.5%）**——`config_fit.py` 已下沉进
+`rgx-kin::config_fit` + `rgx kin cfit`，仓内 COM 调用点 **59 → 1**（唯一入口
+`scripts/rgx_com.py`）。
 外部评审提醒：`config_fit.py` / `selection_report.py` 这类拟合/分析脚本再长下去，
 双仓边界会重新模糊。
 
@@ -153,28 +156,35 @@
 
 已满足但待搬（按价值排）：
 
-| 脚本 | 行数 | 为什么该搬 |
-|---|---|---|
-| `config_fit.py` | 682 | 构型约定拟合产出的 `LetterRule` **已经是 `rgx-kin::config` 的类型** ⇒ 拟合器留在 Python 等于把同一套类型写两遍 |
+| ~~`config_fit.py`（682）~~ | — | ✅ **2026-12-01 已完成**：下沉为 `rgx-kin::config_fit` + `rgx kin cfit`；`selection_report.py` 改调 CLI；Python 版已删除 |
 | `gen_bulk_poses.py` | 786 | 采样计划生成 + 可达域过滤，已依赖 `rgx kin selrate` 的结论 ⇒ 判据在 Rust、规划在 Python 是错位的 |
 | `fit_equiv_model.py` | 325 | 输出 `model_*.json` 是 `rgx kin selrate --equiv` 的输入 ⇒ schema 已稳定、被门禁用 |
 | `selection_report.py` | ~200 | 只是把 `rgx kin selrate --json` 渲染成人读 ⇒ 纯展示层 |
 
-**已知违例（不假称已还）**：`kin_calib_sample.py`（1753 行）**当前自己在 rgx 侧连 COM**，
-违反 ADR-001。它占 rgx 侧 Python 的 19%，且是采集链的唯一真源（G3.1①② 的数据都从它出）。
-迁移不是「搬家」：它内含 G13X 实测出来的六个坑（静止后取值 / 回零位容差 / 限位跳过 /
-续跑 / 机型身份读 `$FEATURE` / cfg 带三段 turn），每条都对应一个真 bug 的修复，
-且 `roboguide-mcp` 现有工具面（`get_position` / `run_program` / `read_var` / `read_cf`）
-**还没有**「批量摆姿 + 到位回读 + 续跑」这套编排。
-⇒ 不假称已迁；以「先在 roboguide-mcp 里长出等价能力、再切过去」的方式还债，
-期间**禁止**在 `kin_calib_sample.py` 上新增 COM 调用面。
+**已知违例（不假称已还，但已把入口收拢）**：`kin_calib_sample.py`（1743 行）仍是采集链的
+唯一真源（G3.1①② 的数据都从它出），它需要的 COM 能力还没有等价的 mcp 工具
+（`roboguide-mcp` 现有 `get_position` / `run_program` / `read_var` / `read_cf` 但**没有**
+「批量摆姿 + 到位回读 + 续跑」这套编排），且它内含 G13X 实测出来的六个坑
+（静止后取值 / 回零位容差 / 限位跳过 / 续跑 / 机型身份读 `$FEATURE` / cfg 带三段 turn），
+每条都对应一个真 bug 的修复 ⇒ 整文件迁移会把六个坑重踩一遍。
+
+⇒ **2026-12-01 做的是「收口」而不是「假称已迁」**：全仓 **6 个脚本的 59 处 COM 调用点**
+收敛到唯一入口 **`scripts/rgx_com.py`（1 处 `Dispatch`）**，其余脚本一律
+`rgx_com.connect()`。这样三件事成立：
+① COM 入口数**可数、可减**（现在就是 1）；② 连接口径（`ConnectEx` 参数 / CoInitialize
+配对 / 连不上的排障文案）只有一份；③ 将来 mcp 长出等价能力时，
+**只改 `rgx_com.connect()` 一个函数**，六个脚本一行都不用动。
+`rgx_com.py` 里显式写着 `COM_OWNER = "rgx/scripts（临时，待迁 roboguide-mcp）"`
+⇒ 迁移债务在代码里可见，不只在文档里。
+期间**禁止**在任何脚本里新增 `Dispatch(`（只能走 `rgx_com`）。
 
 **怎么判**：
 
 - CI **不卡 LOC**（会诱发拆文件凑数），改为卡**位置与方向**：新增 `scripts/*.py`
   必须在提交说明里写清属于上表哪一类；在线采集类一律在 review 里退回。
 - 每次落卷报一次比值（`scripts/*.py` 行数 / `crates/*.rs` 行数）；**连续两次上升**要解释。
-- `kin_calib_sample.py` 的 COM 调用点数作为**减债指标**（当前 **22**），只能降。
+- **全仓 COM 入口数作为减债指标**（当前 **1**，全部在 `scripts/rgx_com.py`），只能降；
+  `grep -c 'Dispatch("FRRobot' scripts/*.py` 就是这个数。
 
 ## 受影响的判据（不放松）
 

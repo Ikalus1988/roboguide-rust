@@ -19,6 +19,7 @@
 //! - [`reach`] 可达性（G2.2 我方侧）：点位 → 可达/不可达 + 解；与 RG 的一致率待数据。
 //! - [`limits`] 机型关节限位表（机制在仓库，**数据在手册**，不内置猜的数值）。
 //! - [`config`] FANUC 构型串（`N U T, 0, 0, 0`）：解析/比较是确定的，**推导**走显式约定参数。
+//! - [`config_fit`] 从 `(关节角, 构型串)` 监督信号**拟合**那套约定（`calibrated` 要证据）。
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
@@ -28,6 +29,7 @@
 //!   `docs/g23-sampling.md` 一类协议文档。
 
 pub mod config;
+pub mod config_fit;
 pub mod equiv;
 pub mod fk;
 pub mod ik;
