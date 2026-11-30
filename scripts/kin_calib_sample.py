@@ -1172,6 +1172,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
     # 为什么必须：采集是**长时段**作业 ⇒ 中途控制器要重启（TP 使能 / 断电）
     # ⇒ 续跑若重采已有点 ⇒ 每个点 ~10s ⇒ 白花几小时。
     done_ids: set[str] = set()
+    limit_ids: set[str] = set()
     if skip_existing and dataset and dataset.exists():
         for ln in dataset.read_text(encoding="utf-8").splitlines():
             try:
@@ -1180,7 +1181,13 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 continue
             if it.get("arrived"):
                 done_ids.add(str(it.get("id")))
-        print(f"续跑：已到位 {len(done_ids)} 个点将被跳过", flush=True)
+            elif any("MOTN-017" in d for d in (it.get("diag") or [])):
+                # ⚠ **限位失败是确定性的**（2026-11-30 新增）：`MOTN-017 Limit error`
+                # ⇒ 这个姿态**到不了** ⇒ 重试只是白花时间（实测每个 ~22s：
+                # 回零位 + 一次失败尝试）⇒ 续跑时**直接跳过**。
+                limit_ids.add(str(it.get("id")))
+        print(f"续跑：已到位 {len(done_ids)} 个点、限位到不了 {len(limit_ids)} 个点将被跳过",
+              flush=True)
     todo = poses()
     if max_n is not None and max_n >= 0:
         todo = todo[:max_n]
@@ -1308,6 +1315,8 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             continue
         if prog_name in done_ids:
             continue
+        if prog_name in limit_ids:
+            continue
         # 换站守卫：先确认机器人已静止
         t_pre = time.time()
         wait_still()
@@ -1355,8 +1364,13 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                             rb_h = readback_safe(CONN)
                         except Exception:  # noqa: BLE001
                             rb_h = None
+                        # ⚠ **回零位的容差要宽**（2026-11-30 实测）：这台机器的**零位本身
+                        # 就有 ~0.005° 的偏移**（回读零位：J1=-0.003°、J5=-0.0045°…）
+                        # ⇒ 用 0.005° 判「已回零」⇒ 常常**永远不满足** ⇒
+                        # 每站白等 2×15s（回零位确认超时）⇒ 单站从 10s 涨到 23s。
+                        # ⇒ 回零位的目的是「到一个已知起点」，不是「精确到 0」⇒ 容差 0.05°。
                         if rb_h and rb_h.get("j_deg") and all(
-                                abs(a - b) <= 0.005 for a, b in zip(rb_h["j_deg"], home)):
+                                abs(a - b) <= 0.05 for a, b in zip(rb_h["j_deg"], home)):
                             home_ok = True
                             break
                         time.sleep(0.8)
