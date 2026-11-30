@@ -60,6 +60,10 @@
 | **构型约定拟合** | `rgx kin cfit`（2026-12-01 新） | 原 `scripts/config_fit.py` 已下沉；产出的 JSON 就是 `ConfigConvention` |
 | 多机型泛化门 | `scripts/def_coverage_gate.sh` | 156 个 `*-3d.def` 全扫；当前 **114 通过 / 0 未归类失败** |
 | MCP 服务 | `rgx mcp`（stdio JSON-RPC） | 7 个工具；`sample_program` 现在也带 `unresolved` |
+| **等效模型反解** | `rgx kin efit`（2026-12-01 新） | 原 `scripts/fit_equiv_model.py` 已下沉；**复用 `equiv::forward` 算残差**（此前拟合与门禁是两份几何） |
+| **对拍姿态生成** | `rgx gen poses`（2026-12-01 新） | 原 `scripts/gen_bulk_poses.py` 已下沉；含实测采样域过滤（肘角 [3°,129°]、臂展包络） |
+| **奇异面分类** | `rgx kin ik` 的失败输出 | 报 `wrist_pole_j5_zero/pi`、`elbow_extended/folded` + 处方（放开哪个 DOF） |
+| **parry3d 可选后端** | `--features parry-backend` | 只补「分离时连续最小距离」；**TriMesh×TriMesh 拿不到穿透深度**（单列 `OverlappingNoDepth`） |
 
 ## 四、回执模板（每次跨仓交付后补一行）
 
@@ -85,3 +89,29 @@
 
   **改判道**：若 mcp 侧证明 `read_var` 已能给出结构化 `$PR` 解析（含 cfg 串），
   本条 ③ 的第 1 项作废、以 mcp 侧实际返回格式为准。
+
+- **2026-12-01（rgx → mcp，本会话收尾）**：
+  ①收了：无新增（对方最新仍是 `b36a530`，即本文件对应的那笔）；
+  ②代改：rgx 侧无改动；
+  ③**还欠（未变）**：§二 的三件事一件没动 —— `$PR[n]` 结构化读取 / 采集链能力双覆盖确认 /
+  `$MNUFRAME` 帧表导出。**rgx 侧已把能做的都做完了，剩下全卡在这三条上**；
+  ④口径变更：无。
+
+  **本会话 rgx 侧的净成果**（供 mcp 侧判断"值不值得接入"）：
+  - G3.1① **1226/1226**（def 链零拟合参数）；G3.1② **独立留出 32/32**（8/8 切分稳定）
+  - 多机型泛化：**117/156** 零位 FK 通过、0 未归类失败（`scripts/def_coverage_gate.sh` 可复跑）
+  - 减债：Python 占比 29.3% → **21.8%**；仓内 COM 入口 59 → **1**（`scripts/rgx_com.py`）
+  - 门禁：282 passed / 21 套件；`--features parry-backend` 再加 4 个测试
+
+  **对 mcp 侧最有用的两条**：
+  1. `rgx check <prog.ls> --model <def>` 能在**上机之前**报出哪些点不可达/超限
+     —— 真程序 `PICK_MP01F.LS` 实测省掉一轮上机（13 条里有 1 条 `P[6]` 要求 3784mm，
+     280L 极限只有 ~3300mm）。
+  2. `rgx kin ik` 失败现在会**点名奇异面**（`wrist_pole_j5_zero` 等）+ 处方
+     —— 采集时"姿态解不出来"不用再靠猜。
+
+  **证据级 E2**（可复现）：
+  - `RGX_BIN=... bash scripts/def_coverage_gate.sh` ⇒ `PASS：117 个机型零位 FK 通过、0 个未归类失败`
+  - `RGX_BIN=... bash scripts/g31_2_holdout.sh` ⇒ `PASS：独立留出上等价类 100.0%（门 ≥95%）`
+  - `rgx check .../PICK_MP01F.LS --model M-900iB_280L-3d.def --assume-seconds 1`
+    ⇒ `unresolved` 含 `PR[10]`（等 mcp 补）与 `P[6]`（不可达）
