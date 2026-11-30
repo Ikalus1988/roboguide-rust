@@ -475,6 +475,7 @@ mod tests {
         RobotModel {
             name: "SYNTH6".into(),
             cad_file: "synth6-3d.csb".into(),
+            parallel_crank: None,
             links: vec![
                 link("LinkBase", -1, PxyzRxyz::default()),
                 link("Axis1", 0, PxyzRxyz::default()),
