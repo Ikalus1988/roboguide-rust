@@ -1994,6 +1994,7 @@ fn moves_from_ls(
     ls: &rgx_fmt::ls::LsFile,
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
+    prs: Option<&rgx_fmt::va::PrTable>,
 ) -> Result<LsMoves, String> {
     use rgx_fmt::ls::{MotionType, StatementKind};
     use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
@@ -2033,21 +2034,44 @@ fn moves_from_ls(
         let StatementKind::Motion(m) = &st.kind else {
             continue;
         };
-        // 位置寄存器：值在控制器（$PR），.ls 里没有 ⇒ **这一条跳过并记账**，
-        // 不因为一条就丢掉整个程序（真实产线里 `J PR[n]` 常只占第一条）。
-        if let Some(pr) = m.pos_refs.iter().find(|r| r.reg) {
-            unresolved.push(Unresolved {
-                line_no: stmts_line_no(st),
-                raw: st.raw.trim().to_string(),
-                reason: format!(
-                    "位置寄存器 PR[{}] 的值在控制器（$PR），.ls 里没有",
-                    pr.index
-                ),
-            });
-            // 圆弧续行状态不能跨过被跳过的语句继续生效
-            pending_via = None;
-            prev = None;
-            continue;
+        // 位置寄存器：`.ls` 里没有值（真身在控制器 `$PR`）。
+        //
+        // 若有 `--pr-table` 把控制器回读喂进来，PR 与 `P[n]` **完全等价** ⇒ 不再跳过；
+        // 没喂表才跳过并逐条记账。
+        //
+        // 为什么这条以前一律跳过：那时本仓根本没有 PR 的输入入口（收端 0 行），
+        // 交接面上却写成「阻塞在 roboguide-mcp」——实测 mcp 早就给得出可解析的
+        // `.va` 块（`read_reg(n,'PR')`），缺的是本仓这半边。见 `rgx_fmt::va`。
+        let pr_ref = m.pos_refs.iter().find(|r| r.reg).copied();
+        if let Some(pr) = pr_ref {
+            let usable = prs.and_then(|t| t.get(pr.index)).filter(|e| e.is_usable());
+            if usable.is_none() {
+                let why = match prs.and_then(|t| t.get(pr.index)) {
+                    Some(_) => format!(
+                        "位置寄存器 PR[{}] 在 --pr-table 里存在但**没有值**（控制器读出来是 \
+                         Uninitialized）⇒ 不能当零位姿用",
+                        pr.index
+                    ),
+                    None if prs.is_some() => format!(
+                        "位置寄存器 PR[{}] 不在 --pr-table 里（该表没有这条）",
+                        pr.index
+                    ),
+                    None => format!(
+                        "位置寄存器 PR[{}] 的值在控制器（$PR），.ls 里没有数字 ⇒ \
+                         给它 --pr-table <file> 就能算这一条",
+                        pr.index
+                    ),
+                };
+                unresolved.push(Unresolved {
+                    line_no: stmts_line_no(st),
+                    raw: st.raw.trim().to_string(),
+                    reason: why,
+                });
+                // 圆弧续行状态不能跨过被跳过的语句继续生效
+                pending_via = None;
+                prev = None;
+                continue;
+            }
         }
         // 目标偏移（Tool_Offset/Offset 带 PR）会改位姿，偏移量同样拿不到 ⇒ 同样跳过。
         let tail = m.rest.to_ascii_uppercase();
@@ -2135,8 +2159,16 @@ fn moves_from_ls(
                     .ok_or_else(|| format!("运动语句缺少目标位置引用：{}", st.raw.trim()))?,
             ),
         };
-        let record_of = |r: rgx_fmt::ls::PosRef| -> Result<&rgx_fmt::ls::PosRecord, String> {
-            by_index.get(&r.index).copied().ok_or_else(|| {
+        let record_of = |r: rgx_fmt::ls::PosRef| -> Result<rgx_fmt::ls::PosRecord, String> {
+            if r.reg {
+                // PR：从表里还原成与 `P[n]` 同构的 PosRecord，让下游一行不用改。
+                let e = prs
+                    .and_then(|t| t.get(r.index))
+                    .filter(|e| e.is_usable())
+                    .ok_or_else(|| format!("位置寄存器 PR[{}] 没有可用值", r.index))?;
+                return Ok(pr_to_record(e));
+            }
+            by_index.get(&r.index).map(|p| (*p).clone()).ok_or_else(|| {
                 format!(
                     "位置 P[{}] 在 /POS 段里找不到（{}）",
                     r.index,
@@ -2148,6 +2180,7 @@ fn moves_from_ls(
         if to_rec.uf != 0 || to_rec.ut != 0 {
             framed_positions += 1;
         }
+        let to_rec = &to_rec;
 
         // 跨形态 IK 失败（位姿不可达/超限）**不中止整条链**：这恰恰是 `check`
         // 要报出来的结论。实测真实产线程序 `PICK_MP01F.LS`（280L）里
@@ -2234,6 +2267,7 @@ fn moves_from_ls(
                 let via_ref =
                     via_ref.ok_or_else(|| format!("圆弧缺少经由点引用：{}", st.raw.trim()))?;
                 let via_rec = record_of(via_ref)?;
+                let via_rec = &via_rec;
                 // 经由点/终点都可能是关节表示 → 用 FK 转（圆弧本身不需要 IK）。
                 let via = match (via_rec.xyzwpr, via_rec.joints) {
                     (Some(p), _) => pose_of(&p),
@@ -2432,6 +2466,119 @@ fn fk_pose_of(
         .map_err(|e| format!("FK 失败（{}）：{e}", stmt.trim()))
 }
 
+/// 读 PR 表：`.va` 文本块（控制器 `read_reg(n,'PR')` 原样）或 JSON。
+///
+/// JSON 契约形态（跨仓交接面 §二.1，也接受 `{"prs":[…]}` 与 `joints`）：
+/// ```json
+/// {"10": {"group":1, "comment":"PICK_MP01", "config":"N U T, 0, 0, 0",
+///         "xyzwpr":[332.438,246.335,179.614,179.963,0.242,89.478]}}
+/// ```
+///
+/// JSON 解析放在 CLI 侧（不是 `rgx-fmt`）：那个 crate 是**零依赖**的，
+/// 不能为了读一张表把 serde 拖进去。
+fn load_pr_table(path: &Path) -> Result<rgx_fmt::va::PrTable, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let is_json = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json {
+        return rgx_fmt::va::parse_table_text(&text)
+            .map_err(|e| format!("INVALID {}: {e}", path.display()));
+    }
+    let doc: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("INVALID {}: 不是合法 JSON：{e}", path.display()))?;
+    let mut table = rgx_fmt::va::PrTable::new();
+    let items: Vec<(Option<u32>, &serde_json::Value)> = match &doc {
+        serde_json::Value::Array(a) => a.iter().map(|v| (json_key_index(v), v)).collect(),
+        serde_json::Value::Object(o) => match o.get("prs").and_then(|v| v.as_array()) {
+            Some(arr) => arr.iter().map(|v| (json_key_index(v), v)).collect(),
+            None => o.iter().map(|(k, v)| (k.parse::<u32>().ok(), v)).collect(),
+        },
+        _ => return Err(format!("INVALID {}: 顶层必须是对象或数组", path.display())),
+    };
+    for (key, v) in items {
+        let index = key
+            .or_else(|| json_key_index(v))
+            .ok_or_else(|| format!("INVALID {}: 缺 index：{v}", path.display()))?;
+        let mut e = rgx_fmt::va::PrEntry {
+            index,
+            group: v.get("group").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
+            comment: v
+                .get("comment")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            config: v
+                .get("config")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            xyzwpr: json_six(v.get("xyzwpr")),
+            joints: json_six(v.get("joints")),
+            uf: v.get("uf").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            ut: v.get("ut").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            uninitialized: v
+                .get("uninitialized")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        };
+        if e.xyzwpr.is_none() && e.joints.is_none() && !e.uninitialized {
+            return Err(format!(
+                "INVALID {}: PR[{index}] 既无 xyzwpr 也无 joints（要写成 uninitialized:true）",
+                path.display()
+            ));
+        }
+        let _ = &mut e;
+        table.insert(e);
+    }
+    if table.is_empty() {
+        return Err(format!("INVALID {}: 表里没有任何 PR 记录", path.display()));
+    }
+    Ok(table)
+}
+
+fn json_key_index(v: &serde_json::Value) -> Option<u32> {
+    v.get("index")
+        .or_else(|| v.get("pr"))
+        .and_then(|x| x.as_u64())
+        .map(|x| x as u32)
+}
+
+fn json_six(v: Option<&serde_json::Value>) -> Option<[f64; 6]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 6 {
+        return None;
+    }
+    let mut out = [0.0; 6];
+    for (i, x) in arr.iter().enumerate() {
+        out[i] = x.as_f64()?;
+    }
+    Some(out)
+}
+
+/// PR 表条目 → 与 `.ls` `/POS` 同构的 [`rgx_fmt::ls::PosRecord`]。
+///
+/// 为什么要转：下游（可达性/K/圆弧）只认 `PosRecord`，PR 与 `P[n]` 在语义上
+/// **没有区别** —— 转一份比在每个分支里加 `if reg {…}` 安全得多。
+/// `raw` 保留控制器里的注释名，报告里能回指是哪条 PR。
+fn pr_to_record(e: &rgx_fmt::va::PrEntry) -> rgx_fmt::ls::PosRecord {
+    let comment = e.comment.clone();
+    let raw = match &comment {
+        Some(c) => format!("PR[{}:{}]", e.index, c),
+        None => format!("PR[{}]", e.index),
+    };
+    rgx_fmt::ls::PosRecord {
+        raw,
+        index: e.index,
+        comment,
+        uf: e.uf,
+        ut: e.ut,
+        config: e.config.clone().unwrap_or_default(),
+        xyzwpr: e.xyzwpr,
+        joints: e.joints,
+        e1: None,
+    }
+}
+
 fn pose_of(xyzwpr: &[f64; 6]) -> rgx_kin::pose::Pose {
     rgx_kin::pose::Pose::new(
         xyzwpr[0], xyzwpr[1], xyzwpr[2], xyzwpr[3], xyzwpr[4], xyzwpr[5],
@@ -2454,6 +2601,19 @@ fn load_moves(
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
 ) -> Result<LoadedMoves, String> {
+    load_moves_with_prs(spec, assume_seconds, model, None)
+}
+
+/// 同上，但可以喂进控制器回读的 **PR 表**（`--pr-table`）。
+///
+/// 有了它，`J PR[n]` / `L PR[n]` 与 `P[n]` 完全等价：真值在控制器，
+/// 但 `.va` 块里已经是 `{xyz,wpr,config}`，不需要再"猜"。
+fn load_moves_with_prs(
+    spec: &Path,
+    assume_seconds: Option<f64>,
+    model: Option<&rgx_kin::model::RobotModel>,
+    prs: Option<&rgx_fmt::va::PrTable>,
+) -> Result<LoadedMoves, String> {
     let is_ls = spec
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
@@ -2462,7 +2622,7 @@ fn load_moves(
             std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
         let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
-        let conv = moves_from_ls(&ls, assume_seconds, model)
+        let conv = moves_from_ls(&ls, assume_seconds, model, prs)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
         return Ok((conv.moves, conv.notes, conv.unresolved));
     }
@@ -3332,7 +3492,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let conv = moves_from_ls(&ls, None, None).expect("joint program must convert");
+        let conv = moves_from_ls(&ls, None, None, None).expect("joint program must convert");
         assert_eq!(conv.moves.len(), 2);
         match &conv.moves[1].segment {
             rgx_kin::traj::Segment::Joint { from, to } => {
@@ -3353,7 +3513,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let conv = moves_from_ls(&ls, None, None).expect("cartesian program must convert");
+        let conv = moves_from_ls(&ls, None, None, None).expect("cartesian program must convert");
         assert_eq!(conv.moves.len(), 2);
         assert!(matches!(
             conv.moves[0].segment,
@@ -3377,9 +3537,11 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("percent speed must not be guessed");
+        let err =
+            moves_from_ls(&ls, None, None, None).expect_err("percent speed must not be guessed");
         assert!(err.contains("速度包络"), "{err}");
-        let conv = moves_from_ls(&ls, Some(1.5), None).expect("explicit assumption is allowed");
+        let conv =
+            moves_from_ls(&ls, Some(1.5), None, None).expect("explicit assumption is allowed");
         assert_eq!(conv.moves[0].speed, rgx_kin::traj::Speed::Seconds(1.5));
         assert!(conv.notes.iter().any(|n| n.contains("assume-seconds")));
     }
@@ -3392,7 +3554,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("J to XYZWPR needs IK");
+        let err = moves_from_ls(&ls, None, None, None).expect_err("J to XYZWPR needs IK");
         assert!(err.contains("IK"), "{err}");
     }
 
@@ -3432,10 +3594,10 @@ mod tests {
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
 
         // 不给模型：必须报错并指明 --model
-        let err = moves_from_ls(&ls, None, None).expect_err("needs a model for IK");
+        let err = moves_from_ls(&ls, None, None, None).expect_err("needs a model for IK");
         assert!(err.contains("--model"), "{err}");
 
-        let conv = moves_from_ls(&ls, None, Some(&model)).expect("IK conversion must work");
+        let conv = moves_from_ls(&ls, None, Some(&model), None).expect("IK conversion must work");
         assert_eq!(conv.moves.len(), 1);
         assert!(
             conv.notes.iter().any(|n| n.contains("跨形态转换")),
@@ -3466,10 +3628,10 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("needs a model for FK");
+        let err = moves_from_ls(&ls, None, None, None).expect_err("needs a model for FK");
         assert!(err.contains("--model"), "{err}");
 
-        let conv = moves_from_ls(&ls, None, Some(&model)).expect("FK conversion must work");
+        let conv = moves_from_ls(&ls, None, Some(&model), None).expect("FK conversion must work");
         assert_eq!(conv.moves.len(), 2);
         assert!(matches!(
             conv.moves[1].segment,
@@ -3482,6 +3644,137 @@ mod tests {
     /// 为什么要这么改（2026-11-30 真实产线实测）：`PICK_MP01F.LS`（280L，13 条运动）
     /// 里只有第 1 条是 `J PR[10]`，其余 12 条都能算。原先一条就返回 `Err`
     /// ⇒ 整份体检报告作废、Agent 拿不到任何可达性结论，闭环走不下去。
+    /// 给了 PR 表，`J PR[n]` 就必须和 `P[n]` 完全等价 —— 这一条是
+    /// 「`$PR[n]` 阻塞在 mcp」那个判断的直接反证（缺的是本仓的收端，不是对方能力）。
+    #[test]
+    fn a_pr_table_makes_a_position_register_as_good_as_a_teached_point() {
+        let model = synth6_model();
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L PR[10] 200mm/sec FINE    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+
+        // ① 没表 ⇒ 照旧跳过并记账
+        let none = moves_from_ls(&ls, None, None, None).expect("PR without a table is not fatal");
+        assert_eq!(none.moves.len(), 1);
+        assert_eq!(none.unresolved.len(), 1);
+        assert!(
+            none.unresolved[0].reason.contains("--pr-table"),
+            "缺表时要告诉用户怎么补：{}",
+            none.unresolved[0].reason
+        );
+
+        // ② 有表 ⇒ 两条都算，且和 P[3] 走同一条路
+        let table = rgx_fmt::va::parse_table_text(
+            "PR[10]
+             'PICK_MP01'  Group: 1  Config: N U T, 0, 0, 0
+             X: 465.000  Y: 0.000  Z: 365.000
+             W: 180.000  P: -90.000  R: 0.000
+",
+        )
+        .expect("parse pr table");
+        let conv = moves_from_ls(&ls, None, Some(&model), Some(&table))
+            .expect("PR with a table must work");
+        assert_eq!(conv.moves.len(), 2, "两条都要算进来");
+        assert_eq!(conv.unresolved.len(), 0, "有值就不该再记 unresolved");
+    }
+
+    /// 表里「有这条但没值」与「表里没这条」必须说成两件事，且**都不当零位姿**。
+    #[test]
+    fn an_uninitialized_pr_is_reported_as_valueless_not_as_the_origin() {
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L PR[10] 200mm/sec FINE    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let table = rgx_fmt::va::parse_table_text(
+            "PR[10]
+  '' Uninitialized
+",
+        )
+        .expect("parse table");
+        let conv = moves_from_ls(&ls, None, None, Some(&table)).expect("not fatal");
+        assert_eq!(conv.moves.len(), 1, "没值的 PR 不许当成一个可算的目标");
+        assert_eq!(conv.unresolved.len(), 1);
+        assert!(
+            conv.unresolved[0].reason.contains("没有值"),
+            "空读要说出是空读：{}",
+            conv.unresolved[0].reason
+        );
+        assert!(
+            conv.unresolved[0].reason.contains("Uninitialized"),
+            "要带上控制器原话：{}",
+            conv.unresolved[0].reason
+        );
+
+        // 表里没这条 ⇒ 另一种说法
+        let other = rgx_fmt::va::parse_table_text(
+            "PR[3]
+  X: 1 Y: 2 Z: 3 W: 4 P: 5 R: 6
+",
+        )
+        .expect("parse table");
+        let conv2 = moves_from_ls(&ls, None, None, Some(&other)).expect("not fatal");
+        assert!(
+            conv2.unresolved[0].reason.contains("不在 --pr-table"),
+            "缺条目要说「表里没有」：{}",
+            conv2.unresolved[0].reason
+        );
+    }
+
+    /// 可达性取点也必须认 PR（否则「N/M 点可达」的分母和运动语句数对不上）。
+    #[test]
+    fn reach_targets_include_only_the_prs_the_program_actually_uses() {
+        let model = synth6_model();
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L PR[10] 200mm/sec FINE    ;
+   2:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        let dir = std::env::temp_dir().join("rgx_pr_reach_test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("PROG.LS");
+        std::fs::write(&path, &src).expect("write ls");
+
+        // 表里有 10 和 99，但程序只引用 10 ⇒ 99 不许进分母
+        let table = rgx_fmt::va::parse_table_text(
+            "PR[10]
+  X: 465 Y: 0 Z: 365 W: 180 P: -90 R: 0
+             PR[99]
+  X: 100 Y: 100 Z: 100 W: 0 P: 0 R: 0
+",
+        )
+        .expect("parse table");
+        let with_pr = crate::program::ls_targets_with_prs(&path, &model, Some(&table))
+            .expect("targets with prs");
+        let labels: Vec<&str> = with_pr.iter().map(|(l, _)| l.as_str()).collect();
+        assert!(
+            labels.iter().any(|l| l.starts_with("PR[10")),
+            "用到的 PR 要进分母：{labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l.starts_with("PR[99")),
+            "没用到的 PR 不许稀释分母：{labels:?}"
+        );
+
+        // 不给表 ⇒ 没有 PR 点（口径与改动前一致）
+        let without = crate::program::ls_targets(&path, &model).expect("targets");
+        assert!(
+            !without.iter().any(|(l, _)| l.starts_with("PR[")),
+            "没表时不该凭空出现 PR 点"
+        );
+        assert_eq!(without.len(), 1, "此时只有 /POS 里的 P[3]");
+        assert_eq!(with_pr.len(), 2, "有表时 P[3] + PR[10]");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn ls_position_register_and_offset_are_skipped_and_recorded_not_fatal() {
         // 位置寄存器：跳过 + 记账，剩下的运动照算
@@ -3492,7 +3785,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, None).expect("PR target must not be fatal");
+        let conv = moves_from_ls(&ls, None, None, None).expect("PR target must not be fatal");
         assert_eq!(conv.moves.len(), 1, "只有第 2 条能算");
         assert_eq!(conv.unresolved.len(), 1, "跳过的必须逐条记账");
         assert_eq!(conv.unresolved[0].line_no, Some(1), "要能回指源文件行号");
@@ -3515,7 +3808,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, None).expect("offset must not be fatal");
+        let conv = moves_from_ls(&ls, None, None, None).expect("offset must not be fatal");
         assert!(
             conv.unresolved.iter().any(|u| u.reason.contains("偏移")),
             "{:?}",
@@ -3532,7 +3825,7 @@ mod tests {
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("nothing samplable must error");
+        let err = moves_from_ls(&ls, None, None, None).expect_err("nothing samplable must error");
         assert!(err.contains("没有可采样的运动语句"), "{err}");
     }
 
@@ -3575,7 +3868,8 @@ P[10]{{
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, Some(&model)).expect("unreachable must not be fatal");
+        let conv =
+            moves_from_ls(&ls, None, Some(&model), None).expect("unreachable must not be fatal");
         assert_eq!(conv.moves.len(), 1, "可达的那条必须被采到");
         assert_eq!(conv.unresolved.len(), 1, "不可达的必须逐条记账");
         assert_eq!(conv.unresolved[0].line_no, Some(1), "要能回指源文件行号");
@@ -3601,7 +3895,7 @@ P[10]{{
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
-        let conv = moves_from_ls(&ls, None, None).expect("call must not block sampling");
+        let conv = moves_from_ls(&ls, None, None, None).expect("call must not block sampling");
         assert!(
             conv.notes.iter().any(|n| n.contains("CALL")),
             "{:?}",
@@ -3750,7 +4044,8 @@ P[10]{{
 ",
         );
         let ls = rgx_fmt::ls::LsFile::parse(&src).expect("synth ls must parse");
-        let err = moves_from_ls(&ls, None, None).expect_err("mixed representations must error");
+        let err =
+            moves_from_ls(&ls, None, None, None).expect_err("mixed representations must error");
         assert!(err.contains("需要起点位姿") || err.contains("FK"), "{err}");
     }
 

@@ -77,11 +77,42 @@ pub fn sample_program(
 ///
 /// 与 `rgx reach` 的取点口径一致：一条位置记录最多算一个点（关节表示与笛卡尔表示
 /// 互斥，不会重复计入）。
+///
+/// ⚠ **`J PR[n]` 的目标不在这里**：它的值在控制器（`$PR`），`.ls` 的 `/POS` 段里
+/// 没有对应记录。要让 PR 点位也进可达性统计，必须把控制器回读的表传进来
+/// （[`ls_targets_with_prs`]）——否则「12/13 点可达」的分母是 `/POS` 记录数，
+/// 跟运动语句数并不对应，读报告的人会算错覆盖率。
 pub fn ls_targets(spec: &Path, model: &RobotModel) -> Result<Vec<(String, Pose)>, String> {
+    ls_targets_with_prs(spec, model, None)
+}
+
+/// 同 [`ls_targets`]，但会把 PR 表里**程序真正用到**的那几条也算成点位。
+///
+/// 只有真被运动语句引用的 PR 才计入 —— 表里其余几十条是控制器里存在但本程序
+/// 不用的，算进去会把覆盖率稀释成假的。
+pub fn ls_targets_with_prs(
+    spec: &Path,
+    model: &RobotModel,
+    prs: Option<&rgx_fmt::va::PrTable>,
+) -> Result<Vec<(String, Pose)>, String> {
     let raw = std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
     let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
         .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
     let mut out = Vec::new();
+    // 程序里引用到的 PR 号（按出现顺序去重）——只有这些才该进分母。
+    let used_prs: Vec<u32> = {
+        let mut seen: Vec<u32> = Vec::new();
+        for st in &ls.statements {
+            if let rgx_fmt::ls::StatementKind::Motion(m) = &st.kind {
+                for r in &m.pos_refs {
+                    if r.reg && !seen.contains(&r.index) {
+                        seen.push(r.index);
+                    }
+                }
+            }
+        }
+        seen
+    };
     for rec in &ls.positions {
         if let Some(j) = rec.joints {
             // 关节表示：用 FK 反算位姿当目标（等价于「这个点自身可达」）。
@@ -94,6 +125,25 @@ pub fn ls_targets(spec: &Path, model: &RobotModel) -> Result<Vec<(String, Pose)>
                 format!("P[{}]", rec.index),
                 Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]),
             ));
+        }
+    }
+    // PR 点：与 `P[n]` 同口径（关节表示用 FK 反算，笛卡尔表示直接用）。
+    if let Some(table) = prs {
+        for idx in &used_prs {
+            let Some(e) = table.get(*idx).filter(|e| e.is_usable()) else {
+                continue; // 没值/没这条 ⇒ 留给调用方的 unresolved，不在这里编造
+            };
+            let label = match &e.comment {
+                Some(c) => format!("PR[{idx}:{c}]"),
+                None => format!("PR[{idx}]"),
+            };
+            if let Some(j) = e.joints {
+                let chain = rgx_kin::fk::forward(model, &j)
+                    .map_err(|err| format!("PR[{idx}]: FK 失败（{err}）——机型轴口径可能未校准"))?;
+                out.push((label, chain.tcp_pose()));
+            } else if let Some(p) = e.xyzwpr {
+                out.push((label, Pose::new(p[0], p[1], p[2], p[3], p[4], p[5])));
+            }
         }
     }
     Ok(out)

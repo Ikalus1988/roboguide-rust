@@ -33,6 +33,8 @@ struct CheckOpts {
     check_adjacent: bool,
     limits_file: Option<String>,
     assume_seconds: Option<f64>,
+    /// 控制器回读的 PR 表（`.va` 文本或 JSON）；有它 `J PR[n]` 就能算。
+    pr_table: Option<String>,
     json: bool,
 }
 
@@ -48,6 +50,7 @@ impl Default for CheckOpts {
             check_adjacent: false,
             limits_file: None,
             assume_seconds: None,
+            pr_table: None,
             json: false,
         }
     }
@@ -126,8 +129,20 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // PR 表：控制器 `read_reg(n,'PR')` 的原样回读，或等价 JSON。
+    // 没有它 ⇒ `J PR[n]` 只能是 unresolved（值在控制器）；有它 ⇒ 与 `P[n]` 等价。
+    let prs = match &opts.pr_table {
+        Some(path) => match crate::load_pr_table(std::path::Path::new(path)) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     let (moves, notes, unresolved) =
-        match crate::load_moves(spec, opts.assume_seconds, Some(&model)) {
+        match crate::load_moves_with_prs(spec, opts.assume_seconds, Some(&model), prs.as_ref()) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{e}");
@@ -155,7 +170,9 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             }
         };
     let targets = if is_ls(spec) {
-        crate::program::ls_targets(spec, &model)
+        // 有 PR 表就让它也进分母：否则「12/13」的分母是 /POS 记录数，
+        // 与运动语句数不对应（`J PR[n]` 没有 /POS 记录）。
+        crate::program::ls_targets_with_prs(spec, &model, prs.as_ref())
     } else {
         Ok(crate::program::move_targets(&moves, &model))
     };
@@ -639,6 +656,14 @@ fn parse_args(args: &[&str]) -> Result<CheckOpts, String> {
                     args.get(i)
                         .and_then(|v| v.parse::<f64>().ok())
                         .ok_or("--assume-seconds needs a number")?,
+                );
+            }
+            "--pr-table" => {
+                i += 1;
+                opts.pr_table = Some(
+                    args.get(i)
+                        .ok_or("--pr-table needs a path (.va text or .json)")?
+                        .to_string(),
                 );
             }
             "--check-adjacent" => opts.check_adjacent = true,
