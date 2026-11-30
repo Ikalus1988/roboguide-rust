@@ -33,6 +33,7 @@ use std::process::ExitCode;
 use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak};
 use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
+use serde_json::Value;
 
 /// 加载的运动学模型：**厂商 def 链**（给法兰）或**等效模型**（直接给 TCP）。
 ///
@@ -188,6 +189,14 @@ struct Opts {
     /// IK 与择一是另一件事（选解一致率）⇒ 批量对拍不必为每个点跑一遍 IK
     /// （1000+ 点 × 76 颗种子 ⇒ 慢十几倍，且与判据无关）。
     model_only: bool,
+    /// **只算「到位」的采样行**（`arrived` 字段为 true）。
+    ///
+    /// 为什么需要它（2026-11-30 新增）：采集端会留下**没到位**的行
+    /// （`arrived=false`，姿态没到 ⇒ 记录的是**起点**位姿）。
+    /// 不过滤 ⇒ 这些行会进「模型自检」的分母 ⇒ **分母被灌水**
+    /// （FK 在起点位姿上当然对得上 ⇒ 白送过门）⇒ 门禁就名不副实了。
+    /// ⇒ 批量对拍必须带这个开关 ⇒ 门禁分母 = **真正采到的独立点**。
+    require_arrived: bool,
     /// 采样 `xyzwpr_f2` 的后三个分量是不是 **(R, P, W)**（S4 回读的真口径）。
     ///
     /// 回读对象给的是 `[X, Y, Z, R, P, W]`——**W 与 R 互换**。按 `[W, P, R]` 读，
@@ -214,6 +223,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         model_tol_deg: 0.01,
         tool: None,
         model_only: false,
+        require_arrived: false,
         sample_wpr_rpw: true,
         json: false,
     };
@@ -374,6 +384,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
             "--model-only" => opts.model_only = true,
+            "--require-arrived" => opts.require_arrived = true,
             "--json" => opts.json = true,
             other => {
                 eprintln!("unknown flag {other}");
@@ -461,15 +472,21 @@ pub fn run(args: &[&str]) -> ExitCode {
         ),
     };
 
-    let samples = match load_samples(Path::new(&samples_path), opts.sample_wpr_rpw) {
-        Ok(s) => s,
+    let (samples, arrived_skipped, arrived_unknown) = match load_samples(
+        Path::new(&samples_path),
+        opts.sample_wpr_rpw,
+        opts.require_arrived,
+    ) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
     if samples.is_empty() {
-        eprintln!("{samples_path}: no samples");
+        eprintln!(
+            "{samples_path}: no samples（未到位行被跳过 {arrived_skipped} 条、缺 arrived 字段 {arrived_unknown} 条）"
+        );
         return ExitCode::from(2);
     }
 
@@ -632,6 +649,9 @@ pub fn run(args: &[&str]) -> ExitCode {
             "model_calibrated": model.calibrated(),
             "sample_wpr_order": if opts.sample_wpr_rpw { "r-p-w" } else { "w-p-r" },
             "model_only": opts.model_only,
+            "require_arrived": opts.require_arrived,
+            "arrived_skipped": arrived_skipped,
+            "arrived_unknown": arrived_unknown,
             "convention_source": conv_src,
             "convention_synthetic": conv.synthetic,
             "convention": conv.describe(),
@@ -714,6 +734,15 @@ pub fn run(args: &[&str]) -> ExitCode {
             conv_src
         );
         println!("  约定：{}", conv.describe());
+        if opts.require_arrived || arrived_skipped > 0 || arrived_unknown > 0 {
+            println!(
+                "  到位过滤：{}（未到位行 {} 条已跳过、缺 arrived 字段 {} 条照常计入）⇒ 参与判据的行 = {}",
+                if opts.require_arrived { "开" } else { "关" },
+                arrived_skipped,
+                arrived_unknown,
+                total
+            );
+        }
         if opts.model_only {
             println!(
                 "  模型自检（--model-only）：位置过门 {}/{}（≤{}mm）、姿态过门 {}/{}（≤{}°）⇒ {}",
@@ -851,7 +880,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 const USAGE: &str = "usage: rgx kin selrate --samples <jsonl> (--model <label|def> | --equiv <json>) \
-    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs|wrist-single]     [--model-tol-mm mm] [--tool <json>] [--json]";
+    [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate ratio]     [--max-seeds n] [--branch-seed] [--tie-break neutral|min-abs|wrist-single]     [--model-tol-mm mm] [--tool <json>] [--model-only] [--require-arrived] [--json]";
 
 /// 把 `extra` 的字段并进 `base`（都是对象）。
 fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
@@ -863,10 +892,19 @@ fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
 }
 
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
-fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
+///
+/// 返回 `(采样, 被跳过的未到位行数, 没有 arrived 字段的行数)`。
+/// `require_arrived=true` 时：**`arrived=false` 的行不进评估**（见 `Opts::require_arrived`）。
+fn load_samples(
+    path: &Path,
+    wpr_rpw: bool,
+    require_arrived: bool,
+) -> Result<(Vec<Sample>, usize, usize), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut out = Vec::new();
+    let mut skipped = 0usize;
+    let mut unknown = 0usize;
     for (lineno, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -874,6 +912,18 @@ fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
         }
         let v: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| format!("{}:{}: not JSON: {e}", path.display(), lineno + 1))?;
+        // **到位标记**：采集端写 `arrived`。缺这个字段的旧数据集 ⇒ 不判定，
+        // 但要**报出来**（不许悄悄混进分母）。
+        match v.get("arrived") {
+            Some(Value::Bool(false)) => {
+                skipped += 1;
+                if require_arrived {
+                    continue;
+                }
+            }
+            Some(Value::Bool(true)) => {}
+            _ => unknown += 1,
+        }
         let j: Vec<f64> = v
             .get("j_deg")
             .and_then(|x| x.as_array())
@@ -928,7 +978,7 @@ fn load_samples(path: &Path, wpr_rpw: bool) -> Result<Vec<Sample>, String> {
             config,
         });
     }
-    Ok(out)
+    Ok((out, skipped, unknown))
 }
 
 /// 一条样本的评估。

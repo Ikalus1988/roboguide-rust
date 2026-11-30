@@ -350,3 +350,61 @@ fn a_broken_tool_transform_is_a_usage_error() {
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("cannot read"), "{text}");
 }
+
+/// `--require-arrived`：**没到位的行不进判据分母**。
+///
+/// 为什么要有它（2026-11-30 新增）：采集端会留下 `arrived=false` 的行
+/// （姿态没到 ⇒ 记录的是**起点**位姿）⇒ 不过滤的话，FK 在起点位姿上当然对得上
+/// ⇒ **白送过门** ⇒ 门禁分母被灌水 ⇒ 门禁名不副实。
+#[test]
+fn only_arrived_rows_count_towards_the_gate() {
+    let base = std::fs::read_to_string(fixture("selrate_synth.jsonl")).expect("fixture");
+    // 造一个「多一行没到位」的样本集
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("rgx-selrate-arrived-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let path = dir.join("samples.jsonl");
+    let mut text = base.clone();
+    text.push_str(
+        "{\"id\": \"SYNF\", \"j_deg\": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], \
+         \"xyzwpr_f2\": [600.0, 150.0, 500.0, 0.0, -0.0, 0.0], \
+         \"cfg\": \"N D B, 0, 0, 0\", \"arrived\": false}\n",
+    );
+    std::fs::write(&path, &text).expect("write");
+
+    // 不带开关 ⇒ 没到位的行**照算**（旧口径：分母 6）
+    let (code, out) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &path.to_string_lossy(),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(json_int(&out, "samples"), Some(6), "{out}");
+    assert_eq!(json_int(&out, "arrived_skipped"), Some(1), "{out}");
+
+    // 带开关 ⇒ 分母只剩**真正采到的** 5 行
+    let (code2, out2) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &path.to_string_lossy(),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--require-arrived",
+        "--json",
+    ]);
+    assert_eq!(code2, 1, "{out2}");
+    assert_eq!(json_int(&out2, "samples"), Some(5), "{out2}");
+    assert_eq!(json_int(&out2, "arrived_skipped"), Some(1), "{out2}");
+    assert_eq!(json_bool(&out2, "require_arrived"), Some(true), "{out2}");
+    assert!(
+        !out2.contains("\"id\":\"SYNF\""),
+        "没到位的行不许出现在逐条记录里：\n{out2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
