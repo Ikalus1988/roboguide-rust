@@ -49,6 +49,7 @@ pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
     "FINE",
     "INC",
     "OFFSET",
+    "RTCP",
     "SEARCH",
     "SKIP",
     "TOOL_OFFSET",
@@ -111,6 +112,7 @@ mod tests {
 : L P[10] 600mm/sec CNT5 SS[5] ;\n\
 : L P[11] 500mm/sec CNT10 SE ;\n\
 : L P[12] 2000mm/sec CNT100 BREAK ;\n\
+: L P[13] 100mm/sec FINE RTCP ;\n\
 /POS\n/END\n";
         let f = LsFile::parse(src).expect("synthetic program parses");
         let mut terms = Vec::new();
@@ -136,6 +138,7 @@ mod tests {
                 Termination::Cnt(5),
                 Termination::Cnt(10),
                 Termination::Cnt(100),
+                Termination::Fine,
             ]
         );
         use crate::ls::{MotionOption, RegRef, SearchOpt, SkipSpec, SkipStore, SkipStoreKind};
@@ -160,6 +163,7 @@ mod tests {
                 vec![MotionOption::Search(SearchOpt::Start(5))],
                 vec![MotionOption::Search(SearchOpt::End)],
                 vec![MotionOption::Break],
+                vec![MotionOption::Rtcp],
             ],
             "every registry root must land in a typed field"
         );
@@ -176,6 +180,7 @@ mod tests {
                 "FINE",
                 "INC",
                 "OFFSET",
+                "RTCP",
                 "SEARCH",
                 "SKIP",
                 "TOOL_OFFSET",

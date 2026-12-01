@@ -126,6 +126,12 @@ pub enum MotionOption {
     /// `BREAK`（CNT 运动在 WAIT 前继续向目标行进）——裸旗标（词表例
     /// `L P[1] 2000mm/sec CNT100 BREAK`）；**产线语料 0 命中（synthetic only）**。
     Break,
+    /// `RTCP`（Rotated Tool Center Point，刀尖点控制）——裸旗标。词表例
+    /// `L P[1] 100mm/sec FINE RTCP`，与产线拼写逐字一致；**产线语料
+    /// 14,056 行 / 162 文件真实使用**。tpLs oracle 会吞掉 search 尾巴后的
+    /// RTCP（退化侧连占位 token 都没有）⇒ 对拍归 `deferred`，见
+    /// [`options_swallow_native_only`]。
+    Rtcp,
 }
 
 /// 运动语句中的位置引用：`P[n]` / `P[n:注释]` / `PR[n]` / `PR[n:注释]`。
@@ -432,6 +438,9 @@ fn parse_motion_option(tok: &str) -> Option<MotionOption> {
     }
     if arg.is_none() && head.eq_ignore_ascii_case("BREAK") {
         return Some(MotionOption::Break);
+    }
+    if arg.is_none() && head.eq_ignore_ascii_case("RTCP") {
+        return Some(MotionOption::Rtcp);
     }
     if arg.is_none() && head.eq_ignore_ascii_case("SE") {
         return Some(MotionOption::Search(SearchOpt::End));
@@ -951,10 +960,18 @@ pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
             ));
         }
         if !options_eq(&x.options, &y.options) {
-            out.push(format!(
-                "mismatch motion[{i}] options {:?} vs {:?}",
-                x.options, y.options
-            ));
+            // 选项失配先过「tpLs 吞尾签名」：命中归 deferred（退化侧无 token
+            // 可比，逐行记 native-only 供审计），其余照报 mismatch。
+            match options_swallow_native_only(&x.options, &y.options) {
+                Some(native_only) => out.push(format!(
+                    "deferred motion[{i}] options (tpLs swallows trailing option \
+                     after search placeholder); native-only: {native_only:?}"
+                )),
+                None => out.push(format!(
+                    "mismatch motion[{i}] options {:?} vs {:?}",
+                    x.options, y.options
+                )),
+            }
         }
     }
     out.extend(crosscheck_positions(&a.positions, &b.positions));
@@ -980,22 +997,68 @@ fn speed_eq(a: &Speed, b: &Speed) -> bool {
 /// 乃至 `SE` 都渲染成 `SS[...]`（176 行 / 31 对），是渲染损失不是程序差异
 /// ——与 `PR[...]`≡`P[0]` 的模板占位口径同类：受损侧**没有可比信息**，等价
 /// 而非放过。两侧都具体（如 `SS[21]` vs `SS[5]`）仍按真值报失配；长度不齐
-/// （一侧多拆出 token）也照报。
+/// （一侧多拆出 token）先按失配看，再过 [`options_swallow_native_only`] 的
+/// 吞尾签名。
 fn options_eq(a: &[MotionOption], b: &[MotionOption]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(x, y)| {
-            x == y
-                || matches!(
-                    (x, y),
-                    (
-                        MotionOption::Search(SearchOpt::Unrendered),
-                        MotionOption::Search(_)
-                    ) | (
-                        MotionOption::Search(_),
-                        MotionOption::Search(SearchOpt::Unrendered)
-                    )
-                )
-        })
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| opt_equiv(x, y))
+}
+
+/// [`options_eq`] 的逐 token 等价关系：派生相等，或 SEARCH 家族哨兵口径
+/// （`Search(Unrendered)` ≡ 同族任意形态）。
+fn opt_equiv(x: &MotionOption, y: &MotionOption) -> bool {
+    x == y
+        || matches!(
+            (x, y),
+            (
+                MotionOption::Search(SearchOpt::Unrendered),
+                MotionOption::Search(_)
+            ) | (
+                MotionOption::Search(_),
+                MotionOption::Search(SearchOpt::Unrendered)
+            )
+        )
+}
+
+/// **tpLs 吞尾签名**（2026-12-02 口径裁定，error-bands.md 可比面纪律）：
+/// tpLs oracle 吞掉 search 尾巴后的选项——退化侧（`y`，tpLs 渲染）带
+/// `Search(Unrendered)` 占位，但被吞选项**连占位 token 都没有**。
+/// 这类行从来不在可比面上 ⇒ 归 `deferred`，既不冒充通过（不与哨兵等价）
+/// 也不冒充失配（不报 `mismatch`），逐行给 `native-only: [...]` 供审计。
+///
+/// 命中条件（三条全满足，缺一即 `None` ⇒ 照报 mismatch）：
+/// 1. 退化侧含 `Search(Unrendered)` 占位（吞尾缺陷的锚点）；
+/// 2. 退化侧每个 token 都能在原生侧（`x`）配到等价 token（[`opt_equiv`]）；
+/// 3. 原生侧剩有 y 侧完全没有 token 的选项（= 被吞的 native-only 清单）。
+///
+/// **不会误伤真差异**：退化侧只要渲染出了对不上原生侧的 token
+/// （如 `SS[...] ACC100` vs `SS[5] ACC80`）——条件 2 配对失败 ⇒ 仍报
+/// mismatch；两侧都具体且不等（`SS[21]` vs `SS[5]`）没有占位 ⇒ 条件 1
+/// 不满足，也仍报。无占位的整尾丢失（DB/PTH 悬案形态）不属本签名。
+fn options_swallow_native_only(
+    x: &[MotionOption],
+    y: &[MotionOption],
+) -> Option<Vec<MotionOption>> {
+    if !y
+        .iter()
+        .any(|o| matches!(o, MotionOption::Search(SearchOpt::Unrendered)))
+    {
+        return None;
+    }
+    let mut used = vec![false; x.len()];
+    for yo in y {
+        let slot = x
+            .iter()
+            .zip(used.iter_mut())
+            .find(|(xo, u)| !**u && opt_equiv(xo, yo))?;
+        *slot.1 = true;
+    }
+    let native_only: Vec<MotionOption> = x
+        .iter()
+        .zip(&used)
+        .filter(|(_, u)| !**u)
+        .map(|(o, _)| (*o).clone())
+        .collect();
+    (!native_only.is_empty()).then_some(native_only)
 }
 
 #[cfg(test)]
@@ -1435,18 +1498,55 @@ P[10]{
         // 真实产线拼写（词表根 SEARCH）：`SS[n]` = SEARCH START + schedule 号；
         // `SE` = SEARCH END。RUKUS 探针的 `Search[dir]` 拼写产线 0 命中，不猜。
         let m = parse_motion("L P[6] 600mm/sec CNT5 RTCP SS[5]").unwrap();
-        assert_eq!(m.options, vec![MotionOption::Search(SearchOpt::Start(5))]);
-        // RTCP 本批不拆（见报告：tpLs 吞尾缺陷），原文留 rest
-        assert!(m.rest.contains("RTCP"), "{}", m.rest);
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Search(SearchOpt::Start(5))
+            ]
+        );
         let m = parse_motion("L P[7] 400mm/sec FINE RTCP SS[21]").unwrap();
-        assert_eq!(m.options, vec![MotionOption::Search(SearchOpt::Start(21))]);
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Search(SearchOpt::Start(21))
+            ]
+        );
         let m = parse_motion("L P[5] 700mm/sec FINE RTCP SE").unwrap();
-        assert_eq!(m.options, vec![MotionOption::Search(SearchOpt::End)]);
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Rtcp, MotionOption::Search(SearchOpt::End)]
+        );
         let m = parse_motion("L P[3] 500mm/sec CNT10 SE").unwrap();
         assert_eq!(m.options, vec![MotionOption::Search(SearchOpt::End)]);
         // tpLs 渲染哨兵（反编译侧实测形态）
         let m = parse_motion("L P[7] 400mm/sec FINE RTCP SS[...]").unwrap();
-        assert_eq!(m.options, vec![MotionOption::Search(SearchOpt::Unrendered)]);
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Search(SearchOpt::Unrendered)
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_rtcp_flag_into_typed_field() {
+        // RUKUS 例（与产线拼写逐字一致）：`L P[1] 100mm/sec FINE RTCP`
+        let m = parse_motion("L P[1] 100mm/sec FINE RTCP").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Rtcp]);
+        assert!(!m.rest.contains("RTCP"), "{}", m.rest);
+        // 产线高频尾序（14,056 行实测）：`CNT20 SE RTCP` —— RTCP 在 search 之后
+        let m = parse_motion("L P[46] 600mm/sec CNT20 SE RTCP").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Search(SearchOpt::End), MotionOption::Rtcp]
+        );
+        // 裸形带操作数无语料/词表证据 ⇒ 不猜，整 token 留 rest
+        let m = parse_motion("L P[1] 100mm/sec FINE RTCP,PR[1]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("RTCP,PR[1]"), "{}", m.rest);
     }
 
     #[test]
@@ -1487,15 +1587,66 @@ P[10]{
         let b =
             LsFile::parse("/PROG A\n/MN\n: L P[7] 400mm/sec FINE RTCP SS[...] ;\n/END\n").unwrap();
         assert!(crosscheck_fields(&a, &b).is_empty());
-        // SE 被吞成 SS[...] 的实测形态（`SE RTCP` → `SS[...]`；RTCP 未拆，躺 rest）
-        let a = LsFile::parse("/PROG A\n/MN\n: L P[5] 700mm/sec FINE RTCP SE ;\n/END\n").unwrap();
-        let b = LsFile::parse("/PROG A\n/MN\n: L P[5] 700mm/sec FINE SS[...] ;\n/END\n").unwrap();
-        assert!(crosscheck_fields(&a, &b).is_empty());
         // 两侧具体号不一致 = 真值失配，不许被哨兵口径吞掉
         let a = LsFile::parse("/PROG A\n/MN\n: L P[7] 400mm/sec FINE SS[21] ;\n/END\n").unwrap();
         let b = LsFile::parse("/PROG A\n/MN\n: L P[7] 400mm/sec FINE SS[5] ;\n/END\n").unwrap();
         let diffs = crosscheck_fields(&a, &b);
         assert!(diffs.iter().any(|d| d.contains("options")), "{diffs:?}");
+    }
+
+    #[test]
+    fn oracle_swallow_after_search_defers_with_native_only_reason() {
+        // tpLs 吞尾实测形态（ls_pairs_rg_all 19 对 21 行）：`SE RTCP` → `SS[...]`、
+        // `SS[n] RTCP` → `SS[...]`。退化侧对被吞选项无 token ⇒ 归 deferred
+        // 不归 mismatch，且逐行记 native-only 供审计。
+        let a = LsFile::parse("/PROG A\n/MN\n: L P[46] 600mm/sec CNT20 SE RTCP ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[46] 600mm/sec CNT20 SS[...] ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs
+                .iter()
+                .all(|d| d.starts_with("deferred") || d.starts_with("info")),
+            "swallow row must defer, got: {diffs:?}"
+        );
+        assert_eq!(
+            diffs,
+            vec![
+                "deferred motion[0] options (tpLs swallows trailing option after \
+                 search placeholder); native-only: [Rtcp]"
+                    .to_string()
+            ]
+        );
+        // 另一实测形态：`SS[21] RTCP` → `SS[...]`
+        let a =
+            LsFile::parse("/PROG A\n/MN\n: L P[54] 500mm/sec CNT10 SS[21] RTCP ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[54] 500mm/sec CNT10 SS[...] ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs
+                .iter()
+                .all(|d| d.starts_with("deferred") || d.starts_with("info")),
+            "swallow row must defer, got: {diffs:?}"
+        );
+        assert!(
+            diffs.iter().any(|d| d.contains("native-only: [Rtcp]")),
+            "{diffs:?}"
+        );
+    }
+
+    #[test]
+    fn swallow_signature_does_not_hide_real_option_diffs() {
+        // 退化侧渲染出了对不上原生侧的 token ⇒ 真差异，照报 mismatch
+        let a =
+            LsFile::parse("/PROG A\n/MN\n: L P[7] 400mm/sec FINE SS[5] ACC80 ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[7] 400mm/sec FINE SS[...] ACC100 ;\n/END\n")
+            .unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(diffs.iter().any(|d| d.starts_with("mismatch")), "{diffs:?}");
+        // 无占位的整尾丢失（DB/PTH 悬案形态）不属吞尾签名 ⇒ 照报 mismatch
+        let a = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE RTCP ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(diffs.iter().any(|d| d.starts_with("mismatch")), "{diffs:?}");
     }
 
     #[test]
@@ -1513,6 +1664,7 @@ P[10]{
 :   L P[8] 600mm/sec CNT5 RTCP SS[5]    ;\n\
 :   L P[9] 500mm/sec CNT10 SE    ;\n\
 :   L P[10] 2000mm/sec CNT100 BREAK ;\n\
+:   L P[11] 100mm/sec FINE RTCP ;\n\
 /END\n";
         let f = LsFile::parse(src).unwrap();
         assert_eq!(f.to_bytes(), src.as_bytes(), "byte-identical round-trip");
@@ -1524,7 +1676,7 @@ P[10]{
                 _ => None,
             })
             .collect();
-        assert_eq!(motions.len(), 10);
+        assert_eq!(motions.len(), 11);
         assert_eq!(
             motions[0].options,
             vec![
@@ -1539,13 +1691,17 @@ P[10]{
         assert_eq!(motions[6].options, vec![MotionOption::Wjnt]);
         assert_eq!(
             motions[7].options,
-            vec![MotionOption::Search(SearchOpt::Start(5))]
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Search(SearchOpt::Start(5))
+            ]
         );
         assert_eq!(
             motions[8].options,
             vec![MotionOption::Search(SearchOpt::End)]
         );
         assert_eq!(motions[9].options, vec![MotionOption::Break]);
+        assert_eq!(motions[10].options, vec![MotionOption::Rtcp]);
     }
 
     #[test]

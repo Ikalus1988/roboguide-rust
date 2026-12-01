@@ -13,7 +13,7 @@
 | 节拍（总计） | 逐程序 ≤7%，搬运类目标 ≤3% | acceptance-gates.md G3.3；golden-schema.md | 未建模（速度包络缺，见 D5） |
 | 节拍（分段） | 不设门，只记 `max_segment_delta_pct` 供参考 | golden-schema.md「差分容差」 | 未建模（同上） |
 | 碰撞间隙 | 1mm 边界三连钉死：0.999mm→碰撞、恰好 1.0mm→不碰撞、1.001mm→不碰撞；穷举 20/20、实时模式无漏报 | acceptance-gates.md G2.1；handoff-2026-11-26.md §六.1 | 已校准（合成用例）；本体网格未建模（见 D6） |
-| 解析结果（.ls/.tp 往返） | 语句级 100% 对拍：`crosscheck` 1162/1162 mismatch=0（deferred=271）、`tpcheck` 527/527、`tpbytes` 9842 位置 bad=0、`roundtrip` 4122 文件字节往返 OK | acceptance-gates.md G1.1/G1.2；handoff-2026-11-24.md §六.1 | 已校准（可比面）；deferred 属 tpLs 占位/跨形态天花板 |
+| 解析结果（.ls/.tp 往返） | 语句级 100% 对拍：`crosscheck` 1162/1162 mismatch=0（deferred=290。2026-12-02：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。）、`tpcheck` 527/527、`tpbytes` 9842 位置 bad=0、`roundtrip` 4122 文件字节往返 OK | acceptance-gates.md G1.1/G1.2；handoff-2026-11-24.md §六.1 | 已校准（可比面）；deferred 属 tpLs 占位/跨形态/吞尾天花板 |
 | 时间栅格（对拍口径） | 插值对齐（在 a 的栅格上对 b 线性插值）；b 缺覆盖或空洞 >250ms 记 violation | golden-schema.md；crates/rgx-drive/src/golden.rs 默认 `max_gap_ms=250` | 已校准（管道）；采集本底 ~4–5Hz（200–250ms/点），<200ms 转移带不可分辨（g15-verdict.md §三） |
 
 ## 二、已知偏差清单
@@ -41,9 +41,11 @@
   CLAUDE.md「命名与口径」同款），ROBOGUIDE/Profiler 在验收期是裁判（golden oracle）。
 - **门禁判据只认 `DiffTolerances` 默认值**（关节 0.1°、节拍 7%、空洞 250ms，
   `crates/rgx-drive/src/golden.rs`）；CLI 可临时传容差，但那只算调试口径，不算判据。
-- **可比面纪律**：不可比区（CNT 转移带、tpLs 占位、跨形态 joint-vs-xyz、采集空窗）一律
+- **可比面纪律**：不可比区（CNT 转移带、tpLs 占位、跨形态 joint-vs-xyz、采集空窗、
+  tpLs 吞 search 尾巴后的选项——退化侧对被吞选项连占位 token 都没有）一律
   deferred 单列计数，既不冒充通过也不冒充失配（g15-verdict.md §三、acceptance-gates.md
-  G1.1/G1.2）。
+  G1.1/G1.2）。吞尾行须逐行记 `native-only: [...]` 供审计
+  （`ls.rs::options_swallow_native_only`，2026-12-02 裁定）。
 - **未校准输出带机器可读标记**：`calibrated: false` + `calibration_note`；S4 差分脚本据此
   拒绝把输出当 G3.1 证据（kin-model.md §5）。
 

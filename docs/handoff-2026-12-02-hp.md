@@ -159,7 +159,7 @@ logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC
 **红线复核（独立跑，非采信报告）**：
 | gate | 基线 | 现在 |
 |---|---|---|
-| `fmt crosscheck ls_pairs_rg_all` | 1162 ok / deferred 271 / mismatch=0 | **逐字一致** |
+| `fmt crosscheck ls_pairs_rg_all` | 1162 ok / deferred 290 / mismatch=0 | **逐字一致**（12-02 深夜批次后口径：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。） |
 | `fmt roundtrip` | 4122 files / 2928 programs / 36114 motions | **逐字一致** |
 | `cargo test --workspace` | 22 套件 338 | **22 套件 345**（+7） |
 | fmt / clippy | 绿 | 绿 |
