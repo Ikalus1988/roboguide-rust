@@ -8,11 +8,14 @@
 
 | 级 | 编号 | 一句话 | 卡在谁 | 预估 |
 |---|---|---|---|---|
+
 | ~~P1~~ | ~~T-01~~ | ~~采集链 `run`/`abort` 动态对拍 + `CURPOS.DG` 原子性~~ | ✅ **两条线都做了（12-01/02）**：hp 线 `t01_dynamic_parity.py`（4/5 姿）+ **我方 `t01_channel_dynamic.py`（6/6 站）**；结论一致（原子、worst ≤0.005mm） | — |
 | ~~P2~~ | ~~T-07~~ | ~~330L 复核 J4 修复后等效结构残差 0.104mm 归因~~ | ✅ **12-02 两线合流收口**：结构侧（hp）= 与 def 链等价、差恒定 10mm 工具偏置 ⇒ 非结构性；**数据侧（我方）= 根因是单轴族「零位」判据按角度而非按位移 ⇒ 修后 0.014177mm** | — |
 | ~~P2~~ | ~~T-06~~ | ~~本地 `model_*.json` 按 J4 链修复重拟~~ | ✅ **hp 侧 12-01 已收**：预设被数据推翻（参数不变、补域块） | — |
 | ~~P3~~ | ~~T-08~~ | ~~`branch_flip_rows` 的来源~~ | ✅ **12-02 我方收口**：既不是数据导出分支、也不是阈值太松 ⇒ **是 `P=±90°` 万向锁**（65/65 落在 \|P\|=90.00°、W+R 守恒 65/65）⇒ **不得收紧阈值** | — |
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/40；E1→E2 已写回 decision-queue） | — |
+| ~~P3~~ | ~~T-02~~ | ~~`pair`/`bulk` 各 5 条原始行（E1→E2）~~ | ✅ **hp 侧 12-01 已收**（数据就在采集机 `g13x_fit_input.jsonl`，**无需再送 5+5**；读数已写回 decision-queue） | — |
+
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
 | P3 | T-04 | ADR-004 条款③ `rgx fmt syntax-coverage` | 无阻塞，优先级最低 | 1 天 |
 | P3 | T-05 | 凸包穿透深度（`ConvexPolyhedron` 近似） | 先评估凹面误差 | 待评估 |
@@ -22,22 +25,53 @@
 
 ---
 
-## T-01（P1）采集链动态对拍：`run`/`abort` + `CURPOS.DG` 原子性
+## T-01（✅ 12-01 收口）采集链动态对拍：`run`/`abort` + `CURPOS.DG` 原子性
 
-**为什么是 P1**：跨仓欠账的最后 1 件。不验就切通道层 ＝ 把六个坑重踩一遍。
+**判决：三条判据全过**，且**顺带修掉两个真 bug + 订正三条口径**。
 
-**现在做到哪**：读半边已验（`McpChannel.readback()` vs COM：关节 1.2e-5°、cfg 一致、`frame_ctx` 反而 mcp 有）；
-执行半边只有代码：`run()` 走 mcp 的 `run_kcl`（HTTP KCL），本工位执行类默认被审查，需 `unlock_http_kcl()`。
+### 实测（2026-12-01，本机 `RGX330L_HT01`，6 站，含腕部大角 + J2/J3 组合）
 
-**卡在哪**：要机器人真的动（同机只有一台活控制器）。
+| 判据 | 结果 |
+|---|---|
+| ① 执行侧能动 + 两通道逐点比 | **6/6 到位**（关节回读逐轴 ≤0.005°）；COM vs mcp：**关节差 ≤2.7e-4°**、**位置差 ≤0.0049mm**、`cfg` **全一致** |
+| ② abort 不残留 | 6/6 站释放后 PRGSTATE 干净；**负对照也没复现** `PROG-040`（见下方「口径订正」） |
+| ③ `CURPOS.DG` 原子性 | **原子**：`FK(报表关节)` vs **同一份报表的 XYZ` ⇒ worst **0.0047mm** ≤ 0.05mm ⇒ **不需要连读两次** |
 
-**怎么算做完**（缺一不可）：
-1. 同一批姿态（≥5 个，含腕部大角 + J2/J3 组合）过 COM 与 mcp 两通道，逐点比 `j_deg`/`xyzwpr`/`cfg`：
-   关节 ≤0.01°、位置 ≤0.05mm、cfg 字符串一致；
-2. `McpChannel.run()` 真能把机器人摆到目标（`arrived=true`），`abort()` 不残留（下一站无 `PROG-040`）；
-3. `CURPOS.DG` **原子性**有结论：静止时用 `rgx kin fk` 从报表关节算位姿、与报表 XYZ 比，
-   差 ≤0.05mm ⇒「同一瞬间」；否则「非原子，编排层必须连读两次」——**两种结论都要写进 docstring**（现在写 `atomic: unverified`）；
-4. 落卷：collab 回执 + mcp `status.md`，`McpChannel` 的"未做运动验证"改成实测日期。
+判据脚本（可复跑）：`scripts/t01_channel_dynamic.py`；报告落
+`D:/roboguide-rust-data/kin_calib/t01_report.json`。
+
+### 顺带修掉的两个真 bug（本仓）
+
+1. **`McpChannel.run()` / `unlock_http_kcl()` 少了 `self.connect()`** ⇒ 服务端
+   `_conn()` 抛「尚未连接」⇒ `UnexpectedToolError` ⇒ **执行类没解锁 ⇒ 机器人根本没动**
+   ⇒ 而两通道读侧对比**仍然全绿** ⇒ **一份漂亮的假绿**（第一轮 T-01 全栽在这）。
+2. **判据脚本自身**：信了工具自报的 OK（没复核 `[HTTPKCL] CMDS[]`）、首站没动却继续跑 6 站、
+   `subprocess(text=True)` 用 GBK 解码 UTF-8 输出 ⇒ 原子性判据一直报 `worst=None`。
+
+### 口径订正（三条）
+
+| 原口径 | 实测 | 证据级 |
+|---|---|---|
+| 「每站跑完停在 PAUSED ⇒ 下一站 PROG-040」（采集链既定前提） | **本工位不成立**：真实格式是 `N NAME status = ABORTED`（**没有 `PAUSED` 字样**）⇒ 不占运动组 ⇒ 负对照也复现不出 | E2 实测 |
+| 「坑 1b：程序跑完 ≠ 机器人到了」 | **本工位不成立**：6/6 站到位 ⇒「程序结束」可当到位信号（仍建议按关节回读复核） | E2 实测 |
+| `CURPOS.DG` 原子性「未定，不要假定」 | **RGX330L_HT01 上 = 原子**（worst 0.0047mm）⇒ 编排层**不需要**连读两次 | E2 实测 |
+
+⚠ **「负对照没复现」≠「残留机制不存在」** —— 只说明本工位/本模板下**没有残留源**。
+⇒ `release_program()` 的 ABORT 释放**保留**（保险，代价极小），**不因「实测不复现」就删**。
+
+### 落卷去向
+
+- **两条线各做了一遍，结论一致**（可互相复核）：
+  | 线 | 判据脚本 | 规模 | 结论 |
+  |---|---|---|---|
+  | hp 线 | `scripts/t01_dynamic_parity.py`（+ `t01_inproc_transport.py`） | 5 姿，4/5 `arrived` | 原子（worst **0.0033mm**）；落 `docs/handoff-2026-12-02-hp.md` §五 |
+  | **我方** | `scripts/t01_channel_dynamic.py` | **6 站全到位** | 原子（worst **0.0047mm**）；落 `docs/handoff-2026-12-02.md` §一 |
+  ⇒ ⚠ **hp 线记录的 `connect()` 漏调，我方出了代码修复**（他们只写进 docstring，没改 `calib_channel.py`）。
+- 本仓：`scripts/calib_channel.py`（docstring 判决 + 两个 bug 修）、
+  `scripts/kin_calib_sample.py`（`release_program` docstring 订正）、
+  `docs/handoff-2026-12-02.md` §一、`docs/collab-roboguide-mcp.md` §五。
+- roboguide-mcp 仓：`server.py`（`get_pose` docstring 记判决，**代码逻辑一行没动**）、
+  `docs/status.md` `F104`、`docs/collab-protocol.md` §四·六 回执（提交 `8de3c2e`）。
 
 ---
 
@@ -195,14 +229,12 @@ JSON 现同时给 `branch_flip_rows`（旧名，兼容）与 `branch_alias_rows`
 
 ---
 
-## T-02（P3，已降级）`pair`/`bulk` 各 5 条原始行
+## T-02（✅ 已由 hp 侧结论取代）`pair`/`bulk` 各 5 条原始行
 
-J4 修复后"490mm＝域外"的假设已被推翻（真因是 J4 链），域外行应为 0 ⇒ 这 10 条只剩"用真数据复核两个计数器"的价值。
-**判据**：域内 5 全 `In`、域外 5 全 `Out`；`branch_flip_rows` 与 `model_ori_ok=156/156` 对齐（预期 0）。
-
-**12-01 hp 补注**：采集机侧这批数据**在**`g13x_fit_input.jsonl`（196 行，含 bulk/wide），
-T-06 已用它跑过 efit/selrate：`out_of_domain_rows=0`、`branch_flip_rows=23`（selrate 诊断）
-/ 40（efit 表示分支行）—— 两个计数器已有真样本读数，待写回 `decision-queue`。
+**原要什么**：向 hp 线要 `pair`/`bulk` 各 5 条原始行做复核。
+**hp 线 12-01 已答**：数据就在采集机 `D:/roboguide-rust-data/kin_calib/g13x_fit_input.jsonl`
+（196 行，含 bulk/wide）⇒ T-06 重拟时已直接跑出两个计数器读数 ⇒ **无需再送 5+5**。
+⇒ 本条**关闭**（读数见上面 T-02 节与 `docs/decision-queue.md`）。
 
 ---
 

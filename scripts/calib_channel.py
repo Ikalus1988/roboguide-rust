@@ -750,6 +750,15 @@ class McpChannel:
 
         ⚠ 与 COM 的**精度差异**写在返回值的 `_precision` 里：
         关节角来自 RPC（高精度），直角坐标来自报表（**两位小数**）。
+
+        ✅ **`CURPOS.DG` 的原子性已实测**（2026-12-01，本机 RGX330L_HT01，静止时）：
+        拿**报表里的关节**算 FK（等效模型，本机 330L 真源口径）与**同一份报表里的 XYZ** 比：
+        **worst 0.0047mm ≤ 0.05mm** ⇒ **`CURPOS.DG` 是「同一瞬间」的快照** ⇒
+        编排层**不需要**为它连读两次。
+        ⚠ 这条**只在本工位/本机型实测过**；别的工位若拿到同一份报表，
+        可用 `scripts/t01_channel_dynamic.py` 的原子性判据复跑一次。
+        ⚠ 另注：mcp 服务端 `get_pose` 仍把 `atomic` 字段报成 `unverified`
+        （**故意保守**：它是逐工位的，不该由 rgx 侧代答）。
         """
         import json
 
@@ -762,13 +771,31 @@ class McpChannel:
             run_name: str | None = None) -> list[str]:
         """摆一个姿态。KCL 六步与 [`ComChannel.run`] 逐条对应，只是改走 mcp 的 `run_kcl`。
 
-        ✅ **已做运动验证**（2026-12-01 T-01，`scripts/t01_dynamic_parity.py`）：
-        5 姿过 COM 与 mcp 两通道，4/5 `arrived`（偏差 ≤2.7e-4°），`abort` 清挂尸、
-        下一站无 `PROG-040`。前置：执行类命令要先 `unlock_http_kcl()`（清
-        `[HTTPKCL] CMDS`），且**必须先 `connect()`**，否则报「尚未连接」而
-        `RUN`/`ABORT` 一律撞 `Protected KCL command`（krlerr5）。
+        ✅ **已做运动验证**（2026-12-01/02，**两条线各做了一遍**，结论一致）：
+        * **hp 线**（`scripts/t01_dynamic_parity.py`）：5 姿过 COM 与 mcp 两通道，4/5 `arrived`
+          （偏差 ≤2.7e-4°），`abort` 清挂尸、下一站无 `PROG-040`。
+        * **我方**（`scripts/t01_channel_dynamic.py`，本机 `RGX330L_HT01`）：6 站
+          （回零位 + J3 单轴 + J5=90° 腕部大角 + J4=171.91/J2∧J3 组合 +
+          J2=60.05/J3=−43.08 + J4=−124.88/J2=45.93）**全部到位**（关节回读逐轴 ≤0.005°），
+          且**同一瞬间** COM 与 mcp 逐点比：关节差 **≤2.7e-4°**、位置差 **≤0.0049mm**、
+          `cfg` 字符串**全一致**。落卷：handoff 2026-12-02 §一。
+
+        ⚠ **前置条件（两边实测一致，本工位）**：
+        * 控制台 KCL 是**死壳**（`$TEL_LIST` 无可用设备）⇒ 执行类只能走 **HTTP KCL 兜底**
+          ⇒ 必须先 `unlock_http_kcl()`（它清 `[HTTPKCL] CMDS` 审查表）；
+        * **必须先 `connect()`**（2026-12-01 实录的真 bug，本仓已修）：否则服务端 `_conn()` 抛
+          「尚未连接」⇒ `UnexpectedToolError` ⇒ **执行类没解锁 ⇒ 机器人纹丝不动**，
+          而两通道读侧对比**仍然全绿** ⇒ **一份漂亮的假绿**；
+        * `run()` **自带** `ABORT <目标>` / `ABORT <注册名>` / `RESET` ⇒ 上一站的残留会被顺手清掉
+          ⇒ 实测**下一站不会**出现 `PROG-040`（**负对照也复现不出** ⇒ 本工位当前配置下
+          **没有残留源** ⇒ ⚠ 这不等于「残留机制不存在」，别据此删掉 `release_program` 的 ABORT）。
         """
         ensure_motion_lease(purpose=f"McpChannel.run({prog_name})")
+        # ⚠ **必须先 connect()**：mcp 服务的每个工具都要求「已连接」的会话状态，
+        # 而 `run()` 可能是一个进程的**第一次调用** ⇒ 不连就发 ⇒ 服务端抛
+        # 「尚未连接：先调 connect(workcell_name)」⇒ 表现为 `UnexpectedToolError`
+        # （2026-12-01 实录：`unprotect_http_kcl` 栽在这上面，整个 T-01 第一轮全是假绿）。
+        self.connect()
         log: list[str] = []
         reg = _tp_registered_name(run_name or prog_name)
         cmds = [f"ABORT {prog_name}"]
@@ -840,7 +867,13 @@ class McpChannel:
 
         ⚠ 这是**改控制器状态**的动作（清 `[HTTPKCL] CMDS` 审查表），所以**不自动做**：
         由编排层显式调用并记录日志。mcp 侧可 `unprotect_http_kcl(restore=True)` 复原。
+
+        ⚠ **必须先 `connect()`**（2026-12-01 实录的真 bug）：mcp 服务的工具要求
+        「已连接」的会话状态；`unlock_http_kcl()` 若作为进程第一次调用就会抛
+        `UnexpectedToolError` ⇒ **执行类没解锁 ⇒ `RUN`/`ABORT` 全被拒 ⇒ 机器人不动**
+        ⇒ 而读侧对比仍然「全绿」⇒ **一份漂亮的假绿**。
         """
+        self.connect()
         out = self._call("unprotect_http_kcl")
         self.kcl_unlocked = True
         return out

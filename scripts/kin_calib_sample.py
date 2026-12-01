@@ -1083,6 +1083,14 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         **`MCTL-001 TP is enabled`** ⇒ 看着像「姿态不可达」，其实是**上一站没释放**。
 
         ⇒ 每站到位后立刻：ABORT（按注册名）→ 等 PRGSTATE 里不再有它。
+
+        ⚠ **2026-12-01 实测订正（T-01）**：在 **RGX330L_HT01** 上，跑完的任务状态
+        实测是 **`status = ABORTED`**（不是 `PAUSED`）⇒ **不占运动组** ⇒
+        下一站直接跑**不会**出现 `PROG-040`（负对照也复现不出）。
+        ⇒ 「停在 PAUSED」那条更像是**别的工位/别的模板**（带 `WRITE` 的会卡在 PAUSED）。
+        ⇒ **本函数保留**：它是**保险**（代价极小：一次 ABORT + 一次 PRGSTATE 读），
+        而不是「当前必需」。**别因为「实测不复现」就删掉它** ——
+        判据没复现 ≠ 机制不存在（本仓反复踩的坑）。
         """
         if not reg_name:
             return False
