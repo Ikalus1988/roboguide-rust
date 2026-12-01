@@ -191,26 +191,39 @@ logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC
 | T-01 动态对拍（跨仓欠账） | ✅ 清零 | 本文件 §五 + `handoff-2026-12-01-hp.md` §五 |
 | T-05 凸包穿透 | ✅ **关闭** | `error-bands.md` **D10** |
 | T-06 / T-07 / T-08 / T-09 | ✅ 全收 | `pending-todos.md` |
-| T-04 `syntax-coverage` | ✅ 上半段 + 批次 2/3/4 | coverage **12/39 → 批次 4 进行中** |
+| T-04 `syntax-coverage` | ✅ 上半段 + 批次 2/3/4（18 根） | coverage **30/39（76.9%）** |
 | T-10 BULK `.pc` 注册 | ⏸ 一次尝试已封顶，转白班 | `pending-todos.md` T-10 |
 | misakanet | ✅ **7 条**（6081-6084/6086/6089/6097） | `docs/pending-lessons.md` + issue |
 
 **门禁基线（夜场最终，已复跑）**：
 ```
-cargo test --workspace   22 套件 352 passed（批次 4 会 +N）
+cargo test --workspace   22 套件 **358 passed**
 fmt crosscheck           pairs=1162 ok=1162 (of which deferred=290) mismatch=0
 fmt roundtrip            files=4122 programs=2928 skipped=1194 motions=36114 positions=34199
 fmt / clippy -D warnings 绿
-syntax-coverage          12/39（非门禁）
+syntax-coverage          **30/39（76.9%）**（非门禁）
 ```
 
 ## 二、白班接手清单（按建议顺序）
 
 ### 1. T-04 剩余 27 根 —— 现状与建议顺序
 
-**现状**：`recognized (12)` = `ACC, BREAK, CNT, COORD, FINE, INC, OFFSET, RTCP, SEARCH, SKIP, TOOL_OFFSET, WJNT`。
-**只有 2 根有真实语料**：`PTH`（21 行/21 文件）、`DB`（221 行/56 文件）——**都被挡住**；
-其余 **25 根皆 synthetic-only**（4122 文件 0 命中）。
+**现状（批次 4 后）**：`recognized (30)` = `ACC, AP_LD, BREAK, CNT, COORD, CTV, EV, FINE, FPLIN,
+INC, IND.EV, INPOS, MROT, OFFSET, ORNT_BASE, PR_END, PR_STRT, PR_SYNC, PSPDXXX, RTCP,
+RT_LD, SEARCH, SKIP, SOFTFLOAT, SPTCH_OFS, SPTCH_RSD, TOOL_OFFSET, VOFFSET, WJNT, WV`。
+`missing (9)` = `ANTIC, BACKUP, CRY, CTVI, DB, PTH, RAMPTO, SIGNAL, UPDET_OFS`。
+
+⚠ **CTVI 不是漏网**：它与 CTV 共用存储拼写 `CTV<n>`（同 `CRy`→`CR50` 约定），
+`Ctv(i16)` 已覆盖；注册 `CTVI` 根 = **幻影计数**（解析器见不到字面 token）。
+同理 `CRy` 若出现也归 CRY 的存储形。
+
+**剩余 9 根的真实成色**：
+- `PTH`/`DB`：有语料但被口径/文法挡住（见下）
+- `BACKUP`/`ANTIC`：复合 token 含括号内字段，与 DB 同类文法重构
+- `CRY`：存储形 `CR50` 落**终止位**（Corner Region）不在选项尾巴 ⇒ 要扩 `Termination`
+- `RAMPTO`/`UPDET_OFS`：ruler 无 example，操作数形态未实证 ⇒ **不发明**
+- `SIGNAL`：真 token 是 `DO[i]=ON`，值形态实证不足
+- `CTVI`：并入 CTV（幻影拦截）
 
 **建议顺序**：
 1. **先裁 PTH 的口径**（见「五、口径裁决记录」第 2 条）—— 裁完才好动它
@@ -222,8 +235,10 @@ syntax-coverage          12/39（非门禁）
    每根五件套（typed + 解析 + 回归 + 往返安全 + registry），**不许 clamp 无据值**。
 
 ⚠ **提醒**：synthetic 面的价值是「结构化深度」不是「正确性」——`StatementKind::Other`
-已经保证零丢失（G1.1 mismatch=0），补它们**不改变任何门禁结论**。若发现投入产出不成比例，
-**可以停在 12/39 并写明理由**，不必凑满。
+已经保证零丢失（G1.1 mismatch=0），补它们**不改变任何门禁结论**。夜场已从 2/39 做到
+**30/39**，剩下的按上表成色看**投入产出比很低**（多数卡在文法重构或证据不足）。
+**建议白班把 T-04 就地收在 30/39**，把精力放在 T-10 / bulk330l / 真机语义上——
+除非 PTH 的口径裁完后发现 DB 重构顺手。
 
 ### 2. T-10 四步接续（BULK 新世代 `.pc` 注册）
 
