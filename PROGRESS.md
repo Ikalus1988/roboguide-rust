@@ -36,27 +36,20 @@
 
 ### 待办
 
-- [ ] **T-01（P1）采集链 `run`/`abort` 动态对拍 + `CURPOS.DG` 原子性** —— 要采集时段（同机控制器独占）；
-      判据见 [`docs/pending-todos.md`](docs/pending-todos.md)
-- [ ] **T-06（P2）本地 `model_*.json` 按新 J4 链重拟** —— 旧模型是旧几何拟的，继续用会像新 bug
-- [ ] **T-02（P3，已降级）`pair`/`bulk` 各 5 条原始行** —— J4 修复后域外=0，只剩计数器复核
-- [x] 2026-12-01 `gen poses --limits`（J2/J3 包络）—— **hp 线已交付**（`b488b82`），口径标「限位/可达」
+> 逐条判据与"卡在谁"在 [`docs/pending-todos.md`](docs/pending-todos.md)（2026-12-01 复核过一遍）。
 
-- [x] ~~**`$PR[n]` 结构化读取**（等 roboguide-mcp）~~ —— **2026-12-01 改判：不是阻塞，是本仓
-      收端 0 行**。已落地 `rgx-fmt::va` + `rgx check --pr-table`（`d1d33ef`），
-      `J PR[n]` ≡ `P[n]`。⚠ 真数据验收待采集机（本机 15 工位 `$POSREG` 全 Uninitialized）
-- [x] ~~**`$MNUFRAME`/`$MNUTOOL` 帧表导出**~~ —— **2026-12-01 同样改判：不是阻塞，是本仓收端 0 行**。
-      已落地 `rgx-cli/src/frames.rs` + `rgx check --frames`（`c410015`）。
-      语义由控制器 A/B 实测定案；⚠ 非零帧真值待采集机（本机 15 工位帧值全 0）
-- [ ] ADR-004 条款③：`rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子，优先级最低）
-- [ ] （可选）凸包穿透深度：若规划需要「穿多深」，把连杆网格当 `ConvexPolyhedron`
-      近似 —— 先评估「凹面被凸包住」的误差是否可接受
-- [ ] 构型字母的真机语义（要真机手册/真机样本，**虚拟控制器证不了**）
-- [ ] `kin_calib_sample.py` 迁移 roboguide-mcp（**已知违例**）。
-      ✅ 2026-12-01 覆盖确认（`docs/six-pitfalls-coverage.md`）
-      ✅ 2026-12-01 分层重构（`123fd32`：通道层 4 动作，76 点对拍逐位不变）
-      ⏳ 待做：mcp 补 cfg 通道（坑 6）、补机型解析（坑 5）、切通道层 + 双通道对拍
-      ⚠ 搬迁时机与范围待主人定（ADR-005 一侧 2026-12-01 已裁定，见上）
+- [ ] **T-01（P1）采集链 `run`/`abort` 动态对拍 + `CURPOS.DG` 原子性** —— 要采集时段（同机控制器独占）
+- [ ] **T-07（P2）330L 1226 点复核 J4 修复**：`efit` worst **0.104mm**（门 0.05）——是离群还是系统性
+      （330L 真源是 def 链，本来不需要等效模型 ⇒ 结论可能是"不做"）；本机可做
+- [ ] **T-06（P2，依赖数据）本地等效模型重拟** —— ⚠ 实测**本机做不了**：76 点集缺零位与 J5 单轴族；
+      要么补采样（控制器时段），要么等 hp 重拟
+- [ ] **T-08（P3）`branch_flip_rows=70`（def 链）来源** —— 数据导出分支 vs 检测器阈值；本机可做
+- [ ] **T-02（P3，已降级）`pair`/`bulk` 各 5 条原始行** —— J4 修复后域外=0，只剩计数器复核
+- [ ] T-03 构型字母真机语义（需真机手册/样本）；T-04 ADR-004③；T-05 凸包穿透深度
+- [ ] `kin_calib_sample.py` 迁移 roboguide-mcp（**已知违例**）：
+      ✅ 覆盖确认（`docs/six-pitfalls-coverage.md`）✅ 分层（`123fd32`）
+      ✅ mcp 侧 cfg 通道 + 机型身份（`a4d0a62`）✅ `McpChannel` 读半边对拍（`cbce352`）
+      ⏳ **只剩 T-01 的动态对拍** + 搬迁时机待主人定
 
 ## 关键状态快照（2026-12-01）
 
@@ -182,4 +175,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
 
 ## 进度时间线
-- 2026-12-01 01:22: ADR-004 条款①落地：parry3d 可选后端（parry_backend.rs + --features）；TriMesh×TriMesh 拿不到穿透深度 ⇒ 单列 OverlappingNoDepth 不给 0.0；G2.1 20/20 两配置下都走自研
+- 2026-12-01 18:52: 待办复核（T-06 改判为依赖数据、新增 T-07 330L efit 0.104mm 归因、b488b82→22aff69）+ 上下文判定不健康停手；交接见 handoff §二十九

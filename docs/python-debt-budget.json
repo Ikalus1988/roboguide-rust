@@ -8,7 +8,7 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 8876,
+    "lines": 9012,
     "measured_at": "2026-12-01"
   },
   "attribution": {
@@ -117,6 +117,13 @@
       "delta": 5,
       "reason": "hp 线 ff34751：夹具生成器与 forward() 同病的 J4 修复（方向沿用 R3·j4.dir）",
       "repaid_by": "合成夹具生成器并入 efit 的 next 时删除"
+    },
+    {
+      "file": "g13x_answer3.py",
+      "class": "one-off",
+      "delta": 136,
+      "reason": "hp 线 e9f111b：answer3 判题区改**窗口相对定位**（漂移跟随 + 失配自愈，issue-6026）；此前固定屏幕坐标在 TP 窗口漂移时静默失明",
+      "repaid_by": "G13X 采集战役收口后归档（与 g13x_* 一组）"
     }
   ],
   "history": [
