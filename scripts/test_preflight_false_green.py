@@ -96,16 +96,22 @@ def main() -> int:
         print("    这与 .gitattributes（`* text=auto eol=lf`）冲突，且**CI 看不出来**")
         print("    （CI 从仓库取的是 LF）⇒ 只有本地 WSL 用户会撞。")
 
-    print("\n== 1 行尾：scripts/ 下的 shell 与 Python 必须无 CRLF")
+    print("\n== 1 行尾：可执行脚本与 CI 配置必须无 CRLF")
+    # 为何也查 .github：YAML 不由 bash 执行，但 CI 从仓库读的是 LF；
+    # 工作区 CRLF 会造成 `.gitattributes` 注释里说的那种「假变更噪音」。
+    targets = (
+        sorted(SCRIPTS.glob("*.sh"))
+        + sorted(SCRIPTS.glob("*.py"))
+        + sorted((REPO / ".github" / "workflows").glob("*.yml"))
+    )
     crlf = []
-    for p in sorted(list(SCRIPTS.glob("*.sh")) + list(SCRIPTS.glob("*.py"))):
-        data = p.read_bytes()
-        if b"\r\n" in data:
-            crlf.append(p.name)
+    for p in targets:
+        if b"\r\n" in p.read_bytes():
+            crlf.append(str(p.relative_to(REPO)).replace("\\", "/"))
     check(
-        "scripts/*.sh 与 *.py 无 CRLF",
+        "scripts/*.sh、scripts/*.py、.github/workflows/*.yml 无 CRLF",
         not crlf,
-        f"含 CRLF: {crlf}（用 Python 写文件要 newline='' 或 newline='\\n'）",
+        f"含 CRLF: {crlf}（Python 写文件要 newline='' 或 newline='\\n'）",
     )
 
     state = git_dir() / "rgx-preflight-base"
