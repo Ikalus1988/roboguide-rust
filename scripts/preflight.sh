@@ -216,9 +216,10 @@ if [ "$CLOSING" = "1" ]; then
         else
             ok "改 crates/ 的提交都带了 Refs"
         fi
-    else
+    elif [ "$base_valid" = "1" ] && [ -n "$changed" ]; then
         ok "本轮没改 crates/ ⇒ 不要求 Refs"
     fi
+    # ⚠ 基准退化时这一条也保持沉默（与 ⑧ 同源：假绿比报错更有害）
 
     sec "⑩ 收尾：handoff 是否按当日日期落卷"
     if [ -f "docs/handoff-$DATE_SH.md" ]; then
