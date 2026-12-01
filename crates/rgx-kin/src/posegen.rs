@@ -29,10 +29,16 @@
 //!    同名程序的 `COPY ... OVERWRITE` **不一定替换**控制器里的旧版本
 //!    ⇒ 实测发「零位」却跑到 `J2=51.32`（跑的是别的程序）。
 //! 3. **判定组排在前面**：控制器时段是稀缺资源，时段不够时先跑到的是判决性的那些。
+//!
+//! 另有一条**机型数据**级的约束走 [`crate::limits::CouplingLimit`]：J2/J3 耦合包络
+//! （`MOTN-017 (A:2,3)`）。盒子限位表达不了对角边界 ⇒ 在 `--limits` 的 `couplings`
+//! 里给窗口，生成时过滤并计数。2026-12-01 G13X 实测：196 点被 `J2+J3 ∈ [-62, +66]`
+//! 零误差全分隔（详见 [`crate::limits::CouplingLimit`] 文档）。
 
 use std::collections::HashSet;
 
 use crate::equiv::EquivModel;
+use crate::limits::CouplingLimit;
 
 /// 轴名（`j1`..`j6`）。
 const AXES: [&str; 6] = ["j1", "j2", "j3", "j4", "j5", "j6"];
@@ -69,6 +75,10 @@ pub struct Options {
     pub seed: u64,
     /// 关节限位（度）；`None` = 用保守幅值。
     pub limits: Option<[[f64; 2]; 6]>,
+    /// 耦合限位（对角窗口，如 J2+J3）；空 = 不做耦合过滤。
+    ///
+    /// 来自 `--limits` JSON 的 `couplings` 数组（见 [`crate::limits::CouplingLimit`]）。
+    pub couplings: Vec<CouplingLimit>,
     /// 等效模型；给了才能算「判别边界」组与**可达性过滤**。
     pub model: Option<EquivModel>,
     /// 边界组带宽（度）：`|有效肘角| ≤ band`。
@@ -85,6 +95,7 @@ impl Default for Options {
             count: 1000,
             seed: 20261128,
             limits: None,
+            couplings: Vec::new(),
             model: None,
             boundary_band: 3.0,
             boundary_count: 40,
@@ -114,6 +125,8 @@ pub struct GenStats {
     pub dup_in_group: usize,
     /// 物理不可达被丢弃的点数。
     pub unreachable: usize,
+    /// 落在耦合包络窗外被丢弃的点数（如 J2+J3 窗口）。
+    pub coupling_out: usize,
     /// 被限位夹紧的点：`(id, 被夹的轴)`。
     pub clamped: Vec<(String, Vec<String>)>,
 }
@@ -423,13 +436,17 @@ pub fn generate(opts: &Options, fit_set: &[[f64; 6]]) -> GenResult {
         .map(|(g, items)| ((*g).to_string(), items.len()))
         .collect();
 
-    // 流水线：排除拟合集 → 组内去重 → 物理可达过滤
+    // 流水线：限位夹紧 → 排除拟合集 → 组内去重 → 物理可达过滤 → 耦合包络过滤
+    // ⚠ 夹紧必须在过滤**之前**：过滤判据（key/可达/耦合）都该作用在最终值上，
+    //   否则「夹紧后落窗外」的点会漏网（2026-12-01 J2/J3 耦合包络实装时订正）。
     let mut stats = GenStats::default();
     let mut seen: HashSet<[i64; 6]> = HashSet::new();
     let mut poses: Vec<Pose> = Vec::new();
     for (group, items) in &groups {
         for (base_id, j) in items {
-            let k = key(j);
+            let mut j = *j;
+            let touched = clamp_to_limits(&mut j, opts.limits.as_ref());
+            let k = key(&j);
             if fit_keys.contains(&k) {
                 stats.dup_fit += 1;
                 continue;
@@ -440,15 +457,23 @@ pub fn generate(opts: &Options, fit_set: &[[f64; 6]]) -> GenResult {
             }
             // ⚠ 可达性过滤：没有模型就**不做**（不猜），并在报告里说明
             if let Some(m) = &opts.model
-                && !m.sampleable(j, *group == "boundary")
+                && !m.sampleable(&j, *group == "boundary")
             {
                 stats.unreachable += 1;
                 continue;
             }
+            // 耦合包络（如 J2+J3 窗口）：窗外的点控制器直接 MOTN-017 拒运动
+            if !opts.couplings.iter().all(|c| c.contains(&j)) {
+                stats.coupling_out += 1;
+                continue;
+            }
+            if !touched.is_empty() {
+                stats.clamped.push((base_id.clone(), touched));
+            }
             poses.push(Pose {
                 id: base_id.clone(),
                 group: (*group).to_string(),
-                j_deg: *j,
+                j_deg: j,
                 prog: String::new(),
                 kl: String::new(),
             });
@@ -462,12 +487,8 @@ pub fn generate(opts: &Options, fit_set: &[[f64; 6]]) -> GenResult {
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // 限位夹紧 + **程序名生成**（去下划线 + 带序号，见模块文档的约束 2）
+    // **程序名生成**（去下划线 + 带序号，见模块文档的约束 2）
     for (i, p) in poses.iter_mut().enumerate() {
-        let touched = clamp_to_limits(&mut p.j_deg, opts.limits.as_ref());
-        if !touched.is_empty() {
-            stats.clamped.push((p.id.clone(), touched));
-        }
         let stem: String = p.id.to_uppercase().chars().filter(|c| *c != '_').collect();
         // 程序名 ≤12 字符：前 8 字符 + 4 位序号
         let head: String = stem.chars().take(8).collect();
@@ -602,6 +623,69 @@ pub fn parse_index_line(line: &str) -> Option<(String, [f64; 6])> {
         j[i] = x.as_f64()?;
     }
     Some((id, j))
+}
+
+/// `rgx gen poses --limits` 的扁平限位 JSON（`kin_calib/g13x_limits.json` 同款）。
+///
+/// ```json
+/// {
+///   "j1": [-185, 185], "j2": [-75, 76], "j3": [-133.7, 30],
+///   "j4": [-360, 360], "j5": [-125, 125], "j6": [-360, 360],
+///   "couplings": [
+///     { "coeffs": {"j2": 1.0, "j3": 1.0}, "min": -61.0, "max": 65.0, "source": "…" }
+///   ]
+/// }
+/// ```
+///
+/// 没给的轴保持 `±∞`（沿用保守幅值）；`couplings` 可省略。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatLimits {
+    pub joints: [[f64; 2]; 6],
+    pub couplings: Vec<CouplingLimit>,
+}
+
+/// 解析扁平限位 JSON。报错带字段名，**不静默回落**。
+pub fn parse_limits_json(text: &str) -> Result<FlatLimits, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "limits JSON must be an object".to_string())?;
+    let mut joints = [[f64::NEG_INFINITY, f64::INFINITY]; 6];
+    for (i, name) in AXES.iter().enumerate() {
+        match obj.get(*name) {
+            None => {}
+            Some(arr) => {
+                let arr = arr
+                    .as_array()
+                    .ok_or_else(|| format!("{name} must be [lo, hi]"))?;
+                if arr.len() != 2 {
+                    return Err(format!("{name} must be [lo, hi], got {} values", arr.len()));
+                }
+                let lo = arr[0]
+                    .as_f64()
+                    .ok_or_else(|| format!("{name} lo must be a number"))?;
+                let hi = arr[1]
+                    .as_f64()
+                    .ok_or_else(|| format!("{name} hi must be a number"))?;
+                if lo > hi {
+                    return Err(format!("{name} lo {lo} > hi {hi}"));
+                }
+                joints[i] = [lo, hi];
+            }
+        }
+    }
+    let mut couplings = Vec::new();
+    if let Some(list) = obj.get("couplings") {
+        let list = list
+            .as_array()
+            .ok_or_else(|| "couplings must be an array".to_string())?;
+        for (k, entry) in list.iter().enumerate() {
+            let c = crate::limits::CouplingLimit::from_json_value(entry)
+                .map_err(|e| format!("couplings[{k}]: {e}"))?;
+            couplings.push(c);
+        }
+    }
+    Ok(FlatLimits { joints, couplings })
 }
 
 /// 分组统计（人读）。
@@ -853,9 +937,106 @@ mod tests {
         let r = generate(&o, &[]);
         assert_eq!(r.per_group.len(), 3);
         let total_gen: usize = r.per_group.iter().map(|(_, n)| n).sum();
+        // 每个生成点要么留下、要么进某一个丢弃桶——总数必须守恒
         assert_eq!(
             total_gen,
-            r.poses.len() + r.stats.dup_fit + r.stats.dup_in_group
+            r.poses.len()
+                + r.stats.dup_fit
+                + r.stats.dup_in_group
+                + r.stats.unreachable
+                + r.stats.coupling_out
         );
+    }
+
+    // ── 耦合包络（J2/J3 窗口，2026-12-01 G13X 实测反哺）─────────────
+
+    /// 实测窗口：`J2+J3 ∈ [-61, 65]`（到位区内收 0.8°）。
+    fn j2j3_window() -> CouplingLimit {
+        CouplingLimit {
+            coeffs: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            min: Some(-61.0),
+            max: Some(65.0),
+            source: "G13X 实测 2026-12-01".to_string(),
+        }
+    }
+
+    #[test]
+    fn coupling_limits_drop_and_count_out_of_window_points() {
+        // 实测血债：窗外点控制器直接 MOTN-017 拒运动 ⇒ 生成时就该丢，且必须计数
+        let o = Options {
+            count: 400,
+            seed: 7,
+            groups: vec!["bulk".into(), "ud".into()],
+            couplings: vec![j2j3_window()],
+            ..Default::default()
+        };
+        let r = generate(&o, &[]);
+        assert!(
+            r.stats.coupling_out > 0,
+            "随机点里必有窗外的（ud 组整组就在窗外），必须被过滤并计数"
+        );
+        for p in &r.poses {
+            let sum = p.j_deg[1] + p.j_deg[2];
+            assert!(
+                (-61.0..=65.0).contains(&sum),
+                "留下的点必须在 J2+J3 窗口内：{} sum={sum}",
+                p.id
+            );
+        }
+    }
+
+    #[test]
+    fn without_couplings_nothing_is_dropped_by_the_window() {
+        // 没给耦合限位 ⇒ **不猜**（与可达性过滤同一条「不猜」纪律）
+        let o = Options {
+            count: 50,
+            groups: vec!["bulk".into()],
+            ..Default::default()
+        };
+        let r = generate(&o, &[]);
+        assert_eq!(r.stats.coupling_out, 0, "没给耦合限位不该有窗外计数");
+        assert_eq!(r.poses.len(), 50);
+    }
+
+    #[test]
+    fn the_measured_window_accepts_the_ok_side_and_rejects_the_motn017_side() {
+        // 边界判据钉死在实测点上（196 点零误差全分隔的两侧代表）
+        let c = j2j3_window();
+        let mut ok = [0.0; 6];
+        ok[1] = 76.0;
+        ok[2] = -60.0; // sum=16：实测到位（handoff「J2=76 时 J3=-60 可」）
+        assert!(c.contains(&ok));
+        let mut bad = [0.0; 6];
+        bad[1] = 76.0;
+        bad[2] = 0.0; // sum=76：实测 MOTN-017（ud_00）
+        assert!(!c.contains(&bad));
+        let mut bad2 = [0.0; 6];
+        bad2[1] = 0.0;
+        bad2[2] = -70.0; // sum=-70：实测 MOTN-017（waxis_j3_m070）
+        assert!(!c.contains(&bad2));
+    }
+
+    #[test]
+    fn flat_limits_json_parses_boxes_and_couplings() {
+        let text = r#"{
+          "j1": [-185, 185], "j2": [-75, 76], "j3": [-133.7, 30],
+          "couplings": [
+            {"coeffs": {"j2": 1.0, "j3": 1.0}, "min": -61.0, "max": 65.0, "source": "x"}
+          ]
+        }"#;
+        let l = parse_limits_json(text).expect("parse");
+        assert_eq!(l.joints[1], [-75.0, 76.0]);
+        assert_eq!(l.couplings.len(), 1);
+        assert_eq!(l.couplings[0].describe(), "J2+J3 ∈ [-61, 65]");
+        // 没给的轴保持 ±∞
+        assert_eq!(l.joints[5][0], f64::NEG_INFINITY);
+
+        // 缺 couplings 也合法
+        let bare = parse_limits_json(r#"{"j1": [-10, 10]}"#).expect("bare");
+        assert!(bare.couplings.is_empty());
+
+        // 坏形状必须报错，不静默回落
+        assert!(parse_limits_json(r#"{"j2": [10, -10]}"#).is_err());
+        assert!(parse_limits_json(r#"{"couplings": {"j2": 1}}"#).is_err());
     }
 }

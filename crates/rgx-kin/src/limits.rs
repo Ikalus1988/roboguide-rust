@@ -67,6 +67,158 @@ impl JointLimits {
     }
 }
 
+/// **耦合限位**（对角约束）：`min ≤ Σ coeff_i · J_i ≤ max`。
+///
+/// ## 为什么单轴盒子限位不够
+///
+/// MOTN-017 `(G:1, A:2,3)` 是 **J2/J3 耦合**限位：J2、J3 各自都在轴限位内，
+/// 组合起来仍会被控制器直接拒运动。盒子限位（`JointLimits`）表达不了对角边界，
+/// 硬塞进单轴上下界会把窗口外但实测可到的点（如 J2=76,J3=-60）误杀。
+///
+/// ## 数值从哪来（实测，不许编）
+///
+/// 2026-12-01 G13X 批采 196 点（156 到位 / 40 拒，**被拒全部是 MOTN-017 A:2,3**）
+/// 给出干净的**和窗口**：`J2+J3` 到位点 ∈ [-61.8, 65.82]，被拒点全在窗外
+/// ⇒ 真边界 ∈ (-68.0, -61.8) 与 (65.8, 67.8)，窗口规则对 196 点**零误差全分隔**。
+/// 生成器取实测到位区内收 0.8° 的 **[-61, +65]**（见 `posegen` 的用法）。
+///
+/// JSON 形态（扁平限位文件里的 `couplings` 数组元素）：
+///
+/// ```json
+/// { "coeffs": {"j2": 1.0, "j3": 1.0}, "min": -61.0, "max": 65.0,
+///   "source": "G13X 实测 2026-12-01（156 到位/40 MOTN-017，J2+J3 窗口全分隔）" }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct CouplingLimit {
+    /// 六轴系数（`J1..J6` 顺序；0 = 不参与）。
+    pub coeffs: [f64; 6],
+    /// 下界（`None` = 无下界）。
+    pub min: Option<f64>,
+    /// 上界（`None` = 无上界）。
+    pub max: Option<f64>,
+    /// 出处注记；**有就写，没有就空着**，不许编。
+    pub source: String,
+}
+
+/// 轴名 → 下标（`j1`..`j6`，大小写不敏感）。
+fn axis_index(name: &str) -> Option<usize> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "j1" => Some(0),
+        "j2" => Some(1),
+        "j3" => Some(2),
+        "j4" => Some(3),
+        "j5" => Some(4),
+        "j6" => Some(5),
+        _ => None,
+    }
+}
+
+impl CouplingLimit {
+    /// `Σ coeff_i · J_i`。
+    pub fn evaluate(&self, joints: &[f64; 6]) -> f64 {
+        (0..6).map(|i| self.coeffs[i] * joints[i]).sum()
+    }
+
+    /// 关节角是否落在窗口内（1e-9 容差，恰好等于边界算在内）。
+    pub fn contains(&self, joints: &[f64; 6]) -> bool {
+        let v = self.evaluate(joints);
+        if let Some(lo) = self.min
+            && v < lo - 1e-9
+        {
+            return false;
+        }
+        if let Some(hi) = self.max
+            && v > hi + 1e-9
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 人读形态（报告用）：`J2+J3 ∈ [-61, 65]`。
+    pub fn describe(&self) -> String {
+        let mut terms: Vec<String> = Vec::new();
+        for (i, name) in ["J1", "J2", "J3", "J4", "J5", "J6"].iter().enumerate() {
+            let c = self.coeffs[i];
+            if c == 0.0 {
+                continue;
+            }
+            let t = if c == 1.0 {
+                (*name).to_string()
+            } else if c == -1.0 {
+                format!("−{name}")
+            } else {
+                format!("{c}·{name}")
+            };
+            terms.push(t);
+        }
+        let body = if terms.is_empty() {
+            "0".to_string()
+        } else {
+            terms.join("+").replace("+-", "−")
+        };
+        match (self.min, self.max) {
+            (Some(lo), Some(hi)) => format!("{body} ∈ [{lo}, {hi}]"),
+            (Some(lo), None) => format!("{body} ≥ {lo}"),
+            (None, Some(hi)) => format!("{body} ≤ {hi}"),
+            (None, None) => format!("{body}（无界？）"),
+        }
+    }
+
+    /// 从 JSON 值解析（`{"coeffs":{"j2":1,"j3":1},"min":..,"max":..,"source":..}`）。
+    pub fn from_json_value(v: &serde_json::Value) -> Result<CouplingLimit, LimitError> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| LimitError::BadCoupling("coupling entry must be an object".into()))?;
+        let coeffs_obj = obj
+            .get("coeffs")
+            .and_then(|c| c.as_object())
+            .ok_or_else(|| {
+                LimitError::BadCoupling(r#"coupling needs "coeffs": {"j2":1,"j3":1}"#.into())
+            })?;
+        let mut coeffs = [0.0f64; 6];
+        let mut n = 0usize;
+        for (name, val) in coeffs_obj {
+            let i = axis_index(name)
+                .ok_or_else(|| LimitError::BadCoupling(format!("unknown axis '{name}'")))?;
+            let f = val.as_f64().ok_or_else(|| {
+                LimitError::BadCoupling(format!("coeff for {name} must be a number"))
+            })?;
+            coeffs[i] = f;
+            n += 1;
+        }
+        if n == 0 {
+            return Err(LimitError::BadCoupling("coupling coeffs is empty".into()));
+        }
+        // 缺失/显式 null 都算「无此界」
+        let min = obj.get("min").and_then(|x| x.as_f64());
+        let max = obj.get("max").and_then(|x| x.as_f64());
+        if min.is_none() && max.is_none() {
+            return Err(LimitError::BadCoupling(
+                "coupling needs at least one of min/max".into(),
+            ));
+        }
+        if let (Some(a), Some(b)) = (min, max)
+            && a > b
+        {
+            return Err(LimitError::BadCoupling(format!(
+                "coupling min {a} > max {b}"
+            )));
+        }
+        let source = obj
+            .get("source")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(CouplingLimit {
+            coeffs,
+            min,
+            max,
+            source,
+        })
+    }
+}
+
 /// 机型限位表。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LimitTable {
@@ -84,6 +236,8 @@ pub enum LimitError {
     BadShape(String),
     /// 表里没有这个机型（**不回落成全通**，否则「没查」会被当成「能到」）。
     UnknownModel(String),
+    /// 耦合限位条目形状不对（缺 coeffs / min、max 都缺 / 轴名不认）。
+    BadCoupling(String),
 }
 
 impl fmt::Display for LimitError {
@@ -97,6 +251,7 @@ impl fmt::Display for LimitError {
             LimitError::UnknownModel(name) => {
                 write!(f, "no joint limits for model '{name}' in the table")
             }
+            LimitError::BadCoupling(msg) => write!(f, "bad coupling limit: {msg}"),
         }
     }
 }
@@ -270,5 +425,78 @@ mod tests {
     fn model_names_are_sorted() {
         let table = LimitTable::from_json(TABLE).expect("table");
         assert_eq!(table.model_names(), vec!["M-900iB/330L", "M10iA_12"]);
+    }
+
+    // ── CouplingLimit ──────────────────────────────────────────────
+
+    /// G13X 实测窗口（2026-12-01）：196 点（156 到位 / 40 MOTN-017）零误差全分隔。
+    /// 生成器取到位区内收 0.8° 的 [-61, 65]。
+    const J2J3_WINDOW: &str = r#"{
+      "coeffs": {"j2": 1.0, "j3": 1.0},
+      "min": -61.0, "max": 65.0,
+      "source": "G13X 实测 2026-12-01（156 到位/40 MOTN-017，J2+J3 窗口全分隔）"
+    }"#;
+
+    #[test]
+    fn a_coupling_window_keeps_interior_and_boundary_points() {
+        let c = CouplingLimit::from_json_value(&serde_json::from_str(J2J3_WINDOW).unwrap())
+            .expect("coupling");
+        // 窗内 / 边界（1e-9 容差含端点）
+        for (j2, j3) in [(0.0, 0.0), (76.0, -60.0), (0.0, -61.0), (65.0, 0.0)] {
+            let mut j = [0.0; 6];
+            j[1] = j2;
+            j[2] = j3;
+            assert!(c.contains(&j), "窗内必须保留：J2={j2} J3={j3}");
+        }
+    }
+
+    #[test]
+    fn a_coupling_window_drops_the_measured_reject_side() {
+        let c = CouplingLimit::from_json_value(&serde_json::from_str(J2J3_WINDOW).unwrap())
+            .expect("coupling");
+        // 实测被拒点（MOTN-017）与边界带外侧
+        for (j2, j3) in [
+            (76.0, 0.0),     // sum=76 拒（ud_00 实测）
+            (0.0, -70.0),    // sum=-70 拒（waxis_j3_m070 实测）
+            (47.4, -116.93), // sum=-69.53 拒（bulk_00009 实测）
+            (60.53, 30.0),   // sum=90.53 拒（bulk_00001 实测）
+        ] {
+            let mut j = [0.0; 6];
+            j[1] = j2;
+            j[2] = j3;
+            assert!(!c.contains(&j), "窗外必须丢弃：J2={j2} J3={j3}");
+        }
+    }
+
+    #[test]
+    fn coupling_json_needs_coeffs_and_at_least_one_bound() {
+        let no_coeffs = serde_json::from_str(r#"{"min": 0.0}"#).unwrap();
+        assert!(matches!(
+            CouplingLimit::from_json_value(&no_coeffs),
+            Err(LimitError::BadCoupling(_))
+        ));
+        let no_bound = serde_json::from_str(r#"{"coeffs": {"j2": 1.0}}"#).unwrap();
+        assert!(matches!(
+            CouplingLimit::from_json_value(&no_bound),
+            Err(LimitError::BadCoupling(_))
+        ));
+        let bad_axis = serde_json::from_str(r#"{"coeffs": {"jj": 1.0}, "max": 1.0}"#).unwrap();
+        assert!(matches!(
+            CouplingLimit::from_json_value(&bad_axis),
+            Err(LimitError::BadCoupling(_))
+        ));
+        let inverted =
+            serde_json::from_str(r#"{"coeffs": {"j2": 1.0}, "min": 5.0, "max": 1.0}"#).unwrap();
+        assert!(matches!(
+            CouplingLimit::from_json_value(&inverted),
+            Err(LimitError::BadCoupling(_))
+        ));
+    }
+
+    #[test]
+    fn coupling_describe_is_human_readable() {
+        let c = CouplingLimit::from_json_value(&serde_json::from_str(J2J3_WINDOW).unwrap())
+            .expect("coupling");
+        assert_eq!(c.describe(), "J2+J3 ∈ [-61, 65]");
     }
 }

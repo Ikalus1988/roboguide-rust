@@ -169,7 +169,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         eprintln!("拟合集排除：{} 个点（来自 {path}）", fit_poses.len());
     }
 
-    // 限位
+    // 限位（单轴盒子 + 耦合窗口；坏形状直接报错，不静默回落）
     if let Some(path) = &limits {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -178,21 +178,21 @@ pub fn run(args: &[&str]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-            eprintln!("{path}: not JSON");
-            return ExitCode::from(2);
-        };
-        let mut l = [[f64::NEG_INFINITY, f64::INFINITY]; 6];
-        let names = ["j1", "j2", "j3", "j4", "j5", "j6"];
-        for (i, name) in names.iter().enumerate() {
-            if let Some(arr) = v.get(*name).and_then(|x| x.as_array())
-                && arr.len() == 2
-                && let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64())
-            {
-                l[i] = [a, b];
+        match posegen::parse_limits_json(&text) {
+            Ok(l) => {
+                if !l.couplings.is_empty() {
+                    for c in &l.couplings {
+                        println!("  耦合限位：{}", c.describe());
+                    }
+                }
+                opts.limits = Some(l.joints);
+                opts.couplings = l.couplings;
+            }
+            Err(e) => {
+                eprintln!("{path}: {e}");
+                return ExitCode::from(2);
             }
         }
-        opts.limits = Some(l);
     }
 
     // 模型（给了才能算判别边界 + 可达过滤）
@@ -226,10 +226,11 @@ pub fn run(args: &[&str]) -> ExitCode {
     let (lo, hi) = result.time_estimate();
     println!("  时段估算：{total} 姿 × 3~10s ≈ {lo}~{hi} 分钟（单线程控制器）");
     println!(
-        "  落在拟合集里被排除：{}；组内重复被去重：{}；物理不可达被丢弃：{}；限位夹紧：{}",
+        "  落在拟合集里被排除：{}；组内重复被去重：{}；物理不可达被丢弃：{}；耦合包络外被丢弃：{}；限位夹紧：{}",
         result.stats.dup_fit,
         result.stats.dup_in_group,
         result.stats.unreachable,
+        result.stats.coupling_out,
         result.stats.clamped.len()
     );
     if opts.model.is_none() {

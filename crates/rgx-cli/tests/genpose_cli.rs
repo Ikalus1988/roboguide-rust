@@ -219,3 +219,86 @@ fn dry_run_writes_nothing() {
     assert_eq!(code, 0, "{text}");
     assert!(!dir.exists(), "--dry-run 不许写任何文件：{text}");
 }
+
+#[test]
+fn coupling_limits_filter_and_report_the_window() {
+    // 实测血债（2026-12-01 G13X）：J2/J3 耦合窗外的点控制器直接 MOTN-017 拒运动
+    // ⇒ `--limits` 里的 `couplings` 必须生效、计数，且留下的点全在窗内。
+    let limits_dir = std::env::temp_dir().join("rgx-genpose-coupling-limits");
+    std::fs::create_dir_all(&limits_dir).expect("limits dir");
+    let limits = limits_dir.join("limits.json");
+    std::fs::write(
+        &limits,
+        r#"{
+          "j2": [-75, 76], "j3": [-133.7, 30],
+          "couplings": [
+            {"coeffs": {"j2": 1.0, "j3": 1.0}, "min": -61.0, "max": 65.0,
+             "source": "G13X 实测 2026-12-01"}
+          ]
+        }"#,
+    )
+    .expect("write limits");
+
+    let dir = tmp("coupling");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "ud,bulk",
+        "--count",
+        "200",
+        "--limits",
+        &limits.to_string_lossy(),
+    ]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("耦合限位：J2+J3 ∈ [-61, 65]"),
+        "要报出耦合窗口：\n{text}"
+    );
+    assert!(
+        !text.contains("耦合包络外被丢弃：0；"),
+        "ud 组整组在窗外，必须有丢弃计数：\n{text}"
+    );
+
+    // 留下的每个点都必须在 J2+J3 窗口内
+    let index = std::fs::read_to_string(dir.join("index.jsonl")).expect("index");
+    assert!(!index.trim().is_empty(), "窗内应留有点");
+    for line in index.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).expect("json");
+        let j = v["j_deg"].as_array().expect("j_deg");
+        let sum = j[1].as_f64().unwrap() + j[2].as_f64().unwrap();
+        assert!(
+            (-61.0..=65.0).contains(&sum),
+            "留下的点必须在 J2+J3 窗口内：{line}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&limits_dir);
+}
+
+#[test]
+fn a_malformed_limits_file_is_an_error_not_a_silent_wide_open_default() {
+    let limits_dir = std::env::temp_dir().join("rgx-genpose-bad-limits");
+    std::fs::create_dir_all(&limits_dir).expect("limits dir");
+    let limits = limits_dir.join("limits.json");
+    std::fs::write(&limits, r#"{"j2": [10, -10]}"#).expect("write");
+    let dir = tmp("badlimits");
+    let (code, text) = rgx(&[
+        "gen",
+        "poses",
+        "--out",
+        &dir.to_string_lossy(),
+        "--groups",
+        "semantic",
+        "--count",
+        "0",
+        "--limits",
+        &limits.to_string_lossy(),
+        "--dry-run",
+    ]);
+    assert_eq!(code, 2, "坏限位文件必须报错退出：\n{text}");
+    assert!(text.contains("j2"), "要指名坏字段：{text}");
+    let _ = std::fs::remove_dir_all(&limits_dir);
+}
