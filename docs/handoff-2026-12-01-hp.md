@@ -5,17 +5,21 @@
 > 三选一处置（重启 Windows / register_activex 重注册 COM / ESET 窗口）**用户已拍板重启 Windows**。
 > 开机后按「〇、断点」第 1 条直跑，一发健康引导即进采集。
 
-## 〇、断点（2026-12-01 上午复验后更新）
+## 〇、断点（2026-12-01 午后收口——**断点已闭环**）
 
-> ✅ 复验完成：重启 Windows 后机器级崩溃循环**没有复发**。引导链一次走通
-> （COM 就绪实证=f2=(2445.14,0,1248.59) 与 11-30 标定值逐位吻合）。
-> 采集链又剥出三层新病根（全修，commit fe76424）——见「〇之二」。
-> **当前=183 姿 KAREL 批采集跑批中**（kin_calib_sample --run --out bulk_g13x_capture.jsonl）。
+> ✅ 全链闭环：183+13 姿采集（144+12 到位）→ fit 过门（0.0015mm/0.0004°）→
+> selrate 三字段已回贴 **issue #2**（评论 7300684311）；roboguide-rust 已推
+> `c67aa85/1f26347/5ec1e9d`（rebase 合流 Cindy 横扫线 10 笔后快进）。
+> 数据真源：`roboguide-rust-data/kin_calib/{g13x_fit_input,g13x_fit_clean,model_g13x_1201.json}`。
 
-1. **采集批完成后**：`--poses …/zero_anchor.jsonl` 合并 → `rgx kin efit`（fit_equiv_model 已迁 Rust）
-   → `rgx kin selrate --model-only --json` 三字段回贴 issue #2。
-2. 收口项：g13x_answer3 判题区改窗口相对定位（issue-6026）；tp_sm --open-pendant 的 OCR 菜单路
-   3 轮没点开（菜单在、OCR 词表没认出「机器人」簇）——tbnPendant 可用 UIA Invoke 兜底。
+**下一棒（新断点）**：
+1. **bulk/pair 发散两项待 Cindy 裁**（issue #2 已入账）：pair 姿 WPR 分支翻转 180°；
+   bulk 深 J3 组合姿位置 490mm（等效结构适用域外，单轴族 0.0015mm 与之并存）。
+   选解侧：matched 14 严格/70 等价、ambiguous_rows=59（J4/J6 共轴拆分流形）。
+2. J2/J3 耦合包络实测数据可反哺 `gen_bulk_poses --limits`（经验边界 J2+J3≲58、
+   J3 下界随 J2 下移；J2=0 时 J3≥−55）——下次采样计划按包络生成，命中率 78.7%→更高。
+3. 杂项：g13x_answer3 判题区窗口相对定位（issue-6026）；tp_sm --open-pendant OCR 菜单路
+   3 轮没点开（tbnPendant 可用 UIA Invoke 兜底，本场实证）；misakanet 欠账 ≥4 条。
 
 ### 〇之二、复验场三层新病根（失败→根因→修复→验证）
 
