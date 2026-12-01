@@ -149,10 +149,38 @@ fi
 
 if [ "$CLOSING" = "1" ]; then
     sec "⑧ 收尾：本轮改过什么、该跑哪道门（CLAUDE.md 门禁底线）"
-    # 基准：给出了 BASE 就用它，否则用**上一个 tag/远端分支合并基**
-    # ⚠ 不要用 `origin/main...HEAD` 当默认：未提交时它恒为空 ⇒ 「本轮没改 crates/」
-    # 会假绿（2026-12-01 实测踩到，脚本当场报了一句错的「不触发门」）。
-    base="${BASE:-$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD~10)}"
+    # 基准怎么定（2026-12-01 两次修正，每次都是踩到「假绿」）：
+    #
+    # ① 不要用 `origin/main...HEAD` 当默认：**未提交**时恒为空 ⇒ 假绿。
+    # ② `merge-base HEAD origin/main` 也不够：**已经 push 之后**它 == HEAD
+    #    ⇒ diff 恒为空 ⇒ 无条件报「本轮没改 crates/」。本轮实测：用 merge-base
+    #    看到 0 个 crates 文件，用会话起点看到 3 个 —— 那 3 个正是改了 rgx-fmt /
+    #    rgx-cli 的两笔（`d1d33ef` / `c410015`），本该触发两道门。
+    # ③ ⇒ 引入**收尾检查点**：每次 `--closing` 成功跑完把当时 HEAD 记下来，
+    #    下次就从它开始算 ⇒ 「本轮」= 上一检查点之后。检查点放在 git dir 里
+    #    （per-worktree、不入库）。
+    # ④ 三条都拿不到（首次运行且 merge-base 退化）⇒ **明确说"无法判定"**，
+    #    不许报一句自信的「没改 crates/」—— 假绿比报错更有害。
+    state_file="$(git rev-parse --git-dir 2>/dev/null)/rgx-preflight-base"
+    base=""
+    base_src=""
+    if [ -n "${BASE:-}" ]; then
+        base="$BASE"; base_src="BASE 环境变量"
+    elif [ -f "$state_file" ]; then
+        base="$(cat "$state_file" 2>/dev/null)"; base_src="上次收尾检查点"
+    else
+        mb="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+        if [ -n "$mb" ] && [ "$mb" != "$(git rev-parse HEAD)" ]; then
+            base="$mb"; base_src="与 origin/main 的合并基"
+        fi
+    fi
+    base_valid=1
+    if [ -z "$base" ]; then
+        base_valid=0
+        note "**无法判定**本轮改了哪些文件（HEAD 已在远端且无收尾检查点）⇒ 请用 `BASE=<ref> bash scripts/preflight.sh --closing` 指定本轮起点；**不要**据此认为「没改 crates/」"
+        base="$(git rev-parse HEAD)"; base_src="(无有效基准 ⇒ 下面的门禁判断已跳过)"
+    fi
+    echo "  基准：$base_src（${base:0:8}）"
     changed=$( { git diff --name-only "$base"...HEAD 2>/dev/null || true;                  git diff --name-only HEAD 2>/dev/null || true;                  git diff --cached --name-only 2>/dev/null || true; } | sort -u )
     if echo "$changed" | grep -q '^crates/rgx-fmt/'; then
         note "改了 rgx-fmt ⇒ **必跑 tpLs.js 对拍**（G1.1 零丢失口径）"
@@ -164,7 +192,14 @@ if [ "$CLOSING" = "1" ]; then
         note "改了 rgx-geom ⇒ **必跑 G2.1 的 20/20**（自研窄相仍然是判据真源）"
     fi
     if ! echo "$changed" | grep -qE '^crates/'; then
-        ok "本轮没改 crates/ ⇒ 不触发运动学/格式门"
+        # ⚠ 只有在**基准有效且确实有信息量**时才敢说这句话。
+        # 「基准 == HEAD 且工作区干净」与「真的一行没改」在数据上不可区分
+        # （收尾检查点刚推进过就会这样）⇒ 这时只说"没有可判定内容"，别说"没改"。
+        if [ "$base_valid" = "1" ] && [ -n "$changed" ]; then
+            ok "本轮没改 crates/ ⇒ 不触发运动学/格式门"
+        elif [ "$base_valid" = "1" ]; then
+            note "基准（${base:0:8}）与 HEAD 重合且工作区干净 ⇒ 区分不出「本轮没改」还是「检查点已推进过」，**不作判断**（要看全貌请 BASE=<本轮起点>）"
+        fi
     fi
 
     sec "⑨ 收尾：改 crates/ 的提交有没有带 Refs 挂载 issue（docs/commit-convention.md）"
@@ -190,6 +225,14 @@ if [ "$CLOSING" = "1" ]; then
         ok "docs/handoff-$DATE_SH.md 存在"
     else
         note "缺 docs/handoff-$DATE_SH.md（SOP §7：文件按**当日**日期；跨零点要拆）"
+    fi
+
+    # 推进检查点（见 ⑧ 的说明）：只有**没有硬缺失**时才推进，
+    # 否则带着问题往前挪会让下一轮看不到这批改动。
+    if [ "$fail" -eq 0 ]; then
+        git rev-parse HEAD > "$state_file" 2>/dev/null             && ok "已记录收尾检查点（下一轮的「本轮」从这里算）"
+    else
+        note "有硬缺失 ⇒ **不推进**检查点（下一轮仍能看到本批改动）"
     fi
 fi
 

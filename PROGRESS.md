@@ -56,7 +56,7 @@
   报红就让红。❓ 待裁定：**ADR-005 是否给「结构性前置投资」开豁免口径？**
   台账：`docs/structural-investment-ledger.md`（单列，不改 ADR-005 原文）
   支撑"不是减债"的是两条判据（不是声明）：76 点对拍逐位不变 + 编排职责 1170→1162。
-- **2026-12-01 复核**：`cargo test --workspace` **299 passed**（PR 轮 +9 / 帧表轮 +8）；
+- **2026-12-01 复核**：`cargo test --workspace` **303 passed**（基线 282 + PR 轮 +9 + 帧表轮 +12）；
   fmt + clippy `-D warnings` 全绿
 - **2026-12-01**：`$PR[n]` 收端落地 —— `rgx-fmt::va`（零依赖）+ `--pr-table`；
   真实程序 `PICK_MP01F.LS` 上 `unresolved` 2→1（只剩 `P[6]` 真不可达）、可达性分母 13→14
