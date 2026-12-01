@@ -178,8 +178,12 @@ T-06 重拟时已直接跑出读数，无需对方再送 5+5。
    矩阵等价、不是误差；计数 ≈ 万向锁且合成偏航≠0 的行数（G13X 40/196、51 姿 16、def 链 70/1226）。
 3. **报数约定已改**：计数器带分母。
 
-**def 链 70 的口径**：机制已本地复现（导出风格合成样本 ⇒ 同一形状），但 1226 点文件在对方机器，
-「70 = 万向锁行」是**机制推断**非逐行核验 —— 对方跑一次 `scripts/t08_branch_analysis.py` 即可坐实。
+**逐行核验（12-02 hp 自跑先行）**：本地两套真数据**全部落万向锁两族、零个 "other"**：
+- G13X 196 行：`std_flip` 21 + `gimbal_WR_split(P=-90)` 18 + `(P=+90)` 1 = **40/40**
+- 330L 51 姿：`std_flip` 10 + `gimbal_WR_split(P=-90)` 6 = **16/16**
+⇒ 与判定同源、独立复跑吻合。**def 链 70** 的 1226 点文件在对方机器，仍是机制推断
+（本地导出风格合成样本已复现同形状）——**独立复核待白班对方跑同一脚本**。
+复现：`PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py <samples> <selrate.json> --rgx target/release/rgx.exe --model <model.json>`。
 
 **复现**：`scripts/t08_branch_analysis.py`（已入库）+ 上文 selrate/efit 命令。
 
@@ -193,6 +197,52 @@ J4 修复后"490mm＝域外"的假设已被推翻（真因是 J4 链），域外
 **12-01 hp 补注**：采集机侧这批数据**在**`g13x_fit_input.jsonl`（196 行，含 bulk/wide），
 T-06 已用它跑过 efit/selrate：`out_of_domain_rows=0`、`branch_flip_rows=23`（selrate 诊断）
 / 40（efit 表示分支行）—— 两个计数器已有真样本读数，待写回 `decision-queue`。
+
+---
+
+## T-10（P2，12-02 夜登记）BULK00006/013 新世代 `.pc` 注册 —— **卡控制器，转白班**
+
+**目标**：让 UD1 里 4 位序号的新世代姿态 `.pc`（`bulk_00006_0109.pc` 等）在控制器上可 `RUN`。
+
+**已查明的事实（12-02 夜，自上而下）**：
+1. **`COPY` 不注册程序** —— `COPY UD1:x.pc MD: OVERWRITE`（下划线名）与
+   `COPY UD1:x.pc MD:REGNAME.PC`（注册名形态）都成功，但 `Programs.Count` 恒 **286** 不变。
+   ⇒「COPY 即注册」的假说排除。
+2. **KCL `LOAD` 不是合法动词** —— `Undefined parse syntax error`（4 种形态都试过）。
+3. **FRRobot COM 有 `Controller.Load`**，doc="Loads a file from a controller device into memory"。
+   签名=`Load(<device>:<file>, <int>)`：
+   - `Load('UD1:', 0)` → **`File not found`**（签名对了，在找文件）
+   - `Load('MD:', 0)` → **`Call timed out`** ⇒ **这一次把 COM 会话打坏**
+4. **二进制内部名**：`axis_j4_p90_0070.pc` 头部印着 `AXISÿJ4P90070` ⇒ 内部名
+   **`AXISJ4P90070`**（= 首 9 + 尾 3，不是 `[:12]` 截断）。bulk 件同理应为
+   `BULK00006109` / `BULK00013116`。老程序注册表里是 `BULK00000103`…（同一形态）。
+5. **当前阻塞（具体原因）**：COM `ConnectEx` 报 `All Robot Object connection attempts failed`，
+   而进程全活着（RGCore / FRVIRT~1 / frrobot×2）= **假活**。logfile 尾部实锤：
+   ```
+   SMON(main)> copy frs:orderfil.dat virt:	mpback\=>…
+   SMON(main)> copy mdb:*.* virt:	mpback\=>…
+   ```
+   控制器正做 **FRVRC 备份写盘**（会改写 fromimg），外加 `[PMON] Connecting/Disconnecting`
+   风暴（memory 里的死亡钟签名）⇒ COM 挂在备份窗口里。
+
+**为什么今晚不硬试**：备份写盘期 + PMON 风暴是「敲后短暂中毒→恢复窗 30-90s」的模型，
+持续敲只会延长；`Load('MD:', 0)` 的超时已经证明硬敲会**打坏 COM 会话**。
+按「登记具体阻塞原因转白班、不做破坏性绕法」收手。
+
+**白班怎么接着做（按代价从小到大）**：
+1. **等恢复窗**：SMON 备份写完（logfile 不再刷 `copy mdb:*.*`）后重连，
+   用 `Load('UD1:bulk_00006_0109.pc', 0)` 逐个 LOAD，验 `Programs.Count` 增量 + `Programs.Item` 命中。
+2. **若 `Load` 的文件规格仍对不上**：反查 FRRobot 类型库的 `IRobot.Load` 形参
+   （`Load('UD1:', 0)` 已证第二参是 int，第一参是 device:file 串）。
+3. **兜底=引导期注册**：把新件先 COPY 到 MD: 再**重启工位**（沙箱口径「坏了重建」），
+   让控制器在 boot 扫 MD: 时注册——老程序很可能就是这么进的注册表
+   （boot 时已在 MD: ⇒ Count 286 里那些）。**注意**：重启前确认 SMON 备份已停，
+   否则会打断写盘（`fromimg` 配对铁律，见 11-29 三件套）。
+4. **若 3 也不行**：登记「KAREL .pc 注册链路在本 VRC 版本不可用」，改为**按需生成+即时 COPY+COM 直 Run**
+   绕过注册表（`Programs.Item` 不可用时改 KCL `RUN <注册名>`——需先确认注册名可被 RUN 解析）。
+
+**顺带结论（可复用）**：`.pc` 内部注册名 = 文件名去下划线后**首 9 + 尾 3**（不是 `[:12]`）。
+`_tp_registered_name`/`tp_name` 的 `[:12]` 是**回退**规则，对已存在程序必错（见 T-01 教训）。
 
 ---
 
