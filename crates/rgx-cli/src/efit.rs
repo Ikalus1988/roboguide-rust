@@ -22,7 +22,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use rgx_kin::equiv_fit::{self, GATE_ORI_DEG, GATE_POS_MM};
+use rgx_kin::equiv_fit::{self, FIT_COMMON_CAUSES, FitError, GATE_ORI_DEG, GATE_POS_MM};
 
 const USAGE: &str = "usage: rgx kin efit --samples <jsonl> --out <model.json> \
     [--name <label>] [--report-only]";
@@ -88,13 +88,15 @@ pub fn run(args: &[&str]) -> ExitCode {
     let outcome = match equiv_fit::fit(&parsed, &name) {
         Ok(o) => o,
         Err(e) => {
-            // 过不了门是**结论**，不是用法错 ⇒ 退出码 1（与用法错 2 区分）
-            eprintln!(
-                "FAIL {e}\n\
-                 门：位置 ≤{GATE_POS_MM}mm、姿态 ≤{GATE_ORI_DEG}°。\n\
-                 常见原因：① 单轴族覆盖的幅值太小（拟合圆的弧太短 ⇒ crank 反解不准）；\
-                 ② 采样里用了两种 WPR 读法混着；③ 位姿与关节角不同源（时间戳错位）。"
-            );
+            // 过不了门/拟合失败是**结论**，不是用法错 ⇒ 退出码 1（与用法错 2 区分）
+            eprintln!("FAIL {e}");
+            // 门是判据，**每种失败都要说清门在哪**（`efit_cli` 判据）；
+            // 常见原因只在 Display 没自带时补——`AllCandidatesFailed` 的 Display
+            // 自带与这里**同一份** `FIT_COMMON_CAUSES`，不重复打
+            eprintln!("门：位置 ≤{GATE_POS_MM}mm、姿态 ≤{GATE_ORI_DEG}°。");
+            if !matches!(e, FitError::AllCandidatesFailed { .. }) {
+                eprintln!("{FIT_COMMON_CAUSES}");
+            }
             return ExitCode::FAILURE;
         }
     };
