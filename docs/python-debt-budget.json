@@ -8,7 +8,7 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 8760,
+    "lines": 8765,
     "measured_at": "2026-12-01"
   },
   "attribution": {
@@ -110,6 +110,13 @@
       "delta": 247,
       "reason": "多会话并发协调：控制器租约（status/take/release）+ 三态判定；配合 docs/agent-sop.md §3 的独占协议，防同机多会话抢 RGCore",
       "repaid_by": "多会话协作稳定后并入 SOP 的手工检查（或改写为 rgx 子命令）"
+    },
+    {
+      "file": "gen_equiv_fixture.py",
+      "class": "one-off",
+      "delta": 5,
+      "reason": "hp 线 ff34751：夹具生成器与 forward() 同病的 J4 修复（方向沿用 R3·j4.dir）",
+      "repaid_by": "合成夹具生成器并入 efit 的 next 时删除"
     }
   ],
   "history": [
