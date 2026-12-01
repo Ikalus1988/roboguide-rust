@@ -197,6 +197,44 @@ pub fn rotation_angle_deg_mat(a: &Mat4, b: &Mat4) -> f64 {
     ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
+/// 姿态的**规范表示**：`P ∈ [-90°, 90°]`；万向锁（`P = ±90°`）时 `R = 0`、偏航全记到 `W`。
+///
+/// 为什么要有它（2026-12-01，pair 姿 180° 翻转那条待裁决项）：
+/// **同一条旋转有无穷多组 `WPR`** —— 标准等价分支是 `(W+180, 180−P, R+180)`
+/// （本机数值验证：任何姿态下两者矩阵差 **0.000°**）。数据里落在哪个分支，取决于
+/// 采集/导出/读回路径（`.va` 块的 `W:`/`R:` 本来就与轴序相反），**不是几何误差**。
+pub fn canonical_wpr(p: &Pose) -> Pose {
+    Pose::from_mat4(&p.to_mat4())
+}
+
+/// `WPR` **分量**上的差（度）：各分量取最小等价距离后取最大。
+///
+/// 用途：说明「同一姿态、不同分支」。角度分量按 360° 周期折算（`P` 落在 `[-90,90]`，
+/// 用同一折算不会出错；跨分支的两组数在这里会给出几十~180 的大值）。
+pub fn wpr_component_gap_deg(a: &Pose, b: &Pose) -> f64 {
+    fn wrapped(d: f64) -> f64 {
+        let m = d.rem_euclid(360.0);
+        m.min(360.0 - m)
+    }
+    wrapped(a.w - b.w)
+        .max(wrapped(a.p - b.p))
+        .max(wrapped(a.r - b.r))
+}
+
+/// 这一对是不是「**同一姿态、只是表示分支不同**」。
+///
+/// ⚠ 判据必须**双条件**（这是 2026-12-01 那轮的结论，别改成"取残差较小者"）：
+///
+/// 1. **矩阵等价**（`rotation_angle_deg ≤ mat_tol_deg`）—— 否则就是真误差，
+///    再大的分量差异也不能被"分支"这个说法吃掉；
+/// 2. **分量差异大**（`wpr_component_gap_deg > comp_tol_deg`）—— 否则谈不上分支。
+///
+/// 反过来用（先看分量差、再"选小的那个"）会**把真误差也归一化掉**：等价分支的旋转
+/// 矩阵完全相同，所以"取小"永远选不出正确的那个 —— 能区分的只有"分量representation"。
+pub fn is_wpr_branch_alias(a: &Pose, b: &Pose, mat_tol_deg: f64, comp_tol_deg: f64) -> bool {
+    rotation_angle_deg(a, b) <= mat_tol_deg && wpr_component_gap_deg(a, b) > comp_tol_deg
+}
+
 /// 把旋转阵的转角缩放到 `s` 倍（轴不变）。
 fn rotate_about_axis(m: &Mat4, s: f64) -> Mat4 {
     let tr = (m[0][0] + m[1][1] + m[2][2]).clamp(-1.0, 3.0);
@@ -276,6 +314,53 @@ mod tests {
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn the_equivalent_wpr_branch_is_the_same_rotation() {
+        // 标准等价分支：`(W+180, 180−P, R+180)`。任何姿态下矩阵差必须是 0
+        // （2026-12-01 数值验证：P=0/-45/-90 三档全 0.000°）。
+        for (w, p, r) in [(10.0, 0.0, 20.0), (0.0, -45.0, 180.0), (30.0, -90.0, 180.0)] {
+            let a = Pose::new(0.0, 0.0, 0.0, w, p, r);
+            let b = Pose::new(0.0, 0.0, 0.0, w + 180.0, 180.0 - p, r + 180.0);
+            assert!(
+                close(rotation_angle_deg(&a, &b), 0.0, 1e-9),
+                "({w},{p},{r})"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_alias_needs_both_conditions() {
+        let a = Pose::new(0.0, 0.0, 0.0, 10.0, 30.0, 20.0);
+        let same_other_branch = Pose::new(0.0, 0.0, 0.0, 190.0, 150.0, 200.0);
+        // 同一姿态、分量不同 ⇒ 是分支
+        assert!(is_wpr_branch_alias(&a, &same_other_branch, 0.01, 1.0));
+        // 分量差大、矩阵也真的差（真误差）⇒ **不许**算成分支
+        let really_off = Pose::new(0.0, 0.0, 0.0, 10.0, 30.0, 110.0);
+        let d = rotation_angle_deg(&a, &really_off);
+        assert!(d > 1.0, "构造应当是真误差，实测 {d}");
+        assert!(!is_wpr_branch_alias(&a, &really_off, 0.01, 1.0));
+        // 矩阵一致且分量也一致（同分支）⇒ 不是分支别名
+        assert!(!is_wpr_branch_alias(&a, &a, 0.01, 1.0));
+    }
+
+    #[test]
+    fn canonical_wpr_absorbs_the_branch_and_keeps_pitch_in_range() {
+        let wild = Pose::new(1.0, 2.0, 3.0, 190.0, 150.0, 200.0);
+        let c = canonical_wpr(&wild);
+        assert!(
+            close(c.x, 1.0, 1e-12) && close(c.z, 3.0, 1e-12),
+            "位置不许被动"
+        );
+        assert!(c.p.abs() <= 90.0 + 1e-9, "P 必须落在 [-90,90]，got {}", c.p);
+        assert!(
+            close(rotation_angle_deg(&wild, &c), 0.0, 1e-9),
+            "规范表示必须同姿态"
+        );
+        // 幂等
+        let c2 = canonical_wpr(&c);
+        assert!(close(rotation_angle_deg(&c, &c2), 0.0, 1e-12));
     }
 
     #[test]

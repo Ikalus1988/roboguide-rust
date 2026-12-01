@@ -96,6 +96,17 @@ impl KinModel {
         }
     }
 
+    /// 这个关节角落在模型适用域里的哪儿（D-002）。
+    ///
+    /// - 等效模型带 `domain` ⇒ `In` / `Out{reason}`；
+    /// - 等效模型是老 JSON（没域）/ `-3d.def` 链 ⇒ `Undefined`（**不许**当域内）。
+    fn domain_verdict(&self, joints: &[f64]) -> rgx_kin::equiv::DomainVerdict {
+        match self {
+            KinModel::Def(_) => rgx_kin::equiv::DomainVerdict::Undefined,
+            KinModel::Equiv(m) => m.domain_verdict(joints),
+        }
+    }
+
     /// 位姿分辨不出的关节组（空 = 没有）。
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
         match self {
@@ -140,6 +151,14 @@ struct Row {
     /// `None` = 样本没有笛卡尔位姿（无法自检）。
     model_pos_err_mm: Option<f64>,
     model_ori_err_deg: Option<f64>,
+    /// **适用域**判定（D-002）：`in` / `out(...)` / `undefined`。
+    ///
+    /// 为什么每行都要存：`model_ok` 的分母必须能说清"排除了几行、为什么"。
+    domain: String,
+    /// 域外（**不参与** `model_ok` 分母）。`undefined` 不算域外，也不算域内。
+    domain_out: bool,
+    /// **表示分支行**（D-001）：矩阵对得上、但 WPR 分量落在另一分支 ⇒ 不是误差。
+    branch_alias: bool,
     /// 请求支里的候选解个数（择一的作用域大小）。
     candidates: usize,
     /// **等价类口径**的关节误差（度）：位姿分辨不出的关节组（J4/J6 共轴）按**和**比。
@@ -529,22 +548,32 @@ pub fn run(args: &[&str]) -> ExitCode {
     // ── 分诊汇总（11-28 加）────────────────────────────────────────────
     // 模型自检：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
     // 不能 ⇒ 关节级比较（一致率）**不可解释**，别把它当成选解能力的分数。
-    let model_known = rows.iter().filter(|r| r.model_pos_err_mm.is_some()).count();
+    // ── 分账（2026-12-01，D-001 / D-002）──────────────────────────────────────
+    // 分母里**只放域内可自检的行**；域外单列、表示分支单列。
+    // `domain_undefined`（老模型 JSON / def 链）时没法分账 ⇒ 按旧口径全额参评，
+    // 但输出里要明确写「域未定义」，不许让人以为分过账。
+    let domain_defined = rows.iter().any(|r| r.domain != "undefined");
+    let out_of_domain_rows = rows.iter().filter(|r| r.domain_out).count();
+    let branch_flip_rows = rows.iter().filter(|r| r.branch_alias).count();
+    let scorable = |r: &Row| r.model_pos_err_mm.is_some() && !r.domain_out;
+    let model_known = rows.iter().filter(|r| scorable(r)).count();
     let model_ok = rows
         .iter()
         .filter(|r| {
-            r.model_pos_err_mm
-                .map(|e| e <= opts.model_tol_mm)
-                .unwrap_or(false)
+            scorable(r)
+                && r.model_pos_err_mm
+                    .map(|e| e <= opts.model_tol_mm)
+                    .unwrap_or(false)
         })
         .count();
     // 姿态也要对上：位姿两个门都过才算「模型对」。
     let model_ori_ok = rows
         .iter()
         .filter(|r| {
-            r.model_ori_err_deg
-                .map(|e| e <= opts.model_tol_deg)
-                .unwrap_or(false)
+            scorable(r)
+                && r.model_ori_err_deg
+                    .map(|e| e <= opts.model_tol_deg)
+                    .unwrap_or(false)
         })
         .count();
     let model_gate_pass = model_known > 0 && model_ok == model_known && model_ori_ok == model_known;
@@ -713,6 +742,11 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "model_known": model_known,
                 "model_ok": model_ok,
                 "model_ori_ok": model_ori_ok,
+                "model_known": model_known,
+                // ── 分账（D-001 / D-002）：三个数加起来要能对上总行数 ──
+                "domain_defined": domain_defined,
+                "out_of_domain_rows": out_of_domain_rows,
+                "branch_flip_rows": branch_flip_rows,
                 "model_tol_deg": opts.model_tol_deg,
                 "model_gate_pass": model_gate_pass,
                 "tiebreak_total": tiebreak_total,
@@ -824,7 +858,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             oracle_equiv_median, oracle_equiv_max
         );
         println!(
-            "  分诊：模型自检 {}/{} 行过位置门（≤{}mm）、{}/{} 行过姿态门（≤{}°）；模型过门后的择一 {}/{}",
+            "  分诊：模型自检（**域内**分母）{}/{} 行过位置门（≤{}mm）、{}/{} 行过姿态门（≤{}°）；模型过门后的择一 {}/{}",
             model_ok,
             model_known,
             opts.model_tol_mm,
@@ -834,6 +868,26 @@ pub fn run(args: &[&str]) -> ExitCode {
             selection_hits,
             selection_total
         );
+        // ── 分账（D-001 / D-002）：分母要能说清"排除了几行、为什么" ──
+        println!(
+            "  适用域：{}；域外 {} 行（**未参评**）；表示分支 {} 行（矩阵一致、仅 WPR 落在另一分支 ⇒ 不算误差）",
+            if domain_defined {
+                "已定义（来自拟合样本覆盖）"
+            } else {
+                "**未定义**（老模型 JSON / def 链）⇒ 无法分账"
+            },
+            out_of_domain_rows,
+            branch_flip_rows
+        );
+        if out_of_domain_rows > 0 {
+            let sample: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.domain_out)
+                .take(3)
+                .map(|r| r.domain.as_str())
+                .collect();
+            println!("    域外样例：{}", sample.join(" / "));
+        }
         println!(
             "  病因分布：{}",
             diagnosis_counts
@@ -1017,6 +1071,16 @@ fn load_samples(
 
 /// 一条样本的评估。
 fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
+    // ── 适用域与表示分支（2026-12-01，待裁决项 D-001 / D-002）─────────────────
+    // 两者都**不是模型误差**：
+    //   * `domain = out` ⇒ 这个点超出拟合样本覆盖（四杆耦合区），不参与 model_ok 分母；
+    //   * `branch_alias` ⇒ 矩阵对得上、只是 WPR 落在另一分支（等价表示），不算误差。
+    // ⚠ `undefined`（老模型/def 链）**既不算域内也不算域外** —— 分母里要单独说清。
+    let verdict = model.domain_verdict(&s.joints);
+    let domain_label = verdict.to_string();
+    let domain_out = matches!(verdict, rgx_kin::equiv::DomainVerdict::Out { .. });
+    // 表示分支（D-001）在后面才算得出来（要先有模型预测姿态）⇒ 先占位。
+    let mut branch_alias_flag = false;
     // 工具偏置：采样里的 `xyzwpr_f2` 是**实测 TCP**，我们的 FK 给的是**法兰**。
     // 带工具变换时：实测 = 法兰 ∘ T ⇒ 法兰 = 实测 ∘ T⁻¹（IK 的目标），自检也拿实测比。
     // 不带工具变换时两者就是同一个点。
@@ -1038,6 +1102,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             Ok(c) => c,
             Err(e) => {
                 return Row {
+                    domain: domain_label.clone(),
+                    domain_out,
+                    branch_alias: branch_alias_flag,
                     id: s.id.clone(),
                     found: false,
                     selected: None,
@@ -1071,6 +1138,10 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             let p = rgx_kin::pose::translation(&predicted_mat);
             let d = ((p[0] - meas.x).powi(2) + (p[1] - meas.y).powi(2) + (p[2] - meas.z).powi(2))
                 .sqrt();
+            // 表示分支（D-001）：矩阵对得上、WPR 分量落在另一分支 ⇒ 计数，**不算误差**。
+            let predicted_pose = Pose::from_mat4(&predicted_mat);
+            branch_alias_flag =
+                rgx_kin::pose::is_wpr_branch_alias(&predicted_pose, &meas, 0.01, 1.0);
             (
                 Some(d),
                 Some(rgx_kin::pose::rotation_angle_deg_mat(
@@ -1090,6 +1161,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     // 只做模型自检：不跑 IK（批量对拍用；FK 精度才是那一门要的东西）。
     if opts.model_only {
         return Row {
+            domain: domain_label.clone(),
+            domain_out,
+            branch_alias: branch_alias_flag,
             id: s.id.clone(),
             found: false,
             selected: None,
@@ -1123,6 +1197,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         Ok(s) => s,
         Err(e) => {
             return Row {
+                domain: domain_label.clone(),
+                domain_out,
+                branch_alias: branch_alias_flag,
                 id: s.id.clone(),
                 found: false,
                 selected: None,
@@ -1158,6 +1235,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             .map(|(_, c)| c.to_string_canonical())
             .collect();
         return Row {
+            domain: domain_label.clone(),
+            domain_out,
+            branch_alias: branch_alias_flag,
             id: s.id.clone(),
             found: false,
             selected: None,
@@ -1246,6 +1326,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         "ok"
     };
     Row {
+        domain: domain_label.clone(),
+        domain_out,
+        branch_alias: branch_alias_flag,
         id: s.id.clone(),
         found: true,
         selected: Some(sol.joints),

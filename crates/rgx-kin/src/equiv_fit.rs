@@ -47,8 +47,8 @@
 
 use std::fmt;
 
-use crate::equiv::{AxisJoint, EquivModel, Parallelogram, ThroughTcp};
-use crate::pose::rotation_angle_deg_mat;
+use crate::equiv::{AxisJoint, Domain, EquivModel, Parallelogram, ThroughTcp};
+use crate::pose::{self, Pose, rotation_angle_deg_mat};
 
 /// 单轴族「其余轴算不算 0」的容差（度）。见模块文档的血债 ①。
 const ZERO_TOL_DEG: f64 = 0.1;
@@ -359,6 +359,38 @@ pub struct FitOutcome {
     pub samples: usize,
     /// 两种读法各自的残差（供人读「为什么选这个」）。
     pub candidates: Vec<(WprOrder, f64, f64)>,
+    /// **表示分支行数**（D-001）：矩阵对得上、但 `WPR` 分量落在另一分支的行。
+    /// 这类行不是误差；计数必须报出来（不许静默）。
+    pub branch_alias_rows: usize,
+}
+
+/// 从**拟合样本的覆盖**推出适用域（D-002）：每轴 `[min,max]` + `(J2,J3)` 保守矩形。
+///
+/// ⚠ 刻意**不用**控制器限位做域：限位是"机器人能不能摆到"（`MOTN-017`），
+/// 域是"模型能不能算这个点"。两者混用会把执行侧失败错记成模型误差。
+pub fn domain_from_samples(samples: &[Sample]) -> Option<Domain> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut per_axis = [[f64::INFINITY, f64::NEG_INFINITY]; 6];
+    let (mut j2lo, mut j2hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut j3lo, mut j3hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for s in samples {
+        for (i, pair) in per_axis.iter_mut().enumerate() {
+            pair[0] = pair[0].min(s.j[i]);
+            pair[1] = pair[1].max(s.j[i]);
+        }
+        j2lo = j2lo.min(s.j[1]);
+        j2hi = j2hi.max(s.j[1]);
+        j3lo = j3lo.min(s.j[2]);
+        j3hi = j3hi.max(s.j[2]);
+    }
+    Some(Domain {
+        per_axis,
+        j2_j3: [j2lo, j2hi, j3lo, j3hi],
+        samples: samples.len(),
+        note: Some("由拟合样本覆盖推出（不是控制器限位）；域外样本不进 model_ok 分母".to_string()),
+    })
 }
 
 /// 按模型算全部样本的残差 → `(最差位置 mm, 最差姿态 deg)`。
@@ -369,9 +401,10 @@ fn residuals(
     model: &EquivModel,
     samples: &[Sample],
     order: WprOrder,
-) -> Result<(f64, f64), FitError> {
+) -> Result<(f64, f64, usize), FitError> {
     let mut worst_pos = 0.0f64;
     let mut worst_ori = 0.0f64;
+    let mut alias_rows = 0usize;
     for s in samples {
         let chain = model
             .forward(&s.j)
@@ -385,8 +418,14 @@ fn residuals(
         let do_ = rotation_angle_deg_mat(&meas, &chain.tcp);
         worst_pos = worst_pos.max(dp);
         worst_ori = worst_ori.max(do_);
+        // 表示分支（D-001）：**矩阵对得上**但 WPR 分量落在另一分支 ⇒ 计数，不当误差。
+        // 判据用 `is_wpr_branch_alias`（双条件）：只靠"分量差大"会把真误差也数进来。
+        let predicted = Pose::from_mat4(&chain.tcp);
+        if pose::is_wpr_branch_alias(&pose_of(s, order), &predicted, 0.01, 1.0) {
+            alias_rows += 1;
+        }
     }
-    Ok((worst_pos, worst_ori))
+    Ok((worst_pos, worst_ori, alias_rows))
 }
 
 /// 两组残差谁胜：**门归一**比较 `max(wp/GATE_POS_MM, wo/GATE_ORI_DEG)`，同分再比姿态、位置。
@@ -467,6 +506,7 @@ pub(crate) fn build_model(
 
     Ok(EquivModel {
         name: name.to_string(),
+        domain: None,      // 由 `fit()` 用样本覆盖填（见 domain_from_samples）
         calibrated: false, // 由调用方在过门后置 true
         source: None,
         note: Some(format!(
@@ -519,7 +559,7 @@ fn search_signs(
             let mut trial = model.clone();
             trial.j4.sign = s4;
             trial.j6.sign = s6;
-            let (wp, wo) = residuals(&trial, samples, order)?;
+            let (wp, wo, _alias) = residuals(&trial, samples, order)?;
             let better = match &best {
                 None => true,
                 Some((_, bp, bo)) => residuals_win(wp, wo, *bp, *bo),
@@ -580,6 +620,10 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
         });
     }
     model.calibrated = true;
+    // 适用域：**由拟合样本覆盖推出**（D-002）。写进模型 JSON，消费者据此分账。
+    model.domain = domain_from_samples(samples);
+    // 表示分支计数（D-001）：用最终模型再算一遍（`wp/wo` 来自同一次搜索，口径一致）。
+    let (_wp, _wo, alias_rows) = residuals(&model, samples, order)?;
     Ok(FitOutcome {
         model,
         order,
@@ -587,6 +631,7 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
         worst_ori_deg: wo,
         samples: samples.len(),
         candidates,
+        branch_alias_rows: alias_rows,
     })
 }
 
@@ -611,6 +656,15 @@ impl FitOutcome {
             "j5": {"point": m.j5.point, "dir": m.j5.dir, "sign": m.j5.sign},
             "j6": {"dir": m.j6.dir, "sign": m.j6.sign},
         });
+        // 适用域（D-002）：有就写，没有就**不写**（消费者看到没有会报 Undefined，不许当域内）
+        if let Some(d) = m.domain.as_ref() {
+            v["domain"] = serde_json::json!({
+                "per_axis": d.per_axis,
+                "j2_j3": d.j2_j3,
+                "samples": d.samples,
+                "note": d.note,
+            });
+        }
         // 自检：产出的 JSON 必须能被读回来
         let text =
             serde_json::to_string_pretty(&v).map_err(|e| FitError::Serialize(e.to_string()))?;
@@ -645,6 +699,19 @@ impl FitOutcome {
         s.push_str(&format!(
             "samples: {samples}（门：位置 ≤{GATE_POS_MM}mm、姿态 ≤{GATE_ORI_DEG}°）\n"
         ));
+        // 分账（D-001 / D-002）：两个数都要打印，否则「分母是多少」没法核对。
+        if let Some(d) = self.model.domain.as_ref() {
+            s.push_str(&format!(
+                "适用域（样本覆盖，非限位）：{} 个样本；J2∈[{:.3},{:.3}] J3∈[{:.3},{:.3}]\n",
+                d.samples, d.j2_j3[0], d.j2_j3[1], d.j2_j3[2], d.j2_j3[3]
+            ));
+        } else {
+            s.push_str("适用域：**未定义**（消费者会报 undefined，不许当域内）\n");
+        }
+        s.push_str(&format!(
+            "表示分支行（矩阵一致、仅 WPR 落在另一分支）：{} 行（不算误差）\n",
+            self.branch_alias_rows
+        ));
         s
     }
 }
@@ -657,6 +724,7 @@ pub fn parse_wpr_order(name: &str) -> Option<WprOrder> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::equiv::DomainVerdict;
 
     /// 造一台合成等效模型，再用它生成采样 ⇒ 拟合器必须能反解回同一台机器。
     ///
@@ -714,6 +782,92 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn domain_is_derived_from_the_fitting_samples_and_written_to_json() {
+        // D-002：适用域必须是**样本覆盖**推出来的，并且随模型 JSON 一起走
+        let truth = synth_model();
+        let samples = synth_samples(&truth);
+        let outcome = fit(&samples, "DOMAIN").expect("fit");
+        let d = outcome
+            .model
+            .domain
+            .as_ref()
+            .expect("domain must be derived");
+        assert_eq!(d.samples, samples.len(), "域必须记下用了多少样本");
+        for (i, s) in samples.iter().enumerate() {
+            for axis in 0..6 {
+                assert!(
+                    d.per_axis[axis][0] <= s.j[axis] + 1e-12
+                        && d.per_axis[axis][1] >= s.j[axis] - 1e-12,
+                    "sample {i} axis {} outside domain",
+                    axis + 1
+                );
+            }
+        }
+        // 覆盖内的点 = In；覆盖外的点 = Out（且原因里点名轴）
+        assert_eq!(
+            outcome.model.domain_verdict(&samples[3].j),
+            DomainVerdict::In
+        );
+        match outcome
+            .model
+            .domain_verdict(&[180.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        {
+            DomainVerdict::Out { reason } => assert!(reason.contains("J1"), "{reason}"),
+            other => panic!("expected Out, got {other:?}"),
+        }
+        // JSON 往返：写进去、读回来还在
+        let json = outcome.model_json("synth").expect("json");
+        assert!(json.contains("\"domain\""), "模型 JSON 必须带 domain");
+        // 人读报告也必须带两个分账数（否则"分母是多少"没法核对）
+        let report = outcome.report_text(samples.len());
+        assert!(report.contains("适用域"), "{report}");
+        assert!(report.contains("表示分支行"), "{report}");
+        let back = EquivModel::from_json(&json).expect("read back");
+        assert!(back.domain.is_some(), "读回来的模型必须仍有域");
+        assert!(matches!(
+            back.domain_verdict(&[180.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            DomainVerdict::Out { .. }
+        ));
+    }
+
+    #[test]
+    fn branch_alias_rows_count_representation_only_not_real_error() {
+        // D-001：把样本的 WPR 全部换成**等价分支** `(W+180, 180−P, R+180)`
+        // ⇒ 物理姿态不变 ⇒ 残差仍过门、且每一行都要被记成「表示分支」。
+        let truth = synth_model();
+        let mut flipped = synth_samples(&truth);
+        for s in flipped.iter_mut() {
+            // Sample.wpr 是 Rpw 顺序：(R, P, W)
+            let (r, p, w) = (s.wpr[0], s.wpr[1], s.wpr[2]);
+            s.wpr = [r + 180.0, 180.0 - p, w + 180.0];
+        }
+        let outcome = fit(&flipped, "FLIPPED").expect("等价分支不许把拟合搞炸");
+        assert!(
+            outcome.worst_ori_deg <= GATE_ORI_DEG,
+            "换分支后姿态残差必须仍过门，实测 {:.6}°",
+            outcome.worst_ori_deg
+        );
+        assert_eq!(
+            outcome.branch_alias_rows,
+            flipped.len(),
+            "每一行都应被记成表示分支（不是误差）"
+        );
+
+        // 反向控制：**真**转 5° 的行不许被记成"分支"（残差要如实变大）。
+        // 直接在残差函数上验：整批 fit 会因为门不过而报错，那本身也是对的。
+        let mut with_real_error = synth_samples(&truth);
+        let bad = with_real_error.last_mut().expect("non-empty");
+        bad.wpr[2] += 5.0;
+        let (_p, wo, alias) =
+            residuals(&outcome.model, &with_real_error, WprOrder::Rpw).expect("residuals must run");
+        assert!(wo >= 4.9, "真误差必须体现在姿态残差里，实测 {wo:.3}°");
+        assert!(
+            alias < with_real_error.len(),
+            "真误差行不许被算成表示分支（否则会掩盖模型错误）"
+        );
     }
 
     #[test]

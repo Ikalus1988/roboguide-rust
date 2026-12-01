@@ -169,6 +169,23 @@ fn a_good_fit_produces_a_model_that_selrate_can_consume() {
         return;
     }
     assert!(model.exists(), "过门必须写文件：\n{text}");
+    // D-001 / D-002：报告里必须能看见两个分账数（否则「分母是多少」没法核对）
+    assert!(
+        text.contains("适用域"),
+        "报告必须打印适用域：
+{text}"
+    );
+    assert!(
+        text.contains("表示分支行"),
+        "报告必须打印表示分支行数：
+{text}"
+    );
+    let emitted = std::fs::read_to_string(&model).expect("read model");
+    assert!(
+        emitted.contains("\"domain\""),
+        "产出的模型 JSON 必须带 domain：
+{emitted}"
+    );
     // 能被 selrate 读回
     let (code2, text2) = rgx(&[
         "kin",

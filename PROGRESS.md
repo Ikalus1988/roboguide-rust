@@ -54,6 +54,16 @@
 
 ## 关键状态快照（2026-12-01）
 
+- **2026-12-01 pair/bulk 已实施 + 一条改判**：`pair` 的 180° 经 hp 线实测（四组合地形表）
+  判为 **`search_signs` 选择伪影**（`6f27762` 改门归一比较），**不是**表示分支
+  ⇒ 我实现的 `branch_alias/branch_flip` 降级为**诊断计数**（不是修法）；bulk 域分账照旧。
+- **2026-12-01 pair/bulk 实施细节**（按 decision-queue 的建议口径）：
+  `pose::{canonical_wpr, is_wpr_branch_alias}`（矩阵一致 + 分量差双条件，真误差不许被归一化）
+  + `efit` 的 `branch_alias_rows` + `equiv::Domain/DomainVerdict` + `selrate` 分账
+  （`out_of_domain_rows` / `branch_flip_rows` / `domain_defined`，域外不进 model_ok 分母）。
+  实测：G3.1① **1226/1226**（branch_flip 70、域未定义）、G3.1② **32/32**、golden selfcheck OK、
+  泛化门 117/0、**313 passed**。未做：`gen poses --limits`（等 hp 的包络）、真 5+5 样本。
+
 - **2026-12-01 待裁决清单 + 协同模式**：`docs/decision-queue.md`（D-001 pair 180° 翻转 =
   表示分支；D-002 bulk 深 J3 490mm = 适用域外；每条＝影响面/建议口径/裁决后动作/若否决/
   证据升级）。`docs/agent-sop.md` §12 新写 group/协同模式（三种形态、文件所有权表、

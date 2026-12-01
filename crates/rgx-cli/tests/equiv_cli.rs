@@ -96,6 +96,82 @@ fn equivalent_model_passes_the_self_check_on_every_row() {
 }
 
 #[test]
+fn no_domain_block_is_reported_as_undefined_not_as_in_domain() {
+    // D-002 的第一条纪律：老模型 JSON 没有 domain ⇒ 必须报 `domain_defined=false`，
+    // 而且**分母照旧全额**（旧行为不变），不许悄悄当成"域内已分账"。
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &fx("equiv_synth_model.json"),
+        "--json",
+    ]);
+    let _ = code;
+    assert_eq!(
+        json_bool(&text, "domain_defined"),
+        Some(false),
+        "没有 domain 块时必须报 false：{text}"
+    );
+    assert_eq!(json_int(&text, "out_of_domain_rows"), Some(0), "{text}");
+    assert_eq!(json_int(&text, "branch_flip_rows"), Some(0), "{text}");
+    assert_eq!(json_int(&text, "model_known"), Some(8), "{text}");
+}
+
+#[test]
+fn domain_out_rows_leave_the_denominator_and_stay_visible() {
+    // D-002 的判据：域外行**单列**、不进 `model_ok` 分母，但也不许消失。
+    // 造一个只允许 J3∈[0,0] 的域 ⇒ 夹具里 EQ04(-30°)、EQ08(-25°) 两行域外。
+    let src = std::fs::read_to_string(fixture("equiv_synth_model.json")).expect("model fixture");
+    let mut model: serde_json::Value = serde_json::from_str(&src).expect("model json");
+    model["domain"] = serde_json::json!({
+        "per_axis": [[-180.0, 180.0], [-180.0, 180.0], [0.0, 0.0],
+                     [-180.0, 180.0], [-180.0, 180.0], [-180.0, 180.0]],
+        "j2_j3": [-180.0, 180.0, 0.0, 0.0],
+        "samples": 4
+    });
+    let dir = std::env::temp_dir().join("rgx-equiv-domain-out");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("tmp");
+    let narrowed = dir.join("model_with_domain.json");
+    std::fs::write(
+        &narrowed,
+        serde_json::to_string_pretty(&model).expect("serialize"),
+    )
+    .expect("write model");
+
+    let (code, text) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &narrowed.to_string_lossy(),
+        "--json",
+    ]);
+    let _ = code;
+    assert_eq!(json_bool(&text, "domain_defined"), Some(true), "{text}");
+    assert_eq!(json_int(&text, "out_of_domain_rows"), Some(2), "{text}");
+    // 分母只剩 6 行（8 − 2）—— 这是本条的**判据核心**：域外不许拉低 model_ok
+    assert_eq!(json_int(&text, "model_known"), Some(6), "{text}");
+    assert_eq!(json_int(&text, "model_ok"), Some(6), "{text}");
+    assert_eq!(json_bool(&text, "model_gate_pass"), Some(true), "{text}");
+    // 人读输出里必须能看见"域外几行、为什么"
+    let (_c2, txt) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &fx("equiv_synth.jsonl"),
+        "--equiv",
+        &narrowed.to_string_lossy(),
+    ]);
+    assert!(txt.contains("域外 2 行"), "{txt}");
+    assert!(txt.contains("域外样例"), "{txt}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn reading_the_sample_wpr_in_the_wrong_order_breaks_the_self_check() {
     // S4 回读的 xyzwpr_f2 是 [X, Y, Z, R, P, W]；按 (W, P, R) 读必然对不上。
     let (_code, text) = rgx(&[

@@ -84,6 +84,50 @@ pub struct EquivModel {
     pub j4: ThroughTcp,
     pub j5: AxisJoint,
     pub j6: ThroughTcp,
+    /// 适用域（`None` = 老模型没写 / 域未定义 ⇒ 一律报 `Undefined`，不许当域内）。
+    pub domain: Option<Domain>,
+}
+
+/// 模型**适用域**：由**拟合样本的覆盖**推出（不是控制器限位，也不是经验界）。
+///
+/// 为什么要显式化（2026-12-01，待裁决项 D-002）：等效结构是「J2 平移 + J3/J5 固定轴 +
+/// crank 圆弧」，在**四杆耦合区**（J2/J3 同侧、J3 深）本就不成立 —— 实测同一批数据里
+/// 单轴族 0.0015mm 与组合姿 490mm **同时成立**。那不是拟合器坏了，是**定义域**问题。
+/// 把域写进模型后，域外样本可以**单列**（`Out`），不再悄悄拉低 `model_ok`。
+///
+/// ⚠ 域与「控制器拒动（`MOTN-017`）」**不是一回事**：前者是"模型能不能算这个点"，
+/// 后者是"机器人能不能摆到"（执行侧限位/可达，归采样计划）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Domain {
+    /// 每轴覆盖区间 `[min, max]`（度）。
+    pub per_axis: [[f64; 2]; 6],
+    /// J2/J3 组合的保守矩形域 `[j2_min, j2_max, j3_min, j3_max]`（度）。
+    pub j2_j3: [f64; 4],
+    /// 推出这个域的样本数（0 = 退化，解析时按无域处理）。
+    pub samples: usize,
+    /// 说明（样本来源、拟合口径）。
+    pub note: Option<String>,
+}
+
+/// 一个关节角在模型适用域里的位置。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomainVerdict {
+    /// 域内：残差门照常参与。
+    In,
+    /// 域外：**不参与** `model_ok` 分母，单独计数。
+    Out { reason: String },
+    /// 域未定义（老模型 JSON 没 `domain` 字段 / `-3d.def` 链）⇒ **无法判定**，不许当域内。
+    Undefined,
+}
+
+impl fmt::Display for DomainVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DomainVerdict::In => write!(f, "in"),
+            DomainVerdict::Out { reason } => write!(f, "out({reason})"),
+            DomainVerdict::Undefined => write!(f, "undefined"),
+        }
+    }
 }
 
 /// 等效模型解析/口径错误。
@@ -163,6 +207,78 @@ fn through_tcp(obj: &serde_json::Value, name: &str) -> Result<ThroughTcp, EquivE
     })
 }
 
+fn parse_domain(doc: &serde_json::Value) -> Result<Option<Domain>, EquivError> {
+    let Some(block) = doc.get("domain") else {
+        return Ok(None);
+    };
+    if block.is_null() {
+        return Ok(None);
+    }
+    let per = block
+        .get("per_axis")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| EquivError::BadField {
+            field: "domain.per_axis".to_string(),
+            reason: "must be an array of 6 [min,max] pairs".to_string(),
+        })?;
+    if per.len() != 6 {
+        return Err(EquivError::BadField {
+            field: "domain.per_axis".to_string(),
+            reason: format!("must have 6 pairs, got {}", per.len()),
+        });
+    }
+    let mut per_axis = [[0.0f64; 2]; 6];
+    for (i, item) in per.iter().enumerate() {
+        let pair = item.as_array().ok_or_else(|| EquivError::BadField {
+            field: format!("domain.per_axis[{i}]"),
+            reason: "must be [min,max]".to_string(),
+        })?;
+        if pair.len() != 2 {
+            return Err(EquivError::BadField {
+                field: format!("domain.per_axis[{i}]"),
+                reason: "must have 2 numbers".to_string(),
+            });
+        }
+        for (k, slot) in per_axis[i].iter_mut().enumerate() {
+            *slot = pair[k].as_f64().ok_or_else(|| EquivError::BadField {
+                field: format!("domain.per_axis[{i}][{k}]"),
+                reason: "must be a number".to_string(),
+            })?;
+        }
+    }
+    let rect = block
+        .get("j2_j3")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| EquivError::BadField {
+            field: "domain.j2_j3".to_string(),
+            reason: "must be [j2_min,j2_max,j3_min,j3_max]".to_string(),
+        })?;
+    if rect.len() != 4 {
+        return Err(EquivError::BadField {
+            field: "domain.j2_j3".to_string(),
+            reason: format!("must have 4 numbers, got {}", rect.len()),
+        });
+    }
+    let mut j2_j3 = [0.0f64; 4];
+    for (k, slot) in j2_j3.iter_mut().enumerate() {
+        *slot = rect[k].as_f64().ok_or_else(|| EquivError::BadField {
+            field: format!("domain.j2_j3[{k}]"),
+            reason: "must be a number".to_string(),
+        })?;
+    }
+    let samples = block.get("samples").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if samples == 0 {
+        // 退化域（0 样本）**不当域内**：按"未定义"处理，宁可说出来。
+        return Ok(None);
+    }
+    Ok(Some(Domain {
+        per_axis,
+        j2_j3,
+        samples,
+        note: block.get("note").and_then(|v| v.as_str()).map(String::from),
+    }))
+}
+
 impl EquivModel {
     /// 解析等效模型 JSON。
     pub fn from_json(text: &str) -> Result<EquivModel, EquivError> {
@@ -195,6 +311,7 @@ impl EquivModel {
             j4: through_tcp(&doc, "j4")?,
             j5: axis_joint(&doc, "j5")?,
             j6: through_tcp(&doc, "j6")?,
+            domain: parse_domain(&doc)?,
         })
     }
 
@@ -328,6 +445,44 @@ impl EquivModel {
         }
         // 水平半径也得在臂展内（J1 回转后不能甩到基座后面去）
         (t[0] * t[0] + t[1] * t[1]).sqrt() <= r_max
+    }
+
+    /// 这个关节角是否落在**模型适用域**内（D-002，2026-12-01）。
+    ///
+    /// 判据（两条都要过）：
+    /// 1. 每轴落在拟合样本的覆盖区间 `per_axis[i]` 内（含端点）；
+    /// 2. `(J2, J3)` 落在保守矩形域 `j2_j3` 内。
+    ///
+    /// ⚠ 这与 `MOTN-017`（控制器限位/可达）**不是一回事**：那条是"机器人能不能摆到"，
+    /// 这条是"模型能不能算这个点"。别把控制器拒动当域外，也别把域外当限位。
+    /// ⚠ `Undefined` 的含义是"**不知道**"（老模型/def 链），**不是**"域内"。
+    pub fn domain_verdict(&self, joints: &[f64]) -> DomainVerdict {
+        let Some(domain) = self.domain.as_ref() else {
+            return DomainVerdict::Undefined;
+        };
+        if joints.len() != 6 {
+            return DomainVerdict::Out {
+                reason: format!("关节数不是 6（{}）", joints.len()),
+            };
+        }
+        for (i, j) in joints.iter().enumerate() {
+            let [lo, hi] = domain.per_axis[i];
+            if *j < lo || *j > hi {
+                return DomainVerdict::Out {
+                    reason: format!("J{}={:.3}° 超出样本覆盖 [{lo:.3}, {hi:.3}]", i + 1, j),
+                };
+            }
+        }
+        let [j2lo, j2hi, j3lo, j3hi] = domain.j2_j3;
+        if joints[1] < j2lo || joints[1] > j2hi || joints[2] < j3lo || joints[2] > j3hi {
+            return DomainVerdict::Out {
+                reason: format!(
+                    "(J2,J3)=({:.3},{:.3}) 超出组合域 J2∈[{j2lo:.3},{j2hi:.3}] J3∈[{j3lo:.3},{j3hi:.3}]",
+                    joints[1], joints[2]
+                ),
+            };
+        }
+        DomainVerdict::In
     }
 
     /// 正运动学：关节角 → TCP 位姿（基座系）。
@@ -500,6 +655,73 @@ mod tests {
       "j5": {"point": [80.0, 0.0, 50.0], "dir": [0.0, 1.0, 0.0], "sign": -1.0},
       "j6": {"dir": [1.0, 0.0, 0.0], "sign": -1.0}
     }"#;
+
+    /// 带适用域的合成模型（在 SYNTH 上插 `domain` 块；不另造一台机器）。
+    ///
+    /// ⚠ 每轴域**故意比 (J2,J3) 矩形宽** —— 否则矩形那条判据永远不会被单独走到。
+    fn model_with_domain() -> EquivModel {
+        let with = SYNTH.replace(
+            r#""j6": {"dir": [1.0, 0.0, 0.0], "sign": -1.0}"#,
+            r#""j6": {"dir": [1.0, 0.0, 0.0], "sign": -1.0},
+      "domain": {"per_axis": [[-30, 30], [-50, 50], [-70, 20], [-90, 90], [-90, 90], [-90, 90]],
+                 "j2_j3": [-20, 40, -60, 10], "samples": 48, "note": "synthetic"}"#,
+        );
+        EquivModel::from_json(&with).expect("model with domain must parse")
+    }
+
+    #[test]
+    fn no_domain_block_means_undefined_not_in() {
+        // 老模型 JSON 没有 domain ⇒ 必须报「无法判定」，**不许**当域内
+        assert_eq!(model().domain_verdict(&[0.0; 6]), DomainVerdict::Undefined);
+    }
+
+    #[test]
+    fn domain_is_checked_per_axis_and_on_the_j2_j3_rectangle() {
+        let m = model_with_domain();
+        assert_eq!(
+            m.domain_verdict(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            DomainVerdict::In
+        );
+        // 端点算域内（含边界）
+        assert_eq!(
+            m.domain_verdict(&[30.0, 40.0, 10.0, 0.0, 0.0, 0.0]),
+            DomainVerdict::In
+        );
+        // J1 超一点 ⇒ 域外，且原因点名 J1
+        match m.domain_verdict(&[30.001, 0.0, 0.0, 0.0, 0.0, 0.0]) {
+            DomainVerdict::Out { reason } => assert!(reason.contains("J1"), "{reason}"),
+            other => panic!("expected Out, got {other:?}"),
+        }
+        // 每轴都在域内、但 (J2,J3) 出了矩形（四杆耦合区）⇒ 域外，原因点名「组合域」
+        match m.domain_verdict(&[0.0, 45.0, 0.0, 0.0, 0.0, 0.0]) {
+            DomainVerdict::Out { reason } => assert!(reason.contains("组合域"), "{reason}"),
+            other => panic!("expected Out, got {other:?}"),
+        }
+        // 每轴自己越界 ⇒ 域外，原因点名那根轴（先于矩形判定）
+        match m.domain_verdict(&[0.0, 0.0, -70.5, 0.0, 0.0, 0.0]) {
+            DomainVerdict::Out { reason } => assert!(reason.contains("J3"), "{reason}"),
+            other => panic!("expected Out, got {other:?}"),
+        }
+        // 关节数不对 ⇒ Out（不许 panic，也不许当 In）
+        match m.domain_verdict(&[0.0, 0.0, 0.0]) {
+            DomainVerdict::Out { reason } => assert!(reason.contains("不是 6"), "{reason}"),
+            other => panic!("expected Out, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_degenerate_domain_is_undefined() {
+        // samples=0 的域是退化域 ⇒ 解析成 None ⇒ Undefined（宁可说"不知道"）
+        let with = SYNTH.replace(
+            r#""j6": {"dir": [1.0, 0.0, 0.0], "sign": -1.0}"#,
+            r#""j6": {"dir": [1.0, 0.0, 0.0], "sign": -1.0},
+      "domain": {"per_axis": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]],
+                 "j2_j3": [0, 0, 0, 0], "samples": 0}"#,
+        );
+        let m = EquivModel::from_json(&with).expect("must parse");
+        assert!(m.domain.is_none());
+        assert_eq!(m.domain_verdict(&[0.0; 6]), DomainVerdict::Undefined);
+    }
 
     fn model() -> EquivModel {
         EquivModel::from_json(SYNTH).expect("synthetic model must parse")
