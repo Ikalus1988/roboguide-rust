@@ -114,6 +114,12 @@ python3 - "$WORK/eval.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 n = d["samples"]
+# ⚠ 显式挡 n==0（2026-12-01 横扫）：原来只靠下面 `equiv / n` 除零崩掉才失败，
+# 那是**偶然**保护 —— 若有人把 f-string 挪到 ok 计算之后，n==0 时会算出
+# `0 >= 0 and d["pass"]` ⇒ 可能 PASS。空集上的"100%"是纯粹的假绿。
+if n == 0:
+    print("FAIL：独立留出集为空（n=0）⇒ 一致率无从计算；空集上不许判 PASS")
+    sys.exit(1)
 equiv = d["matched_equiv"]
 strict = d["matched"]
 print(f"test 样本数 = {n}")

@@ -143,25 +143,14 @@ jobs:
           # 它钉两件事：① 协议不含 COM 参数（编排层能只对着接口写）；
           # ② ComChannel 的 KCL 序列/字段口径与原 fire_run/readback 逐条一致。
           # ⇒ 这两条一旦破，抽层就白做了（换个实现必然重踩六个坑），必须进 CI。
-          # 回归（2026-12-01 横扫）：⑧ 项曾用 `merge-base HEAD origin/main` 当基准，
-          # **push 之后它 == HEAD** ⇒ diff 恒空 ⇒ 无条件报「本轮没改 crates/」。
-          # 实测：本轮真改了 3 个 crates 文件，merge-base 看到 0 个（假绿）。
-          # 判据：把基准强制退化成 HEAD（工作区干净）时，**不许**再说「没改 crates/」。
-          echo "--- preflight must not fake 'no crates change' from a degenerate basis ---"
-          GITDIR=$(git rev-parse --git-dir)
-          git rev-parse HEAD > "$GITDIR/rgx-preflight-base"
-          set +e
-          out=$(bash scripts/preflight.sh --closing 2>&1)
-          set -e
-          rm -f "$GITDIR/rgx-preflight-base"
-          if printf '%s' "$out" | grep -q "本轮没改 crates/"; then
-            echo "::error::preflight claimed 'no crates change' with base == HEAD (degenerate basis, must say 无法判定/不作判断)"
-            printf '%s\n' "$out" | sed -n '/⑧/,/⑨/p'
-            exit 1
-          fi
-
           echo "--- channel interface must stay source-agnostic ---"
           python scripts/test_channel_iface.py
+
+          # 回归（2026-12-01 横扫）：preflight 里抓到过 4 处「假绿」+ 1 处环境级问题
+          # （脚本被写成 CRLF 时 git-bash 能跑、WSL/Unix 不能，而 CI 从仓库取 LF
+          # ⇒ **CI 看不见**）。全部做成可复跑判据，见脚本头部表格。
+          echo "--- preflight false-green regressions ---"
+          python scripts/test_preflight_false_green.py
 
           # 既有连接复用测试也不能坏（抽层时 `factory=` / `invalidate()` 的兼容性
           # 就是被它抓到的 —— 改名会直接 TypeError）。

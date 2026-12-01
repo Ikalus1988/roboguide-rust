@@ -137,8 +137,22 @@ else
 fi
 
 sec "⑥ 仓内 COM 调用点（ADR-001/ADR-005 减债指标；只降不升）"
-com=$(grep -rc 'Dispatch("FRRobot' scripts/*.py 2>/dev/null | grep -v ':0' | wc -l | tr -d ' ')
-if [ "$com" -le 1 ]; then ok "COM 入口 = $com（基线 1）"; else bad "COM 入口 = $com > 1（ADR-005 要求只降不升）"; fi
+# ⚠ 2026-12-01 横扫修：原来用 `grep -rc ... | grep -v ':0' | wc -l`，那数的是
+# **含 Dispatch 的文件数**，不是调用点数 ⇒ **同一个文件里再加一处完全不涨**
+# （实测：rgx_com.py 里加第二处，真实 2、算法仍报 1）⇒ 减债指标可以被无声突破。
+# ⇒ 改成数**出现次数**（`grep -o ... | wc -l`），这才是 ADR-005 说的「COM 入口数」。
+# 另：一个 .py 都没有时说明这条根本没被检查，不许报「= 0」冒充通过。
+py_n=$(ls scripts/*.py 2>/dev/null | wc -l | tr -d ' ')
+if [ "$py_n" -eq 0 ]; then
+    note "**无法判定** COM 入口数（scripts/ 下没有 .py）"
+else
+    com=$(grep -o 'Dispatch("FRRobot' scripts/*.py 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$com" -le 1 ]; then
+        ok "COM 调用点 = $com 处（基线 1；口径=grep -o 计次，不是数文件）"
+    else
+        bad "COM 调用点 = $com 处 > 1（ADR-005 要求只降不升）"
+    fi
+fi
 
 sec "⑦ Python 占比（ADR-005：只降不升）"
 py=$(find scripts -name '*.py' -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')
@@ -204,17 +218,33 @@ if [ "$CLOSING" = "1" ]; then
 
     sec "⑨ 收尾：改 crates/ 的提交有没有带 Refs 挂载 issue（docs/commit-convention.md）"
     if echo "$changed" | grep -qE '^crates/'; then
+        # ⚠ 2026-12-01 横扫修第三处假绿：原来 base_hint 写死 `eccb79e`，且
+        # `git log "$base_hint"..HEAD 2>/dev/null` **ref 不存在时会静默空输出**
+        # ⇒ `missing` 为空 ⇒ 报一句自信的「都带了 Refs」。实测：把 BASE_HINT 设成
+        # 不存在的 hash，它照样说"都带了"（假绿）。
+        # ⇒ 必须①先证明 ref 存在（rev-parse --verify）②ref 连不上 git log 也算失败。
         base_hint="${BASE_HINT:-eccb79e}"
-        missing=$(git log --format='%H' "$base_hint"..HEAD -- crates/ 2>/dev/null | while read -r c; do
-            if ! git log -1 --format='%B' "$c" | grep -qE '^Refs: *#[0-9]+'; then
-                git log -1 --format='      %h %s' "$c"
-            fi
-        done)
-        if [ -n "$missing" ]; then
-            note "以下提交改了 crates/ 但**没带 Refs 挂载 issue**（docs/commit-convention.md）："
-            echo "$missing" | head -8
+        if ! git rev-parse --verify --quiet "${base_hint}^{commit}" >/dev/null 2>&1; then
+            note "**无法判定** Refs（基准 ref \`$base_hint\` 在本仓不存在）⇒ 用 \`BASE_HINT=<存在的 ref>\` 重跑；**不要**据此认为「都带了 Refs」"
         else
-            ok "改 crates/ 的提交都带了 Refs"
+            # 先确认这条 git log 真的跑得动（别把「命令失败」当成「没有遗漏」）
+            if ! list=$(git log --format='%H' "$base_hint"..HEAD -- crates/ 2>&1); then
+                note "**无法判定** Refs（\`git log $base_hint..HEAD -- crates/\` 执行失败）：$(printf '%s' "$list" | head -2)"
+            else
+                missing=$(printf '%s
+' "$list" | while read -r c; do
+                    [ -n "$c" ] || continue
+                    if ! git log -1 --format='%B' "$c" | grep -qE '^Refs: *#[0-9]+'; then
+                        git log -1 --format='      %h %s' "$c"
+                    fi
+                done)
+                if [ -n "$missing" ]; then
+                    note "以下提交改了 crates/ 但**没带 Refs 挂载 issue**（docs/commit-convention.md）："
+                    echo "$missing" | head -8
+                else
+                    ok "改 crates/ 的提交都带了 Refs（$base_hint..HEAD）"
+                fi
+            fi
         fi
     elif [ "$base_valid" = "1" ] && [ -n "$changed" ]; then
         ok "本轮没改 crates/ ⇒ 不要求 Refs"
