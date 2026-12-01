@@ -36,6 +36,11 @@
 
 ### 待办
 
+- [ ] **T-01（P1）采集链 `run`/`abort` 动态对拍 + `CURPOS.DG` 原子性** —— 要采集时段（同机控制器独占）；
+      判据见 [`docs/pending-todos.md`](docs/pending-todos.md)
+- [ ] **T-02（P2）`pair`/`bulk` 各 5 条原始行（E1→E2）** —— 卡 hp 线（采集机数据，本机读不到）
+- [x] 2026-12-01 `gen poses --limits`（J2/J3 包络）—— **hp 线已交付**（`b488b82`），口径标「限位/可达」
+
 - [x] ~~**`$PR[n]` 结构化读取**（等 roboguide-mcp）~~ —— **2026-12-01 改判：不是阻塞，是本仓
       收端 0 行**。已落地 `rgx-fmt::va` + `rgx check --pr-table`（`d1d33ef`），
       `J PR[n]` ≡ `P[n]`。⚠ 真数据验收待采集机（本机 15 工位 `$POSREG` 全 Uninitialized）

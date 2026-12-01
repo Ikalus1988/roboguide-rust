@@ -169,4 +169,9 @@ jobs:
           echo "--- McpChannel mapping / run sequence ---"
           python scripts/test_mcp_channel.py
 
+          # 控制器租约（2026-12-01）：多会话并发协调的判定面（三态 + 到期 + 坏文件 + 所有权）。
+          # 纯离线（租约文件指到临时目录），不接控制器。
+          echo "--- controller lease state machine ---"
+          python scripts/test_lease.py
+
           echo "gate scripts smoke OK"

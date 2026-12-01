@@ -48,6 +48,35 @@
    （探针会烧掉崩溃窗口）。
 5. **释放**：done 后在原消息线回一句「控制器已释放」。
 
+### 3.1 机器化：租约（2026-12-01 加，可跑出 PASS/FAIL）
+
+上面五条全是"记得做"的事 ⇒ 2026-12-01 起加一个**可执行检查点**：
+`scripts/rg_lease.py`（租约文件在数据目录，不入库）。
+
+```
+python scripts/rg_lease.py status                                   # 0=空闲/已过期；1=别人占着；2=无法判定
+python scripts/rg_lease.py take --owner cindy --mode motion --minutes 30 --purpose "T-01 动态对拍"
+python scripts/rg_lease.py release --owner cindy
+```
+
+**三态纪律**（与 preflight 同源）：租约文件缺失=空闲、`mode=read` 不独占、
+`motion` 未到期=独占、**文件坏了/缺字段=「无法判定」**（不许当空闲）。
+**到期不等于对方停了** ⇒ 接手前必须重扫 `services.txt` mtime 与进程（`status` 会一并打印）。
+
+### 3.2 什么时候**不用**租约（读与离线）
+
+| 动作 | 要独占吗 | 为什么 |
+|---|---|---|
+| `cargo build/test`、`rgx` 跑夹具、写文档、改 mcp 代码 | ❌ | 完全不碰控制器 |
+| mcp `connect` / `get_pose` / `read_var` / `read_alarms` | ❌（`mode=read` 声明即可） | 只读；多进程读同一台控制器基本无害 |
+| `run_program` / `run_kcl` 执行类 / `RESET` / `SET VAR $RMT_MASTER` | ✅ | 改控制器全局状态（会中止别人的运动） |
+| `unprotect_http_kcl`（清 `[HTTPKCL] CMDS`） | ✅ | 控制器**全局**审查表被改，别人的执行类命令行为会跟着变 |
+| `restart_workcell` / `kill_controllers` / ROBOGUIDE GUI 自动化 | ✅✅ | 直接杀别人的控制器进程 |
+| 开 TP 客户端（`tbnPendant`） | ✅ | 会拿控制权 ⇒ 别人的远程运动被 `MCTL-001` 拒 |
+
+**跨机不抢**：hp 线与本线在**两台机器**上（各自的 ROBOGUIDE 实例）⇒ 真正的并发冲突
+只发生在**同一台机器的多个会话**之间（含人类手动开 ROBOGUIDE）。
+
 ## 4. 开发与验证底线
 
 - **每次落卷全绿**：`cargo fmt --check` + `cargo clippy --workspace -- -D warnings`

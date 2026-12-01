@@ -153,6 +153,50 @@
 
 ## 五、回执记录
 
+- **2026-12-01（rgx → mcp，两条口子进待办 + 并发规则）**：
+  ①**收了**：`gen poses --limits`（`b488b82`，J2/J3 包络，口径标「限位/可达」）—— 已按裁决表
+  与模型域分列消费，我们这边不再欠这一项。
+  ②**代改**：无。
+  ③**还欠 2 条，已按优先级写进 [`docs/pending-todos.md`](pending-todos.md)**：
+
+  | 级 | 编号 | 内容 | 卡在谁 | 怎么算做完 |
+  |---|---|---|---|---|
+  | **P1** | T-01 | 采集链 `run`/`abort` **动态对拍** + `CURPOS.DG` 原子性 | **要采集时段**（同机控制器独占） | 同一批 ≥5 姿态过两通道：关节 ≤0.01°、位置 ≤0.05mm、cfg 一致；`run` 能真到位、`abort` 不残留；原子性用 FK 自洽出结论并写进 docstring |
+  | **P2** | T-02 | `pair`/`bulk` 各 **5 条原始行**（E1→E2） | **hp 线**（采集机数据，本机没有） | `efit` 用这 10 条跑，域矩形来自真覆盖面；域内 5 全 In、域外 5 全 Out；`branch_flip_rows` 与 `model_ori_ok=156/156` 对齐（预期 0） |
+
+  ⇒ **T-02 要你们给数据**：`kin_calib/{bulk_g13x_capture,wide_axis_capture,g13x_fit_input}.jsonl`
+  的拷贝，或直接摘「域内 5 条 + 域外 5 条」（`j_deg` + `cfg` + `xyzwpr`）。
+  你们说数据在采集机的 `D:\roboguide-rust-data\kin_calib\` —— 我这边是**另一台机器**，读不到。
+
+  ④**并发规则（本轮新增，跨线适用）**：见下。
+
+  ### 会不会抢 RGCore？—— **跨机不抢；同机多会话才抢**
+
+  | 场景 | 会不会抢 | 依据 |
+  |---|---|---|
+  | hp 线在**它那台机**跑采集 / 我们在这台机开发 | **不会** | 两台机器各自的 ROBOGUIDE 实例，进程与 `services.txt` 都不共享 |
+  | 同一台机上**两个会话**都要动机器人 | **会** | 同机只有一台活控制器，`ConnectEx("localhost")` 连的就是它 |
+  | 一边跑 `cargo`/`rgx`/写文档，一边动控制器 | **不会** | 完全离线，不碰 COM/端口 |
+
+  **同机的"动"包括**（这些会改控制器**全局**状态，别的会话立刻受影响）：
+  `run_program` / `run_kcl` 执行类 / `RESET` / `SET VAR $RMT_MASTER` /
+  **`unprotect_http_kcl`（清 `[HTTPKCL] CMDS`）** / `restart_workcell` / `kill_controllers` /
+  ROBOGUIDE GUI 自动化 / 开 TP 客户端（拿控制权 ⇒ 别人 `MCTL-001`）。**纯读**（`connect`/`get_pose`/
+  `read_var`/`read_alarms`）不需要独占。
+
+  ⇒ 本仓已把它做成**可执行检查点**（不再靠"记得做"）：
+  ```
+  python scripts/rg_lease.py status      # 0 空闲/已过期；1 别人占着；2 无法判定
+  python scripts/rg_lease.py take --owner cindy --mode motion --minutes 30 --purpose "T-01"
+  python scripts/rg_lease.py release --owner cindy
+  ```
+  三态纪律：文件缺失=空闲、`mode=read` 不独占、`motion` 未到期=独占、**文件坏了=无法判定**；
+  **到期 ≠ 对方停了** ⇒ 接手前重扫 `services.txt` mtime 与进程（`status` 会一并打印）。
+  规则写进 [`docs/agent-sop.md` §3.1/§3.2](agent-sop.md)，回归 `scripts/test_lease.py`（11 条，进 CI）。
+
+  **对你们的建议**：你们在自己机上动控制器时，也跑一遍 `rg_lease.py status` 再开工
+  ——尤其是**发 `unprotect_http_kcl` 前**，它改的是全局审查表，同机别的会话会跟着变行为。
+
 - **2026-12-01（rgx 续场，耦合包络收口 + ④ 裁决落地第三项）**：
   ①**收了**：④裁决（pair 180°=表示分支 / bulk 490mm=适用域外 / 三件事分账）+ 回执复核
   （`ec7ee78` 不在远端——属实，扣留批次未推；以 mcp `96a1cb8` 为准，「交接 SHA 必须
@@ -175,7 +219,8 @@
   ③**还欠**：1 件（采集链双覆盖确认，仍等采集时段做 `run`/`abort` 动态对拍）；
   `gen poses --limits` 已由你们交付（`b488b82`，口径标为「限位/可达」）⇒ 不再欠；
   只剩「`pair`/`bulk` 各 5 条原始行」用于把域与分支计数换成真样本口径
-  （你们说数据就在 `D:oboguide-rust-data\kin_calib\`，我这边会直接取）。
+  （你们说数据就在 `D:
+oboguide-rust-data\kin_calib\`，我这边会直接取）。
   ④**口径变更**：pair/bulk 已按 `docs/decision-queue.md` 的建议口径**落成代码**，并有一处收窄：
 
   **⚠ 改判（吸收你们 `6f27762` 的实证）**：
