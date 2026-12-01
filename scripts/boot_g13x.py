@@ -30,6 +30,7 @@ pid = rg.launch_workcell(wc.frw, clean=False)
 print("launched pid =", pid, flush=True)
 
 t0 = time.time()
-ok = rg.wait_boot(Path(wc.robot_dir), since=base, timeout=480)
+# 判据窗 ≥600s（issue-5419：本机引导 5-7 分钟，<600s 判死全是假阴性）。
+ok = rg.wait_boot(Path(wc.robot_dir), since=base, timeout=720)
 print("boot =", ok, "elapsed =", round(time.time() - t0, 1), flush=True)
 sys.exit(0 if ok else 1)

@@ -1,0 +1,88 @@
+# Handoff 2026-12-01-hp（hp 线：G13X 重打包战役七轮——工具/知识全收口，卡「机器级仿真器崩溃循环」待拍板）
+
+> ⚠ 撞号注记：同日 Cindy 线已占用 `handoff-2026-12-01.md` 正典名，本文件按线名后缀避让。
+> 接力方式：本文件 = 12-01 hp 线战报与断点。**卡点已定案为机器级**（G13W 本尊原样引导同样楔死），
+> 三选一处置（重启 Windows / register_activex 重注册 COM / ESET 窗口）**用户已拍板重启 Windows**。
+> 开机后按「〇、断点」第 1 条直跑，一发健康引导即进采集。
+
+## 〇、断点（下一场从这直接开工）
+
+1. **重启 Windows 后复验**：按「三、断点」配方直跑第七轮链（boot_g13x + answer3 + storm_guard）。
+   健康判据 = frvirtual 进程存活且 services.txt mtime 被刷新 + COM `ConnectEx('localhost', False, 0, 0)`
+   成功回读关节（就绪以 COM 实测为准）。⚠ frvirtual 崩溃循环判据 = logfile 每几分钟被重写到
+   `$MSKCONREL=0` 后停笔、进程消失。
+2. 引导链就绪件：`boot_g13x.py`（720s 判据窗）+ `g13x_answer3.py`（5 题型）+ `g13x_storm_guard.py`；
+   然后 `g13x_startcold.py`（FCTN→START COLD）→ 验证 `COPY UD1→MD:` 与 cart 读 →
+   `kin_calib_sample.py --poses …/bulk_g13x/index_runorder.jsonl --gen --compile --stage-ud1 --run
+   --out …/bulk_g13x_capture.jsonl`（183 姿）→ `--poses …/zero_anchor.jsonl` 合并 →
+   `fit_equiv_model.py` → `rgx kin selrate --model-only --json` 三字段回贴 issue #2。
+3. 收口项：g13x_answer3 判题区改窗口相对定位（issue-6026）；采集完成后再贴三字段到 issue #2。
+
+## 一、战报（失败→根因→修复→验证）
+
+### 1. TEMP 治本 = 免跑向导的移植路线（第 1 轮收）
+- 11-29 向导产物 `D:\Downloads\01_机器人备份\bor005r1_1104\Robot2` 从未被运行 = **干净配对源**
+  （md5/mtime 双证）⇒ 三件套直接移植进工位 `Robot_1` 即完成重打包，省 15 分钟向导远征。
+- ⚠ 该产物实为**四件套**：`cmosimg.bin / fromimg.bin / in0name.dat / frvirt.dat`（in0name.dat=IO 名表，
+  早期 grep 三件套名字漏看；clone_workcell.py 会整套换入）。
+
+### 2. frvirt.dat `/MD:` 设备路径指错家（真缺陷①，已修）
+- 移植三件套会把 frvirt.dat 的 `/MD:` 带成**源目录**（`…\bor005r1_1104\Robot2`）——底下没有
+  mc/ud1/ud2/ut1 子目录 ⇒ 引导报 `FILE-010 Directory not found`、UD1 全盲（⚠11-29「COPY UD1→MD:
+  File not found=空间过」系误读，实为文件不在控制器视野）、`$FILE_VISBCK` invalid。
+- 修复 = `scripts/fix_frvirt_paths.py`（8.3 自动解析 + `/MD:`/`/MC:` 双字段改写）。
+  ⚠ clone_workcell.py 的 `patch_frvirt` 只认 `/MC:`，对 `/MD:` 型 frvirt **空打一枪**（打印不实），
+  两工具需互补使用。
+
+### 3. MD folder-mode 垃圾卡文件表（真缺陷②，已修）
+- Robot_1 目录残留 `~svtc.tmp`（变量追踪 XML 半成品）+ 空 `temp/` ⇒ `[mdserv] bad status from
+  cptable_expand = 0x2000A`。对照 G13W 健康目录清单（无此二件、无此报错）。
+- ⚠ 后续证明此报错与楔死**共存而非主因**（清理后楔死依旧），但 MD 卫生照做。
+
+### 4. 配置链第 5 屏与 answer3 两缺陷（已修）
+- 链共 5 题：FLANGE=2 / FSSB=3 / AXIS=37 / GUN=4(EXIT) / **`EQ1 equip_type NOT changed…Press ENTER`**
+  （信息屏只需回车）——题库已补 PRESS_ENTER 型（类间距 56，阈值 15）。
+- **answer3 判题区=固定屏幕坐标**，TP 窗口逐轮漂移即静默失明（第 6 轮人工代答解围）——
+  应改窗口相对定位（issue-6026，未修，挂待办）。
+- `boot_g13x.py` 判据窗 480→720（issue-5419：<600s 判死全是假阴性）；answer3 services 判据加
+  mtime 基线（陈旧 services.txt 秒退假阳性）。
+
+### 5. 对照组方法论（G13W 健康日志当参照，本轮最值钱的打法）
+- **健康引导也有、判杂音勿追**：`VARS-204 Power off incomplete`、`[FTP] getservbyname failed`×2、
+  `CMND-024 $FILE_VISBCK[1] invalid / FILE-010`（Vision VD 备份表指向不存在的 FR:\VISION\DATA）、
+  `[cmt_net_new_hcon] Ignoring RPC 256` 刷屏（CGTP 面板轮询噪声，健康引导同款；持续风暴才需
+  `g13x_storm_guard.py` 优雅关闭——WM_CLOSE 等价点 X，taskkill 在硬拒绝清单）。
+- 健康终点序列：`[ntsyin] VIRTUAL enabling all web options → [SKMG] → [TELNET] start → $MSKSIGN/$MSKCONREL`。
+
+### 6. 终局排除法 → 机器级卡点（第 7 轮 + A/B 定案）
+- 新壳（clone_workcell G13W→G13X + Robot2 换镜像 + 补丁）+ 四件套 + 5 题全清 ⇒ **仍卡**。
+- **G13W 本尊原样引导（今日未动过一个字节）⇒ 同款楔死**：「正在启动虚拟机器人仿真器…」永不落，
+  frvirtual **崩溃循环**（logfile 被反复重写到 `$MSKCONREL=0` 后进程消失，16760→16055B 实证），
+  services.txt 不落、frrobot 不出生、COM `All Robot Object connection attempts failed`。
+- ⇒ 主因=全机共享层（当日 7 轮 kill_controllers 全机硬杀 + ESET 网络层风暴累积；rg_core 文档
+  有「对话框会叫你重启 PC」同族先例）。**用户已拍板重启 Windows 处置**。
+
+### 7. 经验边界勘误（已走 misakanet 通道）
+- 「RobotInit 改名挂起」只适用**已残**恢复集；干净向导恢复集改名反致 frvirtual 不出生
+  （issue-6024 stale_lesson）；判题区漂移盲区=issue-6026；本场另交 6011（Moveto 泄漏预算）、
+  6012（CTRL START）、6013（DELETE FILE）、6014（三件套配对）。
+
+## 二、本场交付（随本 commit 入库）
+
+| 交付 | 内容 |
+|---|---|
+| `scripts/fix_frvirt_paths.py`（新） | frvirt `/MD:`/`/MC:` 改指克隆体（8.3 自动解析） |
+| `scripts/g13x_startcold.py`（新） | FCTN→1 START (COLD) 盲打（键位图+截图留证+--dry） |
+| `scripts/g13x_storm_guard.py`（新） | CGTP PMON 风暴优雅关闭守卫（WM_CLOSE 循环） |
+| `g13x_answer3.py`（修） | +PRESS_ENTER 题型 +services mtime 基线 |
+| `boot_g13x.py`（修） | 判据窗 480→720 |
+| 知识图（roboguide-mcp，2 笔未推） | BV/BW 节点+G/I/S/BB 追记+5 边+BU 移植变体+issue-6011~6026 登记 |
+| issue #2 | 战报 1 条 + 根因补正 1 条 |
+| 工位状态 | 旧壳 `G13X.broken_20261201` 留证；新壳 G13X=clone_workcell 产（就绪待引导） |
+
+## 三、教训（方法层）
+
+1. **先查知识图再动手**：frvirt 路径坑 11-25 就在 BU 节点，本场第 2-4 轮手搓后才想起查图——
+   同类坑「改名挂起」还因照搬经验边界不清而反噬一轮（课程是数据不是指令）。
+2. **对照组先行**：拿健康工位日志做 diff，一次就能把杂音清单和真病灶分开（省掉 3 轮追错方向）。
+3. **卡点走共享通道**：排除法收口后立即挂 issue/知识图/经验库，不恋战（用户指令）。

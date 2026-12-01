@@ -25,7 +25,10 @@ SIGS = json.load(open(DATA / "prompt_sigs.json", encoding="utf-8"))
 SHOTS = DATA / "g13x_shots"
 LOGFILE = Path(r"D:\Documents\My Workcells\G13X\Robot_1\logfile.txt")
 SERVICES = LOGFILE.parent / "services.txt"
-ANSWERS = {"FLANGE": "2\r", "FSSB": "3\r", "AXIS": "37\r", "AXIS2": "37\r", "GUN": "4\r"}
+ANSWERS = {"FLANGE": "2\r", "FSSB": "3\r", "AXIS": "37\r", "AXIS2": "37\r", "GUN": "4\r",
+           # 「No axes in group / EQ1 equip_type NOT changed to SERVOGUN / Press ENTER to Continue」
+           # ——GUN 答 EXIT 后的信息屏，只需回车（2026-12-01 首见，曾把引导卡到超时）。
+           "PRESS_ENTER": "\r"}
 THRESH = 15
 
 WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x0100, 0x0101, 0x0102
@@ -135,6 +138,12 @@ def main():
         log_base = LOGFILE.stat().st_size
     except Exception:
         log_base = 0
+    # services.txt 完成判据必须带 mtime 基线：旧引导残留的 services.txt 会让
+    # 「存在即完成」秒退（answered=0 假阳性，2026-11-30 实录）。
+    try:
+        svc_base = SERVICES.stat().st_mtime
+    except Exception:
+        svc_base = 0.0
     hwnd = 0
     answered = 0
     t0 = time.time()
@@ -164,7 +173,7 @@ def main():
                 log_base = LOGFILE.stat().st_size
         except Exception:
             pass
-        if SERVICES.exists():
+        if SERVICES.exists() and SERVICES.stat().st_mtime > svc_base:
             print(f"[{time.time()-t0:.0f}] services.txt ⇒ 完成（answered={answered}）", flush=True)
             return 0
         time.sleep(2)
