@@ -39,21 +39,44 @@ pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.jso
 ///   production spellings `SS[n]`/`SE` (SEARCH START/END) — the RUKUS probe
 ///   spelling `Search[dir]` is corpus-absent and stays in `rest`. See
 ///   `ls::MotionOption::Search`.
+/// - Root merge (honesty over big numbers): `CTVI` shares its stored spelling
+///   `CTV<n>` with `CTV` (the ruler's own CTVI example is `CTV100`), so only
+///   `CTV` is registered — `CTVI` gets no phantom count. Batch-4 roots are
+///   all corpus-absent (synthetic only); their typed shapes carry that flag
+///   in `ls::MotionOption` docs.
 /// - Growing this list is exactly the T-04 "fill in one by one" work; the
 ///   coverage command only reports the ratio and never fails on it.
 pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
     "ACC",
+    "AP_LD",
     "BREAK",
     "CNT",
     "COORD",
+    "CTV",
+    "EV",
     "FINE",
+    "FPLIN",
     "INC",
+    "IND.EV",
+    "INPOS",
+    "MROT",
     "OFFSET",
+    "ORNT_BASE",
+    "PR_END",
+    "PR_STRT",
+    "PR_SYNC",
+    "PSPDXXX",
     "RTCP",
+    "RT_LD",
     "SEARCH",
     "SKIP",
+    "SOFTFLOAT",
+    "SPTCH_OFS",
+    "SPTCH_RSD",
     "TOOL_OFFSET",
+    "VOFFSET",
     "WJNT",
+    "WV",
 ];
 
 #[cfg(test)]
@@ -113,6 +136,24 @@ mod tests {
 : L P[11] 500mm/sec CNT10 SE ;\n\
 : L P[12] 2000mm/sec CNT100 BREAK ;\n\
 : L P[13] 100mm/sec FINE RTCP ;\n\
+: J P[14] 100% FINE MROT ;\n\
+: L P[15] 100mm/sec FINE FPLIN ;\n\
+: L P[16] 100mm/sec FINE ORNT_BASE ;\n\
+: L P[17] 100mm/sec FINE SOFTFLOAT[1] ;\n\
+: L P[18] 100mm/sec FINE INPOS[1] ;\n\
+: L P[19] 100mm/sec FINE PR_STRT[1] ;\n\
+: L P[20] 100mm/sec FINE PR_END[2] ;\n\
+: L P[21] 100mm/sec FINE PR_SYNC[3] ;\n\
+: L P[22] 100mm/sec FINE WV[4] ;\n\
+: J P[23] 100% FINE CTV50 ;\n\
+: J P[24] 50% FINE EV50% ;\n\
+: J P[25] 50% FINE Ind.EV50% ;\n\
+: L P[26] 100mm/sec FINE RT_LD1 ;\n\
+: L P[27] 100mm/sec FINE AP_LD1 ;\n\
+: L P[28] 100mm/sec FINE SPTCH_OFS=R[1] ;\n\
+: L P[29] 100mm/sec FINE SPTCH_RSD=R[2] ;\n\
+: L P[30] 500mm/sec FINE VOFFSET,VR[1] ;\n\
+: L P[31] 100mm/sec FINE PSPD1 ;\n\
 /POS\n/END\n";
         let f = LsFile::parse(src).expect("synthetic program parses");
         let mut terms = Vec::new();
@@ -139,6 +180,24 @@ mod tests {
                 Termination::Cnt(10),
                 Termination::Cnt(100),
                 Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
             ]
         );
         use crate::ls::{MotionOption, RegRef, SearchOpt, SkipSpec, SkipStore, SkipStoreKind};
@@ -164,6 +223,24 @@ mod tests {
                 vec![MotionOption::Search(SearchOpt::End)],
                 vec![MotionOption::Break],
                 vec![MotionOption::Rtcp],
+                vec![MotionOption::Mrot],
+                vec![MotionOption::Fplin],
+                vec![MotionOption::OrntBase],
+                vec![MotionOption::SoftFloat(1)],
+                vec![MotionOption::Inpos(1)],
+                vec![MotionOption::PrStrt(1)],
+                vec![MotionOption::PrEnd(2)],
+                vec![MotionOption::PrSync(3)],
+                vec![MotionOption::Wv(4)],
+                vec![MotionOption::Ctv(50)],
+                vec![MotionOption::Ev(50)],
+                vec![MotionOption::IndEv(50)],
+                vec![MotionOption::RtLd(1)],
+                vec![MotionOption::ApLd(1)],
+                vec![MotionOption::SptchOfs(1)],
+                vec![MotionOption::SptchRsd(2)],
+                vec![MotionOption::VOffset(1)],
+                vec![MotionOption::Pspd(1)],
             ],
             "every registry root must land in a typed field"
         );
@@ -174,17 +251,35 @@ mod tests {
             reg,
             vec![
                 "ACC",
+                "AP_LD",
                 "BREAK",
                 "CNT",
                 "COORD",
+                "CTV",
+                "EV",
                 "FINE",
+                "FPLIN",
                 "INC",
+                "IND.EV",
+                "INPOS",
+                "MROT",
                 "OFFSET",
+                "ORNT_BASE",
+                "PR_END",
+                "PR_STRT",
+                "PR_SYNC",
+                "PSPDXXX",
                 "RTCP",
+                "RT_LD",
                 "SEARCH",
                 "SKIP",
+                "SOFTFLOAT",
+                "SPTCH_OFS",
+                "SPTCH_RSD",
                 "TOOL_OFFSET",
-                "WJNT"
+                "VOFFSET",
+                "WJNT",
+                "WV",
             ],
             "registry must match the typed parse targets"
         );

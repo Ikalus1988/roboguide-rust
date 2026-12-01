@@ -132,6 +132,70 @@ pub enum MotionOption {
     /// RTCP（退化侧连占位 token 都没有）⇒ 对拍归 `deferred`，见
     /// [`options_swallow_native_only`]。
     Rtcp,
+    /// `MROT`（最小转角：腕轴取限位内最短关节移动，忽略 turn 数）——裸旗标。
+    /// 词表例 `J P[1] 100% FINE MROT`；**产线语料 0 命中（synthetic only）**。
+    Mrot,
+    /// `FPLIN`（法兰盘中心走直线，缩短偏置 TCP 的行程）——裸旗标。词表例
+    /// `L P[1] 100mm/sec FINE FPLIN`；**产线语料 0 命中（synthetic only）**。
+    Fplin,
+    /// `ORNT_BASE`（C/A 运动刀具姿态的参考方向）——裸旗标。词表例
+    /// `L P[1] 100mm/sec FINE ORNT_BASE`；**产线语料 0 命中（synthetic only）**。
+    OrntBase,
+    /// `SOFTFLOAT[1]`（软浮动按 schedule 的 Exec start ratio 中途生效）——
+    /// `SOFTFLOAT[n]` 方括号 schedule 号。**产线语料 0 命中（synthetic only）**；
+    /// 裸形/异形内文不猜 ⇒ 整 token 留 [`MotionStmt::rest`]。
+    SoftFloat(u32),
+    /// `INPOS[1]`（多机握手：主机器人到位等待）——`INPOS[n]` 方括号握手组号。
+    /// **产线语料 0 命中（synthetic only）**。
+    Inpos(u32),
+    /// `PR_STRT[1]`（从机器人等主机器人到位）——`PR_STRT[n]`。
+    /// **产线语料 0 命中（synthetic only）**。
+    PrStrt(u32),
+    /// `PR_END[1]`（从机器人向主机器人报完成）——`PR_END[n]`。
+    /// **产线语料 0 命中（synthetic only）**。
+    PrEnd(u32),
+    /// `PR_SYNC[1]`（等 + 报二合一）——`PR_SYNC[n]`。
+    /// **产线语料 0 命中（synthetic only）**。
+    PrSync(u32),
+    /// `WV[3]`（编织频率/幅值按 weave schedule ramping）——`WV[n]` 方括号
+    /// weave schedule 号（词表关键词形 `WV[n]`/`WV[i]`，无探针例）。
+    /// **产线语料 0 命中（synthetic only）**。
+    Wv(u32),
+    /// `CTV50` / `CTV0`（连续转轴 %速度启动；0=停）——`CTV`+整数，**不设裁剪**。
+    /// 词根 `CTVI` 与 `CTV` **共用存储拼写** `CTV<n>`（CTVI 词表例即 `CTV100`，
+    /// 值域 -100..100 ⇒ 按 i16 收负速形态 `CTV-50`）⇒ 只登记 `CTV`，不给
+    /// `CTVI` 幻影计数。**产线语料 0 命中（synthetic only）**。
+    Ctv(i16),
+    /// `EV50%`（扩展轴与机器人同步的 %速度）——`EV`+整数+`%`（词表例唯一
+    /// 形态）；不带 `%` 的形态无证据 ⇒ 整 token 留 [`MotionStmt::rest`]。
+    /// **产线语料 0 命中（synthetic only）**。
+    Ev(u16),
+    /// `Ind.EV50%`（扩展轴独立 %速度，与机器人同时起、独立收）——词根
+    /// `IND.EV`，存储拼写 `Ind.EV<n>%`。**产线语料 0 命中（synthetic only）**。
+    IndEv(u16),
+    /// `RT_LD1`（退让直线距离 mm）——`RT_LD`+整数，**不设裁剪**。
+    /// **产线语料 0 命中（synthetic only）**。
+    RtLd(u32),
+    /// `AP_LD1`（接近直线距离 mm）——`AP_LD`+整数，**不设裁剪**。
+    /// **产线语料 0 命中（synthetic only）**。
+    ApLd(u32),
+    /// `SPTCH_OFS=R[1]`（Spot Program Touchup 逐点位置误差补偿）——只认
+    /// `=R[n]` 操作数（词表例唯一形态；点名 `R[1:名]` 同 [`PosRef`] 口径）；
+    /// 数值/其他寄存器形态无证据 ⇒ 整 token 留 [`MotionStmt::rest`]。
+    /// **产线语料 0 命中（synthetic only）**。
+    SptchOfs(u32),
+    /// `SPTCH_RSD=R[1]`（Spot Program Touchup 逐点下板检测距离覆盖）——
+    /// 操作数口径同 [`MotionOption::SptchOfs`]。
+    /// **产线语料 0 命中（synthetic only）**。
+    SptchRsd(u32),
+    /// `VOFFSET,VR[1]`（iRVision 视觉偏移）——`VOFFSET,VR[n]`，VR 下标同
+    /// [`PosRef`] 口径（`VR[1:名]` 只留数字）；裸形/非 VR 操作数不猜 ⇒ 留
+    /// [`MotionStmt::rest`]。**产线语料 0 命中（synthetic only）**。
+    VOffset(u32),
+    /// `PSPD1`（process speed 沿示教路径缩放；100=无选项）——`PSPD`+整数，
+    /// **不设裁剪**。词根 `PSPDXXX`（xxx=值占位，同 `CRy`/`CTVi` 口径）。
+    /// **产线语料 0 命中（synthetic only）**。
+    Pspd(u16),
 }
 
 /// 运动语句中的位置引用：`P[n]` / `P[n:注释]` / `PR[n]` / `PR[n:注释]`。
@@ -404,6 +468,52 @@ fn parse_skip(arg: &str) -> Option<MotionOption> {
     Some(MotionOption::Skip(SkipSpec { lbl, store }))
 }
 
+/// `NAME[n]` 形操作数（纯数字方括号内文）：空/非数字内文 ⇒ `None`
+/// （调用方整 token 留 `rest`，不半拆）。
+fn parse_bracket_u32(head: &str, prefix: &str) -> Option<u32> {
+    let inner = strip_prefix_ci(head, prefix)?.strip_suffix(']')?;
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse::<u32>().ok()
+}
+
+/// `VR[n]` / `VR[n:名]`（[`MotionOption::VOffset`] 的视觉寄存器操作数；
+/// 点名同 [`PosRef`] 口径：只留数字下标）。
+fn parse_vr_ref(s: &str) -> Option<u32> {
+    let rest = strip_prefix_ci(s, "VR[")?;
+    let close = rest.find(']')?;
+    if !rest[close + 1..].is_empty() {
+        return None;
+    }
+    let inner = &rest[..close];
+    let idx_len = inner
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(inner.len());
+    if idx_len == 0 {
+        return None;
+    }
+    let name = &inner[idx_len..];
+    if !name.is_empty() && !name.starts_with(':') {
+        return None;
+    }
+    inner[..idx_len].parse::<u32>().ok()
+}
+
+/// 有符号整数操作数（`50` / `0` / `-50`，[`MotionOption::Ctv`] 用）；
+/// 其余形态（空/小数/`+`/字母尾巴）⇒ `None`，不猜。
+fn parse_opt_i16(v: &str) -> Option<i16> {
+    let (neg, digits) = match v.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, v),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i16 = digits.parse().ok()?;
+    Some(if neg { -n } else { n })
+}
+
 /// 尾段 token → typed motion-option。认不出返回 `None`（原文留 `rest`）。
 fn parse_motion_option(tok: &str) -> Option<MotionOption> {
     let (head, arg) = match tok.split_once(',') {
@@ -461,6 +571,111 @@ fn parse_motion_option(tok: &str) -> Option<MotionOption> {
             return Some(MotionOption::Search(SearchOpt::Start(n)));
         }
         return None;
+    }
+    // ---- T-04 batch 4（全部产线语料 0 命中，synthetic only）----
+    if arg.is_none() && head.eq_ignore_ascii_case("MROT") {
+        return Some(MotionOption::Mrot);
+    }
+    if arg.is_none() && head.eq_ignore_ascii_case("FPLIN") {
+        return Some(MotionOption::Fplin);
+    }
+    if arg.is_none() && head.eq_ignore_ascii_case("ORNT_BASE") {
+        return Some(MotionOption::OrntBase);
+    }
+    if arg.is_none()
+        && let Some(n) = parse_bracket_u32(head, "SOFTFLOAT[")
+    {
+        return Some(MotionOption::SoftFloat(n));
+    }
+    if arg.is_none()
+        && let Some(n) = parse_bracket_u32(head, "INPOS[")
+    {
+        return Some(MotionOption::Inpos(n));
+    }
+    if arg.is_none()
+        && let Some(n) = parse_bracket_u32(head, "PR_STRT[")
+    {
+        return Some(MotionOption::PrStrt(n));
+    }
+    if arg.is_none()
+        && let Some(n) = parse_bracket_u32(head, "PR_END[")
+    {
+        return Some(MotionOption::PrEnd(n));
+    }
+    if arg.is_none()
+        && let Some(n) = parse_bracket_u32(head, "PR_SYNC[")
+    {
+        return Some(MotionOption::PrSync(n));
+    }
+    if arg.is_none()
+        && let Some(n) = parse_bracket_u32(head, "WV[")
+    {
+        return Some(MotionOption::Wv(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "CTV")
+        && let Some(n) = parse_opt_i16(v)
+    {
+        // 词根 CTVI 与 CTV 共用存储拼写 `CTV<n>`（CTVI 词表例即 `CTV100`）；
+        // 字面 `CTVI50` 无证据 ⇒ 会落到 rest（见负例测试）。
+        return Some(MotionOption::Ctv(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "IND.EV")
+        && let Some(v) = v.strip_suffix('%')
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = v.parse::<u16>()
+    {
+        return Some(MotionOption::IndEv(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "EV")
+        && let Some(v) = v.strip_suffix('%')
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = v.parse::<u16>()
+    {
+        return Some(MotionOption::Ev(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "RT_LD")
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = v.parse::<u32>()
+    {
+        return Some(MotionOption::RtLd(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "AP_LD")
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = v.parse::<u32>()
+    {
+        return Some(MotionOption::ApLd(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "PSPD")
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = v.parse::<u16>()
+    {
+        return Some(MotionOption::Pspd(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "SPTCH_OFS=")
+        && let Some(RegRef::R(n)) = parse_reg_ref(v.trim())
+    {
+        return Some(MotionOption::SptchOfs(n));
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "SPTCH_RSD=")
+        && let Some(RegRef::R(n)) = parse_reg_ref(v.trim())
+    {
+        return Some(MotionOption::SptchRsd(n));
+    }
+    if head.eq_ignore_ascii_case("VOFFSET") {
+        return Some(MotionOption::VOffset(parse_vr_ref(arg?.trim())?));
     }
     None
 }
@@ -1550,6 +1765,76 @@ P[10]{
     }
 
     #[test]
+    fn parses_mrot_fplin_ornt_base_flags_into_typed_field() {
+        // 词表例均为裸旗标（产线语料 0 命中，synthetic only）
+        let m = parse_motion("J P[1] 100% FINE MROT").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Mrot]);
+        let m = parse_motion("L P[1] 100mm/sec FINE FPLIN").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Fplin]);
+        let m = parse_motion("L P[1] 100mm/sec FINE ORNT_BASE").unwrap();
+        assert_eq!(m.options, vec![MotionOption::OrntBase]);
+    }
+
+    #[test]
+    fn parses_bracketed_schedule_options_into_typed_fields() {
+        // `NAME[n]` 方括号 schedule/握手组号（词表例 + 关键词形态；synthetic only）
+        let m = parse_motion("L P[2] 100mm/sec FINE SOFTFLOAT[1]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::SoftFloat(1)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE INPOS[1]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Inpos(1)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE PR_STRT[1]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::PrStrt(1)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE PR_END[2]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::PrEnd(2)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE PR_SYNC[3]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::PrSync(3)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE WV[4]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Wv(4)]);
+    }
+
+    #[test]
+    fn parses_ctv_ev_indev_speed_options_into_typed_fields() {
+        // CTV（%速度，0=停）：整数不裁剪，负速形态按词根 CTVI 口径收（synthetic only）
+        let m = parse_motion("J P[1] 100% FINE CTV50").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Ctv(50)]);
+        let m = parse_motion("J P[1] 100% FINE CTV0").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Ctv(0)]);
+        let m = parse_motion("J P[1] 100% FINE CTV-50").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Ctv(-50)]);
+        // EV / Ind.EV（扩展轴 %速度）：词表例带 `%`
+        let m = parse_motion("J P[1] 50% FINE EV50%").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Ev(50)]);
+        let m = parse_motion("J P[1] 50% FINE Ind.EV50%").unwrap();
+        assert_eq!(m.options, vec![MotionOption::IndEv(50)]);
+    }
+
+    #[test]
+    fn parses_rt_ld_ap_ld_pspd_numeric_options_into_typed_fields() {
+        // 退让/接近直线距离（mm）与 process speed 缩放：整数不裁剪（synthetic only）
+        let m = parse_motion("L P[1] 100mm/sec FINE RT_LD1").unwrap();
+        assert_eq!(m.options, vec![MotionOption::RtLd(1)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE AP_LD1").unwrap();
+        assert_eq!(m.options, vec![MotionOption::ApLd(1)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE PSPD1").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Pspd(1)]);
+    }
+
+    #[test]
+    fn parses_sptch_and_voffset_register_operands_into_typed_fields() {
+        // SPTCH_OFS/SPTCH_RSD 只认 `=R[n]`（词表例唯一形态）；VOFFSET 认 `,VR[n]`
+        //（synthetic only）
+        let m = parse_motion("L P[1] 100mm/sec FINE SPTCH_OFS=R[1]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::SptchOfs(1)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE SPTCH_RSD=R[2]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::SptchRsd(2)]);
+        let m = parse_motion("L P[1] 500mm/sec FINE VOFFSET,VR[1]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::VOffset(1)]);
+        // 点名不参与（同 PosRef 口径）
+        let m = parse_motion("L P[1] 500mm/sec FINE VOFFSET,VR[3:Cam]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::VOffset(3)]);
+    }
+
+    #[test]
     fn unstructured_option_shapes_stay_in_rest_not_phantom_typed() {
         // 未识别操作数不半拆：整 token 留 `rest`，不许变 typed 幻影
         let m = parse_motion("L P[1] 100mm/sec FINE Tool_Offset,ZR[9] ACC99999").unwrap();
@@ -1576,6 +1861,46 @@ P[10]{
         assert!(m.options.is_empty(), "got {:?}", m.options);
         let m = parse_motion("L P[1] 100mm/sec FINE SS[SD=1]").unwrap();
         assert!(m.options.is_empty(), "got {:?}", m.options);
+        // batch-4 新根的未识别形态同样整 token 留 rest，不半拆
+        let m = parse_motion("J P[1] 50% FINE MROT,PR[1]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("MROT,PR[1]"), "{}", m.rest);
+        let m = parse_motion("L P[1] 100mm/sec FINE SOFTFLOAT").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("SOFTFLOAT"), "{}", m.rest);
+        let m = parse_motion("L P[1] 100mm/sec FINE INPOS[X]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("INPOS[X]"), "{}", m.rest);
+        let m = parse_motion("J P[1] 50% FINE CTV").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("J P[1] 50% FINE CTVI50").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("CTVI50"), "{}", m.rest);
+        let m = parse_motion("J P[1] 50% FINE EV50").unwrap();
+        assert!(
+            m.options.is_empty(),
+            "EV without % is unevidenced: {:?}",
+            m.options
+        );
+        assert!(m.rest.contains("EV50"), "{}", m.rest);
+        let m = parse_motion("L P[1] 100mm/sec FINE WV").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("L P[1] 100mm/sec FINE RT_LD").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("L P[1] 100mm/sec FINE PSPD").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("L P[1] 100mm/sec FINE SPTCH_OFS=5.0").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("SPTCH_OFS=5.0"), "{}", m.rest);
+        let m = parse_motion("L P[1] 100mm/sec FINE SPTCH_OFS=PR[1]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("SPTCH_OFS=PR[1]"), "{}", m.rest);
+        let m = parse_motion("L P[1] 500mm/sec FINE VOFFSET").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("VOFFSET"), "{}", m.rest);
+        let m = parse_motion("L P[1] 500mm/sec FINE VOFFSET,PR[1]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("VOFFSET,PR[1]"), "{}", m.rest);
     }
 
     #[test]
@@ -1702,6 +2027,68 @@ P[10]{
         );
         assert_eq!(motions[9].options, vec![MotionOption::Break]);
         assert_eq!(motions[10].options, vec![MotionOption::Rtcp]);
+    }
+
+    #[test]
+    fn batch4_motion_options_survive_parse_emit_roundtrip() {
+        // batch-4（synthetic only）逐形回归安全：parse → emit 仍逐字节不变
+        let src = "/PROG OPTS4\n\
+/MN\n\
+:   J P[1] 100% FINE MROT ;\n\
+:   L P[2] 100mm/sec FINE FPLIN ;\n\
+:   L P[3] 100mm/sec FINE ORNT_BASE ;\n\
+:   L P[4] 100mm/sec FINE SOFTFLOAT[1] ;\n\
+:   L P[5] 100mm/sec FINE INPOS[1] ;\n\
+:   L P[6] 100mm/sec FINE PR_STRT[1] ;\n\
+:   L P[7] 100mm/sec FINE PR_END[2] ;\n\
+:   L P[8] 100mm/sec FINE PR_SYNC[3] ;\n\
+:   L P[9] 100mm/sec FINE WV[4] ;\n\
+:   J P[10] 100% FINE CTV50 ;\n\
+:   J P[11] 50% FINE EV50% ;\n\
+:   J P[12] 50% FINE Ind.EV50% ;\n\
+:   L P[13] 100mm/sec FINE RT_LD1 ;\n\
+:   L P[14] 100mm/sec FINE AP_LD1 ;\n\
+:   L P[15] 100mm/sec FINE SPTCH_OFS=R[1] ;\n\
+:   L P[16] 100mm/sec FINE SPTCH_RSD=R[2] ;\n\
+:   L P[17] 500mm/sec FINE VOFFSET,VR[1] ;\n\
+:   L P[18] 100mm/sec FINE PSPD1 ;\n\
+/END\n";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.to_bytes(), src.as_bytes(), "byte-identical round-trip");
+        let motions: Vec<&MotionStmt> = f
+            .statements
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StatementKind::Motion(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            motions
+                .iter()
+                .map(|m| m.options.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![MotionOption::Mrot],
+                vec![MotionOption::Fplin],
+                vec![MotionOption::OrntBase],
+                vec![MotionOption::SoftFloat(1)],
+                vec![MotionOption::Inpos(1)],
+                vec![MotionOption::PrStrt(1)],
+                vec![MotionOption::PrEnd(2)],
+                vec![MotionOption::PrSync(3)],
+                vec![MotionOption::Wv(4)],
+                vec![MotionOption::Ctv(50)],
+                vec![MotionOption::Ev(50)],
+                vec![MotionOption::IndEv(50)],
+                vec![MotionOption::RtLd(1)],
+                vec![MotionOption::ApLd(1)],
+                vec![MotionOption::SptchOfs(1)],
+                vec![MotionOption::SptchRsd(2)],
+                vec![MotionOption::VOffset(1)],
+                vec![MotionOption::Pspd(1)],
+            ]
+        );
     }
 
     #[test]
