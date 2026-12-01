@@ -35,10 +35,25 @@ pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.jso
 /// - Reproducible from the repo: tests below assert (a) every registry name is
 ///   greppable as a whole word in this crate's source, and (b) `parse_motion`
 ///   really consumes each one into a typed field. No phantom wins.
+/// - Spelling mapping (production wins): `SEARCH` is structured through its
+///   production spellings `SS[n]`/`SE` (SEARCH START/END) — the RUKUS probe
+///   spelling `Search[dir]` is corpus-absent and stays in `rest`. See
+///   `ls::MotionOption::Search`.
 /// - Growing this list is exactly the T-04 "fill in one by one" work; the
 ///   coverage command only reports the ratio and never fails on it.
-pub const HANDLED_MOTION_OPTIONS: &[&str] =
-    &["ACC", "CNT", "FINE", "INC", "OFFSET", "SKIP", "TOOL_OFFSET"];
+pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
+    "ACC",
+    "BREAK",
+    "CNT",
+    "COORD",
+    "FINE",
+    "INC",
+    "OFFSET",
+    "SEARCH",
+    "SKIP",
+    "TOOL_OFFSET",
+    "WJNT",
+];
 
 #[cfg(test)]
 mod tests {
@@ -91,6 +106,11 @@ mod tests {
 : J P[5] 50% FINE Offset ;\n\
 : L P[6] 500mm/sec FINE Tool_Offset,PR[2] ;\n\
 : L P[7] 30mm/sec CNT0 Skip,LBL[999],PR[21:Tip wear down]=JPOS ;\n\
+: L P[8] 20mm/sec FINE COORD ;\n\
+: L P[9] 50mm/sec FINE Wjnt ;\n\
+: L P[10] 600mm/sec CNT5 SS[5] ;\n\
+: L P[11] 500mm/sec CNT10 SE ;\n\
+: L P[12] 2000mm/sec CNT100 BREAK ;\n\
 /POS\n/END\n";
         let f = LsFile::parse(src).expect("synthetic program parses");
         let mut terms = Vec::new();
@@ -111,9 +131,14 @@ mod tests {
                 Termination::Fine,
                 Termination::Fine,
                 Termination::Cnt(0),
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Cnt(5),
+                Termination::Cnt(10),
+                Termination::Cnt(100),
             ]
         );
-        use crate::ls::{MotionOption, RegRef, SkipSpec, SkipStore, SkipStoreKind};
+        use crate::ls::{MotionOption, RegRef, SearchOpt, SkipSpec, SkipStore, SkipStoreKind};
         assert_eq!(
             opts,
             vec![
@@ -130,6 +155,11 @@ mod tests {
                         kind: SkipStoreKind::JPos
                     })
                 })],
+                vec![MotionOption::Coord],
+                vec![MotionOption::Wjnt],
+                vec![MotionOption::Search(SearchOpt::Start(5))],
+                vec![MotionOption::Search(SearchOpt::End)],
+                vec![MotionOption::Break],
             ],
             "every registry root must land in a typed field"
         );
@@ -138,7 +168,19 @@ mod tests {
         reg.sort_unstable();
         assert_eq!(
             reg,
-            vec!["ACC", "CNT", "FINE", "INC", "OFFSET", "SKIP", "TOOL_OFFSET"],
+            vec![
+                "ACC",
+                "BREAK",
+                "CNT",
+                "COORD",
+                "FINE",
+                "INC",
+                "OFFSET",
+                "SEARCH",
+                "SKIP",
+                "TOOL_OFFSET",
+                "WJNT"
+            ],
             "registry must match the typed parse targets"
         );
     }
