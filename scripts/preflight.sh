@@ -231,7 +231,10 @@ if [ "$CLOSING" = "1" ]; then
         git_unknown "本轮改了哪些文件（⇒ 两道门是否该跑）"
     elif [ -z "$base" ]; then
         base_valid=0
-        note "**无法判定**本轮改了哪些文件（HEAD 已在远端且无收尾检查点）⇒ 请用 `BASE=<ref> bash scripts/preflight.sh --closing` 指定本轮起点；**不要**据此认为「没改 crates/」"
+        note "**无法判定**本轮改了哪些文件（HEAD 已在远端且无收尾检查点）⇒ 请用 \`BASE=<ref> bash scripts/preflight.sh --closing\` 指定本轮起点；**不要**据此认为「没改 crates/」"
+        # ↑ 反引号必须转义：双引号里的 `…` 是**命令替换**，会去执行 ``BASE=<ref>`` 并报
+        #   `ref: No such file or directory`，同时把提示文案吃掉一半（2026-12-01 实测踩到 ——
+        #   这条分支平时不走到，首次走到才发现）。
         base="$(git rev-parse HEAD)"; base_src="(无有效基准 ⇒ 下面的门禁判断已跳过)"
     fi
     [ -n "$base" ] && echo "  基准：$base_src（${base:0:8}）"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""preflight 的「假绿」回归测试（2026-12-01 横扫产物）。
+r"""preflight 的「假绿」回归测试（2026-12-01 横扫产物）。
 
 ## 为什么单独一个脚本
 
@@ -16,7 +16,7 @@
 | 3 | `base_hint` 写死 `eccb79e` | 该 ref 不存在（换仓/浅克隆） | 「改 crates/ 的提交都带了 Refs」 |
 | 4 | `grep -rc ...` + `wc -l` 数**文件** | 同一文件里再增一处 Dispatch | 「COM 入口 = 1（基线 1）」 |
 | 5 | `selrate_local330l*.sh` 以 `echo "EXIT=$?"` 结尾 | 任何情况 | **退出码恒 0**（判据脚本什么都没跑也报成功） |
-| 6 | `git status --porcelain 2>/dev/null \| wc -l` | **git 整体不可用**（WSL × worktree：`.git` 里是 Windows 绝对路径） | 「✓ 工作区干净」+ ③④⑧⑨ 一起空转 |
+| 6 | `git status --porcelain 2>/dev/null` + `wc -l` | **git 整体不可用**（WSL × worktree：`.git` 里是 Windows 绝对路径） | 「✓ 工作区干净」+ ③④⑧⑨ 一起空转 |
 
 外加一条**环境级**问题：脚本被写成 CRLF 时，git-bash 能跑、**WSL/bash-on-Unix 不能**，
 而 CI 从仓库取的是 LF ⇒ **CI 看不见**，只有本地 WSL 用户会撞。
@@ -291,6 +291,25 @@ def main() -> int:
             not any("本轮没改 crates/" in l for l in ok5),
             "; ".join(l.strip() for l in ok5 if "本轮没改 crates/" in l),
         )
+        print("\n== 8 输出文案里的反引号必须转义（否则会被当成命令替换执行）")
+        # 2026-12-01 实测：`note "… `BASE=<ref> bash …` …"` 里的反引号在**双引号内**是命令替换
+        # ⇒ bash 真的去执行 `BASE=<ref>`，报 `ref: No such file or directory`，
+        #   同时把提示文案吃掉一半。这条分支平时走不到（要有检查点才跳过），首走到才发现。
+        # 判据：`note/ok/bad/echo` 的双引号字符串里，反引号必须成对转义（\`）。
+        naked = []
+        for i, line in enumerate((REPO / "scripts" / "preflight.sh").read_text(
+                encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip()
+            if not stripped.startswith(("note \"", "ok \"", "bad \"", "echo \"")):
+                continue
+            if "`" in line.replace("\\`", ""):
+                naked.append(f"{i}: {stripped[:70]}")
+        check(
+            "preflight.sh 的提示文案没有未转义反引号",
+            not naked,
+            "; ".join(naked),
+        )
+
     finally:
         # 还原一切
         if tmp_py.exists():
