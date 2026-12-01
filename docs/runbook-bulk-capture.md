@@ -167,7 +167,9 @@ python scripts/kin_calib_sample.py \
     --home-each --gen --compile --run --expect-model "M-900iB/330L"
 
 # 判据（**只要到位行** ⇒ 分母不被灌水）
-bash scripts/selrate_local330l.sh <D>/bulk.jsonl
+# ⚠ 2026-12-01：这条用的是**等效模型**（已被 def 链取代），跑出非 0 是预期。
+#    当前 G3.1① 判据是：
+bash scripts/selrate_local330l_def.sh <D>/bulk.jsonl
 ```
 
 ⚠ `--require-arrived` 不是可选项：不过滤的话，`arrived=false` 的行（记录的是**起点**位姿）

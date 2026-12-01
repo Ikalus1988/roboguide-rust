@@ -15,10 +15,19 @@
 | 2 | `base=merge-base HEAD origin/main` | push 之后它 == HEAD | 「本轮没改 crates/」（漏掉该跑的门） |
 | 3 | `base_hint` 写死 `eccb79e` | 该 ref 不存在（换仓/浅克隆） | 「改 crates/ 的提交都带了 Refs」 |
 | 4 | `grep -rc ...` + `wc -l` 数**文件** | 同一文件里再增一处 Dispatch | 「COM 入口 = 1（基线 1）」 |
+| 5 | `selrate_local330l*.sh` 以 `echo "EXIT=$?"` 结尾 | 任何情况 | **退出码恒 0**（判据脚本什么都没跑也报成功） |
 
 外加一条**环境级**问题：脚本被写成 CRLF 时，git-bash 能跑、**WSL/bash-on-Unix 不能**，
 而 CI 从仓库取的是 LF ⇒ **CI 看不见**，只有本地 WSL 用户会撞。
 ⇒ 本脚本也把它做成判据。
+
+## ⚠ 判据自己也会假绿（本文件写它时踩过）
+
+第 5 条的**第一版判据是假的**：它给一个不存在的 `RGX_BIN`，期望「非零退出」。
+但修好后的脚本会先命中「找不到二进制 ⇒ exit 2」那条守卫，**根本走不到尾部**
+⇒ bug 版也能通过。**反向验证（把尾部改回 `echo`）时才暴露：测试仍然绿。**
+⇒ 改成造一个 `exit 7` 的**可执行假 rgx**，要求脚本原样传出 **7**。
+这样「吞掉（0）」「包装成 1」「正确（7）」三种行为可区分。
 
 ## 用法
 
@@ -35,6 +44,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -209,6 +219,39 @@ def main() -> int:
         finally:
             if created:
                 note_path.unlink()
+
+        print("\n== 6 判据脚本必须把底层退出码**原样传出**（原先是恒 0 的假绿）")
+        # 2026-12-01 横扫抓到：`selrate_local330l*.sh` 三个「判据脚本」都以
+        # `echo "EXIT=$?"` 结尾 ⇒ **退出码恒为 0**；而它们写死的构建路径早已不存在
+        # ⇒ 什么都没跑却报成功。判据脚本假绿比没有更糟（让「已过门」变成空话）。
+        #
+        # ⚠ 判据必须是「**可执行但故意失败**的 rgx」：用不存在的路径只能测到
+        #   「找不到二进制」那条守卫（exit 2），**测不到尾部有没有传码** ——
+        #   第一版就是这么写的，反向验证时没红，等于白测（已改）。
+        #   ⇒ 造一个 `exit 7` 的假 rgx：脚本必须原样返回 **7**（不是 0、也不是 1）。
+        fake_dir = Path(tempfile.mkdtemp(prefix="rgx_fakebin_"))
+        fake = fake_dir / "rgx"
+        fake.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+        fake.chmod(0o755)
+        env_fake = dict(os.environ)
+        env_fake["RGX_BIN"] = str(fake).replace("\\", "/")
+        try:
+            for name in (
+                "selrate_local330l.sh",
+                "selrate_local330l_def.sh",
+                "selrate_local330l_ik.sh",
+            ):
+                r = subprocess.run(
+                    ["bash", f"scripts/{name}"],
+                    cwd=str(REPO), capture_output=True, env=env_fake,
+                )
+                check(
+                    f"{name} 底层失败 ⇒ 原样传出 7",
+                    r.returncode == 7,
+                    f"returncode={r.returncode}（0=吞掉；1=被包装过；应=7）",
+                )
+        finally:
+            shutil.rmtree(fake_dir, ignore_errors=True)
     finally:
         # 还原一切
         if tmp_py.exists():
