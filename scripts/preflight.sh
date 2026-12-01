@@ -38,6 +38,25 @@ for d in "$HOME" "$(cd "$REPO/.." && pwd)" "$REPO"; do
     fi
 done
 [ -n "$HOME_DIR" ] || HOME_DIR="$HOME"
+
+# ── git 可用性探针（2026-12-01 修：**WSL × worktree** 下 git 可能整体不可用）
+#
+# 实测现场：worktree 的 `.git` 文件里写的是 **Windows 绝对路径**
+#   `gitdir: C:/Users/.../roboguide-rust/.git/worktrees/<name>`
+# WSL 的 git 把它当**相对路径**拼成 `<worktree>/C:/Users/...` ⇒ **每一条 git 命令都
+# fatal: not a git repository**。而 ③ 写的是 `git status --porcelain 2>/dev/null | wc -l`
+# ⇒ 失败时输出为空 ⇒ 报「✓ 工作区干净」（**假绿**）。③④⑧⑨ 全部靠 git，一起空转。
+# 本仓的 Rust 门禁**只能在 WSL**跑，所以这个组合不是边角场景，是常态。
+# ⇒ 与前几次横扫同一个套路：**默认分支绝不能是「通过」**。
+GIT_OK=0
+GIT_ERR="$(git rev-parse --git-dir 2>&1 >/dev/null)" && GIT_OK=1
+
+git_unknown() {
+    note "**无法判定** $1：git 连不上本仓库（${GIT_ERR:-unknown}）"
+    note "  ⇒ 在 **git-bash** 里跑本条目的检查；或把 worktree 的 .git 改成相对路径"
+    note "     gitdir: ../../.git/worktrees/<name> （Win 与 WSL 两边都能解析）"
+}
+
 DATE_SH="$(date +%F)"
 fail=0
 warn=0
@@ -72,6 +91,10 @@ sec "③ SOP §1.3 git 状态（有没有别人未推/未收的活）"
 # 判成「134 个修改」—— Windows 侧同一条命令只报 1 个。**用 `-c core.autocrlf=false`
 # + 只数真实差异**，否则每次开工都会误报「工作区脏」，久而久之提醒就被无视了
 # （这正是 2026-12-01 那次漏检的一个同源毛病：假信号会训练人忽略真信号）。
+if [ "$GIT_OK" = "0" ]; then
+    # ⚠ **不许**让「git 跑不动」落进「✓ 工作区干净」那个默认分支（2026-12-01 实测假绿）
+    git_unknown "工作区是否干净、有没有未推/未收的活"
+else
 dirty=$(git -c core.autocrlf=false -c core.fileMode=false status --porcelain 2>/dev/null | grep -v '^?? ' | wc -l | tr -d ' ')
 if [ "$dirty" = "0" ]; then ok "工作区干净"; else note "工作区有 $dirty 个未提交变更："; git status --short | head -5 | sed 's/^/      /'; fi
 up=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)
@@ -83,14 +106,22 @@ else
 fi
 other=$(git branch -a --format='%(refname:short)' | grep -v -E '^\*|^main$|origin/HEAD' | head -5)
 [ -n "$other" ] && note "还有别的分支/worktree（确认没有未收的活）：$(echo "$other" | tr '\n' ' ')"
+fi
 
 sec "④ SOP §1.5 任务认领（挂载 issue）"
 # 查 **trailer**（`Refs: #2`），不是查 subject —— subject 里不写 issue 号是正常的，
 # 约定见 docs/commit-convention.md。只查 subject 会把这个检查变成恒假的噪音。
 # 用「消息里出现 Refs: #N」判，而不是 `%(trailers:...)`：后者只认**消息末尾**的
 # trailer 块，写在正文中间的会返回空（2026-12-01 自己踩过）⇒ 会变成恒假噪音。
-recent_with_refs=$(git log -20 --format='%B' 2>/dev/null | grep -cE '^Refs: *#[0-9]+' || true)
-if [ "${recent_with_refs:-0}" -gt 0 ]; then
+if [ "$GIT_OK" = "0" ]; then
+    git_unknown "最近提交有没有 Refs trailer"
+    recent_with_refs=0
+else
+    recent_with_refs=$(git log -20 --format='%B' 2>/dev/null | grep -cE '^Refs: *#[0-9]+' || true)
+fi
+if [ "$GIT_OK" = "0" ]; then
+    : # 已在上面报过「无法判定」，这里不再冒充结论
+elif [ "${recent_with_refs:-0}" -gt 0 ]; then
     ok "最近 20 笔里有 $recent_with_refs 笔带 Refs trailer"
 else
     note "最近 20 笔都**没有 Refs trailer** ⇒ 改 crates/ 的提交要带 \`Refs: #2\`（docs/commit-convention.md）"
@@ -175,10 +206,16 @@ if [ "$CLOSING" = "1" ]; then
     #    （per-worktree、不入库）。
     # ④ 三条都拿不到（首次运行且 merge-base 退化）⇒ **明确说"无法判定"**，
     #    不许报一句自信的「没改 crates/」—— 假绿比报错更有害。
-    state_file="$(git rev-parse --git-dir 2>/dev/null)/rgx-preflight-base"
+    # ⚠ git 不可用时 `$(git rev-parse --git-dir 2>/dev/null)` 是空串 ⇒ state_file 会变成
+    # `/rgx-preflight-base`（**根目录**）。这不只是「读不到」，写入还会试图在 / 下建文件。
+    # ⇒ 现在整条 ⑧ 在 GIT_OK=0 时走「无法判定」，不碰 state_file。
+    state_file=""
+    [ "$GIT_OK" = "1" ] && state_file="$(git rev-parse --git-dir 2>/dev/null)/rgx-preflight-base"
     base=""
     base_src=""
-    if [ -n "${BASE:-}" ]; then
+    if [ "$GIT_OK" = "0" ]; then
+        base_src="(git 不可用 ⇒ 下面的门禁判断已跳过)"
+    elif [ -n "${BASE:-}" ]; then
         base="$BASE"; base_src="BASE 环境变量"
     elif [ -f "$state_file" ]; then
         base="$(cat "$state_file" 2>/dev/null)"; base_src="上次收尾检查点"
@@ -189,12 +226,15 @@ if [ "$CLOSING" = "1" ]; then
         fi
     fi
     base_valid=1
-    if [ -z "$base" ]; then
+    if [ "$GIT_OK" = "0" ]; then
+        base_valid=0
+        git_unknown "本轮改了哪些文件（⇒ 两道门是否该跑）"
+    elif [ -z "$base" ]; then
         base_valid=0
         note "**无法判定**本轮改了哪些文件（HEAD 已在远端且无收尾检查点）⇒ 请用 `BASE=<ref> bash scripts/preflight.sh --closing` 指定本轮起点；**不要**据此认为「没改 crates/」"
         base="$(git rev-parse HEAD)"; base_src="(无有效基准 ⇒ 下面的门禁判断已跳过)"
     fi
-    echo "  基准：$base_src（${base:0:8}）"
+    [ -n "$base" ] && echo "  基准：$base_src（${base:0:8}）"
     changed=$( { git diff --name-only "$base"...HEAD 2>/dev/null || true;                  git diff --name-only HEAD 2>/dev/null || true;                  git diff --cached --name-only 2>/dev/null || true; } | sort -u )
     if echo "$changed" | grep -q '^crates/rgx-fmt/'; then
         note "改了 rgx-fmt ⇒ **必跑 tpLs.js 对拍**（G1.1 零丢失口径）"
@@ -217,7 +257,9 @@ if [ "$CLOSING" = "1" ]; then
     fi
 
     sec "⑨ 收尾：改 crates/ 的提交有没有带 Refs 挂载 issue（docs/commit-convention.md）"
-    if echo "$changed" | grep -qE '^crates/'; then
+    if [ "$GIT_OK" = "0" ]; then
+        note "**无法判定** 这些提交有没有带 Refs：要先知道本轮改了哪些文件（见 ⑧）"
+    elif echo "$changed" | grep -qE '^crates/'; then
         # ⚠ 2026-12-01 横扫修第三处假绿：原来 base_hint 写死 `eccb79e`，且
         # `git log "$base_hint"..HEAD 2>/dev/null` **ref 不存在时会静默空输出**
         # ⇒ `missing` 为空 ⇒ 报一句自信的「都带了 Refs」。实测：把 BASE_HINT 设成
@@ -260,7 +302,9 @@ if [ "$CLOSING" = "1" ]; then
 
     # 推进检查点（见 ⑧ 的说明）：只有**没有硬缺失**时才推进，
     # 否则带着问题往前挪会让下一轮看不到这批改动。
-    if [ "$fail" -eq 0 ]; then
+    if [ "$GIT_OK" = "0" ]; then
+        note "git 不可用 ⇒ 不记录收尾检查点"
+    elif [ "$fail" -eq 0 ]; then
         git rev-parse HEAD > "$state_file" 2>/dev/null             && ok "已记录收尾检查点（下一轮的「本轮」从这里算）"
     else
         note "有硬缺失 ⇒ **不推进**检查点（下一轮仍能看到本批改动）"

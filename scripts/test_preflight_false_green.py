@@ -16,6 +16,7 @@
 | 3 | `base_hint` 写死 `eccb79e` | 该 ref 不存在（换仓/浅克隆） | 「改 crates/ 的提交都带了 Refs」 |
 | 4 | `grep -rc ...` + `wc -l` 数**文件** | 同一文件里再增一处 Dispatch | 「COM 入口 = 1（基线 1）」 |
 | 5 | `selrate_local330l*.sh` 以 `echo "EXIT=$?"` 结尾 | 任何情况 | **退出码恒 0**（判据脚本什么都没跑也报成功） |
+| 6 | `git status --porcelain 2>/dev/null \| wc -l` | **git 整体不可用**（WSL × worktree：`.git` 里是 Windows 绝对路径） | 「✓ 工作区干净」+ ③④⑧⑨ 一起空转 |
 
 外加一条**环境级**问题：脚本被写成 CRLF 时，git-bash 能跑、**WSL/bash-on-Unix 不能**，
 而 CI 从仓库取的是 LF ⇒ **CI 看不见**，只有本地 WSL 用户会撞。
@@ -252,6 +253,44 @@ def main() -> int:
                 )
         finally:
             shutil.rmtree(fake_dir, ignore_errors=True)
+
+        print("\n== 7 git 整体不可用时，③ 不许报「✓ 工作区干净」（2026-12-01 实测假绿）")
+        # 现场：worktree 的 `.git` 里是 **Windows 绝对路径**（`gitdir: C:/...`），
+        # WSL 的 git 把它当相对路径拼成 `<worktree>/C:/...` ⇒ **每条 git 命令都 fatal**。
+        # 而 ③ 写的是 `git status --porcelain 2>/dev/null | wc -l`：失败 ⇒ 输出空
+        # ⇒ 报「✓ 工作区干净」，③④⑧⑨ 一起空转。本仓的 Rust 门禁**只能在 WSL** 跑
+        # ⇒ 这个组合是常态，不是边角场景。
+        #
+        # 注：用「PATH 上放一个只会失败的 git」制造退化，比真去造一个 Windows
+        # worktree 便宜且平台无关；它测的正是「git 不可用」这个分支本身。
+        shim = Path(tempfile.mkdtemp(prefix="rgx_fakegit_"))
+        fake_git = shim / "git"
+        fake_git.write_text(
+            "#!/bin/sh\necho 'fatal: not a git repository' >&2\nexit 128\n", encoding="utf-8"
+        )
+        fake_git.chmod(0o755)
+        env_nogit = dict(os.environ)
+        env_nogit["PATH"] = f"{shim}{os.pathsep}{env_nogit.get('PATH', '')}"
+        try:
+            out5 = run_preflight({"PATH": env_nogit["PATH"]})
+        finally:
+            shutil.rmtree(shim, ignore_errors=True)
+        ok5 = [l for l in out5.splitlines() if "✓" in l]
+        check(
+            "git 不可用 ⇒ **没有**任何 ✓ 行说「工作区干净」",
+            not any("工作区干净" in l for l in ok5),
+            "; ".join(l.strip() for l in ok5 if "工作区干净" in l),
+        )
+        check(
+            "git 不可用 ⇒ ③ 明确报「无法判定 工作区…」",
+            any("无法判定" in l and "工作区" in l for l in out5.splitlines()),
+            next((l for l in out5.splitlines() if "工作区" in l), ""),
+        )
+        check(
+            "git 不可用 ⇒ **没有**任何 ✓ 行说「本轮没改 crates/」",
+            not any("本轮没改 crates/" in l for l in ok5),
+            "; ".join(l.strip() for l in ok5 if "本轮没改 crates/" in l),
+        )
     finally:
         # 还原一切
         if tmp_py.exists():
@@ -266,7 +305,7 @@ def main() -> int:
         print(f"\033[31mFAIL\033[0m：{len(FAILED)}/{CHECKS} 条未过 → {FAILED}")
         return 1
     print(f"\033[32mPASS\033[0m：preflight 的 {CHECKS} 条假绿判据全过"
-          f"（⑥ 数调用点 / ⑧ 基准退化 / ⑨ ref 不存在 / ⑤ 笔记路径 / 行尾）")
+          f"（⑥ 数调用点 / ⑧ 基准退化 / ⑨ ref 不存在 / ⑤ 笔记路径 / 行尾 / git 不可用）")
     return 0
 
 
