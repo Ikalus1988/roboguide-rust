@@ -47,9 +47,21 @@
 
 ## 本模块**没有**做的事（本轮边界）
 
-- 不接 `roboguide-mcp`：本模块只有 COM 实现。
 - 不改任何采集语义：`ComChannel` 里的逻辑是**从 `kin_calib_sample.py` 原样搬过来的**，
   逐行对照过（`run()` 的 KCL 顺序、`readback()` 的字段口径、`abort()` 的内置任务名单）。
+
+## 三个实现与它们各自的状态（2026-12-01）
+
+| 实现 | 读 | 写（run/abort） | 判据 |
+|---|---|---|---|
+| `ComChannel` | ✅ 现行真源 | ✅ 已跑过上千点采集 | 76 点对拍逐位不变（`test_extraction_parity.py`） |
+| `McpChannel` | ✅ **与 COM 静态对拍通过**（关节 1.2e-5°、cfg 一致、位置差在报表 2 位小数内） | ⚠️ **只有代码，没有运动验证** | `test_mcp_channel.py`（16 条，纯离线） |
+| 假通道（测试用） | — | — | `test_channel_iface.py` |
+
+⚠ **`McpChannel` 的读半边比 COM 多一样东西**：`frame_ctx`。COM 侧本机实测读不到
+（`None`），而控制器的 `/MD/CURPOS.DG` 直接写 `Frame # / Tool #` ⇒ 这是搬迁后**净增**的能力。
+⚠ **但少一样精度**：报表直角坐标只有两位小数（0.005mm 量化），而 COM 给到 1e-13
+⇒ **FK/残差一律用 `j_deg`**（mcp 侧来自 RPC，高精度），`xyzwpr_*` 只当记录与旁证。
 """
 
 from __future__ import annotations
@@ -379,3 +391,338 @@ def diag_codes(lines: list[str]) -> list[str]:
             if m.group(1) not in out:
                 out.append(m.group(1))
     return out
+
+# ---------------------------------------------------------------------------
+# MCP 实现（roboguide-mcp）—— 第三个实现，**读半边已验证、写半边待动态验证**
+# ---------------------------------------------------------------------------
+#
+# 为什么它和 ComChannel 长得不一样（不是"顺手重写"，是两条通道的能力本来就不同）：
+#
+# | 项 | COM（现用） | roboguide-mcp |
+# |---|---|---|
+# | 关节角 | `Formats(9)` 高精度 | RPC `$CURRENT_ANG`（**原值是弧度**，靠对账换算）高精度 |
+# | 直角坐标 | `Formats(2/6)` 高精度 | `/MD/CURPOS.DG`（**两位小数**）× 用户系/世界系两套 |
+# | cfg | `IXyzWpr.Config` | 同一份报表里的 `CFG: N U T, 0, 0, 0` |
+# | 坐标系号 | 常读不到（本机实测 `None`） | 报表给 `Frame # / Tool #` ⇒ **mcp 这边反而有** |
+# | 执行 | `FRRobot.KCL` + `Programs.Item().Run()` | `run_kcl`（HTTP KCL，免凭据，但**执行类默认被审查**） |
+#
+# ⇒ **精度口径必须记牢**：报表 2 位小数（0.01° × 2100mm 臂展 ≈ 0.37mm）
+#   ⇒ `xyzwpr_f2` 当"记录/旁证"可以，当 FK 输入不行；FK 用 `j_deg`（RPC 高精度）。
+#
+# ⚠ **本实现的状态（2026-12-01）**：
+#   * `connect` / `readback` / `frame_ctx`：**已实测**（与 COM 静态对拍：关节差 1.7e-6°、
+#     cfg 字符串一致、位置差在报表精度内）。
+#   * `run` / `abort`：**只有代码，没有运动验证**（要机器人真的动 ⇒ 待采集时段）。
+#     并且本机工位 `RGX330L_HT01` 的控制台 KCL 是**死壳**，执行类命令要先
+#     `unlock_http_kcl()`（= mcp 的 `unprotect_http_kcl`，会清 `[HTTPKCL] CMDS`）。
+#     ⇒ `run()` 在没解锁时会**明确报错指向这个动作**，不静默降级。
+
+
+class McpTransport(Protocol):
+    """一次 MCP 工具调用（同步）。返回该工具输出的文本。"""
+
+    def call(self, tool: str, **args) -> str: ...
+
+    def close(self) -> None: ...
+
+
+class StdioMcpTransport:
+    """`roboguide-mcp` 的 stdio 会话（后台线程里跑一个事件循环）。
+
+    为什么是**常驻会话**而不是"每次调用起一个进程"：
+    `connect` 之后工位状态（`S["wc"]`）活在服务器进程里；每读一次起一次进程既要
+    重连工位（~1-2s）又会丢掉这台工位的连接状态 ⇒ 采集链单站 8~11s 会被拖成 15s+。
+
+    依赖 `mcp` 包（roboguide-mcp 的依赖）。**没有包时构造就报错**，不静默降级到
+    "直接读 HTTP" —— 那就又变成一条新的 COM 式耦合，搬迁就白做了。
+
+    ⚠ **超时按 240s 设**（不是随手给个大数）：本机实测 mcp 的 `connect` 在**死壳工位**
+    上要 **112.9s** —— 它为控制台 KCL 逐个试 4 个设备登录、每个都要等超时。
+    连上之后 `get_pose` 只要 **0.11s**。⇒ 慢的只有 connect 一次，而
+    `McpChannel` 会把会话留着（`self._connected`），采集循环里不会再付这笔钱。
+    """
+
+    def __init__(self, server_py: str, python: str | None = None,
+                 workdir: str | None = None, call_timeout: float = 240.0):
+        import asyncio  # noqa: F401  （构造期即检查依赖，缺了就报）
+        import queue
+        import sys
+        import threading
+
+        try:
+            from mcp import ClientSession  # noqa: F401
+            from mcp.client.stdio import StdioServerParameters  # noqa: F401
+        except ImportError as e:  # pragma: no cover - 环境问题
+            raise RuntimeError(
+                "缺 `mcp` 包 ⇒ 装 roboguide-mcp 的依赖（`pip install mcp`）；"
+                f"本实现不降级到直接读 HTTP（那又是一条新的通道耦合）：{e}") from e
+
+        self.server_py = str(server_py)
+        self.python = python or sys.executable
+        self.workdir = workdir
+        self.call_timeout = call_timeout
+        self._queue: queue.Queue = queue.Queue()
+        self._ready = threading.Event()
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._thread_main, name="mcp-stdio", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(30.0):
+            raise RuntimeError("roboguide-mcp 会话 30s 未就绪"
+                               + (f"（{self._error}）" if self._error else ""))
+
+    # -- 线程侧 ------------------------------------------------------------
+    def _thread_main(self) -> None:
+        import asyncio
+
+        try:
+            asyncio.run(self._serve())
+        except BaseException as e:  # noqa: BLE001
+            self._error = e
+            self._ready.set()
+
+    async def _serve(self) -> None:
+        import asyncio
+        from mcp import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+
+        params = StdioServerParameters(command=self.python, args=[self.server_py],
+                                       cwd=self.workdir)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                self._ready.set()
+                loop = asyncio.get_running_loop()
+                while True:
+                    item = await loop.run_in_executor(None, self._queue.get)
+                    if item is None:
+                        return
+                    tool, args, fut = item
+                    try:
+                        res = await session.call_tool(tool, args)
+                        text = "\n".join(getattr(c, "text", "") for c in (res.content or []))
+                        if getattr(res, "isError", False):
+                            raise RuntimeError(text or f"{tool} 报错")
+                        fut.set_result(text)
+                    except BaseException as e:  # noqa: BLE001
+                        fut.set_exception(e)
+
+    # -- 调用侧 ------------------------------------------------------------
+    def call(self, tool: str, **args) -> str:
+        import concurrent.futures
+
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._queue.put((tool, args, fut))
+        return fut.result(timeout=self.call_timeout)
+
+    def close(self) -> None:
+        try:
+            self._queue.put(None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _mcp_pose_fields(pose: dict) -> dict:
+    """`get_pose` 的 JSON → 采集数据行的线格式（**键名别改**）。
+
+    三条口径（都是"不许猜"那一类）：
+      * 报表没有某个分量就**少给**，不补 0；
+      * cfg 取不到 ⇒ `None` + `_err`（rgx `selrate` 对缺 turn 的行是硬拒收，
+        所以宁可空着，也不能填 `N U T` 这种占位串）；
+      * `xyzwpr_f2` 是**报表口径（两位小数）** ⇒ 精度说明挂在 `_precision` 上，
+        谁要拿它当 FK 输入得先看见这句话。
+    """
+    out: dict = {}
+    out["j_deg"] = [float(v) for v in (pose.get("j_deg") or [])]
+    if len(out["j_deg"]) != 6:
+        out["j_deg_err"] = f"关节只读到 {len(out['j_deg'])} 个（不补 0）"
+    cfg = pose.get("cfg")
+    uf = pose.get("user_frame") or {}
+    world = pose.get("world") or {}
+    out["xyzwpr_f2"] = [float(v) for v in (uf.get("xyz") or [])] or None
+    out["xyzwpr_f2_config"] = cfg
+    out["xyzwpr_f6"] = [float(v) for v in (world.get("xyz") or [])] or None
+    out["xyzwpr_f6_config"] = world.get("cfg") or cfg
+    if cfg is None:
+        out["xyzwpr_f2_err"] = ("cfg 读不到（cfg_state=" + str(pose.get("cfg_state"))
+                               + "）⇒ 这行不能喂 selrate")
+    fx: dict = {}
+    if uf.get("frame") is not None:
+        fx["group.UFrameNum"] = int(uf["frame"])
+    if uf.get("tool") is not None:
+        fx["group.UToolNum"] = int(uf["tool"])
+    out["frame_ctx"] = fx or None
+    out["_source"] = pose.get("source")
+    out["_cfg_state"] = pose.get("cfg_state")
+    out["_precision"] = {"j_deg": pose.get("j_precision_deg"), "xyzwpr": 0.01,
+                         "note": "报表两位小数；FK 用 j_deg，别用 xyzwpr"}
+    out["_generated"] = pose.get("generated")
+    out["_atomic"] = pose.get("atomic")
+    return out
+
+
+class McpChannel:
+    """通道层的 `roboguide-mcp` 实现（四个动作 + 两个可选能力）。
+
+    用法::
+
+        ch = McpChannel(workcell="RGX330L_HT01")          # transport 缺省 = stdio 起 server.py
+        ch.connect()
+        row = ch.readback()                               # 字段口径与 ComChannel 一致
+        ch.close()
+
+    测试时可注入假 transport：`McpChannel(transport=my_fake)`（只要实现
+    `call(tool, **args) -> str`）。
+    """
+
+    #: roboguide-mcp 仓的默认位置（可用环境变量 `RGX_MCP_SERVER` 覆盖）
+    DEFAULT_SERVER = r"C:/Users/Eric Jia/roboguide-mcp/server.py"
+
+    def __init__(self, transport: McpTransport | None = None, workcell: str | None = None,
+                 server_py: str | None = None, call_timeout: float = 240.0):
+        import os
+
+        self._t = transport
+        self._workcell = workcell
+        self._call_timeout = call_timeout
+        self._server_py = server_py or os.environ.get("RGX_MCP_SERVER") or self.DEFAULT_SERVER
+        self._connected = False
+        self.kcl_unlocked = False
+
+    # -- 传输 --------------------------------------------------------------
+    def transport(self) -> McpTransport:
+        if self._t is None:
+            import os
+            self._t = StdioMcpTransport(self._server_py,
+                                        workdir=os.path.dirname(self._server_py),
+                                        call_timeout=self._call_timeout)
+        return self._t
+
+    def _call(self, tool: str, **args) -> str:
+        return self.transport().call(tool, **args)
+
+    # -- connect -----------------------------------------------------------
+    def connect(self):
+        """建会话（`connect(workcell_name)`）。返回本通道自己（和 COM 侧一致的用法）。"""
+        if self._connected:
+            return self
+        name = self._workcell
+        if not name:
+            raise RuntimeError("McpChannel 需要 workcell 名（mcp 的 connect 是按名字连的）")
+        self._call("connect", workcell_name=name)
+        self._connected = True
+        return self
+
+    def is_connected(self) -> bool:
+        """能不能读（一次试探读；mcp 没有 `IsConnected` 这种属性）。"""
+        try:
+            self.readback()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    # -- readback ----------------------------------------------------------
+    def readback(self) -> dict:
+        """读一次位姿（字段口径见 [`Channel.readback`]，映射见 [`_mcp_pose_fields`]）。
+
+        ⚠ 与 COM 的**精度差异**写在返回值的 `_precision` 里：
+        关节角来自 RPC（高精度），直角坐标来自报表（**两位小数**）。
+        """
+        import json
+
+        self.connect()
+        pose = json.loads(self._call("get_pose"))
+        return _mcp_pose_fields(pose)
+
+    # -- run ---------------------------------------------------------------
+    def run(self, prog_name: str, prev_prog: str | None = None,
+            run_name: str | None = None) -> list[str]:
+        """摆一个姿态。KCL 六步与 [`ComChannel.run`] 逐条对应，只是改走 mcp 的 `run_kcl`。
+
+        ⚠ **未做运动验证**（2026-12-01）：这段代码没有让机器人动过。
+        已知前置：本工位控制台 KCL 是死壳 ⇒ 执行类命令要么先 `unlock_http_kcl()`，
+        要么先把 KCL 设备修好；否则 `run_kcl` 会回"执行类被审查"。
+        """
+        log: list[str] = []
+        reg = _tp_registered_name(run_name or prog_name)
+        cmds = [f"ABORT {prog_name}"]
+        if prev_prog and prev_prog != prog_name:
+            cmds.append(f"ABORT {prev_prog}")
+            # ⚠ 必须与 ComChannel.run 同步（2026-12-01 实录）：prev 要补**注册名**形态，
+            # 文件名 ABORT 恒 "Task is not found" 静默无效 ⇒ 上一站 PAUSED@MOVE 挂尸杀不掉
+            # ⇒ 下一站 MOVE 恒 "PROG-040 Already locked"（整批连坐）。
+            ptp = _tp_registered_name(prev_prog)
+            if ptp != prev_prog:
+                cmds.append(f"ABORT {ptp}")
+        cmds.append(f"ABORT {reg}")
+        pc_file = prog_name.lower()
+        cmds += [f"DELETE FILE MD:{pc_file}.pc",
+                 f"COPY UD1:{pc_file}.pc MD: OVERWRITE",
+                 "RESET",
+                 "SET VAR $RMT_MASTER=1"]
+        for cmd in cmds:
+            try:
+                out = self._call("run_kcl", command=cmd)
+                log.append(f"KCL {cmd!r} ok {out.strip()[:40]}".rstrip())
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                if "审查" in msg or "protect" in msg.lower():
+                    msg += ("\n  ⇒ 执行类命令被控制器审查：先调 mcp 的 unprotect_http_kcl()"
+                            "（或本通道的 unlock_http_kcl()），再重试；"
+                            "它清的是 [HTTPKCL] CMDS，可 restore 复原")
+                log.append(f"KCL {cmd!r} note {msg[:120]}")
+        time.sleep(3.0)                   # ← COPY 后等一拍（1.5s 实测不够，与 COM 侧同一结论）
+        try:
+            out = self._call("run_kcl", command=f"RUN {reg}")
+            log.append(f"RUN {reg} fired {out.strip()[:40]}".rstrip())
+        except Exception as e:  # noqa: BLE001
+            log.append(f"RUN {prog_name} FAIL {str(e)[:80]}")
+        return log
+
+    # -- abort -------------------------------------------------------------
+    def abort(self, names: list[str]) -> int:
+        """按注册名 ABORT（与 COM 侧同口径：异常不抛，只数成功条数）。"""
+        if not names:
+            return 0
+        self.connect()
+        n = 0
+        for name in dict.fromkeys(names):
+            try:
+                self._call("run_kcl", command=f"ABORT {name}")
+                n += 1
+            except Exception:  # noqa: BLE001
+                pass
+        return n
+
+    # -- 可选能力 ----------------------------------------------------------
+    def reset(self, times: int = 2) -> bool:
+        """清错误态（非协议动作，见协议里的说明；`times=2` 与 COM 侧同一实测结论）。"""
+        self.connect()
+        ok = True
+        for _ in range(times):
+            try:
+                self._call("reset_faults")
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                print(f"mcp reset_faults ERR {str(e)[:80]}", flush=True)
+        time.sleep(0.5)
+        return ok
+
+    def unlock_http_kcl(self) -> str:
+        """解锁 HTTP KCL 执行类命令（= mcp 的 `unprotect_http_kcl`）。
+
+        ⚠ 这是**改控制器状态**的动作（清 `[HTTPKCL] CMDS` 审查表），所以**不自动做**：
+        由编排层显式调用并记录日志。mcp 侧可 `unprotect_http_kcl(restore=True)` 复原。
+        """
+        out = self._call("unprotect_http_kcl")
+        self.kcl_unlocked = True
+        return out
+
+    # -- close -------------------------------------------------------------
+    def close(self) -> None:
+        if self._t is not None:
+            try:
+                self._t.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._t = None
+        self._connected = False

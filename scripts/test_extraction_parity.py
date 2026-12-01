@@ -253,6 +253,7 @@ def main() -> int:
             raise AttributeError(f"测试假 rgx_com 未实现 {name}（别静默）")
 
     seq_mismatch = 0
+    intentional: list[tuple] = []
     cases = [
         ("KCA", None, "KCA"),
         ("sem_arm_down_0000", "KC01", "sem_arm_down_0000"),
@@ -271,15 +272,33 @@ def main() -> int:
         f_new = _FakeRobot(r0)
         ch.ComChannel(conn_factory=lambda f=f_new: f).run(prog, prev, run_name)
         new_calls = list(f_new.kcl_calls)
-        if old_calls != new_calls:
+        # ⚠ **一处已归档的有意差异**（2026-12-01 实录，hp 线修的）：新实现会额外发一条
+        # `ABORT <prev 的注册名>`。原因：文件名 ABORT 恒 "Task is not found" 静默无效
+        # ⇒ 上一站 PAUSED@MOVE 挂尸杀不掉 ⇒ 下一站 MOVE 恒 "PROG-040 Already locked"（整批连坐）。
+        # 旧实现 `kin_calib_sample.fire_run` 还没补这条（那是编排层文件，另算）。
+        # ⇒ 判据不许放宽成"差不多就行"：**只允许这一条特定行**被剔除，其余必须逐字相同。
+        allowed = None
+        if prev and prev != prog:
+            allowed = f"ABORT {ch._tp_registered_name(prev)}"
+        trimmed = list(new_calls)
+        dropped = 0
+        if allowed and allowed in trimmed and allowed not in old_calls:
+            trimmed.remove(allowed)
+            dropped = 1
+            intentional.append((prog, prev, allowed))
+        if old_calls != trimmed:
             seq_mismatch += 1
             print(f"    {prog}/{prev}/{run_name}:")
             print(f"      旧 {old_calls}")
             print(f"      新 {new_calls}")
+            if dropped:
+                print(f"      （已剔除允许的 1 条：{allowed}；仍不同 ⇒ 是真差异）")
     check(f"fire_run 的 {len(cases)} 组用例 KCL 序列全同", seq_mismatch == 0,
           f"{seq_mismatch} 组不同")
     if seq_mismatch == 0:
-        print(f"  \033[32m✓\033[0m {len(cases)}/{len(cases)} 组 KCL 序列逐条相同")
+        print(f"  \033[32m✓\033[0m {len(cases)}/{len(cases)} 组 KCL 序列逐条相同"
+              + (f"（其中 {len(intentional)} 组含 1 条**已归档**的差异：prev 注册名 ABORT）"
+                 if intentional else ""))
 
     print("\n== 4 tp 注册名规则与旧实现一致（抽层不许改这条）")
     name_ok = True
