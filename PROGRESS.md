@@ -180,3 +180,8 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   真因 = 单轴族「零位」判据按角度而非按位移（J2 crank=1050mm ⇒ 0.02°=0.366mm）；
   18 次 leave-one-out 只有剔 `m_pair_0832` 能过门；修法含**抗差拟圆 + 必报剔除行 + `efit --diagnose`**；
   991 到位行 selrate 991/991；workspace 334 passed、fmt/clippy 绿。详见 handoff §三十。
+- 2026-12-01 深夜（续）: T-08 收口 —— `branch_flip_rows=65`（330L 1226 到位点、def 链）
+  **既不是数据导出分支、也不是阈值太松** ⇒ 是 **`P=±90°` 万向锁**（65/65 落在 |P|=90.00°、
+  W+R 守恒 65/65、姿态残差 ≤1.5e-5°）；**不得收紧阈值**。已加 `pose::AliasKind` +
+  `classify_alias_kind` + selrate `alias_kind_counts`；workspace 337 passed、fmt/clippy 绿。
+  同时自曝并修复：上一笔提交误删了 T-08 详情节（区间替换跨界）。

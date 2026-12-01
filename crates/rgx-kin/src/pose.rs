@@ -235,6 +235,79 @@ pub fn is_wpr_branch_alias(a: &Pose, b: &Pose, mat_tol_deg: f64, comp_tol_deg: f
     rotation_angle_deg(a, b) <= mat_tol_deg && wpr_component_gap_deg(a, b) > comp_tol_deg
 }
 
+/// 「同一姿态、不同 WPR 表示」的**机制**（T-08）。
+///
+/// ## 为什么必须分两类（2026-12-01 T-08 实测）
+///
+/// `is_wpr_branch_alias` 的双条件（矩阵一致 + 分量差大）会把**两种完全不同的现象**
+/// 混在一起，而它们的处置相反：
+///
+/// | 机制 | 成因 | 处置 |
+/// |---|---|---|
+/// | [`AliasKind::GimbalLock`] | `P = ±90°`（万向锁）⇒ **W 与 R 只通过和（或差）被定下**，两者之间的分配**任意**（连续自由度） | **不是误差**，也**不是“数据翻了分支”**；别去查采集/导出 |
+/// | [`AliasKind::WprBranch`] | 离散等价表示 `(W+180, 180−P, R+180)`（同一矩阵、另一支） | 查采集/导出的分支选择 |
+///
+/// **数学**（仓库口径 `R = Rz(W)·Ry(P)·Rx(R)`）：
+/// `P = −90°` 时 `Ry(−90)·Rx(R) = Rz(R)·Ry(−90)` ⇒ 总旋转 `= Rz(W+R)·Ry(−90)`
+/// ⇒ **只有 `W+R` 可观测**；`P = +90°` 时同理只有 `W−R` 可观测。
+///
+/// **实测（330L，1226 独立到位点，def 链）**：65 行「矩阵一致但分量差大」的行
+/// **全部**落在 `|P| = 90.00°`，且 **65/65** 满足 `W+R` 守恒 ⇒ **没有一行**是离散分支。
+/// ⇒ 「`branch_flip_rows=70` 是数据导出分支」这个猜测**被推翻**；真因是**万向锁**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasKind {
+    /// 万向锁（`P = ±90°`）：W/R 的分配任意 ⇒ 连续自由度。
+    GimbalLock,
+    /// 离散等价分支 `(W+180, 180−P, R+180)`。
+    WprBranch,
+    /// 矩阵一致、分量差大，但**两种机制都不成立** ⇒ 需要人看（不许默认当误差）。
+    Unclassified,
+}
+
+impl AliasKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AliasKind::GimbalLock => "gimbal_lock",
+            AliasKind::WprBranch => "wpr_branch",
+            AliasKind::Unclassified => "wpr_unclassified",
+        }
+    }
+}
+
+/// 分类「同一姿态、不同 WPR 表示」的机制。
+///
+/// 判据顺序：**先万向锁，再离散分支**。
+/// 万向锁优先是因为它判据更硬（`|P| = 90°` 是精确条件，不依赖任何容差），
+/// 而离散分支需要拿两组数做容差比较。
+pub fn classify_alias_kind(predicted: &Pose, measured: &Pose) -> AliasKind {
+    // 万向锁：两侧里**规范**的那个 `|P|`（取较小者）落在 90° 附近。
+    // ⚠ **不能只看某一侧**：离散等价分支会把 `P` 翻到 `180−P`（`|P| > 90`，
+    //   例如 P=20 ⇒ 160）⇒ 只看 `measured.p` 会把**真离散分支**误判成万向锁。
+    let canonical_p = predicted.p.abs().min(measured.p.abs());
+    if canonical_p >= 89.9 {
+        return AliasKind::GimbalLock;
+    }
+    // 离散等价分支：measured == (W+180, 180−P, R+180)
+    let alt = (
+        predicted.w + 180.0,
+        180.0 - predicted.p,
+        predicted.r + 180.0,
+    );
+    if wrapped_deg(measured.w - alt.0) < 1.0
+        && wrapped_deg(measured.p - alt.1) < 1.0
+        && wrapped_deg(measured.r - alt.2) < 1.0
+    {
+        return AliasKind::WprBranch;
+    }
+    AliasKind::Unclassified
+}
+
+/// 角度差折算到 `[−180, 180]`。
+fn wrapped_deg(d: f64) -> f64 {
+    let m = d.rem_euclid(360.0);
+    if m > 180.0 { m - 360.0 } else { m }
+}
+
 /// 把旋转阵的转角缩放到 `s` 倍（轴不变）。
 fn rotate_about_axis(m: &Mat4, s: f64) -> Mat4 {
     let tr = (m[0][0] + m[1][1] + m[2][2]).clamp(-1.0, 3.0);
@@ -499,5 +572,63 @@ mod tests {
         assert!(close(t[0], 0.0, 1e-12));
         assert!(close(t[1], 10.0, 1e-12));
         assert!(close(t[2], 0.0, 1e-12));
+    }
+
+    // ── T-08（2026-12-01）：「矩阵一致但分量差大」的机制分类 ──────────────────
+
+    #[test]
+    fn gimbal_lock_rows_are_classified_as_gimbal_lock_not_wpr_branch() {
+        // T-08 实测（330L 1226 独立到位点，def 链）：65 行「矩阵一致 + 分量差 >1°」
+        // 的行**全部**落在 |P| = 90.00°，且 65/65 满足 W+R 守恒 ⇒ **没有一行**是离散分支。
+        //
+        // 本测试用其中一行的真实数值：
+        //   实测 (W=0, P=−90, R=165.07)   模型 (W=165.07, P=−90, R=0)
+        // ⇒ 同一个 combined（165.07），只是 W/R 的**分配**不同。
+        let measured = Pose::new(0.0, 0.0, 0.0, 0.0, -90.0, 165.07);
+        let predicted = Pose::new(0.0, 0.0, 0.0, 165.07, -90.0, 0.0);
+        // 前置：矩阵必须一致（否则就是真误差，不是表示差异）
+        assert!(
+            rotation_angle_deg(&predicted, &measured) < 1e-9,
+            "万向锁两侧的矩阵必须完全一致，实测 {:.9}°",
+            rotation_angle_deg(&predicted, &measured)
+        );
+        assert!(
+            wpr_component_gap_deg(&predicted, &measured) > 1.0,
+            "分量必须差得开（否则谈不上表示差异）"
+        );
+        assert_eq!(
+            classify_alias_kind(&predicted, &measured),
+            AliasKind::GimbalLock,
+            "P=±90 的行必须归万向锁，不能归离散分支"
+        );
+    }
+
+    #[test]
+    fn a_real_discrete_branch_is_classified_as_wpr_branch() {
+        // 反向判据：真正落在离散等价分支 `(W+180, 180−P, R+180)` 上的、
+        // 且**不在**万向锁处的姿态 ⇒ 必须归 `wpr_branch`。
+        let predicted = Pose::new(0.0, 0.0, 0.0, 30.0, 20.0, -40.0);
+        let measured = Pose::new(0.0, 0.0, 0.0, 30.0 + 180.0, 180.0 - 20.0, -40.0 + 180.0);
+        assert!(
+            rotation_angle_deg(&predicted, &measured) < 1e-9,
+            "等价分支的矩阵必须一致"
+        );
+        assert_eq!(
+            classify_alias_kind(&predicted, &measured),
+            AliasKind::WprBranch,
+            "真正的离散分支必须归 wpr_branch"
+        );
+    }
+
+    #[test]
+    fn an_unexplained_component_gap_is_not_silently_called_a_branch() {
+        // 「矩阵一致 + 分量差大」但两种机制都不成立 ⇒ 必须落到 `Unclassified`
+        // （**不许**默认当误差，也不许默认当分支）。
+        let predicted = Pose::new(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        let measured = Pose::new(0.0, 0.0, 0.0, 40.0, 0.0, 0.0);
+        assert_eq!(
+            classify_alias_kind(&predicted, &measured),
+            AliasKind::Unclassified
+        );
     }
 }
