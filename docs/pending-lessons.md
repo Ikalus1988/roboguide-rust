@@ -1,9 +1,19 @@
-# 待提交 MisakaNet lessons（ToolSearch 空返回，无法走 MCP 工具）
+# MisakaNet lessons —— ✅ **已提交**（2026-12-02，streaming MCP intake）
 
-> 生成于 2026-12-02（hp 线）。`ToolSearch` 连续多会话空返回 ⇒ `misakanet_submit_intake`
-> 加载不上；`mcp__misakanet__misakanet_*` 的 schema 也没法取到。
-> 本文=4 条已脱敏的 lesson 正文，**待 ToolSearch 恢复或由别的会话代提**。
-> 提交口径：`kind="missing_lesson"`（有 Root Cause + Fix 的 lesson 形），必填 `trigger` + `verification`。
+> **提交方式**：`ToolSearch` 连续多会话空返回 ⇒ `mcp__misakanet__*` 的 schema 取不到。
+> 改走 **streaming MCP 直连**（`POST https://misakanet.org/mcp` + JSON-RPC `tools/call`，
+> 与 `~/.misakanet-agent/hook.mjs` 同通道）⇒ 4/4 全提上。工具=`scripts/misaka_stream_intake.py`。
+>
+> | lesson | intake | 状态 | dedup_key |
+> |---|---|---|---|
+> | L1 GBK `⚠`/`⇒` 崩溃 | [issue-6081](https://github.com/Ikalus1988/MisakaNet/issues/6081) | pending_review | `15e48f6f` |
+> | L2 mock 全绿 ≠ 对真 server 通 | [issue-6082](https://github.com/Ikalus1988/MisakaNet/issues/6082) | pending_review | `ac0f3f12` |
+> | L3 FANUC 注册名反推假成功 | [issue-6083](https://github.com/Ikalus1988/MisakaNet/issues/6083) | pending_review | `edbd57bf` |
+> | L4 两 TCP 族不可混拟 | [issue-6084](https://github.com/Ikalus1988/MisakaNet/issues/6084) | pending_review | `21c74eda` |
+>
+> ⚠ **L1 在提交脚本上当场复发**（`⚠` 让 `misaka_stream_intake.py` 自己崩在 GBK 控制台）——
+> 用 L1 的修法（`reconfigure(utf-8)`）修了 L1 的提交脚本，自证成立。
+> 下文保留原文（= 提交内容），供复核/重提时对照。
 
 ---
 
