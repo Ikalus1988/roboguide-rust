@@ -54,6 +54,15 @@
 
 ## 关键状态快照（2026-12-01）
 
+- **2026-12-01 复核跨仓回执**：对方写的 mcp `ec7ee78`（argtypes 地雷修复）**在远端不存在**
+  （`git cat-file -t` ⇒ Not a valid object name），main 上地雷仍在 ⇒ 本仓落等价修复（mcp `96a1cb8`）
+  + 4 条回归（反向验证过）。新增纪律：**回执里的 SHA 必须能 cat-file 验到**。
+- **2026-12-01 ④ 裁决（pair 180° / bulk 490mm）**：①pair = **表示分支**（不算模型误差，
+  进 fit 前规范化并报 `branch_flip_rows`）；②bulk 深 J3 = **适用域外**（`domain=out`，
+  排除出 `model_ok` 分母，单报 `out_of_domain_rows`）。**三件事必须分开**：控制器拒动（执行侧）/
+  模型域外（模型侧）/ 表示分支（数据侧）。门没松（0.05mm / 0.01° / 95%）。
+  ⚠ 实现待数据：对方的 `bulk_g13x_*` 与 `model_g13x_1201.json` 不在本机。
+
 - **2026-12-01 采集链 ②③**：mcp 侧落地 `a4d0a62` ——
   **坑 6 改判：cfg 不是通道缺口**（`/MD/CURPOS.DG` 一次给 6 关节 + `CFG: F U T, 0, 0, 0`
   + 坐标系号；RPC 8 个候选仍全 `0x100007`）；坑 5 补完（`robot_identity` 三态对账）。
@@ -99,14 +108,12 @@
 - **2026-12-01 复核**：泛化门 **117 通过 / 38 按轴数拒绝 / 1 结构缺失 / 0 未归类失败**
 - **2026-12-01 复核**：`scripts/*.py` 7709 行 vs `crates/*.rs` 27650 行（**21.8%**）；
   COM 入口 = 1（`scripts/rgx_com.py`）
-- ⚠ **真金标准 `D:
-oboguide-rust-data\golden` 本机不存在**（真源在采集机）
+- ⚠ **真金标准 `D:\roboguide-rust-data\golden` 本机不存在**（真源在采集机）
   ⇒ 「真金标准差分」本机跑不了，只能跑 `golden_synth.json` 管道自检 + 真数据 FK
 
 ## 关键文件与备份
 
-- 数据真源（**永不入库**）：`D:
-oboguide-rust-data\`
+- 数据真源（**永不入库**）：`D:\roboguide-rust-data\`
   - `kin_calib/`：330L 1226 点到位集、280L 76 点、等效模型 JSON
   - `workcells_backup/`：ROBOGUIDE 工位备份与真产线 `.LS`
 - 机器人库（厂商数据，不入库）：`C:\ProgramData\FANUC\ROBOGUIDE\Robot Library\`（156 个 def）

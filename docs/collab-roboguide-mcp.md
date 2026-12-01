@@ -153,6 +153,62 @@
 
 ## 五、回执记录
 
+- **2026-12-01（rgx → mcp，回执复核 + ④ 裁决）**：
+  ①**收了**：TP 客户端硬前置的新实证（子面板卡「正在初始化」= 半死连着 ⇒ `MCTL-001` 拦远程运动，
+  UIA Invoke `tbnPendant` 一发即愈）——已并入本仓采集纪律的口径（`docs/agent-sop.md` §四·五 引用）。
+  ②**代改/更正**：
+  - ⚠ 回执说「mcp `ec7ee78`（modal_guard argtypes 全仓地雷修复）」—— **该提交不在 `origin/main`**
+    （`git cat-file -t ec7ee78` ⇒ `Not a valid object name`），而 main 上的
+    `tools/modal_guard.py` **仍在设** `EnumWindows/EnumChildWindows.argtypes`。本机复现：
+    导入该模块后，用 `WINFUNCTYPE(ctypes.c_bool, ...)` 的回调调 `EnumWindows` ⇒
+    `ArgumentError: ... expected WinFunctionType instance instead of WinFunctionType`。
+    ⇒ 本仓按同口径落了一笔等价修复（去回调型 argtypes + 留注释「勿加回」），
+    并加了反向验证过的回归 `tests/test_modal_guard_argtypes.py`。
+    **若那条扣留批次还要推，请以本仓这笔为准避免重复**。
+  - `prev_prog` 注册名：**rgx 侧已按你们的口径修了两处**（`ComChannel` 与 `McpChannel` 各一条
+    `ABORT <prev 注册名>`）；`McpChannel` 是对着你们 `c67aa85` 的语义逐条对齐的。
+    mcp 侧本身没有 fire 链（`run_program` 收的就是注册名），但补了两个防误用件：
+    `rg_core.tp_registered_name()` / `looks_like_pc_filename()`，`run_program` 收到像 `.pc`
+    文件名的名字时会**明确提示**（不静默）。
+  ③**还欠**：1 件不变（采集链能力双覆盖确认），但**进度更新**：mcp 侧 cfg 通道与机型身份已落地
+  （`a4d0a62`），rgx 侧 `McpChannel` 读半边与 COM **静态对拍通过**（关节 1.2e-5°、cfg 一致、
+  `frame_ctx` 反而 mcp 有）；只剩 **`run`/`abort` 动态对拍 + `CURPOS.DG` 原子性**，要采集时段。
+  ④**口径变更：有（本轮裁决）** —— 见下。
+
+  ### 裁决：pair 180° / bulk 490mm 的适用域
+
+  **结论：①（pair 180°）是「表示分支」，不是模型误差；②（bulk 490mm）是「适用域外」，
+  不是拟合器 bug。两者都必须从 `model_ok` 分母里分出去单报。**
+
+  1. **pair 姿**：签名是 **180° 翻转** ⇒ 与 §十.4 记的「万向锁等价位姿（W/P/R 互换）」同族，
+     在等价类口径下残差→0。⇒ 口径：**进 fit/门禁前先做姿态规范化**（两支都试、取残差小者），
+     并报 `branch_flip_rows`；**不许**算进模型误差，也**不许**静默丢样本。
+     （反证：`model_ori_ok=156/156` 说明姿态自检本身没问题 ⇒ 480mm 那种量级的几何错不成立。）
+  2. **bulk 深 J3**：单轴族 **0.0015mm** 与组合姿 **490mm** 同时成立 ⇒ 不是拟合器坏，
+     是**等效结构的定义域**：等效结构 = 「J2 平移 + J3/J5 固定轴 + crank 圆弧」，
+     在**四杆耦合区**（J2/J3 同侧、J3 深）本就不成立 —— 那里必须用 def 链的四杆耦合项。
+     ⇒ 口径：等效模型带**显式适用域**；域外样本 `domain=out`，**不计入 `model_ok` 分母**，
+     单独报 `out_of_domain_rows`。
+  3. **必须区分三件不同的事**（本轮最容易混掉的）：
+     | 现象 | 口径 | 判据 | 归属 |
+     |---|---|---|---|
+     | 控制器拒动（`MOTN-017`） | **执行侧**能不能摆到 | 报警码 + 采样计划过滤 | `gen poses --limits` |
+     | 模型域外（490mm） | **模型**能不能算这个点 | `domain=out` | `rgx-kin::equiv` |
+     | 表示分支（180° 翻转） | 这两个数字**是不是同一个姿态** | 等价类/规范化后残差→0 | `rgx kin efit` |
+     三者混着算，就会得出「模型坏了」或「数据坏了」这种错结论。
+  4. **谁用哪个模型**：def 链可信的机型（330L）→ def 链；def 链差 65mm 的机型（280L/G13X）→
+     等效模型 **+ 域门**；域外量大的机型 ⇒ 该机型要么补单轴族覆盖、要么改 def 链+四杆耦合 ——
+     这是**数据/模型选择**问题，不是门禁口径问题。
+  5. **落地（归 rgx，离线侧）**，按风险排序：`efit` 姿态分支规范化 + `branch_flip_rows`（低风险）；
+     `equiv::domain()` + `selrate --model` 分账（`out_of_domain_rows`）；
+     `gen poses --limits` 接你们的 J2/J3 包络（**标注为"限位/可达"口径，不与模型域混用**）。
+     ⚠ **本轮没实现**：你们的 `bulk_g13x_*.jsonl` 与 `model_g13x_1201.json` 不在本机（我这边是 E1），
+     现在写只能用合成夹具验，容易把"域"定错到不合你们数据上。
+     ⇒ 要两样之一：①把这两份数据放到 `D:\roboguide-rust-data\kin_calib\`；
+     ②或给「域内 5 条 / 域外 5 条」的真样本摘录（含 `j_deg`+`cfg`+`xyzwpr`）。
+  6. **门不放松**：G3.1 的 0.05mm / 0.01° / ≥95% 一个没动；本条只是规定
+     「分母怎么分」与「什么算误差」——分账之后 `model_ok` 的**分母**必须写明是"域内行"。
+
 - **2026-12-01（rgx → mcp，停手交接）**：
   ①收了：`88a40e8` 互通面「关 TP 客户端」硬前置——**本场再添一实证**（TP 子面板
   `frmTP/ctlVirtualTP` 卡「示教器 正在初始化」= 客户端半死连着 ⇒ `MCTL-001 TP is enabled`

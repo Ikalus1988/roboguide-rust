@@ -146,8 +146,7 @@
 | 线 | 归属 | 能拿到什么 | 主战场 | 判据 |
 |---|---|---|---|---|
 | **离线线** | Cindy（本机：WSL + ROBOGUIDE 机器人库，**无控制器、无语料**） | 机器人 `.def`、程序文件、代码 | `rgx-kin`（FK/IK/轨迹）、`rgx-fmt` 指令层、`rgx-cli`/`rgx mcp`、ADR、CI | 单测 + 合成夹具 + 零位恒等式 |
-| **采集线** | hp-71（控制器机：ROBOGUIDE VRC + COM + `D:
-oboguide-rust-data`） | 控制器、语料、Profiler、标定读数 | S4 标定采样、语料侧验证、采集器维护、工具链/文档 | 金标准差分、到达即采 |
+| **采集线** | hp-71（控制器机：ROBOGUIDE VRC + COM + `D:\roboguide-rust-data`） | 控制器、语料、Profiler、标定读数 | S4 标定采样、语料侧验证、采集器维护、工具链/文档 | 金标准差分、到达即采 |
 | **共享轴** | 先开线者主写，另一侧评审 | — | `rgx-geom`、`rgx-diff` 一类双方都要用的能力 | 构造用例 + 无漏报性质 |
 
 **硬规则**：离线线**不碰控制器**（ADR-001：执行腿走 roboguide-mcp）；采集线**不重写**
@@ -187,8 +186,7 @@ oboguide-rust-data`） | 控制器、语料、Profiler、标定读数 | S4 标�
 
 - 同一能力**只允许一份实现**：CLI 与 `rgx mcp` 必须调同一个函数（ADR-002），
   脚本不得复刻内核逻辑（`scripts/kin_probe.py` 只用标准库做离线统计，不重算 FK）。
-- 数据只走两条路：issue 正文（小样本）或数据目录（`D:
-oboguide-rust-data`）。
+- 数据只走两条路：issue 正文（小样本）或数据目录（`D:\roboguide-rust-data`）。
   **永不入库**（CLAUDE.md 红线）。
 - 每次交接写清「谁在等谁」：等数据 / 等时段 / 等评审，三选一。
 
