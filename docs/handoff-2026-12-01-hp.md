@@ -274,8 +274,7 @@ KC01-51（M4，零位 465,0,365）尾部混入 G13X 行（`sem_arm_down`/`bulk_0
   P0-P2 与 plan.md 撞号、许可条款写成已核实事实；门禁数字/ADR/数据政策核验全过）。
 - **T-02 证据落卷**（子线完成）：`decision-queue.md`/`pending-todos.md`/
   `collab-roboguide-mcp.md` 三件 E1→E2 写回，T-02 标 ✅。
-  ⚠ 顺带推翻我方一句判词：`branch_flip_rows` **不是恒 0**，实测 23（selrate）/
-  40（efit），已就地勘误。
+  ⚠ 顺带推翻我方一句判词：`branch_flip_rows` **不是恒 0**，实测 23/156（selrate --require-arrived）或 40/196（全量）——**同计数器不同分母**，非工具不一致，已就地勘误。
 
 ### 5. 断点（下一棒）
 

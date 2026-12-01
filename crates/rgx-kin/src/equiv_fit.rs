@@ -760,8 +760,8 @@ impl FitOutcome {
             s.push_str("适用域：**未定义**（消费者会报 undefined，不许当域内）\n");
         }
         s.push_str(&format!(
-            "表示分支行（矩阵一致、仅 WPR 落在另一分支）：{} 行（不算误差）\n",
-            self.branch_alias_rows
+            "表示分支行（矩阵一致、仅 WPR 落在另一分支）：{}/{} 行（不算误差；分母=加载行数，含 arrived:false）\n",
+            self.branch_alias_rows, self.samples
         ));
         s
     }
