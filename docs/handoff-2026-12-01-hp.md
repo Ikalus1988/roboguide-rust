@@ -13,15 +13,24 @@
 > 数据真源：`roboguide-rust-data/kin_calib/{g13x_fit_input,g13x_fit_clean,model_g13x_1201.json}`。
 
 **下一棒（新断点）**：
-1. **bulk/pair 发散两项待 Cindy 裁**（issue #2 已入账）：pair 姿 WPR 分支翻转 180°；
-   bulk 深 J3 组合姿位置 490mm（等效结构适用域外，单轴族 0.0015mm 与之并存）。
-   选解侧：matched 14 严格/70 等价、ambiguous_rows=59（J4/J6 共轴拆分流形）。
+1. **bulk/pair 发散两项——✅ Cindy 已裁（12-01 13:59，`3fa441b`，见 collab-roboguide-mcp.md
+   §五「④ 裁决」）**：pair 姿 WPR 翻转 180° = **表示分支**（进 fit/门禁前姿态规范化，
+   报 `branch_flip_rows`，不算模型误差）；bulk 深 J3 490mm = **适用域外**
+   （`domain=out`，排除出 `model_ok` 分母，单报 `out_of_domain_rows`）。
+   **下一棒就是裁决落地的前两项**（第三项本场已交付）：
+   ① `rgx kin efit` 姿态分支规范化 + `branch_flip_rows`（低风险先行）；
+   ② `rgx-kin::equiv::domain()` + `selrate` 分账（`out_of_domain_rows`，
+   `model_ok` 分母必须写明"域内行"，三账相加=总行数）。
+   门禁数字不动（0.05mm/0.01°/≥95%），只定分母与误差归属。
 2. ~~J2/J3 耦合包络实测数据反哺 `gen_bulk_poses --limits`~~ **✅ 12-01 晚续场收口**
    （见 §〇之三）：`CouplingLimit` 进 `rgx gen poses --limits`，`g13x_limits.json` 已带
    `couplings`（J2+J3 ∈ [-61,65]），生成期过滤+计数；196 点实测被和窗口**零误差全分隔**
    （handoff 旧口径「≲58」订正为双边界和窗口，真边界 ∈ (-68.0,-61.8)/(65.8,67.8)）。
+   口径严格标为「限位/可达」——与裁决的三件分账表一致（MOTN-017 归执行侧）。
 3. 杂项：g13x_answer3 判题区窗口相对定位（issue-6026）；tp_sm --open-pendant OCR 菜单路
-   3 轮没点开（tbnPendant 可用 UIA Invoke 兜底，本场实证）；misakanet 欠账 ≥4 条。
+   3 轮没点开（tbnPendant 可用 UIA Invoke 兜底，本场实证）；~~misakanet 欠账 ≥4 条~~
+   **✅ 清零**（issue 6057 DPI 单位混用 / 6058 ABORT 注册名 / 6059 零位移 HOME 挂死 /
+   6060 圆拟合 β[0] / 6061 坐标系假失败——后两条系替 Cindy 线代交）。
 
 ### 〇之三、续场收口：J2/J3 耦合包络进生成器（12-01 晚，失败→根因→修复→验证）
 
@@ -37,6 +46,8 @@
    在 G13X 不可采，须另选窗内分歧点；窗内唯一的 `ud_03 [0,76,-60]` 就是 12-01 实测到位
    那点，已按拟合集排除（独立性）。证据侧车：`roboguide-rust-data/kin_calib/
    g13x_j2j3_envelope_20261201.json`。
+4. **入库**：`22aff69`（rebase 合流 Cindy 3 笔后快进推 main；预告哈希 b488b82 因 rebase 变号）；
+   issue #2 评论 7303154625（战报+预告）/ 7303308496（确认+裁决接收）。
 
 ### 〇之二、复验场三层新病根（失败→根因→修复→验证）
 
