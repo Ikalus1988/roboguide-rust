@@ -229,6 +229,17 @@ T-06 已用它跑过 efit/selrate：`out_of_domain_rows=0`、`branch_flip_rows=2
 持续敲只会延长；`Load('MD:', 0)` 的超时已经证明硬敲会**打坏 COM 会话**。
 按「登记具体阻塞原因转白班、不做破坏性绕法」收手。
 
+**12-02 夜「一次尝试」结果（按约定封顶，不重试）**：
+- 前置诊断修正：`fromimg.bin`/`cmosimg.bin` mtime 停在引导时刻（22:02）⇒ **镜像没在被写**，
+  铁律一不受威胁；`TmpBack/` 只有 `ORDERFIL.DAT` ⇒ 备份中断在第一件，是**楔死**不是忙。
+- 重启 G13X 后 COM 恢复（`boot=True`，但 `elapsed=0.0` 仍是已知假阳性签名）。
+- 发 `Load('UD1:bulk_00006_0109.pc', 0)` 与 `Load('UD1:bulk_00013_0116.pc', 0)`：
+  **返回 `None`、无异常、0.0s**；`Programs.Count` 恒 **286**（delta 0）；
+  `Programs.Item('BULK00006109'/'BULK00013116')` 全 miss。
+- ⇒ **第二参 `<int>` 的语义仍不明**（`Load('UD1:', 0)`→`File not found` 证明它在看路径；
+  但 `Load('<file>', 0)` 静默 no-op）。**不再试 `Load('MD:', 0)`**（已证会打坏 COM 会话）。
+- 脚本=`scripts/t10_try_register.py`（可复跑，但**约定不重试**，要改参数需先弄清形参语义）。
+
 **白班怎么接着做（按代价从小到大）**：
 1. **等恢复窗**：SMON 备份写完（logfile 不再刷 `copy mdb:*.*`）后重连，
    用 `Load('UD1:bulk_00006_0109.pc', 0)` 逐个 LOAD，验 `Programs.Count` 增量 + `Programs.Item` 命中。
