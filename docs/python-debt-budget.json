@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "ruled_at": "2026-12-01",
+  "ruling": "docs/architecture-decisions.md -> ADR-005 -> 裁定 2026-12-01",
+  "metric": {
+    "primary": "py_prod（scripts/*.py 中不以 test_ 开头的行数，wc -l 口径）不得超过 budget.lines",
+    "ratio_is_record_only": "py_all/rs 与 py_prod/rs 只打印、不作判据（ADR-005 裁定）",
+    "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
+  },
+  "budget": {
+    "lines": 8513,
+    "measured_at": "2026-12-01"
+  },
+  "attribution": {
+    "baseline_ref": "1c163ff",
+    "baseline_py_prod": 7839,
+    "delta_total": 674,
+    "note": "1c163ff 是「拆层作结构投资单列」那笔；此后增量逐条记在 items 里"
+  },
+  "classes": {
+    "orchestration": "编排/调度；ADR-005 允许存在，但必须逐步把通道能力挪走",
+    "channel-adapter": "通道适配（COM/mcp/stdio）；搬迁后会大幅缩减",
+    "duplicate": "重复实现了 Rust 已有能力 ⇒ 必须写 repaid_by，且优先偿还",
+    "one-off": "一次性战役/排查工具 ⇒ 收口后归档"
+  },
+  "files_at_budget": [
+    "boot_g13w.py",
+    "boot_g13x.py",
+    "calib_channel.py",
+    "capture_offscreen.py",
+    "collect_bestof.py",
+    "collect_golden.py",
+    "fix_frvirt_paths.py",
+    "frw_frames_extract.py",
+    "g13x_answer.py",
+    "g13x_answer3.py",
+    "g13x_prompt_server.py",
+    "g13x_startcold.py",
+    "g13x_storm_guard.py",
+    "g13x_watch.py",
+    "g13y_answer.py",
+    "g23_com_run.py",
+    "g23_dense_probe.py",
+    "g23_pose_gen.py",
+    "g23_rg_capture.py",
+    "g23_shots.py",
+    "g23_state_capture.py",
+    "g24_interop.py",
+    "g31_diff.py",
+    "gen_equiv_fixture.py",
+    "gen_synth_arm_gltf.py",
+    "kin_calib_sample.py",
+    "kin_gt_scan.py",
+    "kin_moveto_capture.py",
+    "kin_probe.py",
+    "kin_readback_probe.py",
+    "rg_desktop.py",
+    "rg_ipendant.py",
+    "rg_menu_dump.py",
+    "rg_pose.py",
+    "rg_tp_open.py",
+    "rgx_com.py",
+    "sample_cycle.py",
+    "selection_report.py",
+    "sv_crosscheck.py",
+    "sv_probe.py",
+    "sv_walk.py",
+    "win_input_probe.py"
+  ],
+  "items": [
+    {
+      "file": "calib_channel.py",
+      "class": "channel-adapter",
+      "delta": 353,
+      "reason": "采集链通道层（COM 一份 + roboguide-mcp 一份）；2026-12-01 加 McpChannel 与接口判据",
+      "repaid_by": "搬迁完成后删掉 ComChannel 与 rgx_com.py，本文件随通道一起收敛"
+    },
+    {
+      "file": "fix_frvirt_paths.py",
+      "class": "one-off",
+      "delta": 59,
+      "reason": "G13X 重打包战役：frvirt `/MD:` 路径修正（hp 线）",
+      "repaid_by": "G13X 战役收口后归档（或并入 roboguide-mcp 的工位工具）"
+    },
+    {
+      "file": "g13x_startcold.py",
+      "class": "one-off",
+      "delta": 123,
+      "reason": "FCTN→START COLD 盲打（hp 线）",
+      "repaid_by": "同上：战役型工具，收口后归档"
+    },
+    {
+      "file": "g13x_storm_guard.py",
+      "class": "one-off",
+      "delta": 75,
+      "reason": "CGTP PMON 风暴优雅关闭守卫（hp 线）",
+      "repaid_by": "同上：战役型工具，收口后归档"
+    },
+    {
+      "file": "kin_calib_sample.py",
+      "class": "orchestration",
+      "delta": 54,
+      "reason": "采集编排唯一真源（六个坑）；仍在 rgx 侧连 COM ⇒ ADR-001 已知违例，见 ledger",
+      "repaid_by": "搬迁到 roboguide-mcp 通道（McpChannel 读半边已验证，写半边待动态对拍）"
+    }
+  ],
+  "history": [
+    {
+      "ref": "7f079ea",
+      "py_all": 9347,
+      "py_prod": 9241,
+      "note": "ADR-005 立规（29.3%）"
+    },
+    {
+      "ref": "60e3262",
+      "py_all": 8820,
+      "py_prod": 8714,
+      "note": "首轮减债（config_fit 下沉）"
+    },
+    {
+      "ref": "1c163ff",
+      "py_all": 8580,
+      "py_prod": 7839,
+      "note": "三轮减债 + 拆层单列（22.1%）"
+    },
+    {
+      "ref": "2026-12-01",
+      "py_all": 9843,
+      "py_prod": 8513,
+      "note": "本轮裁定：预算 + 归类"
+    }
+  ]
+}

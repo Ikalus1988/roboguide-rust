@@ -185,11 +185,103 @@ else
     fi
 fi
 
-sec "⑦ Python 占比（ADR-005：只降不升）"
+sec "⑦ Python 预算与占比（ADR-005：2026-12-01 裁定 = 「预算 + 归类」，不再单看比例）"
+# ## 口径为什么换了（2026-12-01 裁定，见 ADR-005 的「裁定」节）
+# 旧口径是**一个冻结的比例**（22.1%），而它同时被三件不同的事拨动：
+# 迁移前置的结构投资（`calib_channel` 分层）、hp 线的运维工具、以及**测试**。
+# 前两件不是 ADR-005 针对的问题（重复实现 Rust 能力），第三件更不是 ——
+# 把它们压在同一个数字上，唯一的效果是**逼人少写测试**，或者**长期报红当噪音**
+# （本仓反复踩过的「假信号训练人忽略真信号」）。
+# ⇒ 新口径三件事：
+#   ① 主判据改成**绝对行数预算**（`docs/python-debt-budget.json` 的 `budget.lines`）——
+#      不含糊、不随分母漂移；每次净增必须在**同一提交**里改这个文件并写理由与偿还条件。
+#   ② `scripts/` 下**每个 product .py 必须登记**（新文件不登记 ⇒ 违规）；
+#      登记为 `duplicate` 的必须写 `repaid_by`，且文件必须存在（不许悬空）。
+#   ③ 比例继续打印（历史口径 py_all/rs + 参考 py_prod/rs），但**不再是判据**。
 py=$(find scripts -name '*.py' -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')
 rs=$(find crates -name '*.rs' -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')
-if [ "$rs" -gt 0 ]; then
-    printf '  python=%s rust=%s → 占比 %.1f%%（基线 22.1%%）\n' "$py" "$rs" "$(awk -v a="$py" -v b="$rs" 'BEGIN{print a*100/(a+b)}')"
+py_prod=$(find scripts -maxdepth 1 -name '*.py' ! -name 'test_*' -exec cat {} + 2>/dev/null | wc -l | tr -d ' ')
+if [ "$rs" -eq 0 ] || [ "$py_prod" -eq 0 ]; then
+    # ⚠ 任一侧为空都说明「这条根本没在检查」，不许落进"通过"分支
+    note "**无法判定** Python 预算（crates/*.rs=$rs、scripts/ product .py=$py_prod ⇒ 有一侧为空）"
+else
+    printf '  py_all=%s（含测试） py_prod=%s rust=%s\n' "$py" "$py_prod" "$rs"
+    printf '  比例（仅记录，非判据）：py_all/rs=%.1f%%、py_prod/rs=%.1f%%\n' \
+        "$(awk -v a="$py" -v b="$rs" 'BEGIN{print a*100/(a+b)}')" \
+        "$(awk -v a="$py_prod" -v b="$rs" 'BEGIN{print a*100/(a+b)}')"
+fi
+
+budget_file="docs/python-debt-budget.json"
+pycmd=""
+for c in python3 python; do
+    command -v "$c" >/dev/null 2>&1 && { pycmd="$c"; break; }
+done
+if [ "$rs" -eq 0 ] || [ "$py_prod" -eq 0 ]; then
+    :   # 已在上面报过「无法判定」
+elif [ -z "$pycmd" ]; then
+    note "**无法判定** Python 预算（本机没有 python3/python，读不了 $budget_file）"
+elif [ ! -f "$budget_file" ]; then
+    note "**无法判定** Python 预算（缺 $budget_file）⇒ 预算表是 ADR-005 裁定的唯一判据来源，缺了就不能说在预算内"
+else
+    # 用 python 读 JSON（不引 jq 依赖）。读不出来 ⇒ 无法判定，绝不当成"0 行"通过。
+    budget_info=$("$pycmd" -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print("budget=" + str(int(d["budget"]["lines"])))
+print("files=" + ",".join(sorted(d.get("files_at_budget") or [])))
+for it in d.get("items") or []:
+    if it.get("class") == "duplicate":
+        print("dup=" + str(it.get("file", "")) + "|" + str(it.get("repaid_by") or ""))
+' "$budget_file" 2>/dev/null) || budget_info=""
+    if [ -z "$budget_info" ]; then
+        note "**无法判定** Python 预算（$budget_file 读不出或格式坏）"
+    else
+        budget=$(printf '%s\n' "$budget_info" | sed -n 's/^budget=//p')
+        registered=$(printf '%s\n' "$budget_info" | sed -n 's/^files=//p')
+        if [ -z "$budget" ]; then
+            note "**无法判定** Python 预算（$budget_file 里没有 budget.lines）"
+        elif [ "$py_prod" -gt "$budget" ]; then
+            bad "py_prod=$py_prod > 预算 $budget（超 $((py_prod - budget)) 行）⇒ 净增必须在同一提交里改 $budget_file 并写理由+偿还条件"
+        elif [ "$py_prod" -lt "$budget" ]; then
+            note "py_prod=$py_prod < 预算 $budget（少 $((budget - py_prod)) 行）⇒ 预算偏松，建议同一提交里把它收紧（否则预算只涨不落）"
+        else
+            ok "py_prod=$py_prod = 预算（ADR-005 预算口径）"
+        fi
+        # 新文件必须登记（防"悄悄长出一个新 Python 文件"）
+        unregistered=""
+        for f in scripts/*.py; do
+            base=$(basename "$f")
+            case "$base" in test_*) continue;; esac
+            case ",$registered," in
+                *",$base,"*) ;;
+                *) unregistered="$unregistered $base";;
+            esac
+        done
+        if [ -n "$unregistered" ]; then
+            bad "以下 product .py 未在 $budget_file 登记（新文件必须归类）：$unregistered"
+        else
+            ok "scripts/ 下 product .py 全部已登记（$(printf '%s' "$registered" | awk -F, '{print NF}') 个）"
+        fi
+        # duplicate 类必须写偿还条件；文件必须存在（不许悬空）
+        dup_bad=""
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            dfile=${line%%|*}
+            drepaid=${line#*|}
+            if [ -z "$drepaid" ]; then
+                dup_bad="$dup_bad ${dfile}(缺 repaid_by)"
+            elif [ ! -f "scripts/$dfile" ]; then
+                dup_bad="$dup_bad ${dfile}(文件不存在)"
+            fi
+        done < <(printf '%s\n' "$budget_info" | sed -n 's/^dup=//p')
+        dup_n=$(printf '%s
+' "$budget_info" | sed -n 's/^dup=//p' | grep -c . || true)
+        if [ -n "$dup_bad" ]; then
+            bad "duplicate 类登记有问题：$dup_bad"
+        else
+            ok "duplicate 类债务 ${dup_n:-0} 条（无悬空；每条都有 repaid_by）"
+        fi
+    fi
 fi
 
 if [ "$CLOSING" = "1" ]; then
@@ -238,7 +330,19 @@ if [ "$CLOSING" = "1" ]; then
         base="$(git rev-parse HEAD)"; base_src="(无有效基准 ⇒ 下面的门禁判断已跳过)"
     fi
     [ -n "$base" ] && echo "  基准：$base_src（${base:0:8}）"
-    changed=$( { git diff --name-only "$base"...HEAD 2>/dev/null || true;                  git diff --name-only HEAD 2>/dev/null || true;                  git diff --cached --name-only 2>/dev/null || true; } | sort -u )
+    # ⚠ `|| true` 会把「git diff 跑不动」变成「没差异」 ⇒ 假绿（2026-12-01 扫出）。
+    # 判据：先证明这条 diff **真的跑得动**，跑不动就报「无法判定」并放弃门禁判断。
+    diff_err=""
+    diff_ok=1
+    d_err=$(git diff --name-only "$base"...HEAD 2>&1 >/dev/null) || { diff_ok=0; diff_err="$d_err"; }
+    if [ "$diff_ok" = "0" ]; then
+        base_valid=0
+        note "**无法判定**本轮改了哪些文件（\`git diff $base...HEAD\` 执行失败）：$(printf '%s' "$diff_err" | head -1)"
+    fi
+    changed=""
+    if [ "$diff_ok" = "1" ]; then
+        changed=$( { git diff --name-only "$base"...HEAD 2>/dev/null || true; git diff --name-only HEAD 2>/dev/null || true; git diff --cached --name-only 2>/dev/null || true; } | sort -u )
+    fi
     if echo "$changed" | grep -q '^crates/rgx-fmt/'; then
         note "改了 rgx-fmt ⇒ **必跑 tpLs.js 对拍**（G1.1 零丢失口径）"
     fi

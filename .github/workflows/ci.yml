@@ -157,4 +157,16 @@ jobs:
           echo "--- COM conn reuse (factory= / invalidate() compatibility) ---"
           python scripts/test_com_conn_reuse.py
 
+          # 退化分支（2026-12-01，ADR-005 裁定后「写死」）：preflight 每条判据都要回答
+          # 「依据什么时候会失去信息量」。这些退化在本仓里造不出来（本仓 crates/ 在、
+          # 预算表在、git 好）⇒ 脚本自己建迷你仓造出来跑，断言必须报「无法判定」或「✗」，
+          # **不许**落进 ✓。反向验证过：换成 ADR-005 裁定前的 preflight 会红 9/16。
+          echo "--- preflight degradation branches (mini repos) ---"
+          python scripts/test_preflight_degradation.py
+
+          # 通道层的 mcp 实现（2026-12-01）：字段映射（cfg 不许填占位串、关节不补 0、
+          # 精度随行带出）+ KCL 六步顺序与注册名截断。**纯离线假 transport，不接控制器**。
+          echo "--- McpChannel mapping / run sequence ---"
+          python scripts/test_mcp_channel.py
+
           echo "gate scripts smoke OK"
