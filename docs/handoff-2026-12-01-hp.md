@@ -5,18 +5,41 @@
 > 三选一处置（重启 Windows / register_activex 重注册 COM / ESET 窗口）**用户已拍板重启 Windows**。
 > 开机后按「〇、断点」第 1 条直跑，一发健康引导即进采集。
 
-## 〇、断点（下一场从这直接开工）
+## 〇、断点（2026-12-01 上午复验后更新）
 
-1. **重启 Windows 后复验**：按「三、断点」配方直跑第七轮链（boot_g13x + answer3 + storm_guard）。
-   健康判据 = frvirtual 进程存活且 services.txt mtime 被刷新 + COM `ConnectEx('localhost', False, 0, 0)`
-   成功回读关节（就绪以 COM 实测为准）。⚠ frvirtual 崩溃循环判据 = logfile 每几分钟被重写到
-   `$MSKCONREL=0` 后停笔、进程消失。
-2. 引导链就绪件：`boot_g13x.py`（720s 判据窗）+ `g13x_answer3.py`（5 题型）+ `g13x_storm_guard.py`；
-   然后 `g13x_startcold.py`（FCTN→START COLD）→ 验证 `COPY UD1→MD:` 与 cart 读 →
-   `kin_calib_sample.py --poses …/bulk_g13x/index_runorder.jsonl --gen --compile --stage-ud1 --run
-   --out …/bulk_g13x_capture.jsonl`（183 姿）→ `--poses …/zero_anchor.jsonl` 合并 →
-   `fit_equiv_model.py` → `rgx kin selrate --model-only --json` 三字段回贴 issue #2。
-3. 收口项：g13x_answer3 判题区改窗口相对定位（issue-6026）；采集完成后再贴三字段到 issue #2。
+> ✅ 复验完成：重启 Windows 后机器级崩溃循环**没有复发**。引导链一次走通
+> （COM 就绪实证=f2=(2445.14,0,1248.59) 与 11-30 标定值逐位吻合）。
+> 采集链又剥出三层新病根（全修，commit fe76424）——见「〇之二」。
+> **当前=183 姿 KAREL 批采集跑批中**（kin_calib_sample --run --out bulk_g13x_capture.jsonl）。
+
+1. **采集批完成后**：`--poses …/zero_anchor.jsonl` 合并 → `rgx kin efit`（fit_equiv_model 已迁 Rust）
+   → `rgx kin selrate --model-only --json` 三字段回贴 issue #2。
+2. 收口项：g13x_answer3 判题区改窗口相对定位（issue-6026）；tp_sm --open-pendant 的 OCR 菜单路
+   3 轮没点开（菜单在、OCR 词表没认出「机器人」簇）——tbnPendant 可用 UIA Invoke 兜底。
+
+### 〇之二、复验场三层新病根（失败→根因→修复→验证）
+
+1. **startcold 首跑 0 命中=DPI 单位混用**：键位表=逻辑坐标，`SetProcessDPIAware` 后
+   `GetWindowRect`=物理（11-29 MENU=1127,684 物理=751,456 逻辑）⇒ 恒打不中。
+   修=按 `GetDpiForSystem`（144）换算 + 半进半不进（`round` 银行家舍入差 1px 打中容器窗）。
+   ⚠ `GetDpiForWindow(TP)` 恒回 96（TP 窗 DPI-unaware，回的是窗口自己的上下文）。
+2. **HOME 零位移挂死连坐全批**：冷启动/标定后机器人精确回零（残差 1e-5°）⇒ 回零位程序
+   `MOVE TO 全零` 落 VRC 零位移死区 ⇒ 任务 PAUSED@MOVE 抱死运动组 ⇒ 后续每站
+   INTP-313「Already locked by other task」。修=已在零位（≤0.05°）跳过发射 + 清理补
+   `controller_reset`（实证 sweep=ABORT+RESET 才放组，光 ABORT 清不掉）。
+3. **prev_prog 的 ABORT 恒静默无效**：fire 链只发 `ABORT <文件名>`（恒 "Task is not found"）
+   ⇒ 上一站 PAUSED@MOVE 挂尸杀不掉 ⇒ 下一站恒 PROG-040。修=calib_channel.run 补
+   `ABORT <注册名>`（fe76424）。**每个 KAREL 程序跑完都停在 PAUSED@MOVE** 是本控制器常态。
+4. **MCTL-001「TP is enabled」拦远程运动**：冷启动后 TP 子面板（frmTP/ctlVirtualTP）卡
+   「示教器 正在初始化」= TP 客户端半死连着。处方=知识图 11-17 §21.38.9 同款：**UIA Invoke
+   工具栏 tbnPendant 开关**（1 发即愈，MCTL-001 消失+运动通）。tp_sm 的 OCR 菜单路走不通时
+   这是兜底；UIA 树里 tbnPendant=Name 直取，无 hwnd（ToolStrip 自绘）只能 InvokePattern。
+5. **误诊排除**：J6=180 不是限位（lp_j6_p180 到位）；bor005r1 与 AOA 的 $MRR_GRP 限位表逐位
+   一致（J1±185/J2[-75,76]/J3[-133.7,30]/J4J6±360/J5±125）；真限位错=MOTN-017 (A:2,3) 的
+   **J2/J3 耦合**（J2=0 时 J3≤-60 可、-100 拒）——语义/bulk 姿的 INTP-313 全是组锁传染，
+   非限位。
+6. 附带修复入库：**modal_guard 给共享 user32.EnumWindows 设 argtypes=全仓地雷**（BOOL 回调
+   立法后 c_bool 回调全炸「expected WinFunctionType…」；同签名不同类反而能过）——mcp ec7ee78。
 
 ## 一、战报（失败→根因→修复→验证）
 
