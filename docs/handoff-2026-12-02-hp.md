@@ -149,3 +149,30 @@ logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC
 2. **bulk330l_all.jsonl 细分归因** —— 白班，等对方给文件。
 3. **T-10 四步接续** —— 白班（`Load(<file>,0)` 静默 no-op，第二参语义待查）。
 4. **T-03** 构型字母真机语义 —— 要真机手册或样本。
+
+### T-04 下半段：结构化 5 个运动选项（`35ecb3a`，coverage 2/39 → **7/39**）
+
+新增 `MotionStmt::options: Vec<MotionOption>`，5 根进 typed：`TOOL_OFFSET`（bare/PR/LR/R）
+、`OFFSET`、`ACC(u16)`、`INC`、`SKIP` 族（含 quick-skip `=LPOS|=JPOS`）。
+未识别形态整 token 落 `rest` 不半解析；registry 回归**加强**（断言精确 7 根全进 typed）。
+
+**红线复核（独立跑，非采信报告）**：
+| gate | 基线 | 现在 |
+|---|---|---|
+| `fmt crosscheck ls_pairs_rg_all` | 1162 ok / deferred 271 / mismatch=0 | **逐字一致** |
+| `fmt roundtrip` | 4122 files / 2928 programs / 36114 motions | **逐字一致** |
+| `cargo test --workspace` | 22 套件 338 | **22 套件 345**（+7） |
+| fmt / clippy | 绿 | 绿 |
+
+**三处诚实标注**：
+1. **我给 subagent 的 brief 错了**——写「ACC 0-100」，真实语料有 `ACC150`(556x)…
+   （ruler 的 0-500% 才对）⇒ 实现取 `u16` **不 clamp**（裁剪=造假数据）。
+2. **`TOOL_OFFSET`/`OFFSET` 在 4122 文件真实语料里从未出现** ⇒ 操作数语法仅合成测试覆盖，
+   已标「非语料验证」。
+3. quick-skip 存储形态以 `=JPOS` 为主（50+），RUKUS 例子是 `=LPOS`（1 行）——两 kind 都进 typed。
+
+**必要跟动**：`rgx-cli::moves_from_ls` 原用 `rest.contains(...)` 嗅探跳姿态；选项进 typed
+后从 `rest` 消失 ⇒ 改 **typed 优先 + `rest` 兜底**（宁可多跳过，不许把带偏移的位姿当真值算）。
+
+**另计（未做）**：`SKIP CONDITION`（独立语句，不在 45 条分母）；ACC 寄存器形态（无真实拼写
+证据）；剩 **32 词根**待补。
