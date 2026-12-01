@@ -36,8 +36,27 @@ def find_tp():
     return u.FindWindowW(None, TP_TITLE)
 
 
+def dpi_scale(hwnd):
+    """系统 DPI / 96。本机 150% ⇒ 1.5。
+
+    ⚠ 不能用 GetDpiForWindow：TP 窗自身 DPI-unaware，它恒回 96（2026-12-01 实测），
+    而本进程 SetProcessDPIAware 后 GetWindowRect 拿的是物理像素——要用系统 DPI 换算。
+    """
+    try:
+        return u.GetDpiForSystem() / 96.0
+    except Exception:
+        return 1.5
+
+
 def child_button_at(hwnd, x, y):
-    """枚举子窗，返回覆盖 (x,y)（屏幕逻辑坐标）的子窗句柄。"""
+    """枚举子窗，返回覆盖 (x,y)（屏幕逻辑坐标）的子窗句柄。
+
+    ⚠ DPI 单位坑（2026-12-01 首跑实录）：键位表是逻辑坐标（÷1.5），但本进程
+    SetProcessDPIAware 后 GetWindowRect 返回物理像素——直接比对永远 0 命中。
+    此处先把逻辑坐标 ×dpi_scale 换算成物理坐标再命中测试。
+    """
+    s = dpi_scale(hwnd)
+    x, y = int(x * s + 0.5), int(y * s + 0.5)  # 半进半不进；round() 银行家舍入会差 1px 落到按钮外
     result = []
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
@@ -45,11 +64,14 @@ def child_button_at(hwnd, x, y):
         r = wintypes.RECT()
         if u.GetWindowRect(child, ctypes.byref(r)):
             if r.left <= x <= r.right and r.top <= y <= r.bottom:
-                result.append(child)
+                result.append((child, (r.right - r.left) * (r.bottom - r.top)))
         return True
 
     u.EnumChildWindows(hwnd, WNDENUMPROC(cb), 0)
-    return result[-1] if result else 0  # 最上层命中的子窗
+    if not result:
+        return 0
+    # 命中里取最小面积窗（内层真按钮），别信 z-order（容器窗会盖过按钮）
+    return min(result, key=lambda t: t[1])[0]
 
 
 def click_child(hwnd, xy, tag, dry):

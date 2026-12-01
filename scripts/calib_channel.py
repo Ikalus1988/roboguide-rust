@@ -238,6 +238,12 @@ class ComChannel:
             cmds = [f"ABORT {prog_name}"]
             if prev_prog and prev_prog != prog_name:
                 cmds.append(f"ABORT {prev_prog}")
+                # ⚠ prev 必须补**注册名**形态（2026-12-01 实录）：文件名 ABORT 恒
+                # "Task is not found" 静默无效 ⇒ 上一站 PAUSED@MOVE 挂尸杀不掉 ⇒
+                # 下一站 MOVE 恒 "PROG-040 Already locked"（整批连坐）。
+                ptp = _tp_registered_name(prev_prog)
+                if ptp != prev_prog:
+                    cmds.append(f"ABORT {ptp}")
             cmds.append(f"ABORT {_tp_registered_name(run_name or prog_name)}")
             pc_file = prog_name.lower()
             cmds += [f"DELETE FILE MD:{pc_file}.pc",

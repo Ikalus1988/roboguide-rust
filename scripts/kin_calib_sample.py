@@ -1186,16 +1186,31 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # ⇒ 反而更容易失败。正常连拍时上一站的终点就是合法起点。
             if attempt == 1 and target != [0.0] * 6 and (need_home or home_each):
                 home = [0.0] * 6
-                home_name = f"{_HOME_POSE}{home_seq % _HOME_COPIES:03d}"
-                home_seq += 1
-                th2 = threading.Thread(target=fire_run, args=(home_name, [], prev_prog, home_name),
-                                       daemon=True)
-                th2.start()
-                th2.join(timeout=30)
+                # ⚠⚠ **已在零位就别发回零位程序**（2026-12-01 实录，G13X 批 0/183 根因）：
+                # 零位移 `MOVE TO` 会**挂死在 MOVE 行**（VRC 死区，0.01° 也在内）⇒
+                # 任务常驻 PRGSTATE 占着运动组 ⇒ 之后每个 MOVE 都
+                # INTP-313「Already locked by other task」，且自带的 ABORT 清不掉
+                # （实录）⇒ 整批连坐。冷启动/标定后机器人常精确回零（残差 1e-5°）
+                # ⇒ 开局第一站必踩。已在零位 = 回零位目的已达成 ⇒ 跳过发射。
+                try:
+                    j0 = (readback_safe(CONN) or {}).get("j_deg")
+                except Exception:  # noqa: BLE001
+                    j0 = None
+                home_fired = True
+                if j0 and all(abs(a - b) <= 0.05 for a, b in zip(j0, home)):
+                    print("  [home] 已在零位 ⇒ 跳过回零位（零位移 MOVE 会挂死占组）", flush=True)
+                    home_fired = False
+                if home_fired:
+                    home_name = f"{_HOME_POSE}{home_seq % _HOME_COPIES:03d}"
+                    home_seq += 1
+                    th2 = threading.Thread(target=fire_run, args=(home_name, [], prev_prog, home_name),
+                                           daemon=True)
+                    th2.start()
+                    th2.join(timeout=30)
                 # ⚠ **回零位必须确认到位**：没到位就发下一指令 ⇒ 起点不对 ⇒
                 # 运动被拒（INTP-313，无其它信息）⇒ 表现为「间歇性失败」。
-                home_ok = False
-                for _try in range(2):
+                home_ok = not home_fired   # 跳过发射 ⇒ 已在零位 ⇒ 起点可信，无需确认
+                for _try in range(2) if home_fired else ():
                     t_home = time.time()
                     while time.time() - t_home < 15:
                         try:
@@ -1223,6 +1238,13 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     # （2026-11-30 实测）。走通道层，编排层不再碰 `KCL`。
                     try:
                         _channel_for(None).abort([home_name, tp_name(home_name)])
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # ⚠ 光 ABORT 清不掉挂死在 MOVE 的任务（2026-12-01 实录：HOME000
+                    # 零位移挂死后 abort 静默失效，PRGSTATE 里一直躺着占组）——
+                    # sweep 的实证配方 = ABORT + RESET 才放组。这里补一发 RESET。
+                    try:
+                        controller_reset(None)
                     except Exception:  # noqa: BLE001
                         pass
                     break
@@ -1572,10 +1594,6 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 # ---------------------------------------------------------------------------
 # 通道层接入（2026-12-01 抽出）：编排层只通过这四个动作跟控制器打交道
 # ---------------------------------------------------------------------------
@@ -1602,3 +1620,9 @@ def _channel_for(robot, fresh: bool = False):
     if _CHANNEL is None:
         _CHANNEL = calib_channel.ComChannel()
     return _CHANNEL
+
+
+# ⚠ 守卫必须放在**所有**定义之后（2026-12-01 修）：原先夹在 main() 与
+# _channel_for 之间 ⇒ 模块导入即跑 main() ⇒ NameError: _channel_for 未定义。
+if __name__ == "__main__":
+    sys.exit(main())
