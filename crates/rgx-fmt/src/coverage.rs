@@ -1,0 +1,123 @@
+//! Motion-option coverage ruler (ADR-004 clause 3).
+//!
+//! This module carries two things and no logic:
+//!
+//! 1. [`MOTION_OPTION_RULER_JSON`] — a **derived, minimal** ruler of the 45
+//!    positive-verified motion-option entries from RUKUS-Robotic-Extensions
+//!    (`data/tp-syntax-verified.json`, MIT, V9.40 R-30iB Plus live probe).
+//!    Provenance lives inside the JSON (`source`); it is NOT the full 532-entry
+//!    dump and contains no production/robot data.
+//! 2. [`HANDLED_MOTION_OPTIONS`] — the explicit registry of motion-option
+//!    keywords the `.ls` parser **structures** today.
+//!
+//! The metric (`rgx fmt syntax-coverage`) is a **progress indicator, not a
+//! gate**: unrecognized statements are carried verbatim via
+//! [`ls::StatementKind::Other`], so low coverage is a structural-depth gap,
+//! never a correctness defect (G1.1 round-trip is zero-loss regardless).
+
+/// Vendored ruler JSON（出处见文件内 `source` 字段；放 `src/` 是为了不给
+/// 仓里的 `data/` 数据政策开例外——它是 MIT 公开语法词表的派生最小件，非语料/金标准）。
+///
+/// Embedded so the CLI works regardless of cwd. Parsing stays in `rgx-cli`
+/// (this crate is zero-dependency).
+pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.json");
+
+/// Motion-option keywords that `ls::parse_motion` **structures** — matched
+/// into a typed field (today: [`ls::Termination`]), not merely carried through
+/// in [`ls::MotionStmt::rest`].
+///
+/// Method (honest about what counts):
+/// - **Explicit registry**, not a source-word scan. A keyword counts only when
+///   the parser gives it a dedicated target; mentions in doc comments or test
+///   fixtures do not count. (`ACC` / `OFFSET` / `TOOL_OFFSET` are named in the
+///   `rest` doc-comment and sniffed downstream in `rgx-cli`, but `parse_motion`
+///   does not structure them — they stay missing here on purpose.)
+/// - Reproducible from the repo: tests below assert (a) every registry name is
+///   greppable as a whole word in this crate's source, and (b) `parse_motion`
+///   really consumes each one into a typed field. No phantom wins.
+/// - Growing this list is exactly the T-04 "fill in one by one" work; the
+///   coverage command only reports the ratio and never fails on it.
+pub const HANDLED_MOTION_OPTIONS: &[&str] = &["CNT", "FINE"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ls::{LsFile, StatementKind, Termination};
+
+    #[test]
+    fn ruler_embeds_and_declares_provenance() {
+        // JSON field-level checks live in rgx-cli (serde). Here: the asset is
+        // present, versioned, and from the MIT RUKUS source — no silent swap.
+        assert!(MOTION_OPTION_RULER_JSON.contains("rgx-fmt/motion-option-ruler/v0.1"));
+        assert!(MOTION_OPTION_RULER_JSON.contains("Rukus-Team/RUKUS-Robotic-Extensions"));
+        assert!(MOTION_OPTION_RULER_JSON.contains("\"license\": \"MIT\""));
+        assert!(MOTION_OPTION_RULER_JSON.contains("motion-option-ruler"));
+    }
+
+    #[test]
+    fn handled_registry_names_are_greppable_in_rgxfmt_source() {
+        // "Reproducible from the repo": the registry may not name a keyword that
+        // does not appear as a whole word in this crate's sources.
+        let mut source = String::new();
+        for path in [
+            include_str!("lib.rs"),
+            include_str!("ls.rs"),
+            include_str!("coverage.rs"),
+            include_str!("sv.rs"),
+            include_str!("tp.rs"),
+            include_str!("va.rs"),
+        ] {
+            source.push_str(path);
+        }
+        for kw in HANDLED_MOTION_OPTIONS {
+            assert!(
+                contains_word(&source, kw),
+                "registry keyword {kw} must appear as a whole word in rgx-fmt source"
+            );
+        }
+    }
+
+    #[test]
+    fn handled_registry_is_parsed_into_typed_fields() {
+        // Each registry name must be consumed by the parser, not just named.
+        let src = "/PROG DEMO\n/MN\n: J P[1] 100% FINE ;\n: J P[2] 100% CNT50 ;\n/POS\n/END\n";
+        let f = LsFile::parse(src).expect("synthetic program parses");
+        let mut terms = Vec::new();
+        for st in &f.statements {
+            if let StatementKind::Motion(m) = &st.kind {
+                terms.push(m.termination.clone());
+            }
+        }
+        assert_eq!(terms, vec![Termination::Fine, Termination::Cnt(50)]);
+        // And the registry must not claim more than these typed targets.
+        let mut reg: Vec<&str> = HANDLED_MOTION_OPTIONS.to_vec();
+        reg.sort_unstable();
+        assert_eq!(
+            reg,
+            vec!["CNT", "FINE"],
+            "registry must match the typed parse targets"
+        );
+    }
+
+    /// ASCII whole-word search (registry names are ASCII identifiers).
+    fn contains_word(hay: &str, word: &str) -> bool {
+        let bytes = hay.as_bytes();
+        let w = word.as_bytes();
+        let mut i = 0usize;
+        while i + w.len() <= bytes.len() {
+            if &bytes[i..i + w.len()] == w {
+                let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+                let after_ok = i + w.len() == bytes.len() || !is_ident_byte(bytes[i + w.len()]);
+                if before_ok && after_ok {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+}

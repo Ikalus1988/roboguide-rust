@@ -15,7 +15,7 @@
 | ~~P3~~ | ~~T-09~~ | ~~`efit` 的 `NoZeroPose` 误导性报错~~ | ✅ **12-02 已收**：拆出 `AllCandidatesFailed`，`NoZeroPose` 只剩真缺零位（`dde6688`） | — |
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/156（=40/196，分母不同）；E1→E2 已写回 decision-queue） | — |
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
-| P3 | T-04 | ADR-004 条款③ `rgx fmt syntax-coverage` | 无阻塞，优先级最低 | 1 天 |
+| ~~P3~~ | ~~T-04 上半段~~ | ~~`rgx fmt syntax-coverage` 指标~~ | ✅ **12-02 已落地**：尺子 45 条→39 词根 + 指标 **2/39**（非门禁）；「逐条补 33 项」另计 | — |
 | P3 | T-05 | 凸包穿透深度（`ConvexPolyhedron` 近似） | 先评估凹面误差 | 待评估 |
 
 > 并发前提：T-01 要独占控制器（`calib_channel.run()` 会强制取运动租约）；其余**全部离线可做**。

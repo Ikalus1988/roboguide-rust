@@ -1,0 +1,645 @@
+{
+  "schema_version": "rgx-fmt/motion-option-ruler/v0.1",
+  "source": {
+    "description": "Derived motion-option ruler for `rgx fmt syntax-coverage`. Positive-verified motion-option entries only (45 of 532 verified items); NOT the full dump. No production/robot data — examples are synthetic controller probe lines.",
+    "repo": "https://github.com/Rukus-Team/RUKUS-Robotic-Extensions",
+    "license": "MIT",
+    "verified_path": "data/tp-syntax-verified.json",
+    "verified_commit": "8ecc0bb7d43dbabc371d9b1667420d0524b1864c",
+    "catalog_path": "data/tp-syntax.json",
+    "catalog_commit": "8ecc0bb7d43dbabc371d9b1667420d0524b1864c",
+    "controller": "V9.40 R-30iB Plus in ROBOGUIDE, 2026-10-03",
+    "probe_date": "2026-10-03",
+    "catalog_generated": "2026-10-03",
+    "derivation": "1) take items whose id starts with \"motion-option:\" in tp-syntax-verified.json (45 positive-verified entries: confirmed/respelled/option/setup); 2) join tp-syntax.json by id for the real `keyword`, `option`, `summary`; 3) roots = leading identifier of each \"/\"- and \",\"-separated alternative of `keyword`, parenthetical descriptions dropped, uppercased; drop argument tokens CLOSE/LBL/PR/VR (values or register refs of BACKUP=/Skip,/VOFFSET,); collapse placeholder form CNTn -> CNT; 4) `keywords` = sorted union of all roots.",
+    "counts": {
+      "verified_items_total": 532,
+      "verified_motion_option_entries": 45,
+      "unique_keyword_roots": 39,
+      "verdicts": {
+        "confirmed": 32,
+        "option": 7,
+        "respelled": 2,
+        "setup": 4
+      }
+    }
+  },
+  "keywords": [
+    "ACC",
+    "ANTIC",
+    "AP_LD",
+    "BACKUP",
+    "BREAK",
+    "CNT",
+    "COORD",
+    "CRY",
+    "CTV",
+    "CTVI",
+    "DB",
+    "EV",
+    "FINE",
+    "FPLIN",
+    "INC",
+    "IND.EV",
+    "INPOS",
+    "MROT",
+    "OFFSET",
+    "ORNT_BASE",
+    "PR_END",
+    "PR_STRT",
+    "PR_SYNC",
+    "PSPDXXX",
+    "PTH",
+    "RAMPTO",
+    "RTCP",
+    "RT_LD",
+    "SEARCH",
+    "SIGNAL",
+    "SKIP",
+    "SOFTFLOAT",
+    "SPTCH_OFS",
+    "SPTCH_RSD",
+    "TOOL_OFFSET",
+    "UPDET_OFS",
+    "VOFFSET",
+    "WJNT",
+    "WV"
+  ],
+  "entries": [
+    {
+      "id": "ACC",
+      "keyword": "ACC (acceleration override)",
+      "roots": [
+        "ACC"
+      ],
+      "verdict": "confirmed",
+      "summary": "Scales acceleration/deceleration for that motion (0-500%, register allowed).",
+      "example": "J P[1] 50% FINE ACC80"
+    },
+    {
+      "id": "ANTIC (ANTICIPATION OVERRIDE IN SPOT)",
+      "keyword": "ANTIC (anticipation override in SPOT)",
+      "roots": [
+        "ANTIC"
+      ],
+      "verdict": "setup",
+      "option": {
+        "code": null,
+        "name": "SpotTool+ (spot welding application)"
+      },
+      "summary": "Overrides, for one point, the gun-close (G) and backup-close (B) anticipation from the Spot Equipment setup screen. Values are 0-1000 ms or mm."
+    },
+    {
+      "id": "BACKUP=OPEN/CLOSE, BACKUP[B=..] (MOTION OPTION)",
+      "keyword": "BACKUP=OPEN/CLOSE, BACKUP[B=..] (motion option)",
+      "roots": [
+        "BACKUP"
+      ],
+      "verdict": "setup",
+      "option": {
+        "code": "H590",
+        "name": "SpotTool+ (application)"
+      },
+      "summary": "Backup state change attached to a motion so the backup opens/closes as the robot arrives."
+    },
+    {
+      "id": "BACKUP[B=...,ANTIC=M]",
+      "keyword": "BACKUP[B=...,ANTIC=m]",
+      "roots": [
+        "BACKUP",
+        "ANTIC"
+      ],
+      "verdict": "setup",
+      "option": {
+        "code": null,
+        "name": "SpotTool+ (spot welding application)"
+      },
+      "summary": "Backup motion option with an anticipation override, so the backup starts closing a set time or distance before the destination."
+    },
+    {
+      "id": "BREAK",
+      "keyword": "BREAK",
+      "roots": [
+        "BREAK"
+      ],
+      "verdict": "confirmed",
+      "summary": "Lets a CNT move before a WAIT keep travelling toward the taught point until the WAIT is satisfied.",
+      "example": "L P[1] 2000mm/sec CNT100 BREAK"
+    },
+    {
+      "id": "CNT",
+      "keyword": "CNTn / CNT R[i]",
+      "roots": [
+        "CNT"
+      ],
+      "verdict": "confirmed",
+      "summary": "Continuous termination 0-100: blends into the next motion without stopping; the value may be a register.",
+      "example": "J P[1] 50% CNT50"
+    },
+    {
+      "id": "COORD",
+      "keyword": "COORD",
+      "roots": [
+        "COORD"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "Coordinated Motion"
+      },
+      "summary": "Makes the follower group move relative to the moving leader frame so leader and follower start and finish together at the programmed relative TCP speed.",
+      "example": "L P[2] 20mm/sec FINE COORD"
+    },
+    {
+      "id": "COORD (COORDINATED ARC MOTION)",
+      "keyword": "COORD (coordinated arc motion)",
+      "roots": [
+        "COORD"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "J619",
+        "name": "Coordinated Motion"
+      },
+      "summary": "Robot moves coordinated with a positioner/leader group so the speed is relative to the part; used for coordinated welds, coordinated touch searches and RPM/multi-pass.",
+      "example": "L P[12] 30mm/sec FINE COORD"
+    },
+    {
+      "id": "CRY (CORNER REGION)",
+      "keyword": "CRy (Corner Region)",
+      "roots": [
+        "CRY"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "R806",
+        "name": "ADV-CP Path CTRL"
+      },
+      "summary": "Corner Region termination type: keeps the corner path within the given distance (0..1000 mm) of the taught point at near-constant speed.",
+      "example": "L P[1] 2000mm/sec CR50",
+      "note": "Keyword is written \"CRy\" (y = corner-region value); stored form is CR50. Root kept as CRY."
+    },
+    {
+      "id": "CTV N (CONTINUOUS TURN)",
+      "keyword": "CTV n (continuous turn)",
+      "roots": [
+        "CTV"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "J613",
+        "name": "Continuous Turn"
+      },
+      "summary": "Starts continuous rotation of the continuous-turn axis at the given % velocity; CTV0 stops it.",
+      "example": "J P[1] 100% FINE CTV50"
+    },
+    {
+      "id": "CTVI",
+      "keyword": "CTVi",
+      "roots": [
+        "CTVI"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "J613",
+        "name": "Continuous Turn (Continuous Rotation) Function"
+      },
+      "summary": "Continuous rotation speed instruction: starts (or keeps) continuous rotation of the continuous-turn axis at the given percentage (-100..100) of its maximum speed while the motion runs.",
+      "example": "J P[2] 100% CNT100 CTV100"
+    },
+    {
+      "id": "DB",
+      "keyword": "DB l mm (Distance Before)",
+      "roots": [
+        "DB"
+      ],
+      "verdict": "respelled",
+      "summary": "Triggers the action when the TCP enters a sphere of radius l (0-999.9 mm) around the target.",
+      "example": "L P[2] 1000mm/sec FINE DB  100.0mm,CALL A"
+    },
+    {
+      "id": "EV",
+      "keyword": "EV i% (simultaneous extended-axis speed)",
+      "roots": [
+        "EV"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "J518",
+        "name": "Extended axis control"
+      },
+      "summary": "Extended-axis speed as a % of its max, synchronised with the robot so both finish together.",
+      "example": "J P[1] 50% FINE EV50%"
+    },
+    {
+      "id": "FINE",
+      "keyword": "FINE",
+      "roots": [
+        "FINE"
+      ],
+      "verdict": "confirmed",
+      "summary": "Termination type: the robot stops at the target before the next motion.",
+      "example": "J P[1] 50% FINE"
+    },
+    {
+      "id": "FPLIN",
+      "keyword": "FPLIN",
+      "roots": [
+        "FPLIN"
+      ],
+      "verdict": "confirmed",
+      "summary": "Linear face plate option: moves the face plate centre (not the TCP) in a straight line to shorten motion with offset TCPs.",
+      "example": "L P[1] 100mm/sec FINE FPLIN"
+    },
+    {
+      "id": "INC",
+      "keyword": "INC",
+      "roots": [
+        "INC"
+      ],
+      "verdict": "confirmed",
+      "summary": "Incremental move: the position data is treated as a delta from the current position.",
+      "example": "J P[1] 50% FINE INC"
+    },
+    {
+      "id": "IND.EV",
+      "keyword": "Ind.EV i% (independent extended-axis speed)",
+      "roots": [
+        "IND.EV"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "J518",
+        "name": "Extended axis control"
+      },
+      "summary": "Extended axis moves at its own % speed, starting with the robot but finishing independently.",
+      "example": "J P[1] 50% FINE Ind.EV50%"
+    },
+    {
+      "id": "INPOS[N] / PR_STRT[N] / PR_END[N] / PR_SYNC[N]",
+      "keyword": "INPOS[n] / PR_STRT[n] / PR_END[n] / PR_SYNC[n]",
+      "roots": [
+        "INPOS",
+        "PR_STRT",
+        "PR_END",
+        "PR_SYNC"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "Process Synchronization (multi-arm)"
+      },
+      "summary": "Master/slave process handshakes between robots: master INPOS waits for slave PR_END; slave PR_STRT waits for master, PR_END signals done, PR_SYNC does both.",
+      "example": "L P[1] 100mm/sec FINE INPOS[1]"
+    },
+    {
+      "id": "J",
+      "keyword": "MROT",
+      "roots": [
+        "MROT"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "MROT Instruction"
+      },
+      "summary": "Minimal rotation: wrist axes take the shortest joint move within limits, ignoring turn numbers (joint or WJNT moves only).",
+      "example": "J P[1] 100% FINE MROT",
+      "note": "RUKUS id says \"J\" (motion type of the probe line); the catalog keyword is MROT — root taken from keyword."
+    },
+    {
+      "id": "OFFSET",
+      "keyword": "Offset",
+      "roots": [
+        "OFFSET"
+      ],
+      "verdict": "confirmed",
+      "summary": "Shifts the target by the PR set in the last OFFSET CONDITION.",
+      "example": "J P[1] 50% FINE Offset"
+    },
+    {
+      "id": "ORNT_BASE",
+      "keyword": "ORNT_BASE",
+      "roots": [
+        "ORNT_BASE"
+      ],
+      "verdict": "confirmed",
+      "summary": "Sets the reference direction for tool orientation on C/A moves (saddle-type welds).",
+      "example": "L P[1] 100mm/sec FINE ORNT_BASE"
+    },
+    {
+      "id": "PR_STRT[N] / PR_END[N] / PR_SYNC[N]",
+      "keyword": "PR_STRT[n] / PR_END[n] / PR_SYNC[n]",
+      "roots": [
+        "PR_STRT",
+        "PR_END",
+        "PR_SYNC"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "Process synchronization (Multi-arm)"
+      },
+      "summary": "Slave-robot motion options: wait for master INPOS before processing, signal master after processing, or both on one line.",
+      "example": "L P[1] 100mm/sec FINE PR_STRT[1]"
+    },
+    {
+      "id": "PSPDXXX (PROCESS SPEED)",
+      "keyword": "PSPDxxx (Process Speed)",
+      "roots": [
+        "PSPDXXX"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "R805",
+        "name": "ADV-Max Speed CTRL"
+      },
+      "summary": "Scales process speed along the taught path without changing the path; PSPD100 equals no option.",
+      "example": "L P[1] 100mm/sec FINE PSPD1"
+    },
+    {
+      "id": "PTH",
+      "keyword": "PTH",
+      "roots": [
+        "PTH"
+      ],
+      "verdict": "confirmed",
+      "summary": "Plans short CNT moves with the attainable speed to improve cycle time and path accuracy.",
+      "example": "L P[1] 100mm/sec FINE PTH"
+    },
+    {
+      "id": "RAMPTO(SPEED)",
+      "keyword": "RampTo(speed)",
+      "roots": [
+        "RAMPTO"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": null,
+        "name": "ArcTool Ramping"
+      },
+      "summary": "Speed ramping: the move starts at its programmed speed and changes smoothly to the given end speed, in the move's own unit (mm/sec, cm/min or inch/min only)."
+    },
+    {
+      "id": "RTCP",
+      "keyword": "RTCP",
+      "roots": [
+        "RTCP"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "J624",
+        "name": "Remote TCP"
+      },
+      "summary": "Moves the workpiece held by the robot relative to the fixed remote TCP; the speed is relative to the remote TCP.",
+      "example": "L P[1] 100mm/sec FINE RTCP"
+    },
+    {
+      "id": "RT_LD",
+      "keyword": "RT_LD / AP_LD (linear distance)",
+      "roots": [
+        "RT_LD",
+        "AP_LD"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "R806",
+        "name": "ADV-CP Path Control (Advanced Constant Path)"
+      },
+      "summary": "Keeps the path straight for a given distance while retracting from (RT_LD) or approaching (AP_LD) a taught point.",
+      "example": "L P[1] 100mm/sec FINE AP_LD1"
+    },
+    {
+      "id": "RT_LD / AP_LD (LINEAR DISTANCE)",
+      "keyword": "RT_LD / AP_LD (Linear Distance)",
+      "roots": [
+        "RT_LD",
+        "AP_LD"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "R806",
+        "name": "ADV-CP Path CTRL"
+      },
+      "summary": "Retract/approach linear distance: keeps the first (RT_LD) or last (AP_LD) given millimetres of a linear move straight before/after the corner.",
+      "example": "L P[1] 100mm/sec FINE RT_LD1"
+    },
+    {
+      "id": "SEARCH[ ] (MOTION OPTION)",
+      "keyword": "Search[ ] (motion option)",
+      "roots": [
+        "SEARCH"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": null,
+        "name": "Touch Sensing"
+      },
+      "summary": "Search motion in the touch-frame direction between SEARCH START and SEARCH END."
+    },
+    {
+      "id": "SEARCH[DIR]",
+      "keyword": "Search[dir]",
+      "roots": [
+        "SEARCH"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": "J536",
+        "name": "Touch Sensing"
+      },
+      "summary": "Motion option that searches along the touch-frame direction until the touch input fires; the taught point/speed are ignored (schedule speed used)."
+    },
+    {
+      "id": "SEARCH[DIR] (MOTION OPTION)",
+      "keyword": "Search[dir] (motion option)",
+      "roots": [
+        "SEARCH"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": null,
+        "name": "Touch Sensing"
+      },
+      "summary": "Makes the motion a touch search in the given direction using the active touch schedule."
+    },
+    {
+      "id": "SEARCH[DIR] (TOUCH SEARCH MOTION OPTION)",
+      "keyword": "Search[dir] (touch search motion option)",
+      "roots": [
+        "SEARCH"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": "J536",
+        "name": "Touch Sensing"
+      },
+      "summary": "Turns the move into a touch search in the given touch-frame direction. Speed and distance come from the touch schedule, not from the motion line."
+    },
+    {
+      "id": "SIGNAL OUTPUT MOTION OPTION (DO[]=... ON THE MOTION LINE)",
+      "keyword": "Signal output motion option (DO[]=... on the motion line)",
+      "roots": [
+        "SIGNAL"
+      ],
+      "verdict": "confirmed",
+      "summary": "Up to five signal outputs written directly after the motion; behaves like TB 0.0sec.",
+      "example": "L P[2] 1000mm/sec CNT100 DO[1:RUN INTRPT ACK]=ON DO[2:RBT AT HOME]=ON",
+      "note": "Descriptive name; the on-line token is DO[i]=... . Root kept as SIGNAL (as named by RUKUS), not renamed."
+    },
+    {
+      "id": "SKIP",
+      "keyword": "Skip,LBL[i]",
+      "roots": [
+        "SKIP"
+      ],
+      "verdict": "confirmed",
+      "summary": "Aborts the motion and continues on the next line when the active SKIP CONDITION becomes true; otherwise jumps to the label after the move.",
+      "example": "J P[1] 50% FINE Skip,LBL[3]"
+    },
+    {
+      "id": "SKIP,LBL[N],PR[M]=LPOS (QUICK SKIP)",
+      "keyword": "Skip,LBL[n],PR[m]=LPOS (quick skip)",
+      "roots": [
+        "SKIP"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "High-speed skip (Quick Skip)"
+      },
+      "summary": "High-speed skip: stops quickly when the SKIP CONDITION is met and stores the stop position in the PR.",
+      "example": "L P[1] 100mm/sec FINE Skip,LBL[10],PR[5:Service Position]=LPOS"
+    },
+    {
+      "id": "SOFTFLOAT[N] (MOTION OPTION)",
+      "keyword": "SOFTFLOAT[n] (motion option)",
+      "roots": [
+        "SOFTFLOAT"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "Softfloat function"
+      },
+      "summary": "Attached to a motion statement, softfloat becomes active part-way through that move according to the schedule's Exec start ratio.",
+      "example": "L P[2] 100mm/sec FINE SOFTFLOAT[1]"
+    },
+    {
+      "id": "SPOT",
+      "keyword": "ANTIC (gun close / backup anticipation override)",
+      "roots": [
+        "ANTIC"
+      ],
+      "verdict": "respelled",
+      "option": {
+        "code": "H590",
+        "name": "SpotTool+ (application)"
+      },
+      "summary": "Per-point override of the gun-close (G) and backup-close (B) anticipation (0-1000 ms or mm) set on SETUP Spot Equipment; last field inside SPOT[...] or BACKUP[...].",
+      "example": "J P[4] 100% FINE :BACKUP[B=CLOSE,ANTIC=20]",
+      "note": "RUKUS id says \"SPOT\"; catalog keyword is ANTIC (gun close / backup anticipation override)."
+    },
+    {
+      "id": "SPTCH_OFS",
+      "keyword": "SPTCH_OFS",
+      "roots": [
+        "SPTCH_OFS"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "R725",
+        "name": "Spot Program Touchup"
+      },
+      "summary": "Per-spot position-error offset used by program touchup instead of the setup-screen value.",
+      "example": "L P[1] 100mm/sec FINE SPTCH_OFS=R[1]"
+    },
+    {
+      "id": "SPTCH_RSD",
+      "keyword": "SPTCH_RSD",
+      "roots": [
+        "SPTCH_RSD"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": "R725",
+        "name": "Spot Program Touchup"
+      },
+      "summary": "Per-spot override of the lower-panel detection (robot start) distance used by program touchup.",
+      "example": "L P[1] 100mm/sec FINE SPTCH_RSD=R[1]"
+    },
+    {
+      "id": "TOOL_OFFSET",
+      "keyword": "Tool_Offset",
+      "roots": [
+        "TOOL_OFFSET"
+      ],
+      "verdict": "confirmed",
+      "summary": "Shifts the target in the tool frame by the PR set with TOOL_OFFSET CONDITION.",
+      "example": "L P[2] 500mm/sec FINE Tool_Offset"
+    },
+    {
+      "id": "UPDET_OFS",
+      "keyword": "UPDET_OFS",
+      "roots": [
+        "UPDET_OFS"
+      ],
+      "verdict": "setup",
+      "option": {
+        "code": "R725",
+        "name": "Spot Program Touchup"
+      },
+      "summary": "Panel-deflection correction added at the detected point in simple-search upper-panel detection mode."
+    },
+    {
+      "id": "VOFFSET",
+      "keyword": "VOFFSET,VR[n]",
+      "roots": [
+        "VOFFSET"
+      ],
+      "verdict": "confirmed",
+      "option": {
+        "code": null,
+        "name": "iRVision (base: 2DV J901 / 3DL J902 / 3DV J914)"
+      },
+      "summary": "Motion option that offsets the target by the vision offset in the given vision register (fixed-frame or tool offset depending on the VR's offset type).",
+      "example": "L P[1] 500mm/sec FINE VOFFSET,VR[1]"
+    },
+    {
+      "id": "WJNT",
+      "keyword": "Wjnt",
+      "roots": [
+        "WJNT"
+      ],
+      "verdict": "confirmed",
+      "summary": "Wrist joint motion: TCP follows the path while the wrist orientation is not controlled, avoiding wrist singularity flips.",
+      "example": "L P[1] 50mm/sec FINE Wjnt"
+    },
+    {
+      "id": "WV[I] (WEAVE RAMPING)",
+      "keyword": "WV[i] (weave ramping)",
+      "roots": [
+        "WV"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": null,
+        "name": "ArcTool Ramping"
+      },
+      "summary": "Ramps weave frequency and amplitude over the move to the values in the given weave schedule. Needs an active Weave instruction."
+    },
+    {
+      "id": "WV[N] (WEAVE RAMPING)",
+      "keyword": "WV[n] (weave ramping)",
+      "roots": [
+        "WV"
+      ],
+      "verdict": "option",
+      "option": {
+        "code": null,
+        "name": "ArcTool Ramping (weave ramping; standard in V8.30)"
+      },
+      "summary": "Ramps weave frequency and amplitude during the move to the values of the given weave schedule; needs a preceding Weave pattern instruction."
+    }
+  ]
+}

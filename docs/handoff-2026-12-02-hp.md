@@ -111,3 +111,41 @@ logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC
 4. misakanet：4 条已提（issue-6081~6084）+ 子线 1 条（issue-6086）；
    ⚠ **L1（GBK）本场咬了 3 次**（提交脚本/修文档脚本/子线）——
    `reconfigure(utf-8)` 该当脚本模板固定头部。
+
+---
+
+## 四、凌晨续（T-05 关闭 + T-04 上半段，`37ddc43`/本笔已推）
+
+### T-05 **关闭**（边界入 `error-bands.md` **D10**）
+
+按 12-02 评估结论（ACCEPTABLE ONLY FOR NARROW USE）摘牌。D10 三句话口径：
+凸包深度只能当「标注清楚的、仅报告用的上界」，且须在真网格二值命中**之后**才报；
+**绝不许**进门禁/PASS-FAIL/`validate_chunk` 判词；将来要定量 ⇒ 逐连杆 **V-HACD 凸分解**。
+**当前处置=不实现** ConvexPolyhedron 近似，保持 `Separation::OverlappingNoDepth`。
+
+### T-04 上半段：`rgx fmt syntax-coverage` 已落地（**非门禁**进度指标）
+
+- **尺子**：RUKUS-Robotic-Extensions `tp-syntax-verified.json` **真拉取**（MIT，
+  `@8ecc0bb`）派生最小件 = **45 条 motion-option → 39 词根**，落
+  `crates/rgx-fmt/src/motion-option-ruler.json`（含出处/许可证/派生配方）。
+  ⚠ **放 `src/` 不放 `data/`**：避免给仓里 `data/` 数据政策开例外（它不是语料/金标准，
+  是 MIT 公开语法词表的派生件，但没必要动政策）。
+- **输出**：`coverage: 2/39 keyword roots structured by rgx-fmt (5.1%)`，
+  recognized=`CNT, FINE`，missing 37 项全列；**0% 也 exit 0**（已测）；不接 `rgx gates`。
+- **⚠ 两个数字都对、量的是不同东西**（方法教训）：ADR 原「8/41」= 源码里**提到**的词
+  （含 doc 注释/夹具字符串）；本实现「2/39」= 解析器**结构化进 typed 字段**的词。
+  分母也不同：ADR 手数 41；本实现按 catalog `keyword` 字段机械去重得 39。
+- **RUKUS 的 `id` 会误导**：`motion-option:J` 实为 **MROT**、`motion-option:SPOT`
+  实为 **ANTIC**（id 是探针行标签不是关键词）⇒ 词根取 catalog `keyword` 而非 id，
+  否则 `J` 会成**幻影命中**（每个 `.ls` 都有 J）。
+- **判据**：22 套件 **338 passed**（基线 330 + 8）、fmt/clippy 零告警；
+  回归含「registry 名必须在源码可 grep」「必须真解析进 typed 字段」「空尺子 0/0 仍 exit 0」。
+- **未做（另计）**：逐条补 33 个缺失选项（开放式，需一条条加 typed 结构 + 测试）。
+
+### 断点（下一棒）
+
+1. **T-04 下半段**：逐条补缺失选项（建议按「常用度 × 是否影响结构化深度」排序，
+   先 `TOOL_OFFSET`/`OFFSET`——rgx-cli 已在 sniff 它们跳姿态，说明有用）。
+2. **bulk330l_all.jsonl 细分归因** —— 白班，等对方给文件。
+3. **T-10 四步接续** —— 白班（`Load(<file>,0)` 静默 no-op，第二参语义待查）。
+4. **T-03** 构型字母真机语义 —— 要真机手册或样本。
