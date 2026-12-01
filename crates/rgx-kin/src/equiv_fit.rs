@@ -38,6 +38,12 @@
 //!    绕**固定**的 `j5.dir` 转会把 `J4≠0 ∧ J5≠0` 的姿态位置算错最多 ~0.5m
 //!    （实测本机 499.8mm），**而姿态仍然对** ⇒ 极隐蔽。这条已在 `equiv::forward` 里改对，
 //!    本模块直接复用它，因此不会再犯。
+//! 3. **选符号/选读法的比较不许「位置优先」字典序**：J4/J6 符号几乎不动位置、只动姿态
+//!    ⇒「worst pos 0.0574 < 0.0689、姿态却翻 180°」的组合会在 `(pos, ori)` 字典序里赢过
+//!    真解 `(0.0689, 0.0041)`（2026-12-01 G13X `bisect_pair` 四组合地形实测）⇒ gate 随后
+//!    报 180°——**那是选择伪影，不是数据的表示分支**（156 到位行 model_ori_ok=156/156 佐证：
+//!    数据里没有任何 180° 翻转行）。判据 = 门归一 `max(wp/GATE_POS_MM, wo/GATE_ORI_DEG)`，
+//!    两个门同权，见 [`residuals_win`]。
 
 use std::fmt;
 
@@ -383,6 +389,21 @@ fn residuals(
     Ok((worst_pos, worst_ori))
 }
 
+/// 两组残差谁胜：**门归一**比较 `max(wp/GATE_POS_MM, wo/GATE_ORI_DEG)`，同分再比姿态、位置。
+///
+/// 为什么不用 `(wp, wo)` 字典序（血债 ③）：J4/J6 符号几乎不动位置 ⇒「位置略优、姿态翻 180°」
+/// 的组合会在字典序里赢过真解，把 180° 的**选择伪影**伪装成「数据表示分支」。
+/// 实测地形（2026-12-01 G13X bisect_pair，60 行）：
+/// `(s4,s6)=(+1,−1) → (0.0574mm, 179.999995°)` 曾胜出；真解 `(−1,−1) → (0.0689mm, 0.0041°)`。
+fn residuals_win(wp: f64, wo: f64, bp: f64, bo: f64) -> bool {
+    let score = |p: f64, o: f64| (p / GATE_POS_MM).max(o / GATE_ORI_DEG);
+    score(wp, wo)
+        .total_cmp(&score(bp, bo))
+        .then_with(|| wo.total_cmp(&bo))
+        .then_with(|| wp.total_cmp(&bp))
+        == std::cmp::Ordering::Less
+}
+
 /// 从采样反解结构参数（**结构固定，数值由单轴族拟合**）。
 pub(crate) fn build_model(
     samples: &[Sample],
@@ -486,7 +507,7 @@ pub(crate) fn build_model(
     })
 }
 
-/// 腕部（J4/J6）符号：4 种组合里挑残差最小的。
+/// 腕部（J4/J6）符号：4 种组合里挑**门归一分**最小的（[`residuals_win`]，血债 ③）。
 fn search_signs(
     model: &EquivModel,
     samples: &[Sample],
@@ -501,7 +522,7 @@ fn search_signs(
             let (wp, wo) = residuals(&trial, samples, order)?;
             let better = match &best {
                 None => true,
-                Some((_, bp, bo)) => (wp, wo) < (*bp, *bo),
+                Some((_, bp, bo)) => residuals_win(wp, wo, *bp, *bo),
             };
             if better {
                 best = Some((trial, wp, wo));
@@ -543,7 +564,7 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
         candidates.push((order, wp, wo));
         let better = match &best {
             None => true,
-            Some((_, _, bp, bo)) => (wp, wo) < (*bp, *bo),
+            Some((_, _, bp, bo)) => residuals_win(wp, wo, *bp, *bo),
         };
         if better {
             best = Some((model, order, wp, wo));
@@ -868,5 +889,35 @@ mod tests {
             load_samples(r#"{"id":"a","j_deg":[0,0,0,0,0,0]}"#),
             Err(FitError::NoSamples)
         );
+    }
+
+    #[test]
+    fn sign_selection_cannot_let_a_flipped_orientation_win_on_position() {
+        // 血债 ③ 的实测地形（2026-12-01 G13X bisect_pair 四组合）：
+        // (s4,s6)=(+1,−1) 的 (0.0574mm, 179.999995°) 曾在 (pos,ori) 字典序里赢过
+        // 真解 (−1,−1) 的 (0.0689mm, 0.0041°) ⇒ gate 报 180°（选择伪影）。
+        assert!(
+            residuals_win(0.068945, 0.004145, 0.057425, 179.999995),
+            "真解（姿态对、位置略差 0.01mm）必须胜过「位置略优、姿态翻 180°」"
+        );
+        assert!(
+            !residuals_win(0.057425, 179.999995, 0.068945, 0.004145),
+            "翻转组合不许反超"
+        );
+        // 位置与姿态都不劣的仍然赢（不矫枉过正）
+        assert!(residuals_win(0.05, 0.004, 0.068945, 0.004145));
+        // 全面劣化的不许赢
+        assert!(!residuals_win(0.09, 0.0041, 0.068945, 0.004145));
+    }
+
+    #[test]
+    fn wpr_gimbal_branch_is_a_no_op_for_matrix_residuals() {
+        // 「表示分支」(W,P,R) ≡ (W+180, 180−P, R+180) 在仓库口径 R=Rz(W)·Ry(P)·Rx(R)
+        // 下是**同一个旋转矩阵** ⇒ 拟合/门禁比的是矩阵 ⇒ 分支免疫，「两支都试」是恒等操作。
+        // 这条判据把这个事实钉死：谁再报「180° 表示分支」，先看是不是选择伪影（血债 ③）。
+        let a = crate::pose::Pose::new(0.0, 0.0, 0.0, 30.0, 20.0, -40.0).to_mat4();
+        let b = crate::pose::Pose::new(0.0, 0.0, 0.0, 210.0, 160.0, 140.0).to_mat4();
+        let ang = crate::pose::rotation_angle_deg_mat(&a, &b);
+        assert!(ang < 1e-9, "万向锁等价支必须是同一矩阵（实测角度 {ang}）");
     }
 }
