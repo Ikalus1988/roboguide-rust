@@ -511,9 +511,10 @@ impl EquivModel {
         let mut q5 = add(self.j5.point, shift);
         let rot3 = rodrigues(self.j3.dir, self.j3.sign * joints[2].to_radians());
         q5 = rotate_about(q5, p3, &rot3);
-        let rot4 = rodrigues(self.j4.dir, self.j4.sign * joints[3].to_radians());
-        let tcp = add(self.tcp_zero, shift);
-        q5 = rotate_about(q5, tcp, &rot4);
+        // 腕心 C 在 J4 轴上 ⇒ J4/J5/J6 都不移动它。旧代码在这里「绕固定 `j4.dir`
+        // 过 TCP 转 q5」把 C 甩飞（与 `forward()` 血债同病，J3=0 才无症状）——
+        // 肘角因此在 J3≠0∧J4≠0 时被污染 U/D 判据。见
+        // `elbow_angle_is_invariant_under_wrist_joints`。
         Some((p3, q5))
     }
 
@@ -1020,6 +1021,41 @@ mod tests {
         assert!(
             plus.signum() != minus.signum(),
             "J3 的正负应翻 elbows 的符号：{plus} vs {minus}"
+        );
+    }
+
+    /// **肘角不许被 J4 挪动**（`arm_frame_joints` 的同病漏扫，`forward()` 已修）。
+    ///
+    /// 腕心 C 在 J4 轴上 ⇒ J4/J5/J6 全都不该移动 C ⇒ 肘角（只依赖 p3 与 C）必须
+    /// 对腕关节不变。⚠ J3=0 时旧代码两版同值（C 恰在固定 x 线上）⇒ 必须用 **J3≠0**
+    /// 才能钉住；J4≠0 是触发条件。血债同 `j4_does_not_displace_the_j5_rotation_center`。
+    #[test]
+    fn elbow_angle_is_invariant_under_wrist_joints() {
+        let m = model();
+        let base = m
+            .elbow_angle_deg(&[0.0, 10.0, 30.0, 0.0, 0.0, 0.0])
+            .expect("elbow angle");
+        for q in [
+            [0.0, 10.0, 30.0, 45.0, 0.0, 0.0],
+            [0.0, 10.0, 30.0, -45.0, 60.0, 0.0],
+            [0.0, 10.0, 30.0, 90.0, -60.0, 30.0],
+        ] {
+            let got = m.elbow_angle_deg(&q).expect("elbow angle");
+            assert!(
+                (got - base).abs() < 1e-9,
+                "腕关节不得移动肘角（C 在 J4 轴上不动）：q={q:?} ⇒ {got} vs {base}"
+            );
+        }
+        // J3<0 侧同样要对 J4 不变（J3 翻号**会**改肘角，那是另一条判据管的）
+        let j3neg = m
+            .elbow_angle_deg(&[0.0, 10.0, -30.0, 45.0, 0.0, 0.0])
+            .expect("elbow angle");
+        let j3neg_noroll = m
+            .elbow_angle_deg(&[0.0, 10.0, -30.0, 0.0, 0.0, 0.0])
+            .expect("elbow angle");
+        assert!(
+            (j3neg - j3neg_noroll).abs() < 1e-9,
+            "J3<0 侧同样要对 J4 不变：{j3neg} vs {j3neg_noroll}"
         );
     }
 
