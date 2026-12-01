@@ -2081,8 +2081,18 @@ fn moves_from_ls(
             }
         }
         // 目标偏移（Tool_Offset/Offset 带 PR）会改位姿，偏移量同样拿不到 ⇒ 同样跳过。
+        // T-04 起已识别形态拆进了 typed `options`（从 `rest` 消失）⇒ 两路都查：
+        // typed 优先；`rest` 残段嗅探兜住未识别的偏移形态（宁可多跳过，
+        // 不许把带偏移的位姿当真值算）。
         let tail = m.rest.to_ascii_uppercase();
-        if tail.contains("TOOL_OFFSET") || tail.contains("OFFSET") {
+        let has_offset = m.options.iter().any(|o| {
+            matches!(
+                o,
+                rgx_fmt::ls::MotionOption::ToolOffset(_) | rgx_fmt::ls::MotionOption::Offset(_)
+            )
+        }) || tail.contains("TOOL_OFFSET")
+            || tail.contains("OFFSET");
+        if has_offset {
             unresolved.push(Unresolved {
                 line_no: stmts_line_no(st),
                 raw: st.raw.trim().to_string(),

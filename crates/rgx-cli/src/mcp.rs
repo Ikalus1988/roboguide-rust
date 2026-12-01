@@ -390,6 +390,7 @@ fn tool_parse_ls(args: &Value) -> Result<Value, String> {
                 "refs": m.pos_refs.iter().map(|r| json!({"reg": r.reg, "index": r.index})).collect::<Vec<_>>(),
                 "speed": format!("{:?}", m.speed),
                 "termination": format!("{:?}", m.termination),
+                "options": m.options.iter().map(|o| json!(format!("{o:?}"))).collect::<Vec<_>>(),
                 "tail": m.rest.trim(),
             })),
             rgx_fmt::ls::StatementKind::Comment(_) => comments += 1,

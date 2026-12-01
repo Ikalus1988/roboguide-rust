@@ -23,21 +23,22 @@
 pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.json");
 
 /// Motion-option keywords that `ls::parse_motion` **structures** — matched
-/// into a typed field (today: [`ls::Termination`]), not merely carried through
-/// in [`ls::MotionStmt::rest`].
+/// into a typed field ([`ls::Termination`] or [`ls::MotionOption`]), not merely
+/// carried through in [`ls::MotionStmt::rest`].
 ///
 /// Method (honest about what counts):
 /// - **Explicit registry**, not a source-word scan. A keyword counts only when
 ///   the parser gives it a dedicated target; mentions in doc comments or test
-///   fixtures do not count. (`ACC` / `OFFSET` / `TOOL_OFFSET` are named in the
-///   `rest` doc-comment and sniffed downstream in `rgx-cli`, but `parse_motion`
-///   does not structure them — they stay missing here on purpose.)
+///   fixtures do not count. (Shapes the parser does not structure — e.g.
+///   `ACC` with a register operand, or `Tool_Offset` with an unrecognized
+///   operand — stay in `rest` and do **not** make a new root count.)
 /// - Reproducible from the repo: tests below assert (a) every registry name is
 ///   greppable as a whole word in this crate's source, and (b) `parse_motion`
 ///   really consumes each one into a typed field. No phantom wins.
 /// - Growing this list is exactly the T-04 "fill in one by one" work; the
 ///   coverage command only reports the ratio and never fails on it.
-pub const HANDLED_MOTION_OPTIONS: &[&str] = &["CNT", "FINE"];
+pub const HANDLED_MOTION_OPTIONS: &[&str] =
+    &["ACC", "CNT", "FINE", "INC", "OFFSET", "SKIP", "TOOL_OFFSET"];
 
 #[cfg(test)]
 mod tests {
@@ -80,21 +81,64 @@ mod tests {
     #[test]
     fn handled_registry_is_parsed_into_typed_fields() {
         // Each registry name must be consumed by the parser, not just named.
-        let src = "/PROG DEMO\n/MN\n: J P[1] 100% FINE ;\n: J P[2] 100% CNT50 ;\n/POS\n/END\n";
+        // One synthetic motion per newly structured root (T-04 batch), with the
+        // real operand shapes (RUKUS `example` + production-corpus forms).
+        let src = "/PROG DEMO\n/MN\n\
+: J P[1] 100% FINE ;\n\
+: J P[2] 100% CNT50 ;\n\
+: J P[3] 50% FINE ACC80 ;\n\
+: J P[4] 50% FINE INC ;\n\
+: J P[5] 50% FINE Offset ;\n\
+: L P[6] 500mm/sec FINE Tool_Offset,PR[2] ;\n\
+: L P[7] 30mm/sec CNT0 Skip,LBL[999],PR[21:Tip wear down]=JPOS ;\n\
+/POS\n/END\n";
         let f = LsFile::parse(src).expect("synthetic program parses");
         let mut terms = Vec::new();
+        let mut opts = Vec::new();
         for st in &f.statements {
             if let StatementKind::Motion(m) = &st.kind {
                 terms.push(m.termination.clone());
+                opts.push(m.options.clone());
             }
         }
-        assert_eq!(terms, vec![Termination::Fine, Termination::Cnt(50)]);
+        assert_eq!(
+            terms,
+            vec![
+                Termination::Fine,
+                Termination::Cnt(50),
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Cnt(0),
+            ]
+        );
+        use crate::ls::{MotionOption, RegRef, SkipSpec, SkipStore, SkipStoreKind};
+        assert_eq!(
+            opts,
+            vec![
+                vec![],
+                vec![],
+                vec![MotionOption::Acc(80)],
+                vec![MotionOption::Inc],
+                vec![MotionOption::Offset(None)],
+                vec![MotionOption::ToolOffset(Some(RegRef::Pr(2)))],
+                vec![MotionOption::Skip(SkipSpec {
+                    lbl: 999,
+                    store: Some(SkipStore {
+                        pr: 21,
+                        kind: SkipStoreKind::JPos
+                    })
+                })],
+            ],
+            "every registry root must land in a typed field"
+        );
         // And the registry must not claim more than these typed targets.
         let mut reg: Vec<&str> = HANDLED_MOTION_OPTIONS.to_vec();
         reg.sort_unstable();
         assert_eq!(
             reg,
-            vec!["CNT", "FINE"],
+            vec!["ACC", "CNT", "FINE", "INC", "OFFSET", "SKIP", "TOOL_OFFSET"],
             "registry must match the typed parse targets"
         );
     }

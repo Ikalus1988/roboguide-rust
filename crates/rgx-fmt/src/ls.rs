@@ -37,6 +37,65 @@ pub enum Termination {
     Other(String),
 }
 
+/// `Tool_Offset`/`Offset` 的操作数寄存器（`PR[n]` / `LR[n]` / `R[n]`，
+/// 点名 `PR[2:Home]` 同 [`PosRef`] 口径：只留数字下标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegRef {
+    /// `PR[n]`
+    Pr(u32),
+    /// `LR[n]`
+    Lr(u32),
+    /// `R[n]`
+    R(u32),
+}
+
+/// skip-motion 操作数（`Skip,LBL[n]`，可带 quick-skip 存点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkipSpec {
+    /// `LBL[n]`
+    pub lbl: u32,
+    /// quick-skip 存点（`PR[m]=LPOS|JPOS`）；`None` = 普通 `Skip,LBL[n]`。
+    pub store: Option<SkipStore>,
+}
+
+/// quick-skip 的停点存储（RUKUS 例 `PR[5]=LPOS`；真实语料实测还有 `=JPOS`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkipStore {
+    /// `PR[m]`（点名不参与，同 [`PosRef`] 口径）。
+    pub pr: u32,
+    pub kind: SkipStoreKind,
+}
+
+/// 存点表示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipStoreKind {
+    /// `=LPOS`
+    LPos,
+    /// `=JPOS`
+    JPos,
+}
+
+/// 运动语句尾段里**已结构化**的 motion-option（T-04 批次起）。
+///
+/// 口径：只有解析进这里（typed）才算被 `rgx fmt syntax-coverage` 认定；
+/// 未识别的选项原文仍留在 [`MotionStmt::rest`]，不算覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MotionOption {
+    /// `Tool_Offset`（裸形=用 TOOL_OFFSET CONDITION 设定的 PR）/
+    /// `Tool_Offset,PR[2]` / `,LR[1]` / `,R[1]`。操作数寄存器值在控制器，
+    /// `.ls` 只有下标。
+    ToolOffset(Option<RegRef>),
+    /// `Offset` / `Offset,PR[1]` —— 同上（OFFSET CONDITION 口径）。
+    Offset(Option<RegRef>),
+    /// `ACC80` —— 加减速倍率整数。**不设 0-100 裁剪**：真实产线语料实测
+    /// `ACC100`~`ACC150`（RUKUS 口径 0-500）；寄存器形态未见实样，不猜。
+    Acc(u16),
+    /// `INC` —— 增量位置修饰（位置数据当相对当前位的增量）。
+    Inc,
+    /// `Skip,LBL[3]` / quick-skip `Skip,LBL[999],PR[21:...]=JPOS`。
+    Skip(SkipSpec),
+}
+
 /// 运动语句中的位置引用：`P[n]` / `P[n:注释]` / `PR[n]` / `PR[n:注释]`。
 /// 注释不参与比较（TP 往返会丢注释），只比 `reg` + `index`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +105,7 @@ pub struct PosRef {
     pub index: u32,
 }
 
-/// 运动语句的结构化字段（P0 范围：类型/位置引用/速度/终止；尾段原文保留）。
+/// 运动语句的结构化字段（类型/位置引用/速度/终止/已拆 motion-option；尾段原文保留）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MotionStmt {
     pub motion: MotionType,
@@ -54,7 +113,10 @@ pub struct MotionStmt {
     pub pos_refs: Vec<PosRef>,
     pub speed: Speed,
     pub termination: Termination,
-    /// ACC/Offset/TA/TB 等未拆字段的原文尾段（含前导空格，保证可回写）。
+    /// 尾段里已结构化的 motion-option（按出现顺序；见 [`MotionOption`]）。
+    pub options: Vec<MotionOption>,
+    /// 未拆字段的原文尾段残段（未识别选项/`;` 等，含前导空格）。round-trip
+    /// 走 [`LsFile::raw`] 字节，这里只做残段可见性，不是回写源。
     pub rest: String,
 }
 
@@ -220,6 +282,145 @@ fn parse_pos_ref(s: &str) -> Option<(PosRef, &str)> {
     Some((PosRef { reg, index }, &s2[end + 1..]))
 }
 
+/// 大小写不敏感的前缀剥离（词表词根如 `Tool_Offset` 在真实语料里混大小写）。
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// `PR[n]` / `LR[n]` / `R[n]`（点名 `PR[2:Home]` 只留数字下标；其余内文不猜）。
+fn parse_reg_ref(s: &str) -> Option<RegRef> {
+    let (kind, rest) = if let Some(r) = strip_prefix_ci(s, "PR[") {
+        (0u8, r)
+    } else if let Some(r) = strip_prefix_ci(s, "LR[") {
+        (1u8, r)
+    } else {
+        let r = strip_prefix_ci(s, "R[")?;
+        (2u8, r)
+    };
+    let close = rest.find(']')?;
+    if !rest[close + 1..].is_empty() {
+        return None;
+    }
+    let inner = &rest[..close];
+    let idx_len = inner
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(inner.len());
+    if idx_len == 0 {
+        return None;
+    }
+    let name = &inner[idx_len..];
+    if !name.is_empty() && !name.starts_with(':') {
+        return None;
+    }
+    let n: u32 = inner[..idx_len].parse().ok()?;
+    Some(match kind {
+        0 => RegRef::Pr(n),
+        1 => RegRef::Lr(n),
+        _ => RegRef::R(n),
+    })
+}
+
+/// `Tool_Offset`/`Offset` 的操作数：裸形（用 CONDITION 设定的 PR）或 `,寄存器`。
+/// 未识别形态返回 `None` ⇒ 整个 token 留在 `rest`，不半拆。
+fn parse_opt_reg(arg: Option<&str>) -> Option<Option<RegRef>> {
+    match arg {
+        None => Some(None),
+        Some(a) => parse_reg_ref(a.trim()).map(Some),
+    }
+}
+
+/// `Skip,LBL[n]` / `Skip,LBL[n],PR[m]=LPOS|JPOS`（quick-skip）。
+fn parse_skip(arg: &str) -> Option<MotionOption> {
+    let rest = strip_prefix_ci(arg.trim(), "LBL[")?;
+    let close = rest.find(']')?;
+    let inner = &rest[..close];
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let lbl: u32 = inner.parse().ok()?;
+    let tail = rest[close + 1..].trim_start();
+    let store = if tail.is_empty() {
+        None
+    } else {
+        let t = tail.strip_prefix(',')?;
+        // 存点形态 `PR[21:Tip wear down]=JPOS`：点名可含 `=`，从最后一个 `=` 拆
+        let (pr_s, kind_s) = t.rsplit_once('=')?;
+        let pr = match parse_reg_ref(pr_s.trim())? {
+            RegRef::Pr(n) => n,
+            _ => return None,
+        };
+        let kind = if kind_s.trim().eq_ignore_ascii_case("LPOS") {
+            SkipStoreKind::LPos
+        } else if kind_s.trim().eq_ignore_ascii_case("JPOS") {
+            SkipStoreKind::JPos
+        } else {
+            return None;
+        };
+        Some(SkipStore { pr, kind })
+    };
+    Some(MotionOption::Skip(SkipSpec { lbl, store }))
+}
+
+/// 尾段 token → typed motion-option。认不出返回 `None`（原文留 `rest`）。
+fn parse_motion_option(tok: &str) -> Option<MotionOption> {
+    let (head, arg) = match tok.split_once(',') {
+        Some((h, a)) => (h, Some(a)),
+        None => (tok, None),
+    };
+    if head.eq_ignore_ascii_case("TOOL_OFFSET") {
+        return Some(MotionOption::ToolOffset(parse_opt_reg(arg)?));
+    }
+    if head.eq_ignore_ascii_case("OFFSET") {
+        return Some(MotionOption::Offset(parse_opt_reg(arg)?));
+    }
+    if arg.is_none() && head.eq_ignore_ascii_case("INC") {
+        return Some(MotionOption::Inc);
+    }
+    if arg.is_none()
+        && let Some(v) = strip_prefix_ci(head, "ACC")
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = v.parse::<u16>()
+    {
+        return Some(MotionOption::Acc(n));
+    }
+    if head.eq_ignore_ascii_case("SKIP") {
+        return parse_skip(arg?);
+    }
+    None
+}
+
+/// 拆运动语句尾段：能结构化的进 [`MotionOption`]，其余（未识别选项/`;` 等）
+/// 连原文带前导空白留在 `rest`。不重排、不改写未识别 token。
+fn parse_tail(tail: &str) -> (Vec<MotionOption>, String) {
+    let mut options = Vec::new();
+    let mut rest = String::new();
+    let b = tail.as_bytes();
+    let mut i = 0usize;
+    while i < tail.len() {
+        let ws_start = i;
+        while i < tail.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        if i >= tail.len() {
+            rest.push_str(&tail[ws_start..]);
+            break;
+        }
+        let tok_end = i + token_end(&tail[i..]);
+        match parse_motion_option(&tail[i..tok_end]) {
+            Some(o) => options.push(o),
+            None => rest.push_str(&tail[ws_start..tok_end]),
+        }
+        i = tok_end;
+    }
+    (options, rest)
+}
+
 /// 解析运动语句内容（`:` 之后的部分），失败返回 `None`。
 /// 形态：`J|L|C|A <posref>+ <speed> <term> <tail>`，posref 支持 P/PR 带注释变体。
 fn parse_motion(body: &str) -> Option<MotionStmt> {
@@ -248,13 +449,14 @@ fn parse_motion(body: &str) -> Option<MotionStmt> {
     rest = rest[sp_end..].trim_start();
     let tm_end = token_end(rest);
     let termination = parse_termination(&rest[..tm_end]);
-    let tail = &rest[tm_end..];
+    let (options, rest) = parse_tail(&rest[tm_end..]);
     Some(MotionStmt {
         motion,
         pos_refs,
         speed,
         termination,
-        rest: tail.to_string(),
+        options,
+        rest,
     })
 }
 
@@ -687,6 +889,12 @@ pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
                 x.termination, y.termination
             ));
         }
+        if x.options != y.options {
+            out.push(format!(
+                "mismatch motion[{i}] options {:?} vs {:?}",
+                x.options, y.options
+            ));
+        }
     }
     out.extend(crosscheck_positions(&a.positions, &b.positions));
     out
@@ -889,7 +1097,15 @@ P[1]{\n\
         assert_eq!(motions[1].motion, MotionType::Linear);
         assert_eq!(motions[1].speed, Speed::MmPerSec(200.0));
         assert_eq!(motions[1].termination, Termination::Cnt(100));
-        assert!(motions[1].rest.contains("ACC20"));
+        // T-04 起 `ACC20`/`Tool_Offset,PR[1]` 是 typed 字段，不再躺 `rest`
+        assert_eq!(
+            motions[1].options,
+            vec![
+                MotionOption::Acc(20),
+                MotionOption::ToolOffset(Some(RegRef::Pr(1)))
+            ]
+        );
+        assert_eq!(motions[1].rest.trim(), ";");
         assert_eq!(motions[2].motion, MotionType::Circle);
         assert_eq!(
             motions[2].pos_refs,
@@ -1014,6 +1230,144 @@ P[10]{
     #[test]
     fn rejects_non_program_text() {
         assert!(LsFile::parse("17-NOV-26 ERRALL report\n").is_err());
+    }
+
+    // ---- T-04 motion-option 批次：typed 字段逐项回归 ----
+
+    #[test]
+    fn parses_tool_offset_option_into_typed_field() {
+        // RUKUS 例是裸形；任务/真实写法还有 `,PR[n]` / `,LR[n]`。
+        let m = parse_motion("L P[2] 500mm/sec FINE Tool_Offset").unwrap();
+        assert_eq!(m.options, vec![MotionOption::ToolOffset(None)]);
+        let m = parse_motion("L P[1] 100mm/sec FINE TOOL_OFFSET,LR[1]").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::ToolOffset(Some(RegRef::Lr(1)))]
+        );
+        let m = parse_motion("L P[3] 200mm/sec FINE Tool_Offset,PR[2]").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::ToolOffset(Some(RegRef::Pr(2)))]
+        );
+        // 点名注释不参与（同 PosRef 口径）
+        let m = parse_motion("L P[3] 200mm/sec FINE Tool_Offset,PR[2:Wear]").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::ToolOffset(Some(RegRef::Pr(2)))]
+        );
+    }
+
+    #[test]
+    fn parses_offset_option_into_typed_field() {
+        // RUKUS 例：`J P[1] 50% FINE Offset`（裸形=OFFSET CONDITION 的 PR）
+        let m = parse_motion("J P[1] 50% FINE Offset").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Offset(None)]);
+        let m = parse_motion("J P[1] 50% FINE OFFSET,PR[1]").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Offset(Some(RegRef::Pr(1)))]);
+    }
+
+    #[test]
+    fn parses_acc_option_into_typed_field() {
+        // RUKUS 例 `ACC80`；真实产线语料实测有 ACC150（>100，不许裁剪）
+        let m = parse_motion("J P[1] 50% FINE ACC80").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Acc(80)]);
+        let m = parse_motion("L P[2] 200mm/sec CNT100 ACC150").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Acc(150)]);
+    }
+
+    #[test]
+    fn parses_inc_option_into_typed_field() {
+        // RUKUS 例：`J P[1] 50% FINE INC`
+        let m = parse_motion("J P[1] 50% FINE INC").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Inc]);
+    }
+
+    #[test]
+    fn parses_skip_motion_option_family_into_typed_fields() {
+        // 普通 skip（RUKUS 例）：`J P[1] 50% FINE Skip,LBL[3]`
+        let m = parse_motion("J P[1] 50% FINE Skip,LBL[3]").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Skip(SkipSpec {
+                lbl: 3,
+                store: None
+            })]
+        );
+        // quick-skip（RUKUS 例 =LPOS）
+        let m =
+            parse_motion("L P[1] 100mm/sec FINE Skip,LBL[10],PR[5:Service Position]=LPOS").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Skip(SkipSpec {
+                lbl: 10,
+                store: Some(SkipStore {
+                    pr: 5,
+                    kind: SkipStoreKind::LPos
+                })
+            })]
+        );
+        // 真实产线形态（B2 语料）：`=JPOS` + PR 点名带空格 + 与 INC 同行
+        let m = parse_motion("L P[2] 30mm/sec CNT0 INC Skip,LBL[999],PR[21:Tip wear down]=JPOS")
+            .unwrap();
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Inc,
+                MotionOption::Skip(SkipSpec {
+                    lbl: 999,
+                    store: Some(SkipStore {
+                        pr: 21,
+                        kind: SkipStoreKind::JPos
+                    })
+                })
+            ]
+        );
+    }
+
+    #[test]
+    fn unstructured_option_shapes_stay_in_rest_not_phantom_typed() {
+        // 未识别操作数不半拆：整 token 留 `rest`，不许变 typed 幻影
+        let m = parse_motion("L P[1] 100mm/sec FINE Tool_Offset,ZR[9] ACC99999").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("Tool_Offset,ZR[9]"), "{}", m.rest);
+        // ACC 溢出 u16 / 非数字尾巴 → 同样留 rest
+        let m = parse_motion("J P[1] 50% FINE ACC").unwrap();
+        assert!(m.options.is_empty());
+        assert!(m.rest.contains("ACC"), "{}", m.rest);
+    }
+
+    #[test]
+    fn motion_options_survive_parse_emit_roundtrip() {
+        // 回归安全：选项拆出 typed 后 parse → emit 仍逐字节不变（G1.1 口径）
+        let src = "/PROG OPTS\n\
+/MN\n\
+:   L P[1] 200mm/sec CNT100 ACC20 Tool_Offset,PR[1] ;\n\
+:   J P[2] 50% FINE INC ;\n\
+:   L P[3] 30mm/sec CNT0 INC Skip,LBL[999],PR[21:Tip wear down]=JPOS    ;\n\
+:   J P[4] 50% FINE Offset ;\n\
+:   L P[5] 500mm/sec FINE Tool_Offset ;\n\
+/END\n";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.to_bytes(), src.as_bytes(), "byte-identical round-trip");
+        let motions: Vec<&MotionStmt> = f
+            .statements
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StatementKind::Motion(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(motions.len(), 5);
+        assert_eq!(
+            motions[0].options,
+            vec![
+                MotionOption::Acc(20),
+                MotionOption::ToolOffset(Some(RegRef::Pr(1)))
+            ]
+        );
+        assert_eq!(motions[1].options, vec![MotionOption::Inc]);
+        assert_eq!(motions[3].options, vec![MotionOption::Offset(None)]);
+        assert_eq!(motions[4].options, vec![MotionOption::ToolOffset(None)]);
     }
 
     #[test]
