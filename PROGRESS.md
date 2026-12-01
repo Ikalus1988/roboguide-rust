@@ -176,3 +176,7 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 
 ## 进度时间线
 - 2026-12-01 18:52: 待办复核（T-06 改判为依赖数据、新增 T-07 330L efit 0.104mm 归因、b488b82→22aff69）+ 上下文判定不健康停手；交接见 handoff §二十九
+- 2026-12-01 深夜: T-07 收口 —— 330L `efit` worst 0.104153 → **0.014177mm**（超门行 460/1283 → 0/1283）；
+  真因 = 单轴族「零位」判据按角度而非按位移（J2 crank=1050mm ⇒ 0.02°=0.366mm）；
+  18 次 leave-one-out 只有剔 `m_pair_0832` 能过门；修法含**抗差拟圆 + 必报剔除行 + `efit --diagnose`**；
+  991 到位行 selrate 991/991；workspace 334 passed、fmt/clippy 绿。详见 handoff §三十。

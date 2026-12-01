@@ -25,13 +25,18 @@ use std::process::ExitCode;
 use rgx_kin::equiv_fit::{self, GATE_ORI_DEG, GATE_POS_MM};
 
 const USAGE: &str = "usage: rgx kin efit --samples <jsonl> --out <model.json> \
-    [--name <label>] [--report-only]";
+    [--name <label>] [--report-only] [--diagnose] [--top <n>]\n\n\
+  --diagnose  即使过不了门也打印逐行残差分位数（按轴族 / 按 J3 区段 / 最差 N 行），\n\
+              用于判定 worst 是「少数离群点」还是「系统性偏差」（T-07）。\n\
+              此时退出码 1 仍表示「不过门」，但报告可读。";
 
 pub fn run(args: &[&str]) -> ExitCode {
     let mut samples: Option<String> = None;
     let mut out: Option<String> = None;
     let mut name = "M-900iB/330L (S4 等效模型)".to_string();
     let mut report_only = false;
+    let mut diagnose = false;
+    let mut top = 10usize;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -58,6 +63,14 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
             "--report-only" => report_only = true,
+            "--diagnose" => diagnose = true,
+            "--top" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) if n > 0 => top = n,
+                    _ => return usage("--top needs a positive integer"),
+                }
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -95,6 +108,36 @@ pub fn run(args: &[&str]) -> ExitCode {
                  常见原因：① 单轴族覆盖的幅值太小（拟合圆的弧太短 ⇒ crank 反解不准）；\
                  ② 采样里用了两种 WPR 读法混着；③ 位姿与关节角不同源（时间戳错位）。"
             );
+            // T-07：「过不了门」必须能进一步判归因。没有这一步，`worst` 是个哑数——
+            // 它既可能是 1~2 个离群点，也可能是整片系统性偏差，两种处置完全相反。
+            if diagnose && matches!(e, equiv_fit::FitError::GateFailed { .. }) {
+                match equiv_fit::fit_diagnostic(&parsed, &name) {
+                    Ok(run) => {
+                        println!("\n=== 诊断（不判门）：{} ===", run.order.as_str());
+                        for (o, wp, wo) in &run.candidates {
+                            if wp.is_finite() {
+                                println!(
+                                    "order={}: worst pos {wp:.6} mm, worst ori {wo:.6} deg",
+                                    o.as_str()
+                                );
+                            } else {
+                                println!("order={}: 结构定不出来（跳过）", o.as_str());
+                            }
+                        }
+                        println!(
+                            "\n最差：位置 {:.6} mm、姿态 {:.6} deg（门 位置≤{}mm、姿态≤{}°）",
+                            run.worst_pos(),
+                            run.worst_ori(),
+                            GATE_POS_MM,
+                            GATE_ORI_DEG
+                        );
+                        print!("{}", run.diagnosis_text(top));
+                    }
+                    Err(e2) => eprintln!("诊断也失败：{e2}（结构定不出来，不是门问题）"),
+                }
+            } else if diagnose {
+                eprintln!("--diagnose 只适用于「过不了门」；本次失败原因不是门（{e}）");
+            }
             return ExitCode::FAILURE;
         }
     };
