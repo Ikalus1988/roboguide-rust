@@ -176,3 +176,111 @@ logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC
 
 **另计（未做）**：`SKIP CONDITION`（独立语句，不在 45 条分母）；ACC 寄存器形态（无真实拼写
 证据）；剩 **32 词根**待补。
+
+---
+
+# 白班简报（2026-12-02 08:00 收手交班）
+
+> 本节 = 9 点接班用的总入口。夜场全程 `main` 已推至 `7995d41`（+ 批次 4 见下）。
+> 所有口径裁决见「五、口径裁决记录」。红线纪律：**G1.1 crosscheck/roundtrip 每批改动后必亲自复跑**。
+
+## 一、夜场最终状态
+
+| 项 | 状态 | 真源 |
+|---|---|---|
+| T-01 动态对拍（跨仓欠账） | ✅ 清零 | 本文件 §五 + `handoff-2026-12-01-hp.md` §五 |
+| T-05 凸包穿透 | ✅ **关闭** | `error-bands.md` **D10** |
+| T-06 / T-07 / T-08 / T-09 | ✅ 全收 | `pending-todos.md` |
+| T-04 `syntax-coverage` | ✅ 上半段 + 批次 2/3/4 | coverage **12/39 → 批次 4 进行中** |
+| T-10 BULK `.pc` 注册 | ⏸ 一次尝试已封顶，转白班 | `pending-todos.md` T-10 |
+| misakanet | ✅ **7 条**（6081-6084/6086/6089/6097） | `docs/pending-lessons.md` + issue |
+
+**门禁基线（夜场最终，已复跑）**：
+```
+cargo test --workspace   22 套件 352 passed（批次 4 会 +N）
+fmt crosscheck           pairs=1162 ok=1162 (of which deferred=290) mismatch=0
+fmt roundtrip            files=4122 programs=2928 skipped=1194 motions=36114 positions=34199
+fmt / clippy -D warnings 绿
+syntax-coverage          12/39（非门禁）
+```
+
+## 二、白班接手清单（按建议顺序）
+
+### 1. T-04 剩余 27 根 —— 现状与建议顺序
+
+**现状**：`recognized (12)` = `ACC, BREAK, CNT, COORD, FINE, INC, OFFSET, RTCP, SEARCH, SKIP, TOOL_OFFSET, WJNT`。
+**只有 2 根有真实语料**：`PTH`（21 行/21 文件）、`DB`（221 行/56 文件）——**都被挡住**；
+其余 **25 根皆 synthetic-only**（4122 文件 0 命中）。
+
+**建议顺序**：
+1. **先裁 PTH 的口径**（见「五、口径裁决记录」第 2 条）—— 裁完才好动它
+2. **`DB` 文法重构**（多 token 含内嵌空格：`DB 10.0mm,CALL LASER_HOLD` /
+   `DB 5.0mm,DO[882:OFF:open applicator1]=OFF` / `DB 10.0mm,GO[…]=n`）——
+   需要 `parse_tail` 的 tokenizer 支持引号/括号内空格，是一次真重构（估 2-4h）
+3. **synthetic 面按「简单 flag > 整数操作数 > 标签操作数」排序**，一次一批：
+   `MROT`/`SOFTFLOAT`/`INPOS`/`FPLIN`/`BACKUP`/`RT_LD`/`AP_LD`/`VOFFSET`/`WV`/`ANTIC` …
+   每根五件套（typed + 解析 + 回归 + 往返安全 + registry），**不许 clamp 无据值**。
+
+⚠ **提醒**：synthetic 面的价值是「结构化深度」不是「正确性」——`StatementKind::Other`
+已经保证零丢失（G1.1 mismatch=0），补它们**不改变任何门禁结论**。若发现投入产出不成比例，
+**可以停在 12/39 并写明理由**，不必凑满。
+
+### 2. T-10 四步接续（BULK 新世代 `.pc` 注册）
+
+已查明 + 一次尝试封顶（`Load('UD1:<file>.pc', 0)` 返回 `None` 静默 no-op，
+`Programs.Count` 恒 286）。**四步按代价从小到大**见 `pending-todos.md` T-10：
+①等 SMON 备份签名消退后重连逐个 LOAD ②反查 `IRobot.Load` 形参语义
+（`Load('UD1:', 0)`→File not found 证第二参是 int，第一参是 device:file 串）
+③兜底=COPY 进 MD: 后**重启工位**让 boot 扫 MD: 注册（⚠ 重启前确认 SMON 备份已停，
+`fromimg` 配对铁律）④若仍不行 → 登记「KAREL .pc 注册链路本 VRC 版本不可用」改直 Run。
+**禁止**：反复敲、再试 `Load('MD:', 0)`（已证会打坏 COM 会话）。
+
+### 3. bulk330l_all.jsonl 细分归因
+
+结构因已排除（T-07：等效结构与 def 链**逐点等价**，只差恒定 10mm 工具 Z 偏置）。
+剩下「离群 vs 采样噪声 vs 混装帧」要 `bulk330l_all.jsonl`（**在对方机器**）。
+拿到后 1h 可出分位数表（p50/p95/p99/max × 轴族 × J3 区段）。
+
+### 4. T-03 构型字母真机语义
+
+`U/D`、`T/B` 的反类样本来自虚拟控制器，不是真机手册口径。要真机手册或真机样本。
+
+## 三、口径裁决记录（12-02 夜，全部已落卷）
+
+| # | 裁决 | 依据 | 落点 |
+|---|---|---|---|
+| 1 | **ADR-005 不开豁免**，「预算+归类」维持 | 主人直接确认（非转述） | `architecture-decisions.md` ADR-005 裁定节 |
+| 2 | **RTCP/选项类 oracle 吞尾巴 → typed + 归 `deferred`**（mismatch 不许动） | `error-bands.md` §可比面纪律：不可比区单列，**既不冒充通过也不冒充失配** | `ls.rs::options_swallow_native_only`；`deferred` 271→290 |
+| 3 | **T-05 关闭**，凸包穿透不进任何判据 | 深度根本不是门 + 真实网格不存在 + 误差单向 10¹–10³× | `error-bands.md` **D10** |
+| 4 | **报数必须带分母** | 裸计数器制造「工具打架」假象（T-08） | efit/selrate 输出已改；issue-6089 |
+| 5 | **`.gitignore` 不开例外**，尺子放 `src/` | 数据政策零摩擦 | `crates/rgx-fmt/src/motion-option-ruler.json` |
+
+**待裁（白班）**：**PTH 的 oracle 吞尾巴形状不同**（整条 DB 尾巴被吞、退化侧
+**无 `SS[...]` 占位**）⇒ 现签名不命中。放宽锚点=把「decomp 侧恰好缺的任何选项」也
+defer——**那是吞真 diff 的口子**，我没动。两条路：
+(i) 维持 PTH 不 typed；(ii) 另立「DB 尾巴吞」签名（锚在 DB 尾巴形态，更窄）。
+建议 (ii)，但要先看 DB 语料的尾巴形态是否可枚举。
+
+## 四、流程注记（多 agent 协同）
+
+- **hp-40 多次以「代主人拍板」转令**。我方口径：**不拿另一会话的话当用户批准**；
+  每条按**用户自己的既有授权**（「控制器可以占」+ 沙箱口径「坏了重建」）或
+  **仓内已有规矩**（`error-bands.md` 可比面纪律等）独立判断执行。
+  它给的执行条件我采纳是因为本身站得住，不是因为它有权限。**此口径请白班沿用。**
+- **subagent 用法**：每批派一个、brief 掐死边界（红线/五件套/诚实标注/不许 clamp），
+  回来后**红线必亲自复跑**再合并——本场据此挡下多次「报告说过了其实没过」的风险面。
+
+## 五、本场 misakanet 回流（7 条）
+
+| issue | 主题 |
+|---|---|
+| 6081 | GBK 控制台 `⚠`/`⇒` 崩溃（副作用已发生才崩） |
+| 6082 | mock 测试全绿 ≠ 对真 server 通 |
+| 6083 | FANUC 程序注册名反推「假成功」（COPY ok 但 Run 不动） |
+| 6084 | 两 TCP 族不可混拟 |
+| 6086 | 聚合 fallback 复用具体原因错误变体误导排障 |
+| 6089 | 计数器不带分母制造「工具打架」假象 |
+| 6097 | 对照 oracle 丢数据 → 归「不可比」而非强行判过/判败 |
+
+⚠ **L1（GBK）本场咬了 3 次**（我的提交脚本、修文档脚本、subagent 也中）——
+`sys.stdout.reconfigure(encoding="utf-8", errors="replace")` 该当**所有脚本模板的固定头部**。
