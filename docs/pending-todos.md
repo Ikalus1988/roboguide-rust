@@ -12,6 +12,7 @@
 | ~~P2~~ | ~~T-07~~ | ~~330L 复核 J4 修复后等效结构残差 0.104mm 归因~~ | ✅ **12-02 已收：结构等价（差恒定 10mm 工具偏置），非结构性** | — |
 | ~~P2~~ | ~~T-06~~ | ~~本地 `model_*.json` 按 J4 链修复重拟~~ | ✅ **hp 侧 12-01 已收**：预设被数据推翻（参数不变、补域块） | — |
 | P3 | T-08 | `branch_flip_rows=70`（def 链）的来源：数据导出分支 vs 检测器阈值 | 本机可做 | 1h |
+| ~~P3~~ | ~~T-09~~ | ~~`efit` 的 `NoZeroPose` 误导性报错~~ | ✅ **12-02 已收**：拆出 `AllCandidatesFailed`，`NoZeroPose` 只剩真缺零位（`dde6688`） | — |
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/40；E1→E2 已写回 decision-queue） | — |
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
 | P3 | T-04 | ADR-004 条款③ `rgx fmt syntax-coverage` | 无阻塞，优先级最低 | 1 天 |
