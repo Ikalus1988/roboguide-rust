@@ -142,9 +142,22 @@ def main() -> int:
         tmp_py.unlink()
 
         print("\n== 3 ⑨ 基准 ref 不存在时，不许说「都带了 Refs」")
-        # 制造一个「本轮改了 crates」的局面：把 BASE 指到较早的提交
-        old = git("rev-list", "--max-parents=0", "HEAD").strip()  # 根提交，必然存在
-        out2 = run_preflight({"BASE": old, "BASE_HINT": "deadbeefdeadbeef"})
+        # 制造「本轮改了 crates」：**临时新建一个 crates 下的文件**（未提交即算改动）。
+        # ⚠ 不要用「拿较早的提交当 BASE」—— CI 的 actions/checkout 默认
+        #   `fetch-depth: 1`（浅克隆），`git rev-list --max-parents=0 HEAD` 会直接
+        #   返回 HEAD ⇒ 没有任何 crates 改动 ⇒ ⑨ 根本不进被检分支，判据失效。
+        #   （在干净浅克隆里实测踩到：本地深历史把这个缺陷掩盖了。）
+        probe_crate = REPO / "crates" / "rgx-cli" / "src" / "_tmp_refs_probe.rs"
+        probe_crate.write_text("// 仅用于 preflight Refs 判据的临时文件\n", encoding="utf-8")
+        rel_probe = "crates/rgx-cli/src/_tmp_refs_probe.rs"
+        try:
+            # ⚠ 必须 `add -N`（intent-to-add）：`git diff --name-only HEAD` **不含未跟踪文件**，
+            #   光新建文件不会进 `changed`，⑨ 就仍不进被检分支（本轮实测踩到）。
+            git("add", "-N", rel_probe)
+            out2 = run_preflight({"BASE": "HEAD", "BASE_HINT": "deadbeefdeadbeef"})
+        finally:
+            git("reset", "-q", "--", rel_probe, check_ok=False)
+            probe_crate.unlink(missing_ok=True)
         check(
             "BASE_HINT 不存在 ⇒ 报「无法判定」",
             "无法判定" in out2 and "Refs" in out2,
