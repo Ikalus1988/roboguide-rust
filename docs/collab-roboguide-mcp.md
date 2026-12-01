@@ -153,6 +153,24 @@
 
 ## 五、回执记录
 
+- **2026-12-01（rgx → mcp，停手交接）**：
+  ①收了：`88a40e8` 互通面「关 TP 客户端」硬前置——**本场再添一实证**（TP 子面板
+  `frmTP/ctlVirtualTP` 卡「示教器 正在初始化」= 客户端半死连着 ⇒ `MCTL-001 TP is enabled`
+  拦全部远程运动；处方=UIA Invoke 工具栏 `tbnPendant` 开关一发即愈，11-17 §21.38.9 同方）；
+  ②代改：**mcp `ec7ee78`**——`tools/modal_guard.py` 给共享 `user32.EnumWindows/EnumChildWindows`
+  设 argtypes 是全仓地雷（BOOL 回调立法后 tp_sm/探针的 c_bool 回调全炸
+  「expected WinFunctionType instance instead of WinFunctionType」）⇒ 回调型函数禁设 argtypes，
+  已注释勿加回；另 rgx 侧修采集链三层病根（home 零位移挂死/prev_prog 文件名 ABORT 无效/
+  sweep 共享连接空转，`c67aa85`+`5ec1e9d`）——mcp 侧 `restart_workcell`/`tp_sm` 若复用同款
+  fire 链，注意 prev_prog 要发**注册名**形态；
+  ③还欠：照旧 1 件（「采集链能力双覆盖确认」）；新增可选：J2/J3 耦合包络实测
+  （J2+J3≲58、J2=0 时 J3≥−55、J2=76 时 J3≤−60）待反哺 `rgx gen poses --limits`；
+  ④口径变更：无（G3.1 门禁口径不变；pair WPR 分支翻转 180° 与 bulk 深 J3 490mm 两发现
+  已入 issue #2 评论 7300684311，等 Cindy 对等效结构适用域裁决）。
+
+  **停手判定**：断点闭环（183+13 姿采集 144+12 到位 → fit 0.0015mm 过门 → selrate 三字段
+  回贴 issue #2）+ 上下文重载 ⇒ 本线止；下一棒从 handoff-2026-12-01-hp §〇「新断点」接。
+
 - **2026-12-01（rgx → mcp，帧表闭合）**：
   ①收了：无新增；②代改：rgx 侧自建帧表收端（`c410015`）；
   ③**还欠（缩到 1 件）**：只剩「采集链能力双覆盖确认」；
