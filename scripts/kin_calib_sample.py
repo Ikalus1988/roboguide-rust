@@ -749,7 +749,7 @@ def _http_prgstate(host: str, port: int, timeout: float = 8.0) -> str:
     return re.sub(r"<[^>]+>", " ", body)
 
 
-def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
+def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> tuple[int, list[str]]:
     """开局清扫：**读 PRGSTATE → ABORT 一切非内置的活跃任务**。
 
     为什么必须（2026-11-28 本机实测，两次踩坑）：
@@ -785,7 +785,7 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
         if log is not None:
             log.append(f"prgstate read ERR {str(e)[:80]}")
     # 2) 内置任务不碰
-    builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM"}
+    builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM", "SWAXTSK1", "SGUIFTSK"}
     targets = [t for t in dict.fromkeys(tasks) if t.upper() not in builtin]
     # 3) 名单兜底：把本批程序名也带上（PRGSTATE 读不到时至少清本批）
     targets += [p for p in prog_names if p not in targets]
@@ -796,7 +796,10 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
     try:
         rgx_com.init()
         try:
-            n = _channel_for(None).abort(targets)
+            # ⚠ fresh 连接（2026-12-01）：批内共享连接会被 fire 线程的
+            # CoInitialize/CoUninitialize 抖死（「对象没有连接到服务器」）⇒
+            # sweep 的 ABORT 全变静默空转（aborted 0、挂尸照旧）。
+            n = _channel_for(None, fresh=True).abort(targets)
             # 清扫后的 RESET：清掉被 ABORT 留下的错误态（否则下一个 MOVE 直接 INTP-313）
             controller_reset(None)
         finally:
@@ -804,10 +807,20 @@ def sweep_abort(prog_names: list[str], log: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001
         if log is not None:
             log.append(f"sweep ERR {str(e)[:60]}")
+    # 杀后复查：杀不掉就是杀不掉——如实报残余，由调用方决定停批
+    # （2026-12-01 教训：HOME000 挂尸 sweep 报 aborted 0 却照跑 183 站连坐）。
+    residual: list[str] = []
+    try:
+        body2 = _http_prgstate("127.0.0.1", port)
+        for mm in re.finditer(pat, body2):
+            if mm.group(1).upper() not in builtin:
+                residual.append(mm.group(1))
+    except Exception:  # noqa: BLE001
+        pass
     if log is not None:
-        log.append(f"swept {n} tasks (prgstate active: {tasks})")
-    print(f"sweep: aborted {n} stale tasks（PRGSTATE 活跃任务 {tasks}）", flush=True)
-    return n
+        log.append(f"swept {n} tasks (prgstate active: {tasks}) residual={residual}")
+    print(f"sweep: aborted {n} stale tasks（PRGSTATE 活跃任务 {tasks}） residual={residual}", flush=True)
+    return n, residual
 
 
 _DIAG_RE = re.compile(r"(MOTN-\d+|INTP-\d+|DIAG-\d+|SRVO-\d+|MCTL-\d+|MCR-\d+)")
@@ -1033,10 +1046,14 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
     # 开局清扫：上一轮/上一次会话残留的 PAUSED 任务会**占住运动组**
     # ⇒ 不清的话，后面每一站都会 INTP-313 + PROG-040（看着像控制器坏了）。
     sweep_log: list[str] = []
-    sweep_abort(pose_ids(todo), sweep_log)
+    _n0, _res0 = sweep_abort(pose_ids(todo), sweep_log)
+    if _res0:
+        # 杀不掉还硬跑 = 整批连坐（2026-12-01：HOME000 挂尸 aborted 0 照跑 183 站全灭）。
+        print(f"[FATAL] 开局清扫后仍有挂尸任务 {_res0} ⇒ 停批（先人工/工具清掉再跑）", flush=True)
+        return 5
     def active_tasks() -> list[str]:
         """PRGSTATE 里处于 PAUSED/RUNNING 的任务名（不含内置任务）。"""
-        builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM"}
+        builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM", "SWAXTSK1", "SGUIFTSK"}
         try:
             body = _http_prgstate("127.0.0.1", _web_port())
         except Exception:  # noqa: BLE001
@@ -1086,7 +1103,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         「目标程序已经不在跑 ⇒ 控制器拒了这次运动」⇒ 若把「PRGSTATE 读失败」
         当成「没有任务」⇒ 会把**正在运动**的站误判成失败 ⇒ 白白重试。
         """
-        builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM"}
+        builtin = {"USR_EVT2", "PSCOLD", "SYRSRUTL", "ATSHELL", "SWIMSET", "SYSTEM", "SWAXTSK1", "SGUIFTSK"}
         try:
             body = _http_prgstate("127.0.0.1", _web_port())
         except Exception:  # noqa: BLE001
@@ -1161,13 +1178,19 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
         t_wait = time.time() - t_pre
         arrived, rb, good_rb = False, None, None
         tp_enabled = False
+        sweep_fatal = False
         for attempt in range(1, 5):
             # **每站前都清扫**：上一站若卡在 PAUSED（占着运动组），后面全灭。
             # 只在开局清一次是不够的（2026-11-28 实测：93 站里只有 2 站到位，
             # 全卡在第一个 PAUSED 之后）。这里只清「非内置的活跃任务」。
             # ⚠ 清扫要 ~8s ⇒ 只在**上一站没到位**时清（正常连拍时运动组是空的）。
             if attempt == 1 and prev_failed:
-                sweep_abort([], None)
+                _n_sw, _res_sw = sweep_abort([], None)
+                if _res_sw:
+                    print(f"[FATAL] 挂尸任务清不掉 {_res_sw} ⇒ 停批（不清而跑=整批连坐，2026-12-01）",
+                          flush=True)
+                    sweep_fatal = True
+                    break
             # **每站前先回零位**：从「伸展/奇异」姿态出发，控制器会拒绝运动
             # （INTP-313，无其它错误信息）⇒ 看着像「程序不对」，实际是
             # 「起点姿态走不通」。零位永远可达 ⇒ 先回零位再进目标。
@@ -1199,6 +1222,13 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                 home_fired = True
                 if j0 and all(abs(a - b) <= 0.05 for a, b in zip(j0, home)):
                     print("  [home] 已在零位 ⇒ 跳过回零位（零位移 MOVE 会挂死占组）", flush=True)
+                    home_fired = False
+                elif not j0:
+                    # ⚠⚠ **读不到回读 ⇒ 也不许发回零位**（2026-12-01 批 0/183 根因）：
+                    # 预热期 readback 暂不可用时照旧发射 ⇒ 若机器人恰在零位 ⇒
+                    # 零位移挂死 + 组锁连坐全批。home 只是辅助 ⇒ 「不知道」时
+                    # 不发才是安全侧。
+                    print("  [home] 回读未知 ⇒ 跳过回零位（防零位移挂死，安全侧）", flush=True)
                     home_fired = False
                 if home_fired:
                     home_name = f"{_HOME_POSE}{home_seq % _HOME_COPIES:03d}"
@@ -1237,7 +1267,7 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
                     # `tp_name(home_name)` 是控制器注册名 —— 只杀一个会留下占运动组的那个
                     # （2026-11-30 实测）。走通道层，编排层不再碰 `KCL`。
                     try:
-                        _channel_for(None).abort([home_name, tp_name(home_name)])
+                        _channel_for(None, fresh=True).abort([home_name, tp_name(home_name)])
                     except Exception:  # noqa: BLE001
                         pass
                     # ⚠ 光 ABORT 清不掉挂死在 MOVE 的任务（2026-12-01 实录：HOME000
@@ -1370,8 +1400,8 @@ def run_all(r, only: str | None, dataset: Path | None = None, max_n: int | None 
             # [122.8, 58.8, -58.8, …] 这种上一站的中途姿态）。
             # ⇒ 换站前连续两次回读一致（= 已静止）才继续。
 
-        # ⚠ **TP 使能 ⇒ 停批**（见上）：剩下每一站都会被同样地拒 ⇒ 不再浪费时段
-        if tp_enabled:
+        # ⚠ **TP 使能 / 清扫失败 ⇒ 停批**（见上）：剩下每一站都会被同样地拒 ⇒ 不再浪费时段
+        if tp_enabled or sweep_fatal:
             break
 
         # 下一站是否需要回零位：这一站没到位 ⇒ 起点可疑 ⇒ 先回零位
