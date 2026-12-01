@@ -15,8 +15,10 @@
 | P3 | T-04 | ADR-004 条款③ `rgx fmt syntax-coverage`（RUKUS 45 选项当尺子） | 无阻塞，优先级最低 | 1 天 |
 | P3 | T-05 | 凸包穿透深度（`ConvexPolyhedron` 近似） | 先评估「凹面被凸包住」误差是否可接受 | 待评估 |
 
-> 并发前提：T-01 要独占控制器；其余全部**离线可做**，可与 roboguide-mcp 的会话并行 ——
-> 并发规则见 [`docs/agent-sop.md` §3](agent-sop.md) 与 `scripts/rg_lease.py`。
+> 并发前提：T-01 要独占控制器；其余全部**离线可做**，可与 roboguide-mcp 的会话并行。
+> **规则已落地为闸门**（不再是约定）：`calib_channel.run()/abort()` 会先要运动租约，
+> 拿不到就抛 `LeaseDenied`；`preflight` ⑪ 每次开工/收尾打印租约状态。
+> 见 [`docs/agent-sop.md` §3.1/§3.1.1](agent-sop.md) 与 `scripts/rg_lease.py`。
 
 ---
 
@@ -31,7 +33,8 @@
   `unlock_http_kcl()`（清 `[HTTPKCL] CMDS`，可 restore）。
 
 **卡在哪**：要机器人真的动。同机只有一台活着的虚拟控制器（`ConnectEx("localhost")` 连的就是它）
-⇒ **必须独占**，且开工前扫 `services.txt` mtime + 用 `scripts/rg_lease.py` 拿租约。
+⇒ **必须独占**：开工前扫 `services.txt` mtime，然后**直接开跑**即可 ——
+`run()` 会自动认领运动租约（别人占着就抛 `LeaseDenied`，一条命令都不发）。
 
 **怎么算做完**（四条，缺一不可）：
 1. **同一批姿态**（≥5 个，含一个腕部大角、一个 J2/J3 组合）过 COM 通道与 mcp 通道，

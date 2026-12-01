@@ -63,6 +63,29 @@ python scripts/rg_lease.py release --owner cindy
 `motion` 未到期=独占、**文件坏了/缺字段=「无法判定」**（不许当空闲）。
 **到期不等于对方停了** ⇒ 接手前必须重扫 `services.txt` mtime 与进程（`status` 会一并打印）。
 
+### 3.1.1 闸门不是"约定"，是**强制**（2026-12-01 落地）
+
+`calib_channel.run()` / `abort()`（COM 与 mcp 两个实现）在**碰控制器之前**先
+`ensure_motion_lease()`：
+
+- 别人占着 ⇒ 抛 `LeaseDenied`，**一条命令都不发**（判据见下）；
+- 租约文件坏 / 无法判定 ⇒ 同样抛（**无法判定 ≠ 空闲**）；
+- 空闲/已过期 ⇒ 认领（进程内幂等，`atexit` 释放），并把租约写进数据目录；
+- 读（`readback()`）**不设闸门** —— 多会话同时读是安全的。
+
+显式退出：`RGX_LEASE=off`（单会话/离线自测；日志会写"租约已关闭"）。
+
+**实测证据（2026-12-01，本机）**：
+
+| 判据 | 结果 |
+|---|---|
+| 两个会话**同时读**（COM + mcp 并行线程） | 都成功；关节差 **1.2e-5°**、cfg 一致、`frame_ctx` mcp 有而 COM 无 |
+| 伪造他人 `motion` 租约后跑 `ComChannel.run()` | `LeaseDenied`，且 **`win32com` 全程未被导入** ⇒ 连 COM 连接都没建 |
+| 第二个会话 `rg_lease take` | 拒绝（rc=1），`status` 报 `held` |
+| 清理后 `status` | 空闲（rc=0） |
+| 回归 | `test_channel_lease.py` 8 条（把闸门换成 no-op ⇒ **5 条立刻红**） |
+| `preflight` ⑪ | 每次开工/收尾都打印租约状态（空闲/被占/无法判定 三态） |
+
 ### 3.2 什么时候**不用**租约（读与离线）
 
 | 动作 | 要独占吗 | 为什么 |

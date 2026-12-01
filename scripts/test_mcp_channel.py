@@ -33,6 +33,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# 运动租约：本文件不测租约本身（另有 test_channel_lease.py）⇒ 关掉闸门，
+# 免得单元测试去动本机真实租约文件（`D:\roboguide-rust-data\controller_lease.json`）。
+import os  # noqa: E402
+os.environ.setdefault("RGX_LEASE", "off")
 import calib_channel as cc  # noqa: E402
 
 

@@ -8,7 +8,7 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 8765,
+    "lines": 8876,
     "measured_at": "2026-12-01"
   },
   "attribution": {
@@ -72,8 +72,8 @@
     {
       "file": "calib_channel.py",
       "class": "channel-adapter",
-      "delta": 353,
-      "reason": "采集链通道层（COM 一份 + roboguide-mcp 一份）；2026-12-01 加 McpChannel 与接口判据",
+      "delta": 464,
+      "reason": "采集链通道层（COM 一份 + roboguide-mcp 一份）；2026-12-01 加 McpChannel 与接口判据；2026-12-01 加运动租约闸门（run/abort 前置，多会话并发协调）",
       "repaid_by": "搬迁完成后删掉 ComChannel 与 rgx_com.py，本文件随通道一起收敛"
     },
     {

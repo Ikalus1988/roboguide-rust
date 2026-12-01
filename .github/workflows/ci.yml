@@ -174,4 +174,9 @@ jobs:
           echo "--- controller lease state machine ---"
           python scripts/test_lease.py
 
+          # 租约闸门（2026-12-01）：别人占着运动位时，`run()`/`abort()` 必须在
+          # **碰控制器之前**就被拦住（判据不是"抛了异常"，而是 `conn_factory` 0 次调用）。
+          echo "--- motion lease gate (blocks before touching the controller) ---"
+          python scripts/test_channel_lease.py
+
           echo "gate scripts smoke OK"

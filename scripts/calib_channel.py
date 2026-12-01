@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
@@ -244,6 +245,8 @@ class ComChannel:
         6. `SET VAR $RMT_MASTER=1` —— 否则 RUN 被 UOP/NETWORK 挡
         → 等 3.0s（**1.5s 实测不够**，间歇性 `PROG-040`）→ `Run(-1,1,0)`
         """
+        # 让机器人动之前先拿运动租约（同机多会话的唯一闸门；拿不到就抛）
+        ensure_motion_lease(purpose=f"ComChannel.run({prog_name})")
         log: list[str] = []
         r2 = self._conn_factory()          # ← 每次新建（见类 docstring）
         try:
@@ -287,6 +290,8 @@ class ComChannel:
         """按注册名 ABORT（一条连接做完；每站新建既慢又容易失败）。"""
         if not names:
             return 0
+        # ABORT 也是执行类动作（会中止正在跑的任务）⇒ 同样要有运动租约
+        ensure_motion_lease(purpose="ComChannel.abort")
         r = self.connect()
         n = 0
         for name in dict.fromkeys(names):
@@ -416,6 +421,110 @@ def diag_codes(lines: list[str]) -> list[str]:
 #     并且本机工位 `RGX330L_HT01` 的控制台 KCL 是**死壳**，执行类命令要先
 #     `unlock_http_kcl()`（= mcp 的 `unprotect_http_kcl`，会清 `[HTTPKCL] CMDS`）。
 #     ⇒ `run()` 在没解锁时会**明确报错指向这个动作**，不静默降级。
+
+
+# ---------------------------------------------------------------------------
+# 运动租约（多会话并发协调）—— 2026-12-01
+# ---------------------------------------------------------------------------
+#
+# 为什么放在**通道层**：`run()` 是唯一"让机器人动"的动作；把闸门放在这里，
+# 任何调用方（`kin_calib_sample.py` / 新脚本 / mcp 通道）都绕不过去。
+#
+# 规则（`docs/agent-sop.md` §3.1）：**读到可以并行，动必须独占**。
+# 同机只有一台活控制器（`ConnectEx("localhost")` 连的就是它），两个会话同时发运动
+# ⇒ 互相中止、到位判据失效（看起来像"姿态不可达"）。
+#
+# 拿不到租约就**不许发运动**（抛 `LeaseDenied`）；"无法判定"（租约文件坏）同样不许发
+# —— 与 preflight 的三态纪律同源：默认分支绝不能是"放行"。
+#
+# 显式退出：`RGX_LEASE=off`（单会话/离线自测用；会在日志里说清"租约已关闭"）。
+# 租约文件路径见 `rg_lease.py`（`$RGX_LEASE_FILE`，缺省在数据目录，不入库）。
+
+
+class LeaseDenied(RuntimeError):
+    """运动租约拿不到（别人占着 / 无法判定 / 文件坏）⇒ 不许发运动。"""
+
+
+_LEASE = {"taken": False, "owner": None, "minutes": 60}
+
+
+def _rg_lease_module():
+    """按文件路径加载 `rg_lease.py`（不假设当前工作目录）。"""
+    import importlib.util
+    import sys
+
+    mod_path = Path(__file__).resolve().with_name("rg_lease.py")
+    if "rg_lease" in sys.modules:
+        return sys.modules["rg_lease"]
+    spec = importlib.util.spec_from_file_location("rg_lease", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    sys.modules["rg_lease"] = mod
+    return mod
+
+
+def ensure_motion_lease(owner: str | None = None, purpose: str = "channel.run",
+                        minutes: int | None = None) -> bool:
+    """拿运动租约。返回 True=本次真正认领了；False=已持有/显式关闭。
+
+    **幂等**：同一进程只认领一次（`run()` 会被调很多次）。
+    """
+    import atexit
+    import os
+
+    if (os.environ.get("RGX_LEASE") or "").strip().lower() in ("off", "0", "no"):
+        if not _LEASE.get("noted_off"):
+            print("note: RGX_LEASE=off ⇒ 不取运动租约（只在确认没有别的会话动控制器时用）",
+                  flush=True)
+            _LEASE["noted_off"] = True
+        return False
+    if _LEASE["taken"]:
+        return False
+
+    lease = _rg_lease_module()
+    owner = owner or os.environ.get("RGX_LEASE_OWNER") or "rgx-channel"
+    minutes = int(minutes or os.environ.get("RGX_LEASE_MINUTES") or _LEASE["minutes"])
+    doc, err = lease.read_lease()
+    if err:
+        raise LeaseDenied(f"租约文件读不出来（{err}）⇒ **无法判定**，不许发运动；"
+                          f"先人工确认控制器没人在用（改 {lease.LEASE_FILE}）")
+    state, why = lease.lease_state(doc)
+    if state == "held":
+        raise LeaseDenied(f"控制器被别的会话占着：{why} ⇒ 不许发运动。"
+                          "确认对方已收工后 `python scripts/rg_lease.py status` 再看；"
+                          "或等租约到期（**到期不等于对方真停了**，接手前要重扫进程）")
+    if state == "bad":
+        raise LeaseDenied(f"租约状态无法判定：{why} ⇒ 不许发运动")
+    now = lease._utcnow()
+    lease.write_lease({
+        "owner": owner,
+        "mode": "motion",
+        "purpose": purpose,
+        "taken_at": lease._iso(now),
+        "expires_at": lease._iso(now + __import__("datetime").timedelta(minutes=minutes)),
+        "host": __import__("socket").gethostname(),
+        "note": "通道层 run() 自动认领（多会话并发协调）；到期视为空闲",
+    })
+    _LEASE.update(taken=True, owner=owner, minutes=minutes)
+    atexit.register(release_motion_lease)
+    print(f"controller lease: taken by {owner} for {minutes} min（别人此时不能动控制器）",
+          flush=True)
+    return True
+
+
+def release_motion_lease() -> None:
+    """释放本进程认领的租约（幂等；不是自己认领的就不动）。"""
+    if not _LEASE.get("taken"):
+        return
+    try:
+        lease = _rg_lease_module()
+        doc, err = lease.read_lease()
+        if not err and doc and doc.get("owner") == _LEASE.get("owner"):
+            lease.LEASE_FILE.unlink()
+            print(f"controller lease: released（{_LEASE.get('owner')}）", flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+    _LEASE["taken"] = False
 
 
 class McpTransport(Protocol):
@@ -642,6 +751,7 @@ class McpChannel:
         已知前置：本工位控制台 KCL 是死壳 ⇒ 执行类命令要么先 `unlock_http_kcl()`，
         要么先把 KCL 设备修好；否则 `run_kcl` 会回"执行类被审查"。
         """
+        ensure_motion_lease(purpose=f"McpChannel.run({prog_name})")
         log: list[str] = []
         reg = _tp_registered_name(run_name or prog_name)
         cmds = [f"ABORT {prog_name}"]
@@ -683,6 +793,7 @@ class McpChannel:
         """按注册名 ABORT（与 COM 侧同口径：异常不抛，只数成功条数）。"""
         if not names:
             return 0
+        ensure_motion_lease(purpose="McpChannel.abort")
         self.connect()
         n = 0
         for name in dict.fromkeys(names):

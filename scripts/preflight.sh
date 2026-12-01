@@ -407,6 +407,27 @@ if [ "$CLOSING" = "1" ]; then
         note "缺 docs/handoff-$DATE_SH.md（SOP §7：文件按**当日**日期；跨零点要拆）"
     fi
 
+    sec "⑪ 控制器租约（同机多会话并发；动之前必须独占）"
+    # 为什么放这里：`calib_channel.run()/abort()` 现在**强制**要运动租约，
+    # 拿不到就抛 `LeaseDenied`。开工前不看一眼，就会在第一次摆姿时才发现"别人占着"。
+    # CI 上没有控制器/没有 python ⇒ 只报「无法判定」，绝不当成"空闲"。
+    if [ -z "$pycmd" ]; then
+        note "**无法判定** 控制器租约（本机没有 python3/python）"
+    elif [ ! -f scripts/rg_lease.py ]; then
+        note "**无法判定** 控制器租约（缺 scripts/rg_lease.py）"
+    else
+        lease_out=$("$pycmd" scripts/rg_lease.py status 2>&1)
+        lease_rc=$?
+        printf '%s
+' "$lease_out" | sed -n 's/^活着的工位/  活着的工位/p;s/^租约状态/  租约状态/p'
+        case "$lease_rc" in
+            0) ok "租约空闲（可以认领后开始摆姿）" ;;
+            1) note "**租约被别人占着** ⇒ 只能读，不许发运动/执行类命令（详见上面一行）" ;;
+            2) note "**无法判定** 租约状态（文件坏/读不到）⇒ 不许据此开工，先人工确认" ;;
+            *) note "**无法判定** 租约状态（rg_lease.py 退出码 $lease_rc）" ;;
+        esac
+    fi
+
     # 推进检查点（见 ⑧ 的说明）：只有**没有硬缺失**时才推进，
     # 否则带着问题往前挪会让下一轮看不到这批改动。
     if [ "$GIT_OK" = "0" ]; then
