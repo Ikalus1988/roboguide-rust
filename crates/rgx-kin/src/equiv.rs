@@ -64,6 +64,139 @@ pub struct ThroughTcp {
     pub sign: f64,
 }
 
+/// **适用域**（裁决②：等效模型带显式适用域）。
+///
+/// 域外样本 `domain=out`：**不计入 `model_ok` 分母**，单独报 `out_of_domain_rows`
+/// （与「控制器拒动 MOTN-017」「表示分支」三账分立，不许混算）。
+///
+/// JSON 形态（模型文件里的可选 `domain` 段）：
+///
+/// ```json
+/// "domain": {
+///   "joints": {"j2": [-75, 76], "j3": [-133.7, 30]},
+///   "couplings": [{"coeffs": {"j2": 1.0, "j3": 1.0}, "min": -61.0, "max": 65.0}],
+///   "source": "…", "note": "…"
+/// }
+/// ```
+///
+/// ⚠ **没有证据的域界不许写**：2026-12-01 G13X 在 J4 链修复后 156 行全过门
+/// （worst 0.022mm）⇒ 采样包络内**未发现域限制**，模型就不带 `domain` 段；
+/// 未来真出现域外行（如四杆耦合区）再按实测写界。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DomainSpec {
+    /// 逐轴盒子（度）；没给的轴 = 不设限（±∞）。
+    pub joints: [[f64; 2]; 6],
+    /// 对角窗口（如 J2+J3）；复用 [`crate::limits::CouplingLimit`]。
+    pub couplings: Vec<crate::limits::CouplingLimit>,
+    /// 出处注记；**有就写，没有就空着**，不许编。
+    pub source: String,
+    /// 补充说明。
+    pub note: String,
+}
+
+impl DomainSpec {
+    /// 关节角是否落在域内（1e-9 容差，恰好等于边界算在内）。
+    pub fn contains(&self, joints: &[f64; 6]) -> bool {
+        for (i, &j) in joints.iter().enumerate() {
+            let (lo, hi) = (self.joints[i][0], self.joints[i][1]);
+            if j < lo - 1e-9 || j > hi + 1e-9 {
+                return false;
+            }
+        }
+        self.couplings.iter().all(|c| c.contains(joints))
+    }
+
+    /// 从 JSON 的 `domain` 块解析（坏形状报错，不静默回落）。
+    pub fn from_json_value(v: &serde_json::Value) -> Result<DomainSpec, EquivError> {
+        let bad = |reason: String| EquivError::BadField {
+            field: "domain".to_string(),
+            reason,
+        };
+        let obj = v
+            .as_object()
+            .ok_or_else(|| bad("must be an object".into()))?;
+        let mut joints = [[f64::NEG_INFINITY, f64::INFINITY]; 6];
+        for (i, name) in ["j1", "j2", "j3", "j4", "j5", "j6"].iter().enumerate() {
+            match obj.get(*name) {
+                None => {}
+                Some(arr) => {
+                    let arr = arr
+                        .as_array()
+                        .ok_or_else(|| bad(format!("{name} must be [lo, hi]")))?;
+                    if arr.len() != 2 {
+                        return Err(bad(format!("{name} must be [lo, hi]")));
+                    }
+                    let lo = arr[0]
+                        .as_f64()
+                        .ok_or_else(|| bad(format!("{name} lo must be a number")))?;
+                    let hi = arr[1]
+                        .as_f64()
+                        .ok_or_else(|| bad(format!("{name} hi must be a number")))?;
+                    if lo > hi {
+                        return Err(bad(format!("{name} lo {lo} > hi {hi}")));
+                    }
+                    joints[i] = [lo, hi];
+                }
+            }
+        }
+        // 允许 "joints": {"j2": [...]} 的嵌套形态（与 limits JSON 同构）
+        if let Some(inner) = obj.get("joints") {
+            let inner = inner
+                .as_object()
+                .ok_or_else(|| bad("joints must be an object".into()))?;
+            for (name, arr) in inner {
+                let idx = ["j1", "j2", "j3", "j4", "j5", "j6"]
+                    .iter()
+                    .position(|n| n == name)
+                    .ok_or_else(|| bad(format!("unknown axis '{name}'")))?;
+                let arr = arr
+                    .as_array()
+                    .ok_or_else(|| bad(format!("{name} must be [lo, hi]")))?;
+                if arr.len() != 2 {
+                    return Err(bad(format!("{name} must be [lo, hi]")));
+                }
+                let lo = arr[0]
+                    .as_f64()
+                    .ok_or_else(|| bad(format!("{name} lo must be a number")))?;
+                let hi = arr[1]
+                    .as_f64()
+                    .ok_or_else(|| bad(format!("{name} hi must be a number")))?;
+                if lo > hi {
+                    return Err(bad(format!("{name} lo {lo} > hi {hi}")));
+                }
+                joints[idx] = [lo, hi];
+            }
+        }
+        let mut couplings = Vec::new();
+        if let Some(list) = obj.get("couplings") {
+            let list = list
+                .as_array()
+                .ok_or_else(|| bad("couplings must be an array".into()))?;
+            for (k, entry) in list.iter().enumerate() {
+                let c = crate::limits::CouplingLimit::from_json_value(entry)
+                    .map_err(|e| bad(format!("couplings[{k}]: {e}")))?;
+                couplings.push(c);
+            }
+        }
+        let source = obj
+            .get("source")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let note = obj
+            .get("note")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(DomainSpec {
+            joints,
+            couplings,
+            source,
+            note,
+        })
+    }
+}
+
 /// 一台等效模型。
 #[derive(Debug, Clone, PartialEq)]
 pub struct EquivModel {
@@ -97,6 +230,11 @@ pub struct EquivModel {
 ///
 /// ⚠ 域与「控制器拒动（`MOTN-017`）」**不是一回事**：前者是"模型能不能算这个点"，
 /// 后者是"机器人能不能摆到"（执行侧限位/可达，归采样计划）。
+///
+/// ⚠ **勘误（12-01 晚，hp 线 d999db3 合流）**：G13X 的「bulk 深 J3 组合姿 490mm」
+/// **不是域问题**——是 `forward()` 的 J4 步把 J5 转轴中心甩飞（J3≠0∧J4≠0∧J5≠0 位置错、
+/// 姿态全对），修复后 156 行 worst 0.022mm、**域外 0 行**。域机制照建（防未来真域外行
+/// 混进分母），但域界要按实测写，没证据不许编。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Domain {
     /// 每轴覆盖区间 `[min, max]`（度）。
@@ -315,6 +453,17 @@ impl EquivModel {
         })
     }
 
+    /// 显式适用域是否已声明（`false` = 没查过域，别当「有界」）。
+    pub fn domain_specified(&self) -> bool {
+        self.domain.is_some()
+    }
+
+    /// 关节角是否在适用域内（没声明域 ⇒ 恒 `true`，但要靠 [`Self::domain_specified`] 点名；
+    /// 三分语义见 [`Self::domain_verdict`]——分账口径以那个为准）。
+    pub fn in_domain(&self, joints: &[f64]) -> bool {
+        matches!(self.domain_verdict(joints), DomainVerdict::In)
+    }
+
     /// 关节数（固定 6）。
     pub fn joint_count(&self) -> usize {
         6
@@ -511,9 +660,21 @@ impl EquivModel {
         tcp = rotate_about(tcp, j3_point, &rot3);
         j5_point = rotate_about(j5_point, j3_point, &rot3);
 
-        // J4：轴过当前 TCP ⇒ TCP 不动，J5 轴点跟着转。
+        // J4：前臂滚转。轴线 = **过腕心 C（`j5_point`）** 的 `R3·j4.dir`（前臂轴随 J3 转）。
+        //
+        // ⚠⚠ **C 不许被 J4 挪动**（2026-12-01 G13X 156 行 A/B 抓到的真 bug）：
+        // 旧代码「绕固定 `j4.dir`、过 TCP 转 `j5_point`」在 **J3≠0** 时把 J5 转轴中心甩飞
+        // ——零位 `j5.point − tcp_zero ∥ j4.dir`（C 压在 J4 轴上），J3 一转差向量就离开
+        // 固定 x 线 ⇒ **J3≠0 ∧ J4≠0 ∧ J5≠0** 位置错最多 **490mm 而姿态仍全对**
+        // （极隐蔽：单轴族 0.0015mm 与之并存，曾被误判成「深 J3 适用域外」）。
+        // 修正后 156 行 worst **490.6mm → 0.022mm**、超差行 **49 → 0**。
+        // 物理：C 是 J4∩J5 交点 ⇒ 必在轴上不动；零位 TCP 也在轴上 ⇒ 同样不动
+        // （偏置法兰机型 TCP 偏轴时才绕轴画圆）。
         let rot4 = rodrigues(self.j4.dir, self.j4.sign * joints[3].to_radians());
-        j5_point = rotate_about(j5_point, tcp, &rot4);
+        let j4_axis = apply_rot(&rot3, self.j4.dir);
+        let rot4_arm = rodrigues(j4_axis, self.j4.sign * joints[3].to_radians());
+        tcp = rotate_about(tcp, j5_point, &rot4_arm);
+        // j5_point 在 J4 轴上，不动。
 
         // J5：轴过当前 J5 点 ⇒ TCP 绕它画圆。
         //
@@ -975,4 +1136,31 @@ mod tests {
             "零位姿态在两个开关下必须一致（r={r:.1}mm）"
         );
     }
+
+    /// **J4 不许挪动 J5 转轴中心**（血债：J3≠0∧J4≠0∧J5≠0 位置错 490mm 而姿态全对）。
+    ///
+    /// 期望值 = 修正后的运动学（C 在 J4 轴上不动）离线算得；旧代码给出
+    /// (46.063109, 10.217016, 96.127169)——差 3.525mm（合成件力臂 20mm；真机 270mm 力臂 = 490mm）。
+    /// ⚠ J3=0 时两版同值（C 恰在固定 x 线上）⇒ 必须用 **J3≠0** 的姿态才能钉住这个 bug。
+    #[test]
+    fn j4_does_not_displace_the_j5_rotation_center() {
+        let m = model();
+        let chain = m
+            .forward(&[0.0, 0.0, 30.0, 45.0, 60.0, 0.0])
+            .expect("fk must succeed");
+        let p = chain.tcp_position();
+        for (got, want) in [(p[0], 46.818562), (p[1], 12.247449), (p[2], 98.907872)] {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "J3=30/J4=45/J5=60 的 TCP 必须是 C 不动的结果（want {want}, got {got}）"
+            );
+        }
+        // 对照：J3=0 同姿态两版同值（不是这条判据的区分点，但要钉住不回归）
+        let chain0 = m.forward(&[0.0, 0.0, 0.0, 45.0, 60.0, 0.0]).expect("fk");
+        let p0 = chain0.tcp_position();
+        assert!((p0[0] - 90.0).abs() < 1e-3, "J3=0 对照行 x=90：{}", p0[0]);
+    }
+    // 域判据见 `no_domain_block_means_undefined_not_in` /
+    // `domain_is_checked_per_axis_and_on_the_j2_j3_rectangle`（D-002 口径：
+    // 无域=Undefined 不算域内；域=样本覆盖，见 domain_from_samples）。
 }

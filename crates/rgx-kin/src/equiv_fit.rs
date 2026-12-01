@@ -165,7 +165,16 @@ pub fn load_samples(text: &str) -> Result<Vec<Sample>, FitError> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let Some(jarr) = v.get("j_deg").and_then(|x| x.as_array()) else {
+        // **关节字段口径（2026-12-01 定）**：与 selrate 同款——`j_deg`=与笛卡尔同刻回读
+        // （成对默认；失败站的滞留对是合法零位样本），`target_j_deg`=教点（只在
+        // arrived==true 时当标签用，那时笛卡尔≈教点位姿、教点无伺服抖动）。
+        let arrived_ok = matches!(v.get("arrived"), Some(serde_json::Value::Bool(true)));
+        let jsrc = if arrived_ok {
+            v.get("target_j_deg").or_else(|| v.get("j_deg"))
+        } else {
+            v.get("j_deg")
+        };
+        let Some(jarr) = jsrc.and_then(|x| x.as_array()) else {
             continue;
         };
         if jarr.len() != 6 {
@@ -1042,6 +1051,29 @@ mod tests {
         assert_eq!(
             load_samples(r#"{"id":"a","j_deg":[0,0,0,0,0,0]}"#),
             Err(FitError::NoSamples)
+        );
+    }
+
+    #[test]
+    fn taught_joints_win_only_on_arrived_rows() {
+        // 口径（2026-12-01）：j_deg=与笛卡尔**同刻回读**（成对默认；失败站的滞留对
+        // 是合法零位样本）；target_j_deg=教点（只在 arrived==true 时当标签）。
+        let arrived = r#"{"id":"a","arrived":true,"j_deg":[9,9,9,9,9,9],"target_j_deg":[1,2,3,4,5,6],"xyzwpr_f2":[0,0,0,0,0,0]}"#;
+        assert_eq!(
+            load_samples(arrived).expect("arrived")[0].j,
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "到位行用教点（无伺服抖动的干净标签）"
+        );
+        let failed = r#"{"id":"b","arrived":false,"j_deg":[1,2,3,4,5,6],"target_j_deg":[9,9,9,9,9,9],"xyzwpr_f2":[0,0,0,0,0,0]}"#;
+        assert_eq!(
+            load_samples(failed).expect("failed")[0].j,
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "失败站必须用同刻回读对（滞留对=合法零位样本，教点没到过）"
+        );
+        let old = r#"{"id":"c","j_deg":[1,2,3,4,5,6],"xyzwpr_f2":[0,0,0,0,0,0]}"#;
+        assert_eq!(
+            load_samples(old).expect("old")[0].j,
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         );
     }
 

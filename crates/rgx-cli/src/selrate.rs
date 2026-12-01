@@ -546,8 +546,6 @@ pub fn run(args: &[&str]) -> ExitCode {
     let rate = matched as f64 / total as f64;
 
     // ── 分诊汇总（11-28 加）────────────────────────────────────────────
-    // 模型自检：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
-    // 不能 ⇒ 关节级比较（一致率）**不可解释**，别把它当成选解能力的分数。
     // ── 分账（2026-12-01，D-001 / D-002）──────────────────────────────────────
     // 分母里**只放域内可自检的行**；域外单列、表示分支单列。
     // `domain_undefined`（老模型 JSON / def 链）时没法分账 ⇒ 按旧口径全额参评，
@@ -556,6 +554,8 @@ pub fn run(args: &[&str]) -> ExitCode {
     let out_of_domain_rows = rows.iter().filter(|r| r.domain_out).count();
     let branch_flip_rows = rows.iter().filter(|r| r.branch_alias).count();
     let scorable = |r: &Row| r.model_pos_err_mm.is_some() && !r.domain_out;
+    // 模型自检：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
+    // 不能 ⇒ 关节级比较（一致率）**不可解释**，别把它当成选解能力的分数。
     let model_known = rows.iter().filter(|r| scorable(r)).count();
     let model_ok = rows
         .iter()
@@ -685,6 +685,8 @@ pub fn run(args: &[&str]) -> ExitCode {
                     "selected_joints": r.selected,
                     "model_pos_err_mm": r.model_pos_err_mm,
                     "model_ori_err_deg": r.model_ori_err_deg,
+                    "domain_out": r.domain_out,
+                    "branch_alias": r.branch_alias,
                     "candidates": r.candidates,
                     "oracle_joint_err_deg": r.oracle_joint_err_deg,
                     "oracle_joint_err_equiv_deg": r.oracle_joint_err_equiv_deg,
@@ -742,7 +744,6 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "model_known": model_known,
                 "model_ok": model_ok,
                 "model_ori_ok": model_ori_ok,
-                "model_known": model_known,
                 // ── 分账（D-001 / D-002）：三个数加起来要能对上总行数 ──
                 "domain_defined": domain_defined,
                 "out_of_domain_rows": out_of_domain_rows,
@@ -1012,14 +1013,25 @@ fn load_samples(
             Some(Value::Bool(true)) => {}
             _ => unknown += 1,
         }
-        let j: Vec<f64> = v
-            .get("j_deg")
+        // **关节字段口径（2026-12-01 定）**：
+        // - `j_deg` = 与 `xyzwpr_f2` **同刻回读**的关节 ⇒ 成对口径默认用它
+        //   （失败站的滞留对 (j≈0, pose@0) 是合法的零位样本，别丢）；
+        // - `target_j_deg` = 教点（命令值）⇒ **只在 arrived==true 时**用它当标签：
+        //   到位行的笛卡尔≈教点位姿，教点没有伺服抖动。实测差可到 0.047mm
+        //   （pair_j2_j5_0017：教点 0.022mm vs 回读 0.069mm，残差向量反向=不同源签名）。
+        let arrived_ok = matches!(v.get("arrived"), Some(Value::Bool(true)));
+        let jsrc = if arrived_ok {
+            v.get("target_j_deg").or_else(|| v.get("j_deg"))
+        } else {
+            v.get("j_deg")
+        };
+        let j: Vec<f64> = jsrc
             .and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|n| n.as_f64()).collect())
             .ok_or_else(|| format!("{}:{}: needs j_deg", path.display(), lineno + 1))?;
         if j.len() != 6 {
             return Err(format!(
-                "{}:{}: j_deg must have 6 numbers, got {}",
+                "{}:{}: target_j_deg/j_deg must have 6 numbers, got {}",
                 path.display(),
                 lineno + 1,
                 j.len()
@@ -1070,6 +1082,17 @@ fn load_samples(
 }
 
 /// 一条样本的评估。
+/// 三账优先级（裁决②）：表示分支 > 域外 > 其余病因。三账互斥，和 = 总行数。
+fn triage(base: &'static str, branch_alias: bool, domain_out: bool) -> &'static str {
+    if branch_alias {
+        "branch_alias"
+    } else if domain_out {
+        "domain_out"
+    } else {
+        base
+    }
+}
+
 fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
     // ── 适用域与表示分支（2026-12-01，待裁决项 D-001 / D-002）─────────────────
     // 两者都**不是模型误差**：
@@ -1121,7 +1144,7 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                     selected_is_oracle: None,
                     tiebreak_gain_deg: None,
                     ambiguous_splits: 0,
-                    diagnosis: "unreachable",
+                    diagnosis: triage("unreachable", branch_alias_flag, domain_out),
                 };
             }
         },
@@ -1180,7 +1203,11 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             selected_is_oracle: None,
             tiebreak_gain_deg: None,
             ambiguous_splits: 0,
-            diagnosis: if model_ok { "ok" } else { "model" },
+            diagnosis: triage(
+                if model_ok { "ok" } else { "model" },
+                branch_alias_flag,
+                domain_out,
+            ),
         };
     }
     let mut ik_opts = rgx_kin::ik::IkOptions::default();
@@ -1216,7 +1243,11 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                 selected_is_oracle: None,
                 tiebreak_gain_deg: None,
                 ambiguous_splits: 0,
-                diagnosis: if model_ok { "unreachable" } else { "model" },
+                diagnosis: triage(
+                    if model_ok { "unreachable" } else { "model" },
+                    branch_alias_flag,
+                    domain_out,
+                ),
             };
         }
     };
@@ -1261,7 +1292,11 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             selected_is_oracle: None,
             tiebreak_gain_deg: None,
             ambiguous_splits: 0,
-            diagnosis: if model_ok { "branch_miss" } else { "model" },
+            diagnosis: triage(
+                if model_ok { "branch_miss" } else { "model" },
+                branch_alias_flag,
+                domain_out,
+            ),
         };
     };
     // 关节差：归一化到 (−180,180] 后逐轴比
@@ -1316,15 +1351,19 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                 && max_axis_diff_deg(&c.joints, &sol.joints) > opts.joint_tol_deg
         })
         .count();
-    let diagnosis = if !model_ok {
-        "model"
-    } else if selected_is_oracle == Some(false) {
-        "selection"
-    } else if joint_err > opts.joint_tol_deg {
-        "mismatch"
-    } else {
-        "ok"
-    };
+    let diagnosis = triage(
+        if !model_ok {
+            "model"
+        } else if selected_is_oracle == Some(false) {
+            "selection"
+        } else if joint_err > opts.joint_tol_deg {
+            "mismatch"
+        } else {
+            "ok"
+        },
+        branch_alias_flag,
+        domain_out,
+    );
     Row {
         domain: domain_label.clone(),
         domain_out,

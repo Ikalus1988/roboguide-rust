@@ -107,7 +107,12 @@ def forward(j):
     tcp = rot_about(tcp, j3p, r3)
     j5p = rot_about(j5p, j3p, r3)
     r4 = rot_axis(m["j4"]["dir"], m["j4"]["sign"] * j[3])
-    j5p = rot_about(j5p, tcp, r4)
+    # J4：前臂滚转轴 = 过腕心 C（j5p）的 R3·j4.dir（C 是 J4∩J5 交点 ⇒ 在轴上不动）。
+    # ⚠ 不许「绕固定 j4.dir 过 TCP 转 j5p」——J3≠0 时会把 J5 转轴中心甩飞
+    #   （2026-12-01 与 equiv.rs 同步修正；旧口径只在 J3≠0∧J4≠0∧J5≠0 行上有差）。
+    j4_axis = matvec(r3, m["j4"]["dir"])
+    r4_arm = rot_axis(j4_axis, m["j4"]["sign"] * j[3])
+    tcp = rot_about(tcp, j5p, r4_arm)
     # J5：轴方向随上游转（R3·R4·j5.dir）—— 与 equiv.rs 一致
     j5_axis = matvec(r3, matvec(r4, m["j5"]["dir"]))
     r5_arm = rot_axis(j5_axis, m["j5"]["sign"] * j[4])
