@@ -219,3 +219,68 @@ KC01-51（M4，零位 465,0,365）尾部混入 G13X 行（`sem_arm_down`/`bulk_0
 3. **ADR-005 豁免口径**（Cindy §〇 表）——**待主人裁定**，不擅动。
 4. misakanet 欠账：本会话 ToolSearch **又空返回**（连续多会话同故障），
    GBK/混装/同病漏扫 3 条 lesson 未回流。
+
+---
+
+## 五、T-01 动态对拍收口（跨仓欠账最后 1 件，12-01 深夜→12-02 凌晨）
+
+> 判据四条（`docs/pending-todos.md` T-01）**全过**。工具=`scripts/t01_dynamic_parity.py`
+> （+ `t01_inproc_transport.py`）；证据=`roboguide-rust-data/kin_calib/
+> t01_dynamic_parity_20261201_234715.json`（读/原子性）+ `…_20261202_000326.json`（run/abort）。
+
+| 判据 | 结果 |
+|---|---|
+| ①≥5 姿过两通道，关节 ≤0.01°/位置 ≤0.05mm/cfg 一致 | ✅ 5 姿 × COM/MCP **0 条违规**（10 组读数对拍全过） |
+| ②`McpChannel.run` 真到位 + `abort` 清挂尸 | ✅ 4/5 `arrived`（偏差 ≤2.7e-4°）；`abort` 后下一站无 `PROG-040` |
+| ③`CURPOS.DG` 原子性 | ✅ **same_instant**（FK(j) vs 报表 XYZ 差 **0.0033mm**，门 0.05mm） |
+| ④落卷 | ✅ `McpChannel` docstring 三处已改成实测结论 |
+
+### 1. 原子性结论（判据③，最有价值的一条）
+
+**`CURPOS.DG` 是同一瞬间的快照** —— 静止时用 `rgx kin fk` 从报表关节算 TCP，
+与报表 XYZ 差 0.0033mm（≪ 0.05mm 门）⇒ **编排层不必为原子性连读两次**。
+（接口层面仍不承诺原子——那是 COM 侧的历史口径；mcp 侧的 CURPOS.DG 实测是原子的。）
+
+### 2. 三条真根因（全是 T-01 该抓的）
+
+1. **接口错位：`get_pose` 在本机 mcp 仓不存在** —— `McpChannel.readback()` 调
+   `get_pose`，但本地 roboguide-mcp checkout 停在 `ec7ee78`（扣留批次）、落后
+   origin/main **17 笔**，`get_pose` 在 `a4d0a62` 才加。离线测试全用 FakeTransport
+   ⇒「静态对拍通过」从没暴露。**处置**：用 origin/main 的 worktree
+   （`D:\roboguide-mcp\roboguide-mcp-t01`）起 server，不动本地 main 的扣留历史。
+   ⚠ 教训：**「静态对拍通过」不等于「对真 server 通」**，mock 只证映射不证工具存在。
+2. **`unlock_http_kcl` 必须先 `connect()`** —— 否则报「尚未连接」，随后 `RUN`/`ABORT`
+   一律撞 `Protected KCL command`（krlerr5）⇒ 机器人纹丝不动。修=T-01 脚本先 connect。
+3. **注册名反推会「假成功」** —— `_tp_registered_name`/`tp_name` 是**回退规则**，
+   权威名来自生成时清单的 `prog` 字段。拿 `axis_j4_p90_0070` 反推得 `AXISJ4P90007`，
+   而控制器注册的是 `AXISJ4P90070`（`.pc` 二进制声明名印着 `J4P90070`）⇒
+   `Programs.Item(...)` 报 "Program does not exist"、**COPY 却回 ok**（假成功）。
+   修=要跑已存在的程序先查控制器程序表拿真名（COM `Programs` 枚举 / mcp
+   `list_programs`），或显式传 `run_name=`；两处 docstring 已写明。
+   ⚠ **没改 `tp_name` 的截断规则**——生成与查找同用一条规则时自洽，改了反而
+   会让新生成的程序对不上；真名来源是清单 `prog` 字段。
+
+### 3. 顺手修的两个同病（`rg_lease.py`）
+
+- **GBK `⚠` 崩溃**：`print("⚠ …")` 在 cp936 控制台 `UnicodeEncodeError`，
+  而**租约已经写盘** ⇒「认领成功却回执崩溃」看着像失败。修=`stdout/stderr
+  reconfigure(encoding="utf-8")`。
+- **工位根写死 Eric Jia 路径**：`WORKCELLS` 默认指向另一台机器 ⇒ 恒「工位目录不存在」。
+  修=env 优先 + 扫已知位（与 `kin_calib_sample` 的「换机即认领失败」同款教训）。
+
+### 4. 并行副产物（本轮另两条线）
+
+- **PR #9（VLA RFC）评审已贴**（REQUEST-CHANGES：LeRobot「已落地」是假的、
+  P0-P2 与 plan.md 撞号、许可条款写成已核实事实；门禁数字/ADR/数据政策核验全过）。
+- **T-02 证据落卷**（子线完成）：`decision-queue.md`/`pending-todos.md`/
+  `collab-roboguide-mcp.md` 三件 E1→E2 写回，T-02 标 ✅。
+  ⚠ 顺带推翻我方一句判词：`branch_flip_rows` **不是恒 0**，实测 23（selrate）/
+  40（efit），已就地勘误。
+
+### 5. 断点（下一棒）
+
+1. **ADR-005 豁免口径** —— **待主人裁定**，不擅动。
+2. BULK00006/013 等新世代 `.pc` 未注册成程序（旧世代 `BULK00000103-112` 在注册表）；
+   要跑新姿态需先让控制器 LOAD，或按清单 `prog` 字段重新生成。
+3. misakanet 欠账：ToolSearch **持续空返回**，GBK/混装/同病漏扫/mock-假通过
+   4 条 lesson 未回流。

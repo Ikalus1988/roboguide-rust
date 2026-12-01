@@ -45,8 +45,33 @@ import subprocess
 import sys
 from pathlib import Path
 
-WORKCELLS = Path(os.environ.get("RG_WORKCELLS_DIR",
-                                r"C:\Users\Eric Jia\OneDrive\Documents\My Workcells"))
+# GBK 控制台（zh-CN）默认 cp936 ⇒ print("⚠ …") 直接 UnicodeEncodeError 崩，
+# 而租约**已经写盘**⇒「认领成功却回执崩溃」看起来像失败（2026-12-01 T-01 实录）。
+# 与 config_fit/selection_report 同病（经验：强制 UTF-8，别改文案绕）。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _default_workcells() -> Path:
+    """工位根：**不写死某台机器的用户目录**（硬编码 Eric Jia 路径=换机即
+    「工位目录不存在」，kin_calib_sample 已踩过同款）。env 优先，再扫已知位。"""
+    env = os.environ.get("RG_WORKCELLS_DIR")
+    if env:
+        return Path(env)
+    for cand in (
+        r"C:\Users\hp\Documents\My Workcells",
+        r"D:\Documents\My Workcells",
+        r"C:\Users\Eric Jia\OneDrive\Documents\My Workcells",
+    ):
+        if Path(cand).is_dir():
+            return Path(cand)
+    return Path(r"C:\Users\hp\Documents\My Workcells")
+
+
+WORKCELLS = _default_workcells()
 LEASE_FILE = Path(os.environ.get("RGX_LEASE_FILE",
                                  r"D:\roboguide-rust-data\controller_lease.json"))
 RG_PROCS = ("RGCore.exe", "frvirtual.exe", "frrobot.exe", "FRRobotNeighborhood.exe")

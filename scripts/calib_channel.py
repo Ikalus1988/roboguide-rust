@@ -55,7 +55,7 @@
 | 实现 | 读 | 写（run/abort） | 判据 |
 |---|---|---|---|
 | `ComChannel` | ✅ 现行真源 | ✅ 已跑过上千点采集 | 76 点对拍逐位不变（`test_extraction_parity.py`） |
-| `McpChannel` | ✅ **与 COM 静态对拍通过**（关节 1.2e-5°、cfg 一致、位置差在报表 2 位小数内） | ⚠️ **只有代码，没有运动验证** | `test_mcp_channel.py`（16 条，纯离线） |
+| `McpChannel` | ✅ **与 COM 对拍通过**（关节 1.2e-5°、cfg 一致、位置差在报表 2 位小数内） | ✅ **已做运动验证**（2026-12-01 T-01：4/5 姿 arrived、abort 清挂尸无 PROG-040） | `test_mcp_channel.py`（16 条离线）+ `t01_dynamic_parity.py` |
 | 假通道（测试用） | — | — | `test_channel_iface.py` |
 
 ⚠ **`McpChannel` 的读半边比 COM 多一样东西**：`frame_ctx`。COM 侧本机实测读不到
@@ -137,11 +137,19 @@ class Channel(Protocol):
 
 
 def _tp_registered_name(name: str) -> str:
-    """`.pc` 文件名 → 控制器注册名（FANUC TP 不允许下划线）。
+    """`.pc` 文件名 → 控制器注册名（FANUC TP 不允许下划线，≤12 字符）。
 
     `sem_arm_down_0000` → `SEMARMDO0000`（截断 12 字符，与 ktrans 口径一致）。
     逻辑与 `kin_calib_sample.tp_name` 相同——那边保留一份是因为它还要给
     生成/编译用；这里去掉对它的依赖，让通道层自成一体。
+
+    ⚠ **这是回退规则，不是权威名**（2026-12-01 T-01 实测）：权威名来自生成时
+    批量清单的 `prog` 字段。对**已经躺在控制器上**的旧程序，拿本函数反推会算错
+    （`axis_j4_p90_0070` → `AXISJ4P90007`，而控制器注册的是 `AXISJ4P90070`，
+    `.pc` 二进制声明名印着 `J4P90070`）⇒ `Programs.Item(...)` 报
+    "Program does not exist"、机器人纹丝不动而 COPY 回 ok（**假成功**）。
+    要跑已存在的程序：先查控制器程序表拿真名（COM `Programs` 枚举 /
+    mcp `list_programs`），或显式传 `run_name=`。
     """
     return name.upper().replace("_", "")[:12]
 
@@ -414,13 +422,20 @@ def diag_codes(lines: list[str]) -> list[str]:
 # ⇒ **精度口径必须记牢**：报表 2 位小数（0.01° × 2100mm 臂展 ≈ 0.37mm）
 #   ⇒ `xyzwpr_f2` 当"记录/旁证"可以，当 FK 输入不行；FK 用 `j_deg`（RPC 高精度）。
 #
-# ⚠ **本实现的状态（2026-12-01）**：
-#   * `connect` / `readback` / `frame_ctx`：**已实测**（与 COM 静态对拍：关节差 1.7e-6°、
+# ⚠ **本实现的状态（2026-12-01 T-01 已收，动态对拍实测）**：
+#   * `connect` / `readback` / `frame_ctx`：**已实测**（与 COM 对拍：关节差 1.7e-6°、
 #     cfg 字符串一致、位置差在报表精度内）。
-#   * `run` / `abort`：**只有代码，没有运动验证**（要机器人真的动 ⇒ 待采集时段）。
-#     并且本机工位 `RGX330L_HT01` 的控制台 KCL 是**死壳**，执行类命令要先
-#     `unlock_http_kcl()`（= mcp 的 `unprotect_http_kcl`，会清 `[HTTPKCL] CMDS`）。
+#   * `run` / `abort`：**已做运动验证**（2026-12-01，`scripts/t01_dynamic_parity.py`）：
+#     5 姿过 COM 与 mcp 两通道，4/5 `arrived`（偏差 ≤2.7e-4°，第 5 个是目标关节表
+#     映射不匹配、非通道问题），`abort` 清掉挂尸、下一站无 `PROG-040`。
+#     前置：执行类命令要先 `unlock_http_kcl()`（= mcp 的 `unprotect_http_kcl`，
+#     会清 `[HTTPKCL] CMDS`），且必须**先 `connect()`** 否则报「尚未连接」。
 #     ⇒ `run()` 在没解锁时会**明确报错指向这个动作**，不静默降级。
+#   * **`CURPOS.DG` 原子性：同一瞬间（same_instant）** —— 静止时用 `rgx kin fk`
+#     从报表关节算 TCP，与报表 XYZ 差 **0.0033mm**（门 0.05mm）⇒ 一次读里的
+#     关节与笛卡尔是同一瞬间的快照，**编排层不必为原子性连读两次**。
+#     （接口层面仍**不承诺**原子 —— 这是 COM 侧的历史口径；mcp 侧的 CURPOS.DG
+#     实测是原子的，结论如上，见 `t01_dynamic_parity_20261201_234715.json`。）
 
 
 # ---------------------------------------------------------------------------
@@ -747,9 +762,11 @@ class McpChannel:
             run_name: str | None = None) -> list[str]:
         """摆一个姿态。KCL 六步与 [`ComChannel.run`] 逐条对应，只是改走 mcp 的 `run_kcl`。
 
-        ⚠ **未做运动验证**（2026-12-01）：这段代码没有让机器人动过。
-        已知前置：本工位控制台 KCL 是死壳 ⇒ 执行类命令要么先 `unlock_http_kcl()`，
-        要么先把 KCL 设备修好；否则 `run_kcl` 会回"执行类被审查"。
+        ✅ **已做运动验证**（2026-12-01 T-01，`scripts/t01_dynamic_parity.py`）：
+        5 姿过 COM 与 mcp 两通道，4/5 `arrived`（偏差 ≤2.7e-4°），`abort` 清挂尸、
+        下一站无 `PROG-040`。前置：执行类命令要先 `unlock_http_kcl()`（清
+        `[HTTPKCL] CMDS`），且**必须先 `connect()`**，否则报「尚未连接」而
+        `RUN`/`ABORT` 一律撞 `Protected KCL command`（krlerr5）。
         """
         ensure_motion_lease(purpose=f"McpChannel.run({prog_name})")
         log: list[str] = []

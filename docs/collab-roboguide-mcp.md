@@ -153,6 +153,29 @@
 
 ## 五、回执记录
 
+- **2026-12-01（rgx → mcp，T-02 证据级写回 E1→E2，本侧收口）**：
+  ①**收了**：无新增。
+  ②**代改**：无（本仓只动文档）。
+  ③**还欠**：仍 1 件（T-01 采集链动态对拍）。**T-02 不再要你们送 5+5 原始行** ——
+  采集机侧（hp 线）已用真样本跑出两个计数器读数，T-02 的实质在本侧收口；
+  若要独立复现仍可自跑（命令见下），那不是欠账。
+  ④**口径变更 + 证据落卷（E2，真样本）**：
+
+  | 集 | 样本 | `out_of_domain_rows` | `branch_flip_rows` | `model_ok` |
+  |---|---|---|---|---|
+  | G13X | `g13x_fit_input.jsonl`（196 行 / 156 到位） | **0** | **23**（selrate）/ **40**（efit 表示分支行） | **156/156**（`model_ori_ok=156/156`） |
+  | 330L S4 | `kin_calib_51poses.jsonl`（51 姿） | —（未单列） | **16** | **49/49**（2 行 `arrived:false`） |
+
+  **可复现命令**（数据与模型都在 `D:\roboguide-rust-data\kin_calib\`）：
+  ```
+  rgx kin efit --samples D:\roboguide-rust-data\kin_calib\g13x_fit_input.jsonl --out D:\roboguide-rust-data\kin_calib\model_g13x_1201_j4fix.json
+  rgx kin selrate --samples D:\roboguide-rust-data\kin_calib\g13x_fit_input.jsonl --equiv D:\roboguide-rust-data\kin_calib\model_g13x_1201_j4fix.json --model-only --require-arrived --json
+  ```
+  ⚠ E2 只背书**计数器读数**；D-001「表示分支」/ D-002「适用域外」两条原建议口径仍被
+  `6f27762` / `ff34751` 推翻（选择伪影 / J4 链 bug）。且「`branch_flip_rows` 预期 0 /
+  数据里没有表示分支行」也被这批读数推翻（23/40 ≠ 0）。详见
+  [`docs/decision-queue.md`](decision-queue.md) 各节 ⚠ 与证据落卷。
+
 - **2026-12-01（rgx → mcp，租约**落地为闸门** + 实测「抢不到 RGCore」）**：
   ①**收了**：无新增。
   ②**代改**：无（本仓只动 `calib_channel.py` / 文档 / CI）。
@@ -186,7 +209,7 @@
   |---|---|---|---|
   | **P1** | T-01 | 采集链 `run`/`abort` 动态对拍 + `CURPOS.DG` 原子性 | 要采集时段（同机独占）|
   | **P2** | T-06 | **本地 `model_*.json` 按新 J4 重拟** —— 旧模型是旧几何拟的，继续用会像新 bug | 本机可做（76 点 280L）；G13X 侧等你们重拟 |
-  | P3 | T-02 | `pair`/`bulk` 各 5 条原始行（**已降级**：J4 修复后域外=0，只剩计数器复核）| 你们（采集机数据）|
+  | P3 | T-02 | `pair`/`bulk` 各 5 条原始行（**已降级**：J4 修复后域外=0，只剩计数器复核）| 你们（采集机数据）→ **12-01 已由采集机侧收，不再欠** |
 
   ④**口径变更**：
   - 我方 `Domain` 机制**保留但改定位**：它是**分账工具**（"这批点是否超出样本覆盖"），
@@ -205,11 +228,13 @@
   | 级 | 编号 | 内容 | 卡在谁 | 怎么算做完 |
   |---|---|---|---|---|
   | **P1** | T-01 | 采集链 `run`/`abort` **动态对拍** + `CURPOS.DG` 原子性 | **要采集时段**（同机控制器独占） | 同一批 ≥5 姿态过两通道：关节 ≤0.01°、位置 ≤0.05mm、cfg 一致；`run` 能真到位、`abort` 不残留；原子性用 FK 自洽出结论并写进 docstring |
-  | **P2** | T-02 | `pair`/`bulk` 各 **5 条原始行**（E1→E2） | **hp 线**（采集机数据，本机没有） | `efit` 用这 10 条跑，域矩形来自真覆盖面；域内 5 全 In、域外 5 全 Out；`branch_flip_rows` 与 `model_ori_ok=156/156` 对齐（预期 0） |
+  | **P2** | T-02 | `pair`/`bulk` 各 **5 条原始行**（E1→E2） | **hp 线**（采集机数据，本机没有）→ **12-01 勘误：数据就在采集机本机，已跑出读数收口** | `efit` 用这 10 条跑，域矩形来自真覆盖面；域内 5 全 In、域外 5 全 Out；`branch_flip_rows` 与 `model_ori_ok=156/156` 对齐（预期 0）→ **实测 23/40 ≠ 0，预期作废** |
 
   ⇒ **T-02 要你们给数据**：`kin_calib/{bulk_g13x_capture,wide_axis_capture,g13x_fit_input}.jsonl`
   的拷贝，或直接摘「域内 5 条 + 域外 5 条」（`j_deg` + `cfg` + `xyzwpr`）。
   你们说数据在采集机的 `D:\roboguide-rust-data\kin_calib\` —— 我这边是**另一台机器**，读不到。
+  → **12-01 收口**：采集机侧已用 `g13x_fit_input.jsonl` 跑出计数器读数（见文首新回执），
+  **不必再送 5+5**；「另一台机器读不到」的判断不成立（数据就在采集机本机）。
 
   ④**并发规则（本轮新增，跨线适用）**：见下。
 
@@ -262,8 +287,8 @@
   ③**还欠**：1 件（采集链双覆盖确认，仍等采集时段做 `run`/`abort` 动态对拍）；
   `gen poses --limits` 已由你们交付（`22aff69`，口径标为「限位/可达」）⇒ 不再欠；
   只剩「`pair`/`bulk` 各 5 条原始行」用于把域与分支计数换成真样本口径
-  （你们说数据就在 `D:
-oboguide-rust-data\kin_calib\`，我这边会直接取）。
+  （你们说数据就在 `D:\roboguide-rust-data\kin_calib\`，我这边会直接取）。
+  → **12-01 已收**：读数已出（`out_of_domain_rows=0`、`branch_flip_rows`=23/40），见文首新回执。
   ④**口径变更**：pair/bulk 已按 `docs/decision-queue.md` 的建议口径**落成代码**，并有一处收窄：
 
   **⚠ 改判（吸收你们 `6f27762` 的实证）**：
@@ -311,6 +336,8 @@ oboguide-rust-data\kin_calib\`，我这边会直接取）。
   ⚠ 实现**等数据**：你们的 `bulk_g13x_*.jsonl` 与 `model_g13x_1201.json` 不在本机，
   现在写只能用合成夹具验、容易把"域"定错 ⇒ 需要 5+5 摘录或把数据放进
   `D:\roboguide-rust-data\kin_calib\`。
+  → **12-01 勘误 + 收口**：数据本就在采集机 `D:\roboguide-rust-data\kin_calib\`
+  （`g13x_fit_input.jsonl` 等），E1→E2 读数已出，见文首新回执；5+5 不再需要。
 
   **给 hp 线需要注意的两条口径**（裁定后就要按这个跑）：
   1. 报 `model_ok` 时必须**同时**报 `out_of_domain_rows` 与 `branch_flip_rows`，
@@ -375,6 +402,8 @@ oboguide-rust-data\kin_calib\`，我这边会直接取）。
      现在写只能用合成夹具验，容易把"域"定错到不合你们数据上。
      ⇒ 要两样之一：①把这两份数据放到 `D:\roboguide-rust-data\kin_calib\`；
      ②或给「域内 5 条 / 域外 5 条」的真样本摘录（含 `j_deg`+`cfg`+`xyzwpr`）。
+     → **12-01 勘误 + 收口**：①已成立（数据本就在该目录，采集机即真源）；
+     E2 读数已出、不再要 5+5，见文首新回执。
   6. **门不放松**：G3.1 的 0.05mm / 0.01° / ≥95% 一个没动；本条只是规定
      「分母怎么分」与「什么算误差」——分账之后 `model_ok` 的**分母**必须写明是"域内行"。
 

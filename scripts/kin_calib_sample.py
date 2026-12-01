@@ -359,6 +359,14 @@ def tp_name(name: str) -> str:
     2026-11-28 实测：ktrans 对 `BOUNDARY_001` / `B_001` / `BOUNDARY001` 一律报
     `Id expected.`，纯字母数字才过。生成器、编译器、发射器三处必须用同一条规则，
     否则 COPY 找不到件（表现为「程序发了但没动」）。
+
+    ⚠ **这是「文件名 → 注册名」的回退规则，不是权威名**（2026-12-01 T-01 实测）：
+    权威名来自批量清单的 `prog` 字段（见上方 `PROGRAM 行必须用 prog 字段` 注释）。
+    拿 `axis_j4_p90_0070` 直接套 `[:12]` 会算成 `AXISJ4P90007`，而控制器注册的
+    是 `AXISJ4P90070`（`.pc` 二进制声明名印着 `J4P90070`）⇒ `Programs.Item(...)` 报
+    "Program does not exist"、机器人纹丝不动而 COPY 回 ok（假成功）。
+    ⇒ **要跑已存在的程序，先查控制器程序表拿真名**（`Programs.Item(...)` /
+    mcp `list_programs`），别拿这个函数反推。
     """
     return name.upper().replace("_", "")[:12]
 
