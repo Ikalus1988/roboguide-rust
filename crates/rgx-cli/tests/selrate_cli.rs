@@ -36,6 +36,16 @@ fn json_int(text: &str, key: &str) -> Option<i64> {
     rest[..end].parse::<i64>().ok()
 }
 
+fn json_f64(text: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let i = text.find(&needle)? + needle.len();
+    let rest = &text[i..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == '+'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
 fn json_bool(text: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{key}\":");
     let start = text.find(&needle)? + needle.len();
@@ -441,4 +451,88 @@ fn the_gate_follows_the_equiv_class_rate_but_still_reports_the_strict_one() {
         json_bool(&text, "pass_strict"),
         "无歧义行时两个口径必须一致：\n{text}"
     );
+}
+
+/// T-11 第 1 件：产物必须**自证**「尾巴是模型还是采样侧不同刻」——
+/// 报 `arrival_gap_rows` **并带分母**（`target_labelled_rows`）。
+///
+/// 为什么钉这条：330L 的 `0.014177mm` 归因当初只能手算（p99 0.0007 vs max 0.0142，
+/// 差 20 倍，看不出是谁撑的），手算结论既没法复核也不能在 G13X/280L 上重跑。
+#[test]
+fn the_report_states_arrival_gap_with_a_denominator() {
+    let base = std::fs::read_to_string(fixture("selrate_synth.jsonl")).expect("fixture");
+    let first = base.lines().next().expect("a row");
+    let v: serde_json::Value = serde_json::from_str(first).expect("json");
+    let j: Vec<f64> = v["j_deg"]
+        .as_array()
+        .expect("j_deg")
+        .iter()
+        .map(|x| x.as_f64().unwrap_or(0.0))
+        .collect();
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("rgx-selrate-gap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let path = dir.join("samples.jsonl");
+    let mut text = String::new();
+    for k in 0..2 {
+        let mut r = v.clone();
+        let mut t = j.clone();
+        if k == 1 {
+            // 第二行故意错位 1e-3°（330L 曲柄 1050mm ⇒ 约 0.018mm 的位置差）
+            t[0] += 1e-3;
+        }
+        r["id"] = serde_json::json!(format!("AG{k}"));
+        r["arrived"] = serde_json::json!(true);
+        r["j_deg"] = serde_json::json!(j);
+        r["target_j_deg"] = serde_json::json!(t);
+        text.push_str(&r.to_string());
+        text.push('\n');
+    }
+    std::fs::write(&path, &text).expect("write");
+
+    let (code, out) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &path.to_string_lossy(),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert!(code == 0 || code == 1, "{out}");
+    assert_eq!(
+        json_int(&out, "target_labelled_rows"),
+        Some(2),
+        "分母 = 标签取自 target_j_deg 的行数：
+{out}"
+    );
+    assert_eq!(
+        json_int(&out, "arrival_gap_rows"),
+        Some(1),
+        "只有错位那一行超阈：
+{out}"
+    );
+    let max = json_f64(&out, "arrival_gap_max_deg").expect("arrival_gap_max_deg");
+    assert!(
+        (max - 1e-3).abs() < 1e-9,
+        "max Δj 应等于注入的 1e-3°，实际 {max}"
+    );
+
+    // 文本口径也要说（不许只在 --json 里有）
+    let (_, text_out) = rgx(&[
+        "kin",
+        "selrate",
+        "--samples",
+        &path.to_string_lossy(),
+        "--model",
+        &fx("synth6-3d.def"),
+    ]);
+    assert!(
+        text_out.contains("标签同刻性") && text_out.contains("1 / 2"),
+        "文本报告要带分母写清 1 / 2：
+{text_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

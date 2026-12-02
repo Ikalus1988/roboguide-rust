@@ -31,6 +31,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak};
+use rgx_kin::equiv_fit::ARRIVAL_GAP_DEG;
 use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
 use serde_json::Value;
@@ -131,6 +132,11 @@ struct Sample {
     joints: [f64; 6],
     target: Option<Pose>,
     config: RobotConfig,
+    /// 标签同刻性（T-11）：`max|j_deg − target_j_deg|`（度）。
+    /// 仅在 `arrived==true` 且行里同时有 `j_deg` 与 `target_j_deg` 时可判定（否则 0）。
+    label_gap_deg: f64,
+    /// 本行的标签是否取自 `target_j_deg`（= 同刻性的可判定分母成员）。
+    target_labelled: bool,
 }
 
 /// 单条样本的结果。
@@ -568,6 +574,17 @@ pub fn run(args: &[&str]) -> ExitCode {
     let domain_defined = rows.iter().any(|r| r.domain != "undefined");
     let out_of_domain_rows = rows.iter().filter(|r| r.domain_out).count();
     let branch_flip_rows = rows.iter().filter(|r| r.branch_alias).count();
+    // T-11：标签同刻性——分母必须一起报，否则「15 行」是没法核对的话。
+    let target_labelled_rows = samples.iter().filter(|s| s.target_labelled).count();
+    let arrival_gap_rows = samples
+        .iter()
+        .filter(|s| s.target_labelled && s.label_gap_deg > ARRIVAL_GAP_DEG)
+        .count();
+    let arrival_gap_max_deg = samples
+        .iter()
+        .filter(|s| s.target_labelled)
+        .map(|s| s.label_gap_deg)
+        .fold(0.0f64, f64::max);
     let scorable = |r: &Row| r.model_pos_err_mm.is_some() && !r.domain_out;
     // 模型自检：教点关节角喂进我们的 FK，能不能复现教点的笛卡尔位姿？
     // 不能 ⇒ 关节级比较（一致率）**不可解释**，别把它当成选解能力的分数。
@@ -766,6 +783,10 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "domain_defined": domain_defined,
                 "out_of_domain_rows": out_of_domain_rows,
                 "branch_flip_rows": branch_flip_rows,
+                // T-11：尾巴是模型还是采样侧不同刻 —— 产物里自证，不靠事后手算。
+                "target_labelled_rows": target_labelled_rows,
+                "arrival_gap_rows": arrival_gap_rows,
+                "arrival_gap_max_deg": arrival_gap_max_deg,
                 // T-08：表示差异按**机制**分账。
                 // ⚠ `branch_flip_rows` 是 `branch_alias` 的**旧名**（同一计数器）：
                 //   判据是 `pose::is_wpr_branch_alias`（矩阵同 + 分量差 >1°）。
@@ -944,6 +965,18 @@ pub fn run(args: &[&str]) -> ExitCode {
                 .collect();
             println!("    域外样例：{}", sample.join(" / "));
         }
+        // T-11：标签同刻性。分母 = 标签取自 `target_j_deg` 的行；没有该字段就说「判定不了」，
+        // 不许报 `0/N` 冒充「没问题」（本仓踩过：计数器 0 被当成证据）。
+        if target_labelled_rows > 0 {
+            println!(
+                "  标签同刻性（arrived==true 且 Δj=max|j_deg-target_j_deg| > {}°）：{} / {} 行，max Δj {:.5}°（这类行关节标签与笛卡尔不是同一刻 ⇒ 残差不该算模型误差）",
+                ARRIVAL_GAP_DEG, arrival_gap_rows, target_labelled_rows, arrival_gap_max_deg
+            );
+        } else {
+            println!(
+                "  标签同刻性：**判定不了**（样本里没有 target_j_deg/arrived ⇒ 无从比较标签与回读）"
+            );
+        }
         println!(
             "  病因分布：{}",
             diagnosis_counts
@@ -1092,6 +1125,27 @@ fn load_samples(
                 j.len()
             ));
         }
+        // 标签同刻性（T-11）：教点 vs 回读。**两个都要有**才算可判定——
+        // 只留标签就再也算不出 Δj（efit 侧第一版写成拿标签比标签 ⇒ 恒 0）。
+        let axis_j = v
+            .get("j_deg")
+            .and_then(|x| x.as_array())
+            .filter(|a| a.len() == 6 && a.iter().all(|x| x.as_f64().is_some()));
+        let axis_t = v
+            .get("target_j_deg")
+            .and_then(|x| x.as_array())
+            .filter(|a| a.len() == 6 && a.iter().all(|x| x.as_f64().is_some()));
+        let target_labelled = arrived_ok && axis_j.is_some() && axis_t.is_some();
+        let label_gap_deg = match (target_labelled, axis_j, axis_t) {
+            (true, Some(r), Some(t)) => (0..6)
+                .map(|i| {
+                    let a = r[i].as_f64().unwrap_or(0.0);
+                    let b = t[i].as_f64().unwrap_or(0.0);
+                    (a - b).abs()
+                })
+                .fold(0.0f64, f64::max),
+            _ => 0.0,
+        };
         let cfg_text = v
             .get("cfg")
             .and_then(|x| x.as_str())
@@ -1131,6 +1185,8 @@ fn load_samples(
             joints: [j[0], j[1], j[2], j[3], j[4], j[5]],
             target,
             config,
+            label_gap_deg,
+            target_labelled,
         });
     }
     Ok((out, skipped, unknown))

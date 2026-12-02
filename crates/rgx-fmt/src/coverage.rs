@@ -50,8 +50,9 @@ pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.jso
 ///   `CRY` (stored form `CR50` lands on the termination slot, needs its own
 ///   `Termination` contract), `RAMPTO`, `UPDET_OFS`, `SIGNAL` (no example-line
 ///   or corpus evidence). Revisit only with corpus/real-controller evidence.
-///   Per-root rationale: `docs/pending-todos.md` T-04 section. The coverage
-///   command only reports the ratio and never fails on it.
+///   Per-root rationale + minimal fix/risk per root + what evidence is missing:
+///   `docs/t04-remaining-five.md` (ledger), summary in `docs/pending-todos.md`
+///   T-04. The coverage command only reports the ratio and never fails on it.
 pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
     "ACC",
     "ANTIC",
