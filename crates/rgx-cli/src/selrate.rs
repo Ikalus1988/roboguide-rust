@@ -159,6 +159,21 @@ struct Row {
     domain_out: bool,
     /// **表示分支行**（D-001）：矩阵对得上、但 WPR 分量落在另一分支 ⇒ 不是误差。
     branch_alias: bool,
+    /// **表示差异的机制**（T-08）：`gimbal_lock` / `wpr_branch` / `None`（不是表示差异）。
+    ///
+    /// 两种机制**不是一回事**，处置也不同：
+    /// - `gimbal_lock`：**P = ±90°**（万向锁）⇒ W 与 R 只通过**和**（或差）被定下，
+    ///   两者之间的**分配是任意的** ⇒ 连续自由度，不是「翻了个分支」。
+    ///   实测（330L 1226 到位行）：65 行 `branch_alias` **全部**落在 |P| = 90.00°。
+    /// - `wpr_branch`：离散等价表示 `(W+180, 180−P, R+180)`（同一矩阵、另一支）。
+    ///
+    /// ⚠ **不要靠收紧阈值来“消灭”这些行**：它们不是误差
+    /// （姿态矩阵一致到 1e-5°），收紧阈值只会把它们误判成真误差。
+    alias_kind: Option<&'static str>,
+    /// 实测侧 WPR（度，仓库口径 `(W, P, R)`）。
+    measured_wpr: Option<[f64; 3]>,
+    /// 模型侧 WPR（度，仓库口径 `(W, P, R)`；由矩阵经 `Pose::from_mat4` 提取）。
+    model_wpr: Option<[f64; 3]>,
     /// 请求支里的候选解个数（择一的作用域大小）。
     candidates: usize,
     /// **等价类口径**的关节误差（度）：位姿分辨不出的关节组（J4/J6 共轴）按**和**比。
@@ -687,6 +702,9 @@ pub fn run(args: &[&str]) -> ExitCode {
                     "model_ori_err_deg": r.model_ori_err_deg,
                     "domain_out": r.domain_out,
                     "branch_alias": r.branch_alias,
+                    "alias_kind": r.alias_kind,
+                    "measured_wpr": r.measured_wpr,
+                    "model_wpr": r.model_wpr,
                     "candidates": r.candidates,
                     "oracle_joint_err_deg": r.oracle_joint_err_deg,
                     "oracle_joint_err_equiv_deg": r.oracle_joint_err_equiv_deg,
@@ -748,6 +766,18 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "domain_defined": domain_defined,
                 "out_of_domain_rows": out_of_domain_rows,
                 "branch_flip_rows": branch_flip_rows,
+                // T-08：表示差异按**机制**分账。
+                // ⚠ `branch_flip_rows` 是 `branch_alias` 的**旧名**（同一计数器）：
+                //   判据是 `pose::is_wpr_branch_alias`（矩阵同 + 分量差 >1°）。
+                // 保留旧名是为了不破坏已有消费方；新名 `branch_alias_rows` 是它的正名。
+                "branch_alias_rows": branch_flip_rows,
+                // 机制分账：`gimbal_lock`（P=±90 万向锁，W/R 分配任意）/
+                // `wpr_branch`（离散等价表示）/ `wpr_unclassified`（还没归上类）。
+                "alias_kind_counts": {
+                    "gimbal_lock": rows.iter().filter(|r| r.alias_kind == Some("gimbal_lock")).count(),
+                    "wpr_branch": rows.iter().filter(|r| r.alias_kind == Some("wpr_branch")).count(),
+                    "wpr_unclassified": rows.iter().filter(|r| r.alias_kind == Some("wpr_unclassified")).count(),
+                },
                 "model_tol_deg": opts.model_tol_deg,
                 "model_gate_pass": model_gate_pass,
                 "tiebreak_total": tiebreak_total,
@@ -870,9 +900,24 @@ pub fn run(args: &[&str]) -> ExitCode {
             selection_total
         );
         // ── 分账（D-001 / D-002）：分母要能说清"排除了几行、为什么" ──
+
         // ⚠ 计数器**必须带分母**（T-08 实测教训）：efit 报 40/196、selrate
         // `--require-arrived` 报 23/156 —— 两个数都对，差在分母（含不含 arrived:false）。
         // 裸写一个数会让人误以为工具互相打架。
+
+        let gimbal = rows
+            .iter()
+            .filter(|r| r.alias_kind == Some("gimbal_lock"))
+            .count();
+        let discrete = rows
+            .iter()
+            .filter(|r| r.alias_kind == Some("wpr_branch"))
+            .count();
+        let unclassified = rows
+            .iter()
+            .filter(|r| r.alias_kind == Some("wpr_unclassified"))
+            .count();
+
         println!(
             "  适用域：{}；域外 {} 行（**未参评**）；表示分支 {}/{} 行（矩阵一致、仅 WPR 落在另一分支 ⇒ 不算误差；分母=参评行，含 arrived:false）",
             if domain_defined {
@@ -884,6 +929,12 @@ pub fn run(args: &[&str]) -> ExitCode {
             branch_flip_rows,
             rows.len()
         );
+        if branch_flip_rows > 0 {
+            println!(
+                "    其中机制分账：万向锁 P=±90°（W/R 分配任意）{} 行；离散等价分支 {} 行；未归类 {} 行",
+                gimbal, discrete, unclassified
+            );
+        }
         if out_of_domain_rows > 0 {
             let sample: Vec<&str> = rows
                 .iter()
@@ -1108,6 +1159,10 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
     let domain_out = matches!(verdict, rgx_kin::equiv::DomainVerdict::Out { .. });
     // 表示分支（D-001）在后面才算得出来（要先有模型预测姿态）⇒ 先占位。
     let mut branch_alias_flag = false;
+    // T-08：表示差异的**机制**与两侧的 WPR（供人判归因；不是误差就不该被误读成误差）。
+    let mut alias_kind: Option<&'static str> = None;
+    let mut measured_wpr: Option<[f64; 3]> = None;
+    let mut model_wpr: Option<[f64; 3]> = None;
     // 工具偏置：采样里的 `xyzwpr_f2` 是**实测 TCP**，我们的 FK 给的是**法兰**。
     // 带工具变换时：实测 = 法兰 ∘ T ⇒ 法兰 = 实测 ∘ T⁻¹（IK 的目标），自检也拿实测比。
     // 不带工具变换时两者就是同一个点。
@@ -1132,6 +1187,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                     domain: domain_label.clone(),
                     domain_out,
                     branch_alias: branch_alias_flag,
+                    alias_kind,
+                    measured_wpr,
+                    model_wpr,
                     id: s.id.clone(),
                     found: false,
                     selected: None,
@@ -1169,6 +1227,17 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             let predicted_pose = Pose::from_mat4(&predicted_mat);
             branch_alias_flag =
                 rgx_kin::pose::is_wpr_branch_alias(&predicted_pose, &meas, 0.01, 1.0);
+            if branch_alias_flag {
+                // **机制分类（T-08）**：两种「矩阵同、分量不同」不是一回事。
+                // ① `gimbal_lock`：|P| = 90°（万向锁）⇒ W 与 R 只通过和（或差）被定下，
+                //    分配**任意**（连续自由度）—— 实测 330L 的 65 行**全是**这一类。
+                // ② `wpr_branch`：离散等价表示 `(W+180, 180−P, R+180)`。
+                // 判据：先看 P 是否落在万向锁附近；不是的话，再验离散等价关系。
+                alias_kind =
+                    Some(rgx_kin::pose::classify_alias_kind(&predicted_pose, &meas).as_str());
+                measured_wpr = Some([meas.w, meas.p, meas.r]);
+                model_wpr = Some([predicted_pose.w, predicted_pose.p, predicted_pose.r]);
+            }
             (
                 Some(d),
                 Some(rgx_kin::pose::rotation_angle_deg_mat(
@@ -1191,6 +1260,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             domain: domain_label.clone(),
             domain_out,
             branch_alias: branch_alias_flag,
+            alias_kind,
+            measured_wpr,
+            model_wpr,
             id: s.id.clone(),
             found: false,
             selected: None,
@@ -1231,6 +1303,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
                 domain: domain_label.clone(),
                 domain_out,
                 branch_alias: branch_alias_flag,
+                alias_kind,
+                measured_wpr,
+                model_wpr,
                 id: s.id.clone(),
                 found: false,
                 selected: None,
@@ -1273,6 +1348,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
             domain: domain_label.clone(),
             domain_out,
             branch_alias: branch_alias_flag,
+            alias_kind,
+            measured_wpr,
+            model_wpr,
             id: s.id.clone(),
             found: false,
             selected: None,
@@ -1372,6 +1450,9 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         domain: domain_label.clone(),
         domain_out,
         branch_alias: branch_alias_flag,
+        alias_kind,
+        measured_wpr,
+        model_wpr,
         id: s.id.clone(),
         found: true,
         selected: Some(sol.joints),

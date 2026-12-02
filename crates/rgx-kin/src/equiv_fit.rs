@@ -262,15 +262,83 @@ fn pose_of(s: &Sample, order: WprOrder) -> crate::pose::Pose {
     crate::pose::Pose::new(s.pos[0], s.pos[1], s.pos[2], w, p, r)
 }
 
-/// 「只动一根轴」的样本族（其余轴按 [`ZERO_TOL_DEG`] 视为 0）。
-fn family(samples: &[Sample], axis: usize) -> Vec<&Sample> {
+/// 「只动一根轴」的样本族（其余轴视为 0）。
+///
+/// ## 容差为什么不能只看角度（2026-12-01 T-07 根因）
+///
+/// 旧版用固定 `|j[k]| < 0.1°` 判「这根轴没动」。对**大杠杆**轴这是错的：
+/// 330L 的 J2 在平行四边形上 crank = 1050mm ⇒ `J2 = −0.02°` 就是
+/// `1050 × 0.02 × π/180 = 0.366mm` 的径向位移，而模型门只有 0.05mm。
+/// 实测（`bulk330l_all.jsonl`）：行 `m_pair_0832`（靶值 J2 = −0.02°）被当成
+/// 「J1 单轴族」混进拟圆 ⇒ 圆心偏移 0.0466mm ⇒ **J1=180° 处残差 0.104mm（门 0.05）**。
+///
+/// ⇒ 判据改成**位移预算**：其余轴的角 × 该轴杠杆（拟合出的轨迹半径）必须 < `ZERO_DISP_MM`。
+/// 杠杆为 0（J4/J6 不过 TCP、或该轴无家族）时退回角度容差。
+/// 实测：加上这条后 J1 族从 18 行变 17 行，**只丢掉 `m_pair_0832`**，其他三族一行不动。
+fn family<'a>(samples: &'a [Sample], axis: usize, levers: &[f64; 6]) -> Vec<&'a Sample> {
     samples
         .iter()
         .filter(|s| {
             s.j[axis].abs() > ZERO_TOL_DEG
-                && (0..6).all(|k| k == axis || s.j[k].abs() < ZERO_TOL_DEG)
+                && (0..6).all(|k| k == axis || zero_like(s.j[k], levers[k]))
         })
         .collect()
+}
+
+/// 位移预算（mm）：一根「算不算零」的轴最多允许把 TCP 挪多远。
+///
+/// 取模型门（0.05mm）的一半：拟合用的样本自身的定位误差必须明显小于模型门，
+/// 否则「拟合出的参数」里就埋了样本的脏量，门禁再严也没意义。
+const ZERO_DISP_MM: f64 = 0.025;
+
+/// `j_deg` 是否可以算作「这根轴在零位」。
+///
+/// 有杠杆（该轴确实会移动 TCP）时用**位移**判，否则用角度。
+fn zero_like(j_deg: f64, lever_mm: f64) -> bool {
+    if lever_mm > 1.0 {
+        j_deg.to_radians().abs() * lever_mm < ZERO_DISP_MM
+    } else {
+        j_deg.abs() < ZERO_TOL_DEG
+    }
+}
+
+/// 每根轴的**杠杆**：只动该轴时 TCP 的轨迹半径（mm）。
+///
+/// 先算这个才能判「别的轴是否真在零位」（见 [`family`]）。
+/// 拿不到的轴（无家族样本、或虽有家族但点太少拟合不出圆）给 0 ⇒ 退回角度容差。
+fn axis_levers(samples: &[Sample], zero: &Sample) -> [f64; 6] {
+    let mut levers = [0.0f64; 6];
+    for (axis, lever) in levers.iter_mut().enumerate() {
+        // 用纯角度口径先选族（此时还没杠杆可用），拟合圆拿半径当杠杆
+        let pts: Vec<(f64, f64)> = samples
+            .iter()
+            .filter(|s| {
+                s.j[axis].abs() > ZERO_TOL_DEG
+                    && (0..6).all(|k| k == axis || s.j[k].abs() < ZERO_TOL_DEG)
+            })
+            .map(|s| {
+                if axis == 0 {
+                    (s.pos[0], s.pos[1])
+                } else {
+                    (s.pos[0], s.pos[2])
+                }
+            })
+            .collect();
+        if pts.len() < 2 {
+            continue; // 无家族 ⇒ 杠杆未知 ⇒ 0（退回角度容差）
+        }
+        let mut all = pts;
+        if axis == 0 {
+            all.push((zero.pos[0], zero.pos[1]));
+        } else {
+            all.push((zero.pos[0], zero.pos[2]));
+        }
+        // 这里**不抗差**：杠杆只需要量级（判断 0.02° 是否算零），精度无关。
+        if let Ok((_c, r)) = least_squares_circle(&all, axis) {
+            *lever = r;
+        }
+    }
+    levers
 }
 
 /// 最小二乘拟合圆（在 `(x, z)` 平面上的点）→ `(圆心 xz, 半径)`。
@@ -284,7 +352,136 @@ fn family(samples: &[Sample], axis: usize) -> Vec<&Sample> {
 /// 因为 `A` 的第一列已经是 `2x`，乘出来的就是 `2x·cx`。
 /// 多除一个 2 会让圆心落在一半处 ⇒ `crank` 长度从 1050 变成 1675
 /// ⇒ 残差从 0.0014mm 变成 1549mm（姿态却仍然对，因为位置链才受 crank 影响）。
+/// 拟圆结果（含**剔除记录**）。
+///
+/// 为什么不能只返回圆心：抗差拟合会**丢弃样本**，而“静默丢数据”是另一条红线
+/// （与「计数器为 0 当没有问题」同型）。剔了哪些行、为啥剔，必须能报出来。
+#[derive(Debug, Clone)]
+pub struct CircleFit {
+    /// 圆心 `(cx, cz)`（在传入的二维平面里）。
+    pub center: [f64; 2],
+    /// 半径。
+    pub radius: f64,
+    /// 被剔除的点数（0 = 全部合格）。
+    pub rejected: usize,
+    /// 被剔除点的人读描述（索引 + 径向偏差 + 稳健 z）。
+    pub rejected_rows: Vec<String>,
+    /// 稳健尺度（MAD 归一到 σ 的估计，mm）。
+    pub robust_sigma: f64,
+}
+
+/// 抗差阈值：径向残差的**稳健 z 分数**超过它就当离群点。
+///
+/// 选 8 的依据（330L 真数据实测）：干净行的稳健 z 最大 2.2，
+/// 脏行 `m_pair_0832` 是 **30.3** ⇒ 中间有整整一个数量级的空地，8 落在空地里。
+/// 阈值取 8（而不是 3）是为了**不误删正常伺服抖动**：真数据的半径残差
+/// 本身就到 0.03mm 量级，用 3σ 会在抖动尖上稳不住。
+const CIRCLE_ROBUST_Z: f64 = 8.0;
+
+/// 最小二乘拟合圆（`(x, z)` 平面上的点）→ `(圆心 xz, 半径)`。**不做抗差**。
+///
+/// 圆方程：`(x−cx)² + (z−cz)² = r²`
+/// 展开成**线性**形式：`x² + z² = 2·cx·x + 2·cz·z + (r² − cx² − cz²)`
+/// ⇒ 令 `A` 的行是 `[2x, 2z, 1]`、`b = x²+z²`，解 `A·β = b` 得
+/// `β = (cx, cz, r²−cx²−cz²)`。
+///
+/// ⚠ **`β[0]` 直接就是 `cx`，不是 `2cx`**（2026-12-01 抓到的换算错）：
+/// 因为 `A` 的第一列已经是 `2x`，乘出来的就是 `2x·cx`。
+/// 多除一个 2 会让圆心落在一半处 ⇒ `crank` 长度从 1050 变成 1675
+/// ⇒ 残差从 0.0014mm 变成 1549mm（姿态却仍然对，因为位置链才受 crank 影响）。
 fn fit_circle(points: &[(f64, f64)], axis: usize) -> Result<([f64; 2], f64), FitError> {
+    let fit = circle_fit_report(points, axis)?;
+    Ok((fit.center, fit.radius))
+}
+
+/// **抗差**拟圆：先最小二乘，再用 `MAD` 稳健尺度剔离群点、重拟。
+///
+/// ## 为什么必须抗差（2026-12-01 T-07 实测，330L）
+///
+/// 普通最小二乘既不抗差也没法从残差里区分「抖动」与「脏点」：
+/// `bulk330l_all.jsonl` 的 J1 单轴族 19 个点里有 1 行（`m_pair_0832`）径向偏 **0.346mm**
+/// （稳健 z = 30.3，其余行 ≤ 2.2）⇒ 圆心从 `(0,0)` 拖到 `|c| = 0.023mm`
+/// ⇒ **J1=180° 处残差翻倍到 0.104mm（门 0.05）**；只剔这一行就是 **0.014mm**。
+///
+/// 那个脏点本身是**合法采样**（它是 pair 行，靶值 J2 = −0.02°）——
+/// 锅不在数据，在 [`family`] 用 0.1° 容差把它算进了「J1 单轴族」，
+/// 而 1050mm 曲柄上 0.02° = **0.3665mm 径向位移**（实测半径偏差 −0.338mm，量级对上）。
+/// 两件事一起修：① 这里抗差；② [`family`] 不再把大曲柄上的小角度当“零”（见 `zero_like_tol`）。
+fn circle_fit_report(points: &[(f64, f64)], axis: usize) -> Result<CircleFit, FitError> {
+    let mut idx: Vec<usize> = (0..points.len()).collect();
+    let mut rejected_rows: Vec<String> = Vec::new();
+    let mut robust_sigma = 0.0f64;
+
+    // 两轮：第一轮定尺度，第二轮剔完重拟。足够——离群点不会“反弹”（剔完尺度只会变小）。
+    let mut center;
+    let mut radius;
+    for _round in 0..2 {
+        let kept: Vec<(f64, f64)> = idx.iter().map(|&i| points[i]).collect();
+        let (c, r) = least_squares_circle(&kept, axis)?;
+        center = c;
+        radius = r;
+        if kept.len() < 4 {
+            // 点太少时没有统计意义（也剔不动了）：直接收工
+            break;
+        }
+        // 径向残差 → MAD 稳健尺度
+        let mut dev: Vec<f64> = kept
+            .iter()
+            .map(|(x, z)| ((x - center[0]).hypot(z - center[1]) - radius).abs())
+            .collect();
+        let mut sorted = dev.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mad = median_sorted(&sorted);
+        // MAD → σ 的常用归一常数（正态下一致）
+        robust_sigma = 1.4826 * mad;
+        if robust_sigma <= 0.0 {
+            // 完美圆（合成数据）：没有可剔的东西
+            break;
+        }
+        let mut drop_new = false;
+        for (pos, &i) in idx.clone().iter().enumerate() {
+            let z = dev[pos] / robust_sigma;
+            if z > CIRCLE_ROBUST_Z {
+                rejected_rows.push(format!(
+                    "#{i} 径向偏差 {:.6}mm（稳健 z={z:.1} > {CIRCLE_ROBUST_Z}）",
+                    dev[pos]
+                ));
+                idx.remove(pos);
+                drop_new = true;
+                break; // idx 已变，重扫
+            }
+        }
+        dev.clear();
+        if !drop_new {
+            break;
+        }
+    }
+    let kept: Vec<(f64, f64)> = idx.iter().map(|&i| points[i]).collect();
+    let (c, r) = least_squares_circle(&kept, axis)?;
+    Ok(CircleFit {
+        center: c,
+        radius: r,
+        rejected: rejected_rows.len(),
+        rejected_rows,
+        robust_sigma,
+    })
+}
+
+/// 已排序切片的中间值。
+fn median_sorted(sorted: &[f64]) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
+/// 纯最小二乘拟圆（无抗差）。见 [`fit_circle`] 的公式推导。
+fn least_squares_circle(points: &[(f64, f64)], axis: usize) -> Result<([f64; 2], f64), FitError> {
     if points.len() < 3 {
         return Err(FitError::TooFewPoints {
             axis,
@@ -395,6 +592,15 @@ pub struct FitOutcome {
     /// **表示分支行数**（D-001）：矩阵对得上、但 `WPR` 分量落在另一分支的行。
     /// 这类行不是误差；计数必须报出来（不许静默）。
     pub branch_alias_rows: usize,
+    /// **超门行数**（T-07）：`max(pos/GATE_POS_MM, ori/GATE_ORI_DEG) > 1` 的行数。
+    ///
+    /// 过门时它必为 0，但**仍要报出来**：「超门行 0 行」与「没统计」是两回事
+    /// （本仓踩过：计数器为 0 当成「没有问题」的证据，被推翻过两次）。
+    pub outlier_rows: usize,
+    /// 位置残差分位数（mm）：`p50 / p95 / p99 / max`。
+    ///
+    /// 用来判「最差值是几个离群点撑起来的，还是整片系统性偏差」（T-07）。
+    pub pos_quantiles: [f64; 4],
 }
 
 /// 从**拟合样本的覆盖**推出适用域（D-002）：每轴 `[min,max]` + `(J2,J3)` 保守矩形。
@@ -435,30 +641,246 @@ fn residuals(
     samples: &[Sample],
     order: WprOrder,
 ) -> Result<(f64, f64, usize), FitError> {
-    let mut worst_pos = 0.0f64;
-    let mut worst_ori = 0.0f64;
-    let mut alias_rows = 0usize;
+    // ⚠ **单一实现**：逐行残差只算一遍（[`row_residuals`]），本函数只是它的汇总。
+    // 两份实现 = 「拟合说 0.05mm、门禁说 0.104mm」可以同时成立（血债 ④的同型）。
+    let rows = row_residuals(model, samples, order)?;
+    let worst_pos = rows.iter().map(|r| r.pos_mm).fold(0.0f64, f64::max);
+    let worst_ori = rows.iter().map(|r| r.ori_deg).fold(0.0f64, f64::max);
+    let alias_rows = rows.iter().filter(|r| r.branch_alias).count();
+    Ok((worst_pos, worst_ori, alias_rows))
+}
+
+/// 一条样本在最终模型下的残差（T-07 诊断用）。
+///
+/// 为什么需要它：`fit()` 过不了门就只返回一个 `worst`，而 **`worst` 不告诉你它是
+/// 1~2 个离群点撑起来的、还是整片系统性偏差**——这两种情况的处置完全相反
+/// （前者写 outlier 规则，后者判「这台机型不用等效模型」）。
+#[derive(Debug, Clone)]
+pub struct RowResidual {
+    pub id: String,
+    pub j: [f64; 6],
+    /// 位置残差（mm）。
+    pub pos_mm: f64,
+    /// 姿态残差（度，矩阵测地角）。
+    pub ori_deg: f64,
+    /// 门归一分 `max(pos/GATE_POS_MM, ori/GATE_ORI_DEG)`；>1 即超门。
+    pub gate_ratio: f64,
+    /// 这条样本是否属于某根轴的**单轴族**（0 基轴号）。
+    /// 单轴族的残差直接反映「拟合圆」的质量，与其他行不是同一类证据。
+    pub family_axis: Option<usize>,
+    /// 表示分支行（矩阵一致、仅 WPR 分量落在另一分支）⇒ 不算误差。
+    pub branch_alias: bool,
+}
+
+/// 诊断结果：**拟合出的模型 + 逐行残差（不判门）**。
+///
+/// `fit()` = 本结构 + 门检查 + 适用域 + 分支计数。分开是为了让
+/// 「过不了门」也能拿到分位数证据（T-07），而不是只剩一个 `worst`。
+pub struct FitRun {
+    pub model: EquivModel,
+    pub order: WprOrder,
+    pub candidates: Vec<(WprOrder, f64, f64)>,
+    pub rows: Vec<RowResidual>,
+}
+
+/// 逐行残差（口径与 [`residuals`] 相同：同一份 `forward`）。
+pub fn row_residuals(
+    model: &EquivModel,
+    samples: &[Sample],
+    order: WprOrder,
+) -> Result<Vec<RowResidual>, FitError> {
+    let mut rows = Vec::with_capacity(samples.len());
     for s in samples {
         let chain = model
             .forward(&s.j)
             .map_err(|e| FitError::Serialize(format!("forward failed: {e}")))?;
         let p = chain.tcp_position();
-        let dp =
+        let pos_mm =
             ((p[0] - s.pos[0]).powi(2) + (p[1] - s.pos[1]).powi(2) + (p[2] - s.pos[2]).powi(2))
                 .sqrt();
-        // 姿态：把实测位姿转成矩阵，与模型的 TCP 姿态比测地角
-        let meas = pose_of(s, order).to_mat4();
-        let do_ = rotation_angle_deg_mat(&meas, &chain.tcp);
-        worst_pos = worst_pos.max(dp);
-        worst_ori = worst_ori.max(do_);
-        // 表示分支（D-001）：**矩阵对得上**但 WPR 分量落在另一分支 ⇒ 计数，不当误差。
-        // 判据用 `is_wpr_branch_alias`（双条件）：只靠"分量差大"会把真误差也数进来。
+        let meas = pose_of(s, order);
+        let ori_deg = rotation_angle_deg_mat(&meas.to_mat4(), &chain.tcp);
         let predicted = Pose::from_mat4(&chain.tcp);
-        if pose::is_wpr_branch_alias(&pose_of(s, order), &predicted, 0.01, 1.0) {
-            alias_rows += 1;
-        }
+        let family_axis = (0..6).find(|&axis| {
+            s.j[axis].abs() > ZERO_TOL_DEG
+                && (0..6).all(|k| k == axis || s.j[k].abs() < ZERO_TOL_DEG)
+        });
+        rows.push(RowResidual {
+            id: s.id.clone(),
+            j: s.j,
+            pos_mm,
+            ori_deg,
+            gate_ratio: (pos_mm / GATE_POS_MM).max(ori_deg / GATE_ORI_DEG),
+            family_axis,
+            branch_alias: pose::is_wpr_branch_alias(&meas, &predicted, 0.01, 1.0),
+        });
     }
-    Ok((worst_pos, worst_ori, alias_rows))
+    Ok(rows)
+}
+
+impl FitRun {
+    pub fn worst_pos(&self) -> f64 {
+        self.rows.iter().map(|r| r.pos_mm).fold(0.0, f64::max)
+    }
+
+    pub fn worst_ori(&self) -> f64 {
+        self.rows.iter().map(|r| r.ori_deg).fold(0.0, f64::max)
+    }
+
+    pub fn gate_ok(&self) -> bool {
+        self.worst_pos() <= GATE_POS_MM && self.worst_ori() <= GATE_ORI_DEG
+    }
+
+    /// 超门行（`gate_ratio > 1`）的条数。
+    pub fn outlier_rows(&self) -> usize {
+        self.rows.iter().filter(|r| r.gate_ratio > 1.0).count()
+    }
+
+    /// 诊断正文：分位数 + 按单轴族 / 按 J3 区段分组 + 最差若干行。
+    ///
+    /// 「0.104mm 是离群还是系统性」只能靠这三个视角同时看：
+    /// - **分位数**：p50 与 p99 差距大 ⇒ 少数点撑起来的；p50 本身就近门 ⇒ 系统性。
+    /// - **按轴族**：只有某一族差 ⇒ 那根轴的拟合圆有问题，不是整台机器。
+    /// - **按 J3 区段**：只在深 J3 差 ⇒ 结构（平行四边形/前臂）在该区段不成立。
+    pub fn diagnosis_text(&self, top: usize) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "模型参数：j1.point=[{:.6},{:.6},{:.6}]（|xy|={:.6}mm） tcp_zero=[{:.4},{:.4},{:.4}]\n",
+            self.model.j1.point[0],
+            self.model.j1.point[1],
+            self.model.j1.point[2],
+            self.model.j1.point[0].hypot(self.model.j1.point[1]),
+            self.model.tcp_zero[0],
+            self.model.tcp_zero[1],
+            self.model.tcp_zero[2]
+        ));
+        s.push_str(&format!(
+            "  j2.crank=[{:.4},{:.4},{:.4}] |{:.4}|mm  j3.point=[{:.4},{:.4},{:.4}]  j5.point=[{:.4},{:.4},{:.4}]\n",
+            self.model.j2.crank[0],
+            self.model.j2.crank[1],
+            self.model.j2.crank[2],
+            self.model.j2.crank[0].hypot(self.model.j2.crank[2]),
+            self.model.j3.point[0],
+            self.model.j3.point[1],
+            self.model.j3.point[2],
+            self.model.j5.point[0],
+            self.model.j5.point[1],
+            self.model.j5.point[2]
+        ));
+        let mut pos: Vec<f64> = self.rows.iter().map(|r| r.pos_mm).collect();
+        let mut ori: Vec<f64> = self.rows.iter().map(|r| r.ori_deg).collect();
+        pos.sort_by(f64::total_cmp);
+        ori.sort_by(f64::total_cmp);
+        s.push_str(&format!(
+            "残差分位（{} 行）：位置 p50 {:.6} / p95 {:.6} / p99 {:.6} / max {:.6} mm\n",
+            pos.len(),
+            pct(&pos, 0.50),
+            pct(&pos, 0.95),
+            pct(&pos, 0.99),
+            pct(&pos, 1.0)
+        ));
+        s.push_str(&format!(
+            "{}姿态 p50 {:.6} / p95 {:.6} / p99 {:.6} / max {:.6} deg\n",
+            " ".repeat(0),
+            pct(&ori, 0.50),
+            pct(&ori, 0.95),
+            pct(&ori, 0.99),
+            pct(&ori, 1.0)
+        ));
+        s.push_str(&format!(
+            "超门行（gate_ratio>1）：{} / {}（{:.1}%）；表示分支行：{}（不算误差）\n",
+            self.outlier_rows(),
+            self.rows.len(),
+            100.0 * self.outlier_rows() as f64 / self.rows.len().max(1) as f64,
+            self.rows.iter().filter(|r| r.branch_alias).count()
+        ));
+
+        // 按单轴族
+        s.push_str("按单轴族（只动一根轴的行）：\n");
+        for axis in 0..6 {
+            let mut v: Vec<f64> = self
+                .rows
+                .iter()
+                .filter(|r| r.family_axis == Some(axis))
+                .map(|r| r.pos_mm)
+                .collect();
+            if v.is_empty() {
+                s.push_str(&format!("  J{}: 0 行\n", axis + 1));
+                continue;
+            }
+            v.sort_by(f64::total_cmp);
+            s.push_str(&format!(
+                "  J{}: {} 行，位置 p50 {:.6} / max {:.6} mm；超门 {} 行\n",
+                axis + 1,
+                v.len(),
+                pct(&v, 0.50),
+                v[v.len() - 1],
+                v.iter().filter(|x| **x > GATE_POS_MM).count()
+            ));
+        }
+
+        // 按 J3 区段
+        s.push_str("按 J3 区段（全部行）：\n");
+        const BUCKETS: [(f64, f64); 6] = [
+            (-180.0, -90.0),
+            (-90.0, -45.0),
+            (-45.0, -15.0),
+            (-15.0, 15.0),
+            (15.0, 45.0),
+            (45.0, 180.0),
+        ];
+        for (lo, hi) in BUCKETS {
+            let mut v: Vec<f64> = self
+                .rows
+                .iter()
+                .filter(|r| r.j[2] > lo && r.j[2] <= hi)
+                .map(|r| r.pos_mm)
+                .collect();
+            if v.is_empty() {
+                continue;
+            }
+            v.sort_by(f64::total_cmp);
+            s.push_str(&format!(
+                "  J3∈({lo:.0},{hi:.0}]: {} 行，位置 p50 {:.6} / p95 {:.6} / max {:.6} mm\n",
+                v.len(),
+                pct(&v, 0.50),
+                pct(&v, 0.95),
+                v[v.len() - 1]
+            ));
+        }
+
+        // 最差若干行
+        let mut worst: Vec<&RowResidual> = self.rows.iter().collect();
+        worst.sort_by(|a, b| b.gate_ratio.total_cmp(&a.gate_ratio));
+        s.push_str(&format!("最差 {} 行：\n", top.min(worst.len())));
+        for r in worst.iter().take(top) {
+            s.push_str(&format!(
+                "  {} pos {:.6}mm ori {:.6}° ratio {:.2} family={} j=[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}]\n",
+                r.id,
+                r.pos_mm,
+                r.ori_deg,
+                r.gate_ratio,
+                r.family_axis.map(|a| format!("J{}", a + 1)).unwrap_or_else(|| "-".into()),
+                r.j[0], r.j[1], r.j[2], r.j[3], r.j[4], r.j[5]
+            ));
+        }
+        s
+    }
+}
+
+/// 线性插值分位数（`p ∈ [0,1]`，输入必须已排序）。
+fn pct(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = (p * (sorted.len() - 1) as f64).clamp(0.0, (sorted.len() - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let t = idx - lo as f64;
+    sorted[lo] * (1.0 - t) + sorted[hi] * t
 }
 
 /// 两组残差谁胜：**门归一**比较 `max(wp/GATE_POS_MM, wo/GATE_ORI_DEG)`，同分再比姿态、位置。
@@ -491,12 +913,16 @@ pub(crate) fn build_model(
     let zero_pose = pose_of(zero, order);
     let tcp_zero_wpr = [zero_pose.w, zero_pose.p, zero_pose.r];
 
+    // 每根轴的杠杆（只动该轴时 TCP 的轨迹半径）。先算它，才能判「其他轴是否真在零位」
+    // —— 角度容差对大杠杆轴是错的（见 [`family`] 的 T-07 根因）。
+    let levers = axis_levers(samples, zero);
+
     // J1：轨迹圆的圆心 = 轴上的点（在 xy 平面里拟合）
     //
     // ⚠ **不能硬编码成原点**（2026-12-01 实测）：真实机器的底座偏置会让 J1 弧心
     // 离原点几十毫米；硬编码原点时姿态全对、位置却差到 1.5m
     // （因为 J1 是整条臂的平移枢轴）。没有 J1 单轴族时才退回原点。
-    let j1_family = family(samples, 0);
+    let j1_family = family(samples, 0, &levers);
     let j1_point = if j1_family.is_empty() {
         [0.0, 0.0, 0.0]
     } else {
@@ -507,7 +933,7 @@ pub(crate) fn build_model(
     };
 
     // J2：轨迹圆（xz 平面）→ 曲柄 = TCP零位 − 弧心
-    let j2_family = family(samples, 1);
+    let j2_family = family(samples, 1, &levers);
     if j2_family.is_empty() {
         return Err(FitError::NoAxisFamily { axis: 1 });
     }
@@ -518,7 +944,7 @@ pub(crate) fn build_model(
     let j2_sign = arc_sign(c2, zero.pos, j2_family[0].pos, 0.0, j2_family[0].j[1]);
 
     // J3：同法
-    let j3_family = family(samples, 2);
+    let j3_family = family(samples, 2, &levers);
     if j3_family.is_empty() {
         return Err(FitError::NoAxisFamily { axis: 2 });
     }
@@ -528,7 +954,7 @@ pub(crate) fn build_model(
     let j3_sign = arc_sign(c3, zero.pos, j3_family[0].pos, 0.0, j3_family[0].j[2]);
 
     // J5：同法
-    let j5_family = family(samples, 4);
+    let j5_family = family(samples, 4, &levers);
     if j5_family.is_empty() {
         return Err(FitError::NoAxisFamily { axis: 4 });
     }
@@ -621,6 +1047,50 @@ fn search_signs(
 /// 两种 WPR 读法都试：哪一读法能让**一台刚体机构**解释全部样本，就用哪一读法。
 /// （S4 回读给的是 `(R,P,W)`；按 `(W,P,R)` 读会把 J3/J5 族残差变成 `2×关节角`。）
 pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
+    let run = fit_diagnostic(samples, name)?;
+    let wp = run.worst_pos();
+    let wo = run.worst_ori();
+    if wp > GATE_POS_MM || wo > GATE_ORI_DEG {
+        return Err(FitError::GateFailed {
+            worst_pos_mm: wp,
+            worst_ori_deg: wo,
+        });
+    }
+    let mut model = run.model;
+    model.calibrated = true;
+    // 适用域：**由拟合样本覆盖推出**（D-002）。写进模型 JSON，消费者据此分账。
+    model.domain = domain_from_samples(samples);
+    // 表示分支计数（D-001）：与逐行残差同一份 `forward`（口径一致）。
+    let branch_alias_rows = run.rows.iter().filter(|r| r.branch_alias).count();
+    // 超门行数（T-07）：过门时必为 0，但仍要报（“超门 0 行” ≠ “没统计”）。
+    let outlier_rows = run.rows.iter().filter(|r| r.gate_ratio > 1.0).count();
+    let mut pos: Vec<f64> = run.rows.iter().map(|r| r.pos_mm).collect();
+    pos.sort_by(f64::total_cmp);
+    let pos_quantiles = [
+        pct(&pos, 0.50),
+        pct(&pos, 0.95),
+        pct(&pos, 0.99),
+        pct(&pos, 1.0),
+    ];
+    Ok(FitOutcome {
+        model,
+        order: run.order,
+        worst_pos_mm: wp,
+        worst_ori_deg: wo,
+        samples: samples.len(),
+        candidates: run.candidates,
+        branch_alias_rows,
+        outlier_rows,
+        pos_quantiles,
+    })
+}
+
+/// **不判门**的拟合：只要结构定得出来就返回模型 + 逐行残差。
+///
+/// 给 `rgx kin efit --diagnose` 用（T-07）：残差不合格时 `fit()` 只会吐一个 `worst`，
+/// 看不出「离群还是系统性」。两条路径共用同一份 `forward`，不会出现
+/// 「诊断说 0.05、门禁说 0.104」的分家。
+pub fn fit_diagnostic(samples: &[Sample], name: &str) -> Result<FitRun, FitError> {
     let mut candidates = Vec::new();
     // 每个被试读法的失败原因：两种读法都失败时要**如实**报出来（T-09：
     // 此前 `best else` 一律误报 NoZeroPose，样本里有零位也照报，误导排障方向）
@@ -659,30 +1129,21 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
             best = Some((model, order, wp, wo));
         }
     }
-    let Some((mut model, order, wp, wo)) = best else {
+
+    let Some((mut model, order, _wp, _wo)) = best else {
         // 两种读法都没产出模型 —— **不是**缺零位（缺零位在 build_model 第一步
         // 就会以 NoZeroPose 提前 return，走不到这里）
         return Err(FitError::AllCandidatesFailed { reasons: failures });
     };
-    if wp > GATE_POS_MM || wo > GATE_ORI_DEG {
-        return Err(FitError::GateFailed {
-            worst_pos_mm: wp,
-            worst_ori_deg: wo,
-        });
-    }
+    // 诊断路径**不判门**：模型照样带上适用域（否则「域内/域外」的分解做不了）。
     model.calibrated = true;
-    // 适用域：**由拟合样本覆盖推出**（D-002）。写进模型 JSON，消费者据此分账。
     model.domain = domain_from_samples(samples);
-    // 表示分支计数（D-001）：用最终模型再算一遍（`wp/wo` 来自同一次搜索，口径一致）。
-    let (_wp, _wo, alias_rows) = residuals(&model, samples, order)?;
-    Ok(FitOutcome {
+    let rows = row_residuals(&model, samples, order)?;
+    Ok(FitRun {
         model,
         order,
-        worst_pos_mm: wp,
-        worst_ori_deg: wo,
-        samples: samples.len(),
         candidates,
-        branch_alias_rows: alias_rows,
+        rows,
     })
 }
 
@@ -762,6 +1223,19 @@ impl FitOutcome {
         s.push_str(&format!(
             "表示分支行（矩阵一致、仅 WPR 落在另一分支）：{}/{} 行（不算误差；分母=加载行数，含 arrived:false）\n",
             self.branch_alias_rows, self.samples
+        ));
+        // T-07：超门行数与分位数**过门时也要报**——
+        // “超门 0 行”必须能区分于“没统计”。（本仓踩过：计数器为 0 当成“没问题”的证据，被推翻过两次。）
+        s.push_str(&format!(
+            "超门行（gate_ratio>1）：{} / {} 行\n",
+            self.outlier_rows, self.samples
+        ));
+        s.push_str(&format!(
+            "位置残差分位：p50 {:.6} / p95 {:.6} / p99 {:.6} / max {:.6} mm\n",
+            self.pos_quantiles[0],
+            self.pos_quantiles[1],
+            self.pos_quantiles[2],
+            self.pos_quantiles[3]
         ));
         s
     }
@@ -1114,7 +1588,8 @@ mod tests {
             }
         }
         // 0.05° 仍被「算零位」的逻辑接受（family(axis=3) 里不该出现它）
-        let f3 = family(&samples, 3);
+        let levers = [0.0f64; 6];
+        let f3 = family(&samples, 3, &levers);
         assert!(
             !f3.iter().any(|s| (s.j[3] - 0.05).abs() < 1e-9),
             "0.05° 的伺服残差必须被视为 0（不算单轴动作）"
@@ -1126,7 +1601,7 @@ mod tests {
                 s.j[3] = 1.0;
             }
         }
-        let f3b = family(&samples2, 3);
+        let f3b = family(&samples2, 3, &levers);
         assert!(
             f3b.iter().any(|s| (s.j[3] - 1.0).abs() < 1e-9),
             "1° 的真动作必须算进单轴族（否则结构会少一根轴）"
@@ -1191,12 +1666,152 @@ mod tests {
 
     #[test]
     fn wpr_gimbal_branch_is_a_no_op_for_matrix_residuals() {
-        // 「表示分支」(W,P,R) ≡ (W+180, 180−P, R+180) 在仓库口径 R=Rz(W)·Ry(P)·Rx(R)
+        // 表示分支」(W,P,R) ≡ (W+180, 180−P, R+180) 在仓库口径 R=Rz(W)·Ry(P)·Rx(R)
         // 下是**同一个旋转矩阵** ⇒ 拟合/门禁比的是矩阵 ⇒ 分支免疫，「两支都试」是恒等操作。
         // 这条判据把这个事实钉死：谁再报「180° 表示分支」，先看是不是选择伪影（血债 ③）。
         let a = crate::pose::Pose::new(0.0, 0.0, 0.0, 30.0, 20.0, -40.0).to_mat4();
         let b = crate::pose::Pose::new(0.0, 0.0, 0.0, 210.0, 160.0, 140.0).to_mat4();
         let ang = crate::pose::rotation_angle_deg_mat(&a, &b);
         assert!(ang < 1e-9, "万向锁等价支必须是同一矩阵（实测角度 {ang}）");
+    }
+
+    // ── T-07（2026-12-01）：330L efit worst 0.104mm 的根因回归 ────────────
+
+    #[test]
+    fn circle_fit_rejects_a_single_high_leverage_row() {
+        // 根因（2026-12-01 T-07 实测，`bulk330l_all.jsonl` 1283 行）：
+        // 普通最小二乘**不抗差**，19 个点里有 1 个脏点就把圆心拖偏 0.023mm ⇒
+        // J1=180° 处残差翻倍到 0.104mm（门 0.05）。干净数据下同一命令是 0.014mm。
+        // 本测试：圆周上铺 16 个精确点 + 1 个径向偏 0.35mm 的点 ⇒
+        // 圆心必须仍在 (±0.002, ±0.002)，脏点必须被识别并报出。
+        let mut pts: Vec<(f64, f64)> = (0..16)
+            .map(|i| {
+                let th = std::f64::consts::TAU * i as f64 / 16.0;
+                (2435.0 * th.cos(), 2435.0 * th.sin())
+            })
+            .collect();
+        // 脏点：半径短 0.35mm（实测 `m_pair_0832` 的偏差量级）
+        let th = std::f64::consts::TAU * 0.31;
+        pts.push((2434.65 * th.cos(), 2434.65 * th.sin()));
+
+        let (c, _r) = fit_circle(&pts, 0).expect("circle");
+        assert!(
+            c[0].hypot(c[1]) < 0.002,
+            "单个脏点不许把圆心拖偏：实测 |c| = {:.6}mm（门 0.002）",
+            c[0].hypot(c[1])
+        );
+
+        // 必须**报出**剔除行数（静默丢数据是另一条红线）
+        let report = circle_fit_report(&pts, 0).expect("report");
+        assert_eq!(report.rejected, 1, "刚好 1 行该被剔除");
+        assert!(
+            report.rejected_rows[0].contains("16"),
+            "剔除行要能指认是哪一个（索引 16）：{:?}",
+            report.rejected_rows
+        );
+    }
+
+    #[test]
+    fn circle_fit_keeps_all_clean_points() {
+        // 反向判据：数据干净时**一行都不许剔**（防止抗差机制变成「动不动丢数据」）。
+        let pts: Vec<(f64, f64)> = (0..16)
+            .map(|i| {
+                let th = std::f64::consts::TAU * i as f64 / 16.0;
+                (2435.0 * th.cos(), 2435.0 * th.sin())
+            })
+            .collect();
+        let report = circle_fit_report(&pts, 0).expect("report");
+        assert_eq!(report.rejected, 0, "干净数据不许剔行");
+        assert!(report.center[0].hypot(report.center[1]) < 1e-9);
+    }
+
+    #[test]
+    fn circle_fit_tolerates_real_servo_jitter() {
+        // 真数据不是精确圆：G13X/330L 实测半径残差 ≤0.03mm 是正常伺服抖动。
+        // 抗差阈值必须比它宽（否则会把整族都剔掉 ⇒ TooFewPoints）。
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for i in 0..16 {
+            let th = std::f64::consts::TAU * i as f64 / 16.0;
+            // 确定性抖动（不引 rand）：±0.028mm 交替
+            let r = 2435.0 + if i % 2 == 0 { 0.028 } else { -0.028 };
+            pts.push((r * th.cos(), r * th.sin()));
+        }
+        let report = circle_fit_report(&pts, 0).expect("report");
+        assert_eq!(report.rejected, 0, "±0.028mm 抖动属于合格样本，不许剔");
+        assert!(report.center[0].hypot(report.center[1]) < 0.02);
+    }
+
+    #[test]
+    fn zero_like_uses_displacement_not_raw_angle_on_big_levers() {
+        // T-07 根因的**根源**：判「某轴在零位」必须看它能把 TCP 挪多远，不能只看角度。
+        // 实测：J2 杠杆 1050mm ⇒ 0.02° = 0.366mm 径向位移（模型门才 0.05mm）；
+        // 旧的角度容差（0.1°）把它当“零” ⇒ 脏行混进 J1 单轴族 ⇒ 圆心偏 0.0466mm。
+        const LEVER_J2: f64 = 1050.0;
+        assert!(
+            !zero_like(0.02, LEVER_J2),
+            "1050mm 杠杆上 0.02° = 0.366mm，不许算零位（否则拟圆被拖偏）"
+        );
+        // 同一角度在小杠杆上确实是零（J5 杠杆 260mm ⇒ 0.02° = 0.09mm —— 仍超预算，
+        // 所以用 0.005° 验“小角度真的算零”，避免把机制测成“什么都不算零”）
+        assert!(zero_like(0.005, 260.0), "0.005° 在小杠杆上应算零位");
+        // 无杠杆（J4/J6 不过 TCP、或该轴无家族）⇒ 退回角度容差
+        assert!(zero_like(0.05, 0.0), "无杠杆轴用角度容差（伺服残差算零）");
+        assert!(!zero_like(1.0, 0.0), "1° 的真动作不算零");
+    }
+
+    #[test]
+    fn fit_report_states_outlier_count_and_quantiles_even_when_it_passes() {
+        // T-07 判据第 2 条：`efit` 报告必须打印 `outlier_rows`。
+        // 关键在“**过门时也要打**”：过门时它必为 0，但「超门 0 行」必须能区分于
+        // 「没统计」——本仓踩过「计数器为 0 当成没有问题」的坑，被推翻过两次。
+        let truth = synth_model();
+        let samples = synth_samples(&truth);
+        let outcome = fit(&samples, "OUTLIER-REPORT").expect("fit");
+        assert_eq!(outcome.outlier_rows, 0, "合成数据全过门");
+        let report = outcome.report_text(samples.len());
+        assert!(report.contains("超门行"), "{report}");
+        assert!(report.contains("位置残差分位"), "{report}");
+        // 分位数必须单调（p50 ≤ p95 ≤ p99 ≤ max）且 max = worst
+        let q = outcome.pos_quantiles;
+        assert!(
+            q[0] <= q[1] && q[1] <= q[2] && q[2] <= q[3],
+            "分位数必须单调：{q:?}"
+        );
+        assert!(
+            (q[3] - outcome.worst_pos_mm).abs() < 1e-9,
+            "max 必须等于 worst"
+        );
+    }
+
+    #[test]
+    fn a_small_off_zero_angle_on_a_big_lever_cannot_poison_the_circle_fit() {
+        // **T-07 端到端重现**（合成夹具，不依赖真数据）：
+        // 造一台 J2 大杠杆（1050mm）的机器，把 J1 单轴族里的**一行**改成 J2 = −0.02°。
+        // 修复前：这行被当成「J1 单轴族」混进拟圆 ⇒ 圆心偏 ⇒ J1=180° 残差翻倍。
+        // 修复后：它不算零位、被排除在 J1 族外 ⇒ 圆心仍精确、拟合仍过门。
+        let truth = synth_model();
+        let mut samples = synth_samples(&truth);
+        // 找一个 J1 大幅值的单轴行，给它掺上 J2 = −0.02°
+        let target = samples
+            .iter_mut()
+            .find(|s| s.j[0].abs() > 60.0 && s.j.iter().skip(1).all(|v| v.abs() < 1e-9))
+            .expect("synth 里应有 J1 单轴族");
+        target.j[1] = -0.02;
+        // 位姿按真实机构重算（脏的不是位姿，是“把这行算进 J1 族”这个分类）
+        let chain = truth.forward(&target.j).expect("fk");
+        target.pos = chain.tcp_position();
+
+        let outcome = fit(&samples, "BIG-LEVER")
+            .expect("大杠杆轴上的 0.02° 不许把拟圆搞炸（它根本不进 J1 族）");
+        assert!(
+            outcome.model.j1.point[0].abs() < 0.01 && outcome.model.j1.point[1].abs() < 0.01,
+            "J1 弧心必须仍在原点附近，实测 {:?}",
+            outcome.model.j1.point
+        );
+        assert!(
+            outcome.worst_pos_mm <= GATE_POS_MM,
+            "过门：实测 {:.6}mm",
+            outcome.worst_pos_mm
+        );
     }
 }

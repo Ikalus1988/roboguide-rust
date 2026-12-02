@@ -8,9 +8,9 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 9888,
+    "lines": 10629,
     "measured_at": "2026-12-02",
-    "note": "CI 解红分支补登：9012 → 9888（876 行 = 夜场/白班 5 个未登记脚本 + calib_channel 的 _invoke 抗 pythoncom +18）"
+    "note": "三线合流 + CI 解红后重测（取并集登记）：预算 = 10629"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -55,6 +55,7 @@
     "kin_moveto_capture.py",
     "kin_probe.py",
     "kin_readback_probe.py",
+    "misaka_stream_intake.py",
     "rg_desktop.py",
     "rg_ipendant.py",
     "rg_lease.py",
@@ -67,12 +68,12 @@
     "sv_crosscheck.py",
     "sv_probe.py",
     "sv_walk.py",
-    "win_input_probe.py",
+    "t01_channel_dynamic.py",
     "t01_dynamic_parity.py",
     "t01_inproc_transport.py",
     "t08_branch_analysis.py",
     "t10_try_register.py",
-    "misaka_stream_intake.py"
+    "win_input_probe.py"
   ],
   "items": [
     {
@@ -90,6 +91,13 @@
       "repaid_by": "G13X 战役收口后归档（或并入 roboguide-mcp 的工位工具）"
     },
     {
+      "file": "g13x_answer3.py",
+      "class": "one-off",
+      "delta": 136,
+      "reason": "hp 线 e9f111b：answer3 判题区改**窗口相对定位**（漂移跟随 + 失配自愈，issue-6026）；此前固定屏幕坐标在 TP 窗口漂移时静默失明",
+      "repaid_by": "G13X 采集战役收口后归档（与 g13x_* 一组）"
+    },
+    {
       "file": "g13x_startcold.py",
       "class": "one-off",
       "delta": 123,
@@ -104,11 +112,25 @@
       "repaid_by": "同上：战役型工具，收口后归档"
     },
     {
+      "file": "gen_equiv_fixture.py",
+      "class": "one-off",
+      "delta": 5,
+      "reason": "hp 线 ff34751：夹具生成器与 forward() 同病的 J4 修复（方向沿用 R3·j4.dir）",
+      "repaid_by": "合成夹具生成器并入 efit 的 next 时删除"
+    },
+    {
       "file": "kin_calib_sample.py",
       "class": "orchestration",
       "delta": 54,
       "reason": "采集编排唯一真源（六个坑）；仍在 rgx 侧连 COM ⇒ ADR-001 已知违例，见 ledger",
       "repaid_by": "搬迁到 roboguide-mcp 通道（McpChannel 读半边已验证，写半边待动态对拍）"
+    },
+    {
+      "file": "misaka_stream_intake.py",
+      "class": "one-off",
+      "delta": 160,
+      "reason": "12-02 借 MisakaNet 的 lesson 流式提交通道（会话自省侧的一次性工具）。",
+      "repaid_by": "lesson 提交通道稳定后归档；或随 lesson-intake 技能收编"
     },
     {
       "file": "rg_lease.py",
@@ -118,53 +140,39 @@
       "repaid_by": "多会话协作稳定后并入 SOP 的手工检查（或改写为 rgx 子命令）"
     },
     {
-      "file": "gen_equiv_fixture.py",
+      "file": "t01_channel_dynamic.py",
       "class": "one-off",
-      "delta": 5,
-      "reason": "hp 线 ff34751：夹具生成器与 forward() 同病的 J4 修复（方向沿用 R3·j4.dir）",
-      "repaid_by": "合成夹具生成器并入 efit 的 next 时删除"
-    },
-    {
-      "file": "g13x_answer3.py",
-      "class": "one-off",
-      "delta": 136,
-      "reason": "hp 线 e9f111b：answer3 判题区改**窗口相对定位**（漂移跟随 + 失配自愈，issue-6026）；此前固定屏幕坐标在 TP 窗口漂移时静默失明",
-      "repaid_by": "G13X 采集战役收口后归档（与 g13x_* 一组）"
+      "delta": 700,
+      "reason": "T-01 采集链动态对拍的**判据脚本**（三条判据缺一不可）：① 执行侧能动 + COM/mcp 两通道逐点比 ② abort 不残留（带负对照）③ CURPOS.DG 原子性（FK(报表关节) vs 报表 XYZ）。落卷要求是「把 T-01 做完」，而 CLAUDE.md 要求「凡是'记得做'的事，必须有能跑出 PASS/FAIL 的检查点」⇒ 必须留成可复跑的脚本，不能是一次性代码。⚠ 它含**运动动作** ⇒ 必须受 calib_channel 的 motion 租约闸门约束。",
+      "repaid_by": "T-01 收口、collab 回执与 mcp status.md 落卷后归档；若通道层继续演进，判据可并入 rgx mcp 的 selrate 口径"
     },
     {
       "file": "t01_dynamic_parity.py",
       "class": "one-off",
       "delta": 339,
-      "reason": "hp 线 12-02 的 T-01 判据脚本（--phase read|run、--transport inproc|stdio）。⚠ 未登记 ⇒ 合流后 preflight ⑦ 报超支 ⇒ 本次补登。",
-      "repaid_by": "T-01 已收（跨仓欠账清零）⇒ 随 T-01 归档"
+      "reason": "hp 线 12-02 的 T-01 判据脚本（--phase read|run、--transport inproc|stdio）。⚠ 这笔在 hp 侧**没登记预算** ⇒ 合流后 preflight ⑦ 报超支 ⇒ 本次补登。",
+      "repaid_by": "T-01 已收、collab 回执与 status.md F104 落卷后归档；若通道层继续演进，并入 rgx mcp 的 selrate 口径"
     },
     {
       "file": "t01_inproc_transport.py",
       "class": "one-off",
       "delta": 46,
-      "reason": "hp 线 T-01 的 in-process 传输（绕开 stdio 113s 握手，直调 server 函数）。⚠ 未登记 ⇒ 补登。",
+      "reason": "hp 线 T-01 的 in-process 传输（绕开 stdio 113s 握手，直调 server 函数）。⚠ 同样未登记 ⇒ 本次补登。",
       "repaid_by": "随 t01_dynamic_parity.py 一并归档"
     },
     {
       "file": "t08_branch_analysis.py",
       "class": "one-off",
       "delta": 174,
-      "reason": "夜场 12-02 的 T-08 判别器（WPR 分支家族分类器）。⚠ 未登记 ⇒ 补登。",
-      "repaid_by": "T-08 已收（两线合流）⇒ 随 T-08 归档"
+      "reason": "夜场 12-02 的 T-08 判别器（WPR 分支家族分类器：离散翻转 vs 万向锁 W+R 劈分 vs 其它）。⚠ 夜场侧未登记 ⇒ 三线合流后 preflight ⑦ 报超支 ⇒ 本次补登。",
+      "repaid_by": "T-08 已收（两线合流，330L 上已坐实）⇒ 随 T-08 归档"
     },
     {
       "file": "t10_try_register.py",
       "class": "one-off",
       "delta": 92,
-      "reason": "夜场 12-02 的 T-10 一次性尝试（BULK00006/013 新世代 .pc 注册）—— 一次尝试已封顶，转白班。",
+      "reason": "夜场 12-02 的 T-10 一次性尝试（BULK00006/013 新世代 .pc 注册）—— **一次尝试已封顶**，转白班。",
       "repaid_by": "T-10 已封顶转白班 ⇒ 归档（一次性战役工具）"
-    },
-    {
-      "file": "misaka_stream_intake.py",
-      "class": "one-off",
-      "delta": 160,
-      "reason": "12-02 借 MisakaNet 的 lesson 流式提交通道（会话自省侧的一次性工具）。",
-      "repaid_by": "lesson 提交通道稳定后归档；或随 lesson-intake 技能收编"
     }
   ],
   "history": [

@@ -176,3 +176,17 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 
 ## 进度时间线
 - 2026-12-01 18:52: 待办复核（T-06 改判为依赖数据、新增 T-07 330L efit 0.104mm 归因、b488b82→22aff69）+ 上下文判定不健康停手；交接见 handoff §二十九
+- 2026-12-01 深夜: T-07 收口 —— 330L `efit` worst 0.104153 → **0.014177mm**（超门行 460/1283 → 0/1283）；
+  真因 = 单轴族「零位」判据按角度而非按位移（J2 crank=1050mm ⇒ 0.02°=0.366mm）；
+  18 次 leave-one-out 只有剔 `m_pair_0832` 能过门；修法含**抗差拟圆 + 必报剔除行 + `efit --diagnose`**；
+  991 到位行 selrate 991/991；workspace 334 passed、fmt/clippy 绿。详见 handoff §三十。
+- 2026-12-01 深夜（续）: T-08 收口 —— `branch_flip_rows=65`（330L 1226 到位点、def 链）
+  **既不是数据导出分支、也不是阈值太松** ⇒ 是 **`P=±90°` 万向锁**（65/65 落在 |P|=90.00°、
+  W+R 守恒 65/65、姿态残差 ≤1.5e-5°）；**不得收紧阈值**。已加 `pose::AliasKind` +
+  `classify_alias_kind` + selrate `alias_kind_counts`；workspace 337 passed、fmt/clippy 绿。
+  同时自曝并修复：上一笔提交误删了 T-08 详情节（区间替换跨界）。
+- 2026-12-02 00:20: T-01 收口 —— 采集链动态对拍**三条判据全过**：6/6 到位、COM vs mcp
+  关节差 ≤2.7e-4° / 位置差 ≤0.0049mm / cfg 全一致、无残留、**CURPOS.DG 原子**（worst 0.0047mm）；
+  修两个真 bug（`McpChannel.run/unlock_http_kcl` 缺 `self.connect()` ⇒ 假绿；判据脚本三处）；
+  订正三条口径（PRGSTATE 真实格式 `status = ABORTED`、坑 1b 本工位不成立、原子性=原子）；
+  roboguide-mcp 仓回执 `8de3c2e`。详见 handoff §三十二。
