@@ -48,11 +48,14 @@ pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.jso
 ///   coverage command only reports the ratio and never fails on it.
 pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
     "ACC",
+    "ANTIC",
     "AP_LD",
+    "BACKUP",
     "BREAK",
     "CNT",
     "COORD",
     "CTV",
+    "DB",
     "EV",
     "FINE",
     "FPLIN",
@@ -156,6 +159,11 @@ mod tests {
 : L P[30] 500mm/sec FINE VOFFSET,VR[1] ;\n\
 : L P[31] 100mm/sec FINE PSPD1 ;\n\
 : L P[32] 100mm/sec FINE PTH ;\n\
+: L P[33] 500mm/sec FINE DB 10.0mm,CALL LASER_HOLD ;\n\
+: L P[34] 500mm/sec FINE DB 5.0mm,DO[882:OFF:open applicator1]=OFF ;\n\
+: L P[35] 500mm/sec FINE DB 10.0mm,GO[22:0:Para Number 1]=4 ;\n\
+: J P[36] 100% FINE :BACKUP[B=CLOSE,ANTIC=20] ;\n\
+: L P[37] 100mm/sec FINE BACKUP=OPEN ;\n\
 /POS\n/END\n";
         let f = LsFile::parse(src).expect("synthetic program parses");
         let mut terms = Vec::new();
@@ -201,9 +209,17 @@ mod tests {
                 Termination::Fine,
                 Termination::Fine,
                 Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
+                Termination::Fine,
             ]
         );
-        use crate::ls::{MotionOption, RegRef, SearchOpt, SkipSpec, SkipStore, SkipStoreKind};
+        use crate::ls::{
+            BackupSpec, BackupState, DbAction, DbIoState, DbSpec, MotionOption, RegRef, SearchOpt,
+            SkipSpec, SkipStore, SkipStoreKind,
+        };
         assert_eq!(
             opts,
             vec![
@@ -245,6 +261,34 @@ mod tests {
                 vec![MotionOption::VOffset(1)],
                 vec![MotionOption::Pspd(1)],
                 vec![MotionOption::Pth],
+                vec![MotionOption::Db(DbSpec {
+                    distance_mm: 10.0,
+                    action: DbAction::Call("LASER_HOLD".to_string())
+                })],
+                vec![MotionOption::Db(DbSpec {
+                    distance_mm: 5.0,
+                    action: DbAction::Do {
+                        index: 882,
+                        comment: "OFF:open applicator1".to_string(),
+                        value: DbIoState::Off
+                    }
+                })],
+                vec![MotionOption::Db(DbSpec {
+                    distance_mm: 10.0,
+                    action: DbAction::Go {
+                        index: 22,
+                        comment: "0:Para Number 1".to_string(),
+                        value: 4
+                    }
+                })],
+                vec![MotionOption::Backup(BackupSpec {
+                    state: BackupState::Close,
+                    antic: Some(20)
+                })],
+                vec![MotionOption::Backup(BackupSpec {
+                    state: BackupState::Open,
+                    antic: None
+                })],
             ],
             "every registry root must land in a typed field"
         );
@@ -255,11 +299,14 @@ mod tests {
             reg,
             vec![
                 "ACC",
+                "ANTIC",
                 "AP_LD",
+                "BACKUP",
                 "BREAK",
                 "CNT",
                 "COORD",
                 "CTV",
+                "DB",
                 "EV",
                 "FINE",
                 "FPLIN",
