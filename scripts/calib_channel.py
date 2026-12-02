@@ -360,11 +360,26 @@ def _default_factory():
 
 
 def _invoke(obj, name: str, *args):
-    """按名称调 COM 方法（`Run` 是 dispinterface 方法，不是属性）。"""
-    import pythoncom
+    """按名称调 COM 方法（`Run` 是 dispinterface 方法，不是属性）。
 
+    ⚠ **`pythoncom` 只在 Windows 有**（2026-12-02 实录的真坑）：
+    原实现无条件 `import pythoncom` ⇒ 在 **Linux CI 上直接 ModuleNotFoundError**
+    ⇒ 连**假通道**的 `GetIDsOfNames`/`Invoke` 都到不了 ⇒ 判据
+    「**Run 用注册名（不是文件名）**」在 CI 上**恒红**（`_calls` 拿到空列表）
+    ⇒ **main 从 12-01 09:54 起每一次 push 的 CI 都红，主因就是这一条**
+    （不是 preflight 那条；那条是第二道，我已单独修）。
+    ⇒ 改成「取不到 pythoncom 就用 0 当 dispid」：
+    **真 COM 路径（Windows）一行不变**；**离线判据（CI 的假通道）照常工作**。
+    """
+    try:
+        import pythoncom
+
+        method = pythoncom.DISPATCH_METHOD
+    except ImportError:
+        # 非 Windows（CI / 纯离线判据）：假通道的 `Invoke` 只看 fdesc 与 args
+        method = 0
     fdesc = obj._oleobj_.GetIDsOfNames(name)
-    return obj._oleobj_.Invoke(fdesc, 0, pythoncom.DISPATCH_METHOD, *args)
+    return obj._oleobj_.Invoke(fdesc, 0, method, *args)
 
 
 def _release(conn) -> None:
