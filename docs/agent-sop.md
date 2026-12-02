@@ -146,6 +146,23 @@ python scripts/rg_lease.py release --owner cindy
 - 外发动作（push / GitHub Release）：单人线可推（推完在挂载 issue 留一行）；
   多线并行期推前在共享 handoff 或 issue 说一句。
 
+### 6.1 PR 的「请人看一眼」怎么写（**跨仓差异，别混用**）
+
+两个仓的机制**不一样**，写错就等于没写：
+
+| 仓 | 有无 Auto-Merge Gate | 「不勾 AC」的效果 | 怎么写「请人看一眼」 |
+|---|---|---|---|
+| **roboguide-rust（本仓）** | **没有**（`.github/` 下只有 `workflows/`，无 PR 模板、无 `pr-checks.yml`） | **没有任何效果**——不勾也照合 | PR 正文**顶部**写一行 `REVIEW-WANTED: <一句话说该看什么>`。这是**信号**，不是闸门；合之前搜这个名字 |
+| **MisakaNet** | 有（`pr-checks.yml` 的 `gh pr merge --squash --auto`） | 真能拦住 | 留一条不勾的 AC 即可 |
+
+⚠ MisakaNet 那道闸的触发条件是**字面**匹配：不碰 `lessons/`、不碰 `workflows/`、
+不是 release PR、且 body 里 `grep -c "\[ \]"` 为 **0** ⇒ body **任何位置**出现 `[ ]`
+（哪怕是说明文字里的例子）都会让自动合并跳过。所以写例子时要避开那两个字符。
+
+⚠ 也别用 `mergedBy` 反推「谁干的」：两仓的这个字段都只显示**凭据账号**
+（人、各 agent 用同一套凭据跑出来同名）。能判的只有 state / merge commit / pipeline 结果；
+要判断有没有人手动跑过命令，得看 timeline 里有没有 `auto_squash_enabled` 之类事件。
+
 ## 7. handoff 续写纪律（换会话/换 agent 零损耗）
 
 - 文件：`docs/handoff-YYYY-MM-DD.md`，当日已存在就在其后续节（§N）。
