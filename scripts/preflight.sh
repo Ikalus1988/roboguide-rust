@@ -30,14 +30,18 @@ CLOSING=0
 # - **worktree 里跑**：`$REPO/..` 是 `.cindy-worktrees/`，**不是家目录**
 #   ⇒ 原实现每个 worktree 会话都报「缺今日笔记」，而笔记其实写在仓内。
 # 判据取"哪个目录真的有 AGENTS.md"，找不到才退回 $HOME。
+# ⚠ **HOME 可能未设置**（2026-12-02 实录）：`set -u` + 精简 env（CI / 容器 / 只给 PATH 的
+#   子进程）⇒ 第 34 行 `for d in "$HOME"` 直接报 **`HOME: unbound variable`** ⇒
+#   **脚本在 ③ 之前就死掉** ⇒ 「git 不可用 ⇒ ③ 报『无法判定 工作区…』」那条判据在 CI 上
+#   **恒红**（main 的 CI 第三道障碍）。⇒ 一律用 `${HOME:-}` 取值，**不许裸写 `$HOME`**。
 HOME_DIR=""
-for d in "$HOME" "$(cd "$REPO/.." && pwd)" "$REPO"; do
+for d in "${HOME:-}" "$(cd "$REPO/.." && pwd)" "$REPO"; do
     if [ -f "$d/AGENTS.md" ]; then
         HOME_DIR="$d"
         break
     fi
 done
-[ -n "$HOME_DIR" ] || HOME_DIR="$HOME"
+[ -n "$HOME_DIR" ] || HOME_DIR="${HOME:-}"
 
 # ── git 可用性探针（2026-12-01 修：**WSL × worktree** 下 git 可能整体不可用）
 #
