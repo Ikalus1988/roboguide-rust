@@ -482,3 +482,25 @@ golden selfcheck           SELFCHECK OK（golden_synth.json，真金标准仍只
 跨层写代码/文档时**别手打反斜杠**：`python - <<PY` 里的 `\\n` 穿过工具层变成真换行，
 写进 Rust 字符串字面量后 `cargo fmt` 直接红；`\\r`/`\\b` 变真 CR/BS，把一条路径啃成
 `D:oboguide-...`。⇒ 要么用正斜杠（Windows 也认），要么 `chr(92)` 拼。同族的 L1（GBK）已记 3 次。
+
+## 六、T-11 第 1 件已收（同一天）：尾巴的归因现在由**产物自证**
+
+上一节把「尾巴是采样侧不同刻」归出来，但那是手算——本仓的规矩是「凡是要记得做的事，
+必须有能跑出 PASS/FAIL 的检查点」，归因同理。所以把计数做进产物：
+
+- `crates/rgx-kin/src/equiv_fit.rs`：`Sample` 保留 **`target_j`（教点）与 `j_readback`（回读）**
+  两路，`RowResidual` 带 `label_gap_deg`；新增 `ARRIVAL_GAP_DEG = 1e-4°`。
+  `FitOutcome` 报 `arrival_gap_rows / arrival_gap_max_deg / target_labelled_rows`（**带分母**）。
+- `efit` 报告新增一行，诊断表的最差行多一列 `Δj`（一眼看出哪几行是同刻性可疑行）。
+- `selrate` 同步：JSON 三个字段 + 文本一行。
+- 没有 `target_j_deg` 的老文件 ⇒ 打「**判定不了**」，**不**报 `0/N` 冒充没问题。
+
+实测（330L，两个工具独立解析器，口径一致）：**15 / 1226 行，max Δj 0.00093°**；
+`efit` 的拟合数字**逐位未变**（p50 0.000142 / p99 0.000696 / max 0.014177）。
+
+⚠ **自曝一个只活了几分钟的假计数器**：第一版把 Δj 算成 `|s.j − target_j|`，而 `arrived==true`
+时 `s.j` **就是** `target_j` ⇒ Δj 恒 0，报告写「0 / 1226 行」，看着像「没问题」。
+所以单测里钉了「注入 8e-4° 错位必须数到 1 行」+ 反向验证（退回旧写法必红）。
+⇒ 与 T-07 同一条教训：**计数器为 0 必须能区分于「没统计」/「算错了」**。
+
+判据：workspace **386 passed**（382 + 4）；fmt/clippy 绿；泛化门 117/0；G3.1② 32/32；selfcheck OK。

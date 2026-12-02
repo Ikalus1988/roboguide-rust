@@ -180,7 +180,7 @@
       "class": "one-off",
       "delta": 225,
       "reason": "T-07 细分归因的判据脚本（2026-12-02 白班）。为什么必须是脚本而不是一次性分析：三种处置（离群 / 系统性 / 混装帧）完全相反，而“max 是 p99 的 20 倍”本身分不出是哪种；手算的结论无法复核、也无法在 G13X/280L 上重跑。它把三条视角固定下来（分位数 / 按轴族与批次 / **标签同刻性 Δj + 换回读对照**），其中只有第三条是 Rust 侧 `efit --diagnose` 现在还不能给的（Rust 的 `Sample` 不保留 target/arrived），所以本条是**临时代办**而不是重复实现。",
-      "repaid_by": "T-11 第 1 件（efit/selrate 输出 arrival_gap_rows + arrival_gap_max_deg）落地后，Δj 视角由 Rust 自报 ⇒ 脚本退化成薄驱动或归档"
+      "repaid_by": "T-11 第 1 件已收（12-02：efit/selrate 自报 arrival_gap_rows + 分母）⇒ Δj 计数不再需要本脚本；本文件只剩「换回读对照 + 可疑行明细」的增量价值，T-11 第 2/3 件落地后归档"
     }
   ],
   "history": [

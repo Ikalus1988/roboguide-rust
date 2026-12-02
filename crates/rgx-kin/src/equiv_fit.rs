@@ -93,7 +93,23 @@ pub struct Sample {
     pub pos: [f64; 3],
     /// 实测姿态三个角（度，**按 [`WprOrder`] 解释**）。
     pub wpr: [f64; 3],
+    /// **教点**关节角（`target_j_deg`）。与 `j`（实际回读）不是同一刻的读数，
+    /// 两者的差就是「标签同刻性」证据（T-11）。
+    pub target_j: Option<[f64; 6]>,
+    /// **实际回读**关节角（`j_deg` 字段本身）。当 `arrived==true` 时 `j` 取的是
+    /// `target_j`（教点），回读值另存这里 ⇒ 两者的差才是「同刻性」证据。
+    pub j_readback: Option<[f64; 6]>,
+    /// 行里的 `arrived` 旗标（`None` = 老文件没这个字段）。
+    /// 只有 `Some(true)` 的行才用 `target_j` 当标签 ⇒ 也才是同刻性可判定的分母。
+    pub arrived: Option<bool>,
 }
+
+/// 「标签同刻性」阈值（度）：`j_deg` 与 `target_j_deg` 差超过它，说明这一行的关节读数
+/// 与笛卡尔位姿**不来自同一刻**（T-11）。
+///
+/// 1e-4° 在 330L 的 J2/J3 曲柄（1050mm）上是 1.8µm，比实测残差 p95（0.0005mm 量级）
+/// 小一个数量级 ⇒ 只标记真错位，不吃正常读数噪声。
+pub const ARRIVAL_GAP_DEG: f64 = 1e-4;
 
 /// 拟合失败的「常见原因」提示（[`FitError::AllCandidatesFailed`] 的 Display 与
 /// `rgx kin efit` 的 FAIL 块共用**同一份**文本，防两处漂移）。
@@ -236,6 +252,33 @@ pub fn load_samples(text: &str) -> Result<Vec<Sample>, FitError> {
         if !ok {
             continue;
         }
+        // 标签同刻性证据（T-11）：教点关节角与 arrived 旗标都留着，别只留标签。
+        let mut target_j: Option<[f64; 6]> = None;
+        if let Some(t) = v.get("target_j_deg").and_then(|x| x.as_array())
+            && t.len() == 6
+            && t.iter().all(|x| x.as_f64().is_some())
+        {
+            let mut a = [0.0f64; 6];
+            for (i, x) in t.iter().enumerate() {
+                a[i] = x.as_f64().unwrap_or(0.0);
+            }
+            target_j = Some(a);
+        }
+        let j_readback = v
+            .get("j_deg")
+            .and_then(|x| x.as_array())
+            .filter(|a| a.len() == 6 && a.iter().all(|x| x.as_f64().is_some()))
+            .map(|a| {
+                let mut r = [0.0f64; 6];
+                for (i, x) in a.iter().enumerate() {
+                    r[i] = x.as_f64().unwrap_or(0.0);
+                }
+                r
+            });
+        let arrived = match v.get("arrived") {
+            Some(serde_json::Value::Bool(b)) => Some(*b),
+            _ => None,
+        };
         out.push(Sample {
             id: v
                 .get("id")
@@ -245,6 +288,9 @@ pub fn load_samples(text: &str) -> Result<Vec<Sample>, FitError> {
             j,
             pos,
             wpr,
+            target_j,
+            j_readback,
+            arrived,
         });
     }
     if out.is_empty() {
@@ -601,6 +647,13 @@ pub struct FitOutcome {
     ///
     /// 用来判「最差值是几个离群点撑起来的，还是整片系统性偏差」（T-07）。
     pub pos_quantiles: [f64; 4],
+    /// **标签同刻性**（T-11）：标签取自 `target_j_deg` 且 `Δj > ` [`ARRIVAL_GAP_DEG`] 的行数。
+    /// 这类行的关节读数与笛卡尔位姿不是同一刻 ⇒ 残差里混着采样侧错位。
+    pub arrival_gap_rows: usize,
+    /// 上述行里最大的 `Δj`（度）。
+    pub arrival_gap_max_deg: f64,
+    /// 同刻性可判定的**分母**：标签取自 `target_j_deg` 的行数（`arrived==true` 且带 `target_j_deg`）。
+    pub target_labelled_rows: usize,
 }
 
 /// 从**拟合样本的覆盖**推出适用域（D-002）：每轴 `[min,max]` + `(J2,J3)` 保守矩形。
@@ -670,6 +723,11 @@ pub struct RowResidual {
     pub family_axis: Option<usize>,
     /// 表示分支行（矩阵一致、仅 WPR 分量落在另一分支）⇒ 不算误差。
     pub branch_alias: bool,
+    /// 标签同刻性：`max|j - target_j|`（度）。**只有**用 `target_j` 当标签的行
+    /// （`arrived == true` 且行里有 `target_j_deg`）才是可判定的差值；其余行记 0。
+    pub label_gap_deg: f64,
+    /// 本行的标签是否取自 `target_j_deg`（= 同刻性可判定的分母成员）。
+    pub target_labelled: bool,
 }
 
 /// 诊断结果：**拟合出的模型 + 逐行残差（不判门）**。
@@ -705,6 +763,14 @@ pub fn row_residuals(
             s.j[axis].abs() > ZERO_TOL_DEG
                 && (0..6).all(|k| k == axis || s.j[k].abs() < ZERO_TOL_DEG)
         });
+        // 标签取自 `target_j` 时，`s.j` 就是教点 ⇒ 同刻性要拿**回读**比教点
+        // （拿 `s.j` 比 target 恒等于 0，那个计数器会永远报 0 —— 自己踩过）。
+        let target_labelled =
+            s.arrived == Some(true) && s.target_j.is_some() && s.j_readback.is_some();
+        let label_gap_deg = match (target_labelled, s.target_j, s.j_readback) {
+            (true, Some(t), Some(r)) => (0..6).map(|i| (r[i] - t[i]).abs()).fold(0.0f64, f64::max),
+            _ => 0.0,
+        };
         rows.push(RowResidual {
             id: s.id.clone(),
             j: s.j,
@@ -713,6 +779,8 @@ pub fn row_residuals(
             gate_ratio: (pos_mm / GATE_POS_MM).max(ori_deg / GATE_ORI_DEG),
             family_axis,
             branch_alias: pose::is_wpr_branch_alias(&meas, &predicted, 0.01, 1.0),
+            label_gap_deg,
+            target_labelled,
         });
     }
     Ok(rows)
@@ -734,6 +802,31 @@ impl FitRun {
     /// 超门行（`gate_ratio > 1`）的条数。
     pub fn outlier_rows(&self) -> usize {
         self.rows.iter().filter(|r| r.gate_ratio > 1.0).count()
+    }
+
+    /// 标签同刻性可判定的**分母**：标签取自 `target_j_deg` 的行数。
+    pub fn target_labelled_rows(&self) -> usize {
+        self.rows.iter().filter(|r| r.target_labelled).count()
+    }
+
+    /// `Δj = max|j - target| > ` [`ARRIVAL_GAP_DEG`] 的行数（T-11）。
+    ///
+    /// 这类行的关节读数与笛卡尔位姿不是同一刻 ⇒ 它的残差里混着**采样侧错位**，
+    /// 不能算到模型头上。**必须带分母**（`target_labelled_rows()`）报。
+    pub fn arrival_gap_rows(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.target_labelled && r.label_gap_deg > ARRIVAL_GAP_DEG)
+            .count()
+    }
+
+    /// 上述行里最大的 `Δj`（度）。
+    pub fn arrival_gap_max_deg(&self) -> f64 {
+        self.rows
+            .iter()
+            .filter(|r| r.target_labelled)
+            .map(|r| r.label_gap_deg)
+            .fold(0.0f64, f64::max)
     }
 
     /// 诊断正文：分位数 + 按单轴族 / 按 J3 区段分组 + 最差若干行。
@@ -794,6 +887,19 @@ impl FitRun {
             100.0 * self.outlier_rows() as f64 / self.rows.len().max(1) as f64,
             self.rows.iter().filter(|r| r.branch_alias).count()
         ));
+        if self.target_labelled_rows() > 0 {
+            s.push_str(&format!(
+                "标签同刻性（arrived==true 且 Δj > {}°）：{} / {} 行，max Δj {:.5}°",
+                ARRIVAL_GAP_DEG,
+                self.arrival_gap_rows(),
+                self.target_labelled_rows(),
+                self.arrival_gap_max_deg()
+            ));
+            s.push_str(
+                "（带 Δj 的最差行 = 同刻性可疑行：关节标签与笛卡尔不是同一刻，残差不是模型误差）",
+            );
+            s.push('\n');
+        }
 
         // 按单轴族
         s.push_str("按单轴族（只动一根轴的行）：\n");
@@ -855,11 +961,12 @@ impl FitRun {
         s.push_str(&format!("最差 {} 行：\n", top.min(worst.len())));
         for r in worst.iter().take(top) {
             s.push_str(&format!(
-                "  {} pos {:.6}mm ori {:.6}° ratio {:.2} family={} j=[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}]\n",
+                "  {} pos {:.6}mm ori {:.6}° ratio {:.2} Δj {:.5}° family={} j=[{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}]\n",
                 r.id,
                 r.pos_mm,
                 r.ori_deg,
                 r.gate_ratio,
+                r.label_gap_deg,
                 r.family_axis.map(|a| format!("J{}", a + 1)).unwrap_or_else(|| "-".into()),
                 r.j[0], r.j[1], r.j[2], r.j[3], r.j[4], r.j[5]
             ));
@@ -1056,6 +1163,11 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
             worst_ori_deg: wo,
         });
     }
+    // 标签同刻性（T-11）：分母必须一起带走，否则「15 行」是一句没法核对的话。
+    // ⚠ 必须在 `run.model` 被 move 之前取（`run` 的字段一被移走就借不到 `rows` 了）。
+    let arrival_gap_rows = run.arrival_gap_rows();
+    let arrival_gap_max_deg = run.arrival_gap_max_deg();
+    let target_labelled_rows = run.target_labelled_rows();
     let mut model = run.model;
     model.calibrated = true;
     // 适用域：**由拟合样本覆盖推出**（D-002）。写进模型 JSON，消费者据此分账。
@@ -1082,6 +1194,9 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
         branch_alias_rows,
         outlier_rows,
         pos_quantiles,
+        arrival_gap_rows,
+        arrival_gap_max_deg,
+        target_labelled_rows,
     })
 }
 
@@ -1237,6 +1352,18 @@ impl FitOutcome {
             self.pos_quantiles[2],
             self.pos_quantiles[3]
         ));
+        // T-11：尾巴是模型还是**采样侧不同刻**，产物里要自证（不靠事后手算）。
+        // 分母 = 标签取自 `target_j_deg` 的行数；老文件没有 `target_j_deg` ⇒ 分母 0，照实说。
+        if self.target_labelled_rows > 0 {
+            s.push_str(&format!(
+                "标签同刻性（arrived==true 且 Δj = max|j_deg − target_j_deg| > {}°）：{} / {} 行，max Δj {:.5}°（T-11：这类行是采样侧不同刻，worst 不该算到模型头上）\n",
+                ARRIVAL_GAP_DEG, self.arrival_gap_rows, self.target_labelled_rows, self.arrival_gap_max_deg
+            ));
+        } else {
+            s.push_str(
+                "标签同刻性：**判定不了**（样本里没有 target_j_deg/arrived 字段 ⇒ 无从比较标签与回读）\n",
+            );
+        }
         s
     }
 }
@@ -1304,6 +1431,10 @@ mod tests {
                     pos: p,
                     // Rpw 读法：(R, P, W)
                     wpr: [pose.r, pose.p, pose.w],
+                    // 合成采样没有「教点 vs 回读」之分 ⇒ 同刻性判定不了（分母 0）
+                    target_j: None,
+                    j_readback: None,
+                    arrived: None,
                 }
             })
             .collect()
@@ -1780,6 +1911,81 @@ mod tests {
         assert!(
             (q[3] - outcome.worst_pos_mm).abs() < 1e-9,
             "max 必须等于 worst"
+        );
+    }
+
+    #[test]
+    fn arrival_gap_counts_only_rows_labelled_by_target_and_reports_its_denominator() {
+        // T-11 第 1 件：尾巴是模型还是**采样侧不同刻**，产物要自证，不靠事后手算。
+        // 口径：分母 = 标签取自 `target_j_deg` 的行（`arrived==true` 且带该字段）；
+        // 分子 = 其中 `Δj = max|j_deg − target_j_deg| > ARRIVAL_GAP_DEG` 的行。
+        let truth = synth_model();
+        let mut samples = synth_samples(&truth);
+        // 全部行都补上「教点 = 当前关节」「回读 = 教点」，缺一行故意错位 8e-4°
+        for s in samples.iter_mut() {
+            s.target_j = Some(s.j);
+            s.j_readback = Some(s.j);
+            s.arrived = Some(true);
+        }
+        let dirty = samples.len() / 2;
+        let mut rb = samples[dirty].j;
+        rb[2] += 8e-4; // J3 曲柄 1050mm ⇒ 约 0.015mm 位置差
+        samples[dirty].j_readback = Some(rb);
+
+        let outcome = fit(&samples, "ARRIVAL-GAP").expect("fit");
+        assert_eq!(
+            outcome.target_labelled_rows,
+            samples.len(),
+            "分母 = 标签取自 target_j_deg 的行数（一行为一，不许漏）"
+        );
+        assert_eq!(outcome.arrival_gap_rows, 1, "只有那一行超阈");
+        assert!(
+            (outcome.arrival_gap_max_deg - 8e-4).abs() < 1e-9,
+            "max Δj 要等于注入的 8e-4°，实际 {}",
+            outcome.arrival_gap_max_deg
+        );
+        let report = outcome.report_text(samples.len());
+        assert!(report.contains("标签同刻性"), "报告必须打同刻性：{report}");
+        assert!(
+            report.contains(&format!("1 / {}", samples.len())),
+            "必须**带分母**报：{report}"
+        );
+    }
+
+    #[test]
+    fn arrival_gap_says_unjudgeable_instead_of_zero_when_the_file_has_no_target() {
+        // 「计数器为 0」与「判定不了」是两回事（本仓踩过：0 被当成“没问题”的证据）。
+        // 老文件只有 `j_deg`、没有 `target_j_deg` ⇒ 必须明说**判定不了**，不许报 0/N。
+        let truth = synth_model();
+        let samples = synth_samples(&truth);
+        let outcome = fit(&samples, "NO-TARGET").expect("fit");
+        assert_eq!(outcome.target_labelled_rows, 0);
+        assert_eq!(outcome.arrival_gap_rows, 0);
+        let report = outcome.report_text(samples.len());
+        assert!(
+            report.contains("判定不了"),
+            "没有教点字段时必须说“判定不了”：{report}"
+        );
+    }
+
+    #[test]
+    fn load_samples_keeps_both_the_teaching_point_and_the_readback() {
+        // 同刻性的原始证据是「教点 vs 回读」两个数；只留标签就再也算不出 Δj
+        // （第一版就写成拿 `s.j` 比 `target_j` ⇒ 恒等于 0，计数器永远报 0）。
+        let text = [
+            r#"{"id":"pair","arrived":true,"j_deg":[1.0,2.0,3.0,4.0,5.0,6.0],"target_j_deg":[1.0,2.0,3.0008,4.0,5.0,6.0],"xyzwpr_f2":[0,0,0,0,0,0]}"#,
+            r#"{"id":"failed","arrived":false,"j_deg":[0,0,0,0,0,0],"target_j_deg":[5,5,5,5,5,5],"xyzwpr_f2":[0,0,0,0,0,0]}"#,
+            r#"{"id":"old","j_deg":[0,0,0,0,0,0],"xyzwpr_f2":[0,0,0,0,0,0]}"#,
+        ]
+        .join("\n");
+        let rows = load_samples(&text).expect("load");
+        assert_eq!(rows[0].j_readback.expect("回读")[2], 3.0, "回读要留原值");
+        assert_eq!(rows[0].target_j.expect("教点")[2], 3.0008, "教点要留原值");
+        assert_eq!(rows[0].arrived, Some(true));
+        assert_eq!(rows[1].arrived, Some(false));
+        assert_eq!(
+            rows[2].arrived, None,
+            "老文件没有 arrived ⇒ None（不是 false）"
         );
     }
 
