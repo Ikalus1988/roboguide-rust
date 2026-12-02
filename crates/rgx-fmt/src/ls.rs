@@ -91,11 +91,72 @@ pub enum SearchOpt {
     Unrendered,
 }
 
+/// `DB <距离>mm,<动作>`（Distance Before：TCP 进入目标点半径 l 的球时触发动作）
+/// 的结构化操作数。**真实产线拼写即规格**（`D:/ROBOGUIDE_重装前备份_20261014`
+/// 226 行 / 56 文件实测）；词表例 `DB  100.0mm,CALL A` 仅形参考。
+/// 多 token 语法：`CALL <标签>` 跨两个 token，动作括号内可含空格
+/// （`DO[882:OFF:open applicator1]=OFF`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DbSpec {
+    /// `<距离>mm` 的距离值（产线拼写 `10.0mm` / `.5mm` 前导点小数；单位
+    /// **只认小写 `mm`**，语料 452/452 全小写，大写不猜）。不设裁剪。
+    pub distance_mm: f32,
+    pub action: DbAction,
+}
+
+/// DB 动作（只收产线实测形态；未知形态整段留 [`MotionStmt::rest`]，不半拆）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum DbAction {
+    /// `CALL <标签>` —— 标签恰好一个 token，形状 `NAME` / `NAME(数字[,数字…])`
+    /// （产线实测 `LASER_HOLD` / `LASTER_START(1)` / `A_LAS_CONT(1,1)`）。
+    Call(String),
+    /// `DO[<下标>:<注释>]=ON|OFF`。注释**不透明**（可含空格/冒号）：产线实测
+    /// `DO[882:OFF:open applicator1]=OFF` 的注释是 `OFF:open applicator1`——
+    /// 首冒号后整体归注释，不对 `OFF:` 前缀臆断字段语义。
+    Do {
+        index: u32,
+        comment: String,
+        value: DbIoState,
+    },
+    /// `GO[<下标>:<注释>]=<整数>`（产线实测 `GO[22:0:Para Number 1]=4`——
+    /// 注释同 [`DbAction::Do`] 口径，`0:Para Number 1` 首冒号后整体归注释）。
+    Go {
+        index: u32,
+        comment: String,
+        value: i64,
+    },
+}
+
+/// `DO[...]=ON|OFF` 的值（产线实测 ON/OFF 两态，不猜其他拼写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbIoState {
+    On,
+    Off,
+}
+
+/// `BACKUP=OPEN|CLOSE` / `:BACKUP[B=<状态>,ANTIC=<m>]`（SpotTool+ 备胎开合挂在
+/// 运动上）。词表证据两式（例 `J P[4] 100% FINE :BACKUP[B=CLOSE,ANTIC=20]`）；
+/// **产线语料 0 命中（synthetic only）**。字段序固定 `B=` 在前、可选 `ANTIC=`
+/// 在后；ANTIC 不设裁剪（词表口径 0-1000 ms/mm，无产线证据不设限）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSpec {
+    pub state: BackupState,
+    /// `ANTIC=<m>` 每点预期开合提前量覆盖（缺省 = 用 SETUP 值）。
+    pub antic: Option<u32>,
+}
+
+/// 备胎目标状态（词表值域 OPEN/CLOSE）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupState {
+    Open,
+    Close,
+}
+
 /// 运动语句尾段里**已结构化**的 motion-option（T-04 批次起）。
 ///
 /// 口径：只有解析进这里（typed）才算被 `rgx fmt syntax-coverage` 认定；
 /// 未识别的选项原文仍留在 [`MotionStmt::rest`]，不算覆盖。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MotionOption {
     /// `Tool_Offset`（裸形=用 TOOL_OFFSET CONDITION 设定的 PR）/
     /// `Tool_Offset,PR[2]` / `,LR[1]` / `,R[1]`。操作数寄存器值在控制器，
@@ -203,6 +264,14 @@ pub enum MotionOption {
     /// **不设裁剪**。词根 `PSPDXXX`（xxx=值占位，同 `CRy`/`CTVi` 口径）。
     /// **产线语料 0 命中（synthetic only）**。
     Pspd(u16),
+    /// `DB <距离>mm,<动作>`（Distance Before）——多 token 语法（`CALL <标签>`
+    /// 跨 token；动作括号内可含空格），见 [`DbSpec`]。**真实产线拼写**
+    /// 226 行 / 56 文件实测；尾随旗标（`PTH`/`RTCP`/`SE`）不进本体、照常独立
+    /// typed。未知动作形整段留 [`MotionStmt::rest`]。
+    Db(DbSpec),
+    /// `BACKUP=OPEN|CLOSE` / `:BACKUP[B=…,ANTIC=…]`——词表形（产线语料
+    /// 0 命中，synthetic only），见 [`BackupSpec`]。
+    Backup(BackupSpec),
 }
 
 /// 运动语句中的位置引用：`P[n]` / `P[n:注释]` / `PR[n]` / `PR[n:注释]`。
@@ -322,8 +391,10 @@ fn parse_termination(s: &str) -> Termination {
 }
 
 /// 解析一个位置引用（引号感知，注释内可含空格/方括号），返回 (引用, 剩余)。
-/// token end: whitespace inside brackets/quotes does not split the token
-/// (e.g. `R[306:Master Comm]mm/sec` is one token).
+/// token end: whitespace inside brackets/parens/quotes does not split the token
+/// (e.g. `R[306:Master Comm]mm/sec` is one token; `DO[882:OFF:open
+/// applicator1]=OFF` is one token; `A_LAS_CONT(1,1)` labels keep their parens).
+/// 括号深度单计数器（`[`/`(` 同计，`]`/`)` 同减，saturating 防失衡闭合）。
 fn token_end(s: &str) -> usize {
     let mut depth = 0usize;
     let mut in_q: Option<u8> = None;
@@ -336,14 +407,39 @@ fn token_end(s: &str) -> usize {
             }
             None => match c {
                 b'"' | b'\'' => in_q = Some(c),
-                b'[' => depth += 1,
-                b']' => depth = depth.saturating_sub(1),
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth = depth.saturating_sub(1),
                 b' ' | b'\t' if depth == 0 => return i,
                 _ => {}
             },
         }
     }
     s.len()
+}
+
+/// 首个**顶层**逗号切分（括号/圆括号/引号内的逗号不切）：`Skip,LBL[3],PR[5]=LPOS`
+/// 在 `Skip` 后切（后续逗号归 arg，由消费方自拆）；`:BACKUP[B=CLOSE,ANTIC=20]`
+/// 的逗号在括号内 ⇒ 不切、整 token 一件。无顶层逗号 = `None`。
+fn split_top_comma(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut in_q: Option<u8> = None;
+    for (i, &c) in s.as_bytes().iter().enumerate() {
+        match in_q {
+            Some(q) => {
+                if c == q {
+                    in_q = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => in_q = Some(c),
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => return Some((&s[..i], &s[i + 1..])),
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 fn parse_pos_ref(s: &str) -> Option<(PosRef, &str)> {
@@ -521,9 +617,25 @@ fn parse_opt_i16(v: &str) -> Option<i16> {
     Some(if neg { -n } else { n })
 }
 
+/// 有符号 64 位整数操作数（[`DbAction::Go`] 的值用；形状口径同
+/// [`parse_opt_i16`]，不裁剪）。
+fn parse_opt_i64(v: &str) -> Option<i64> {
+    let (neg, digits) = match v.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, v),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    Some(if neg { -n } else { n })
+}
+
 /// 尾段 token → typed motion-option。认不出返回 `None`（原文留 `rest`）。
+/// 逗号只在**顶层**切（[`split_top_comma`]）：`Skip,LBL[3],…` 在 `Skip` 后切，
+/// `:BACKUP[B=CLOSE,ANTIC=20]` 括号内逗号不切。
 fn parse_motion_option(tok: &str) -> Option<MotionOption> {
-    let (head, arg) = match tok.split_once(',') {
+    let (head, arg) = match split_top_comma(tok) {
         Some((h, a)) => (h, Some(a)),
         None => (tok, None),
     };
@@ -689,14 +801,101 @@ fn parse_motion_option(tok: &str) -> Option<MotionOption> {
     if head.eq_ignore_ascii_case("VOFFSET") {
         return Some(MotionOption::VOffset(parse_vr_ref(arg?.trim())?));
     }
+    // `BACKUP=OPEN|CLOSE` / `:BACKUP[B=…,ANTIC=…]`（词表形；synthetic only）。
+    // 带顶层逗号多余操作数（arg 非空）不猜 ⇒ 整 token 留 rest。
+    if arg.is_none()
+        && let Some(o) = parse_backup(tok)
+    {
+        return Some(o);
+    }
     None
+}
+
+/// `BACKUP=<状态>`（= 形）与 `:BACKUP[B=<状态>,ANTIC=<m>]`（方括号形，前导 `:`
+/// 是 motion-modify 标记，两种拼写同 typed）。字段序固定：`B=` 必须在前、
+/// 可选 `ANTIC=` 在后；其余形态（裸 `BACKUP`、`B=` 缺失、多字段、未知值）
+/// ⇒ `None`（调用方整 token 留 `rest`，不半拆）。
+fn parse_backup(tok: &str) -> Option<MotionOption> {
+    let t = tok.strip_prefix(':').unwrap_or(tok);
+    if let Some(v) = strip_prefix_ci(t, "BACKUP=") {
+        return Some(MotionOption::Backup(BackupSpec {
+            state: parse_backup_state(v)?,
+            antic: None,
+        }));
+    }
+    let inner = strip_prefix_ci(t, "BACKUP[")?.strip_suffix(']')?;
+    let mut fields = inner.split(',');
+    let b = fields.next()?;
+    let state = parse_backup_state(strip_prefix_ci(b.trim(), "B=")?)?;
+    let antic = match fields.next() {
+        None => None,
+        Some(a) => {
+            let v = strip_prefix_ci(a.trim(), "ANTIC=")?;
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(v.parse().ok()?)
+        }
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(MotionOption::Backup(BackupSpec { state, antic }))
+}
+
+/// 备胎状态词（词表值域 `OPEN`/`CLOSE`，大小写不敏感收）。
+fn parse_backup_state(v: &str) -> Option<BackupState> {
+    if v.eq_ignore_ascii_case("OPEN") {
+        Some(BackupState::Open)
+    } else if v.eq_ignore_ascii_case("CLOSE") {
+        Some(BackupState::Close)
+    } else {
+        None
+    }
 }
 
 /// 拆运动语句尾段：能结构化的进 [`MotionOption`]，其余（未识别选项/`;` 等）
 /// 连原文带前导空白留在 `rest`。不重排、不改写未识别 token。
+/// `DB` 是多 token 语法（[`parse_db`]）：尝试失败时 DB 构造**整段**（头 +
+/// operand，含 token 间原文空白）留 `rest`，不半拆。
 fn parse_tail(tail: &str) -> (Vec<MotionOption>, String) {
     let mut options = Vec::new();
     let mut rest = String::new();
+    let spans = tail_token_spans(tail);
+    let mut i = 0usize;
+    while i < spans.len() {
+        let (ws_start, tok_start, tok_end) = spans[i];
+        let tok = &tail[tok_start..tok_end];
+        if tok.eq_ignore_ascii_case("DB") {
+            match parse_db(&spans, tail, i) {
+                DbParse::Typed(opt, consumed) => {
+                    options.push(opt);
+                    i += consumed;
+                    continue;
+                }
+                DbParse::Reject(consumed) => {
+                    let last = spans[i + consumed - 1].2;
+                    rest.push_str(&tail[ws_start..last]);
+                    i += consumed;
+                    continue;
+                }
+                // operand 头不命中 = 不是 DB 构造 ⇒ `DB` 头当普通未识别 token。
+                DbParse::NotDb => {}
+            }
+        }
+        match parse_motion_option(tok) {
+            Some(o) => options.push(o),
+            None => rest.push_str(&tail[ws_start..tok_end]),
+        }
+        i += 1;
+    }
+    (options, rest)
+}
+
+/// 尾段 token 的 (前导空白起点, token 起点, token 终点) 流（原 token 序；
+/// [`token_end`] 同款切分，括号/圆括号/引号内空白不切）。
+fn tail_token_spans(tail: &str) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
     let b = tail.as_bytes();
     let mut i = 0usize;
     while i < tail.len() {
@@ -705,17 +904,150 @@ fn parse_tail(tail: &str) -> (Vec<MotionOption>, String) {
             i += 1;
         }
         if i >= tail.len() {
-            rest.push_str(&tail[ws_start..]);
             break;
         }
-        let tok_end = i + token_end(&tail[i..]);
-        match parse_motion_option(&tail[i..tok_end]) {
-            Some(o) => options.push(o),
-            None => rest.push_str(&tail[ws_start..tok_end]),
-        }
-        i = tok_end;
+        let end = i + token_end(&tail[i..]);
+        out.push((ws_start, i, end));
+        i = end;
     }
-    (options, rest)
+    out
+}
+
+/// [`parse_db`] 的裁决：typed 成功 / DB 构造失败（前 n 个 token 整段留 rest）/
+/// 根本不是 DB 构造（只有 `DB` 头 token 落 rest）。
+enum DbParse {
+    Typed(MotionOption, usize),
+    Reject(usize),
+    NotDb,
+}
+
+/// `DB` 多 token 解析（从 token 流位置 `i` 的 `DB` 头起）：operand = 紧跟的
+/// `<距离>mm,<动作>` token（[`split_db_operand`]），`CALL <标签>` 再吞一个
+/// 标签 token。失败裁决见 [`DbParse`]——未知动作形整段留 `rest`，不半拆。
+fn parse_db(spans: &[(usize, usize, usize)], tail: &str, i: usize) -> DbParse {
+    let Some(&(_, op_start, op_end)) = spans.get(i + 1) else {
+        return DbParse::NotDb;
+    };
+    let operand = &tail[op_start..op_end];
+    let Some((num, action)) = split_db_operand(operand) else {
+        return DbParse::NotDb;
+    };
+    // 形状已验（纯数字/单点），f32 解析不裁剪不猜上下界。
+    let Ok(distance_mm) = num.parse::<f32>() else {
+        return DbParse::Reject(2);
+    };
+    let mk = |a: DbAction| {
+        DbParse::Typed(
+            MotionOption::Db(DbSpec {
+                distance_mm,
+                action: a,
+            }),
+            2,
+        )
+    };
+    if action.eq_ignore_ascii_case("CALL") {
+        return match spans.get(i + 2) {
+            Some(&(_, ls, le)) if is_call_label(&tail[ls..le]) => DbParse::Typed(
+                MotionOption::Db(DbSpec {
+                    distance_mm,
+                    action: DbAction::Call(tail[ls..le].to_string()),
+                }),
+                3,
+            ),
+            // 缺标签/标签异形：DB 头 + operand 整段留 rest，标签 token 不吞
+            // （它可能自己是别的选项，交回常规路径）。
+            _ => DbParse::Reject(2),
+        };
+    }
+    if let Some((index, comment, value)) = split_db_io(action, "DO") {
+        if value.eq_ignore_ascii_case("ON") {
+            return mk(DbAction::Do {
+                index,
+                comment: comment.to_string(),
+                value: DbIoState::On,
+            });
+        }
+        if value.eq_ignore_ascii_case("OFF") {
+            return mk(DbAction::Do {
+                index,
+                comment: comment.to_string(),
+                value: DbIoState::Off,
+            });
+        }
+        return DbParse::Reject(2);
+    }
+    if let Some((index, comment, value)) = split_db_io(action, "GO") {
+        if let Some(v) = parse_opt_i64(value) {
+            return mk(DbAction::Go {
+                index,
+                comment: comment.to_string(),
+                value: v,
+            });
+        }
+        return DbParse::Reject(2);
+    }
+    DbParse::Reject(2)
+}
+
+/// DB operand 切分：首个**顶层**逗号（[`split_top_comma`]）切出 `<距离>mm` 与
+/// `<动作>`。单位**只认小写 `mm`**（语料 452/452 全小写；大写不猜）；距离形 =
+/// 纯数字/小数点（至多一个点、至少一位数字，同产线 `10.0` / `.5` 前导点拼写）；
+/// 动作非空。任一不满足 ⇒ `None`（不构成 DB 构造）。
+fn split_db_operand(tok: &str) -> Option<(&str, &str)> {
+    let (num_mm, action) = split_top_comma(tok)?;
+    let num = num_mm.strip_suffix("mm")?;
+    if num.is_empty()
+        || !num.bytes().any(|b| b.is_ascii_digit())
+        || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || num.matches('.').count() > 1
+    {
+        return None;
+    }
+    if action.is_empty() {
+        return None;
+    }
+    Some((num, action))
+}
+
+/// `DO[<下标>:<注释>]=<值>` / `GO[<下标>:<注释>]=<值>` 的括号体切分（`kw` =
+/// `DO`/`GO`）：首冒号切下标与注释（注释不透明，可含 `:`/空格——
+/// `882:OFF:open applicator1` 的注释是 `OFF:open applicator1`）；`]` 后必须
+/// `=` 值。异形（空下标/非数字/空注释/无 `]=`）⇒ `None`。
+fn split_db_io<'a>(action: &'a str, kw: &str) -> Option<(u32, &'a str, &'a str)> {
+    let inner = strip_prefix_ci(action, kw)?.strip_prefix('[')?;
+    let (inner, value) = inner.rsplit_once("]=")?;
+    let (idx_s, comment) = inner.split_once(':')?;
+    if idx_s.is_empty() || !idx_s.bytes().all(|b| b.is_ascii_digit()) || comment.is_empty() {
+        return None;
+    }
+    Some((idx_s.parse().ok()?, comment, value))
+}
+
+/// `CALL` 标签形状（产线实测 `LASER_HOLD` / `LASTER_START(1)` / `A_LAS_CONT(1,1)`）：
+/// `NAME` 或 `NAME(数字[,数字…])`；空/数字开头/括号内非数字逗号形 ⇒ `false`。
+fn is_call_label(s: &str) -> bool {
+    let (name, args) = match s.find('(') {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    if name.is_empty()
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    match args {
+        None => true,
+        Some(a) => match a.strip_suffix(')') {
+            Some(inner) => {
+                !inner.is_empty()
+                    && inner
+                        .split(',')
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            }
+            None => false,
+        },
+    }
 }
 
 /// 解析运动语句内容（`:` 之后的部分），失败返回 `None`。
@@ -806,8 +1138,8 @@ fn stmt_body(raw: &str) -> &str {
 
 /// 语句原文行 → 运动尾段的**原 token 序**切片（终止 token 之后，含 `;`；
 /// 非运动语句 = `None`）。吞 DB 尾巴签名专用：`options`/`rest` 拆分会丢
-/// 交错顺序，`DB` 又按范围口径整 token 留 `rest`，只有原序才能钉住
-/// 「`DB` 紧跟 `<距离>mm,`」的尾巴头（见 [`options_swallow_db_tail`]）。
+/// 交错顺序，只有原序才能钉住「`DB` 紧跟 `<距离>mm,`」的尾巴头
+/// （见 [`options_swallow_db_tail`]）。
 fn motion_tail(raw_line: &str) -> Option<&str> {
     let (_, _, _, _, tail) = split_motion_head(stmt_body(raw_line))?;
     Some(tail)
@@ -1326,38 +1658,21 @@ fn options_swallow_native_only(
     (!native_only.is_empty()).then_some(native_only)
 }
 
-/// 尾段 token 流（原 token 序；[`token_end`] 同款切分，括号/引号内空白不切）。
+/// 尾段 token 流（原 token 序；[`token_end`] 同款切分，括号/圆括号/引号内
+/// 空白不切）。
 fn tail_tokens(tail: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let b = tail.as_bytes();
-    let mut i = 0usize;
-    while i < tail.len() {
-        while i < tail.len() && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
-        }
-        if i >= tail.len() {
-            break;
-        }
-        let end = i + token_end(&tail[i..]);
-        out.push(&tail[i..end]);
-        i = end;
-    }
-    out
+    tail_token_spans(tail)
+        .iter()
+        .map(|&(_, s, e)| &tail[s..e])
+        .collect()
 }
 
 /// DB 尾巴的 operand 头形状（词表 DB 语法 `DB <距离>mm,<动作>` 的第二个
-/// token）：`<距离>mm,` 前缀 + 非空动作。距离取产线实测拼写 `10.0mm` /
-/// `.5mm`（前导点小数）/ 词表例 `100.0mm`，单位**只认小写 `mm`**（语料
-/// 452/452 全小写；大写不猜——不命中走 mismatch，不误吞）。动作本体不猜
-/// （DB 不 typed）。
+/// token）。形状口径集中在 [`split_db_operand`]（顶层逗号切 + 小写 `mm` +
+/// 数字/点距离 + 非空动作）——与 [`parse_db`] 的 typed 入口同源，锚点与
+/// typed 判定不许漂移。动作本体不在此猜。
 fn is_db_operand_head(tok: &str) -> bool {
-    let Some((num, action)) = tok.split_once("mm,") else {
-        return false;
-    };
-    !action.is_empty()
-        && num.bytes().any(|b| b.is_ascii_digit())
-        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && num.matches('.').count() <= 1
+    split_db_operand(tok).is_some()
 }
 
 /// DB 尾巴区域 token（原 token 序）：从 `DB` 头 token 到第一个 `;` 之前
@@ -1382,8 +1697,8 @@ fn db_tail_region(tail: &str) -> Option<Vec<&str>> {
 /// DB 尾巴（`DB <距离>mm,<动作>` 起到 `;` 之前），退化侧连占位 token 都没有
 /// （实测 `ls_pairs_rg_all` 5 对：原生 `… RTCP DB   10.0mm,GO[22:0:Para
 /// Number 1]=n PTH    ;` → 退化 `… RTCP ;`）。这类行不在可比面 ⇒ 归
-/// `deferred`，逐行记 `native-only: [...]`（被吞的 typed token；DB 尾巴里
-/// 未 typed 的部分等以后 typed 时自动进清单）供审计。
+/// `deferred`，逐行记 `native-only: [...]`（被吞的 typed token；DB 本体
+/// T-04 起已 typed，与尾随旗标一起自动进清单）供审计。
 ///
 /// 命中条件（三条全满足，缺一即 `None` ⇒ 照报 mismatch）：
 /// 1. **原生侧**尾段含 DB 尾巴（[`db_tail_region`]：`DB` 紧跟 `<距离>mm,`
@@ -1397,8 +1712,8 @@ fn db_tail_region(tail: &str) -> Option<Vec<&str>> {
 ///    （= 被吞 typed token，逐行 Debug 记名）。
 ///
 /// 顺序锚定走**原 token 序**（[`motion_tail`] 从原文行重取尾段）：typed/
-/// `rest` 拆分会丢交错顺序，`DB` 又按范围口径整 token 留 `rest`，只有原序
-/// 才能区分真尾巴头与 `DB ACC80 10.0mm,...` 这类假相邻（负例测试钉住）。
+/// `rest` 拆分会丢交错顺序，只有原序才能区分真尾巴头与 `DB ACC80
+/// 10.0mm,...` 这类假相邻（负例测试钉住）。
 /// 无 DB 尾巴的丢失（词表裸 `PTH` 例、`ACC100` 例）不属本签名 ⇒ 照报
 /// mismatch——宽化成「退化侧少了就算不可比」会吞真差异，故锚点必须是
 /// 原生侧的正向形态。
@@ -2141,19 +2456,29 @@ P[10]{
         let m = parse_motion("L P[1] 100mm/sec FINE PTH").unwrap();
         assert_eq!(m.options, vec![MotionOption::Pth]);
         assert!(!m.rest.contains("PTH"), "typed 后不许再留 rest: {}", m.rest);
-        // 产线实测形态（42/42 全在 DB 尾巴尾随位）；DB 本体仍整 token 留
-        // rest（DB 不 typed，范围外）。
+        // 产线实测形态（42/42 全在 DB 尾巴尾随位）；DB 本体 T-04 起 typed
+        // （见 parses_db_motion_option_from_real_corpus_spellings），PTH 照常
+        // 尾随独立 typed。
         let m = parse_motion(
             "L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;",
         )
         .unwrap();
-        assert_eq!(m.options, vec![MotionOption::Rtcp, MotionOption::Pth]);
-        assert!(m.rest.contains("DB"), "DB 须留 rest: {}", m.rest);
-        assert!(
-            m.rest.contains("10.0mm,GO[22:0:Para Number 1]=4"),
-            "DB operand 须留 rest: {}",
-            m.rest
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Db(DbSpec {
+                    distance_mm: 10.0,
+                    action: DbAction::Go {
+                        index: 22,
+                        comment: "0:Para Number 1".to_string(),
+                        value: 4
+                    }
+                }),
+                MotionOption::Pth
+            ]
         );
+        assert!(!m.rest.contains("DB"), "typed 后不许再留 rest: {}", m.rest);
         // 大小写不敏感收裸形
         let m = parse_motion("L P[1] 100mm/sec FINE pth").unwrap();
         assert_eq!(m.options, vec![MotionOption::Pth]);
@@ -2181,7 +2506,8 @@ P[10]{
     fn db_tail_swallow_defers_with_per_row_reason() {
         // 5 对实测形态（ls_pairs_rg_all，temp 副本 5 台）：原生整条 DB 尾巴
         // `DB 10.0mm,GO[...]=n PTH` 被 tpLs 吞，退化侧只剩 `RTCP`。
-        // 归 deferred 不归 mismatch，逐行 reason 记 PTH。
+        // 归 deferred 不归 mismatch，逐行 reason 记被吞 typed token（DB 本体
+        // T-04 起 typed ⇒ 与 PTH 一起进 native-only 清单）。
         let a = LsFile::parse(
             "/PROG A\n/MN\n\
 64:L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;\n\
@@ -2199,7 +2525,9 @@ P[10]{
         assert_eq!(
             diffs,
             vec![
-                "deferred motion[0] options (tpLs swallows DB tail); native-only: [Pth]"
+                "deferred motion[0] options (tpLs swallows DB tail); native-only: \
+                 [Db(DbSpec { distance_mm: 10.0, action: Go { index: 22, \
+                 comment: \"0:Para Number 1\", value: 4 } }), Pth]"
                     .to_string()
             ]
         );
@@ -2484,5 +2812,262 @@ P[10]{
             "{:?}",
             crosscheck_fields(&a, &b)
         );
+    }
+
+    // ---- T-04 parse_tail tokenizer + DB/BACKUP/ANTIC 批次 ----
+
+    #[test]
+    fn tail_tokens_keep_bracket_and_paren_interior_whole() {
+        // tokenizer 契约：括号/圆括号/引号内的空格与逗号不切 token——
+        // `DO[882:OFF:open applicator1]=OFF` 必须整个到一个 token。
+        let toks = tail_tokens(" DB 5.0mm,DO[882:OFF:open applicator1]=OFF    ;");
+        assert_eq!(
+            toks,
+            vec!["DB", "5.0mm,DO[882:OFF:open applicator1]=OFF", ";"]
+        );
+        // GO 动作的括号内空格（`Para Number 1`）同样不切
+        let toks = tail_tokens(" DB 10.0mm,GO[22:0:Para Number 1]=4 PTH    ;");
+        assert_eq!(
+            toks,
+            vec!["DB", "10.0mm,GO[22:0:Para Number 1]=4", "PTH", ";"]
+        );
+        // 圆括号（CALL 标签实测 `A_LAS_CONT(1,1)`）：括号内空格/逗号不切
+        let toks = tail_tokens(" 4.0mm,CALL A_LAS_CONT(1, 1)    ;");
+        assert_eq!(toks, vec!["4.0mm,CALL", "A_LAS_CONT(1, 1)", ";"]);
+    }
+
+    #[test]
+    fn parses_db_motion_option_from_real_corpus_spellings() {
+        // 真实产线拼写即规格（D:/ROBOGUIDE_重装前备份_20261014，226 行 / 56 文件；
+        // 词表例 `DB  100.0mm,CALL A` 仅形参考）。GO 动作（84 行）：
+        let m = parse_motion(
+            "L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;",
+        )
+        .unwrap();
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Db(DbSpec {
+                    distance_mm: 10.0,
+                    action: DbAction::Go {
+                        index: 22,
+                        comment: "0:Para Number 1".to_string(),
+                        value: 4
+                    }
+                }),
+                MotionOption::Pth
+            ]
+        );
+        let m =
+            parse_motion("L P[26] 350mm/sec CNT30 RTCP DB    5.0mm,GO[22:0:Para Number 1]=4    ;")
+                .unwrap();
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Db(DbSpec {
+                    distance_mm: 5.0,
+                    action: DbAction::Go {
+                        index: 22,
+                        comment: "0:Para Number 1".to_string(),
+                        value: 4
+                    }
+                })
+            ]
+        );
+        // DO 动作（98 行）：注释可含空格/冒号（首冒号后整体归注释）
+        let m = parse_motion(
+            "L P[99] 500mm/sec CNT20 RTCP DB   12.0mm,DO[882:OFF:open applicator1]=OFF    ;",
+        )
+        .unwrap();
+        assert_eq!(
+            m.options,
+            vec![
+                MotionOption::Rtcp,
+                MotionOption::Db(DbSpec {
+                    distance_mm: 12.0,
+                    action: DbAction::Do {
+                        index: 882,
+                        comment: "OFF:open applicator1".to_string(),
+                        value: DbIoState::Off
+                    }
+                })
+            ]
+        );
+        let m = parse_motion("L P[1] 500mm/sec FINE DB    5.0mm,DO[3010:Input9]=ON    ;").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Db(DbSpec {
+                distance_mm: 5.0,
+                action: DbAction::Do {
+                    index: 3010,
+                    comment: "Input9".to_string(),
+                    value: DbIoState::On
+                }
+            })]
+        );
+        // CALL 动作（44 行）：标签跨 token；`.5mm` 前导点小数拼写
+        let m = parse_motion("L P[2] 350mm/sec FINE DB     .5mm,CALL LASER_HOLD    ;").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Db(DbSpec {
+                distance_mm: 0.5,
+                action: DbAction::Call("LASER_HOLD".to_string())
+            })]
+        );
+        let m =
+            parse_motion("L P[3] 350mm/sec FINE DB    4.0mm,CALL A_LAS_CONT(1,1)    ;").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Db(DbSpec {
+                distance_mm: 4.0,
+                action: DbAction::Call("A_LAS_CONT(1,1)".to_string())
+            })]
+        );
+        // 动作后的尾随旗标（实测 RTCP / SE RTCP）照常独立 typed，不进 DB 本体
+        let m = parse_motion(
+            "L P[4] 350mm/sec FINE DB   20.0mm,DO[1010:open applicator1]=OFF RTCP    ;",
+        )
+        .unwrap();
+        assert!(
+            matches!(m.options[0], MotionOption::Db(_)),
+            "{:?}",
+            m.options
+        );
+        assert_eq!(m.options[1], MotionOption::Rtcp);
+        let m = parse_motion(
+            "L P[5] 350mm/sec FINE DB   15.0mm,DO[1010:open applicator1]=OFF SE RTCP    ;",
+        )
+        .unwrap();
+        assert!(
+            matches!(m.options[0], MotionOption::Db(_)),
+            "{:?}",
+            m.options
+        );
+        assert_eq!(
+            &m.options[1..],
+            [MotionOption::Search(SearchOpt::End), MotionOption::Rtcp]
+        );
+    }
+
+    #[test]
+    fn db_option_survives_parse_emit_roundtrip() {
+        // 回归安全：DO 形 DB 尾巴（含 PTH 尾随）parse → emit 逐字节不变
+        let src = "/PROG DBRT\n\
+/MN\n\
+66:L P[99] 500mm/sec CNT20 RTCP DB   12.0mm,DO[882:OFF:open applicator1]=OFF PTH    ;\n\
+/END\n";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.to_bytes(), src.as_bytes(), "byte-identical round-trip");
+    }
+
+    #[test]
+    fn db_negative_shapes_whole_to_rest_not_phantom_typed() {
+        // 无 `mm,` 形：只有 DB 头落 rest，不当 typed 幻影
+        let m = parse_motion("L P[1] 100mm/sec FINE DB").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("DB"), "{}", m.rest);
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("DB"), "{}", m.rest);
+        // 大写 `MM` 不猜（语料 452/452 全小写）
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0MM,CALL X").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("DB"), "{}", m.rest);
+        // 空动作
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        // 未知动作形：DB 头 + operand 整段留 rest，不半拆
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,FOO[BAR]=ON").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(
+            m.rest.contains("DB 10.0mm,FOO[BAR]=ON"),
+            "整段留 rest: {}",
+            m.rest
+        );
+        // DO/GO 异形（空注释/非整数值/未知值词）不猜
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,DO[882]=ON").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,GO[22:0:x]=R[1]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,DO[882:x]=MAYBE").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        // CALL 缺标签 / 标签异形 ⇒ DB 头 + operand 整段留 rest；标签不吞
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,CALL ;").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(
+            m.rest.contains("DB 10.0mm,CALL"),
+            "CALL 构造段留 rest: {}",
+            m.rest
+        );
+        let m = parse_motion("L P[1] 100mm/sec FINE DB 10.0mm,CALL 1BAD").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("DB 10.0mm,CALL"), "{}", m.rest);
+        assert!(m.rest.contains("1BAD"), "{}", m.rest);
+    }
+
+    #[test]
+    fn parses_backup_and_antic_from_ruler_spellings() {
+        // 词表形（产线语料 0 命中，synthetic only）：例 `J P[4] 100% FINE
+        // :BACKUP[B=CLOSE,ANTIC=20]` 与关键词 `BACKUP=OPEN/CLOSE`。
+        let m = parse_motion("J P[4] 100% FINE :BACKUP[B=CLOSE,ANTIC=20]").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Backup(BackupSpec {
+                state: BackupState::Close,
+                antic: Some(20)
+            })]
+        );
+        let m = parse_motion("J P[5] 100% FINE BACKUP=OPEN").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Backup(BackupSpec {
+                state: BackupState::Open,
+                antic: None
+            })]
+        );
+        let m = parse_motion("J P[6] 100% FINE BACKUP=CLOSE").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Backup(BackupSpec {
+                state: BackupState::Close,
+                antic: None
+            })]
+        );
+        let m = parse_motion("J P[7] 100% FINE BACKUP[B=OPEN]").unwrap();
+        assert_eq!(
+            m.options,
+            vec![MotionOption::Backup(BackupSpec {
+                state: BackupState::Open,
+                antic: None
+            })]
+        );
+    }
+
+    #[test]
+    fn backup_negative_shapes_stay_in_rest() {
+        // 裸 BACKUP（无操作数形）不猜
+        let m = parse_motion("J P[1] 100% FINE BACKUP").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("BACKUP"), "{}", m.rest);
+        // 词表记法 `OPEN/CLOSE` 不是字面拼写
+        let m = parse_motion("J P[1] 100% FINE BACKUP=OPEN/CLOSE").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        // 多余字段 / 字段序颠倒 / `B=` 缺失：不猜
+        let m = parse_motion("J P[1] 100% FINE BACKUP[B=CLOSE,ANTIC=20,EXTRA=1]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(
+            m.rest.contains("BACKUP[B=CLOSE,ANTIC=20,EXTRA=1]"),
+            "{}",
+            m.rest
+        );
+        let m = parse_motion("J P[1] 100% FINE BACKUP[ANTIC=20]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        // 未知状态词 / 空 ANTIC 值
+        let m = parse_motion("J P[1] 100% FINE BACKUP[B=MAYBE]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        let m = parse_motion("J P[1] 100% FINE :BACKUP[B=CLOSE,ANTIC=]").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
     }
 }
