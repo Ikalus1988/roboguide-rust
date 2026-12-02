@@ -280,12 +280,19 @@ python3 scripts/t07_residual_attribution.py \
    而且破在最该用的地方（核对机型 = 防「连错工位」的唯一闸门）。
    已改 `r.KCL(command, KCL_TIMEOUT_S)`；离线回归 `scripts/test_rgx_com_kcl.py`（3 条判据，进 CI），
    **反向验证**：把 `r.Execute` 注回去，测试当场 `AttributeError`（与真机同签名）。
-2. ⏳ **未修（不猜）**：修好调用后暴露第二层——`require_identity()` 用的 KCL 串
-   `PRINT TASK 1;SHOW VAR $FEATURE` 被本 VRC 拒（`Undefined parse syntax error`），
-   `SHOW VAR $FEATURE` 单独返回空。⇒ **机型核对目前没有可用的 KCL 形式**。
-   两条候选：①查手册找到对的 KCL 形式（**不许一次一次瞎试活控制器**）；
-   ②把身份来源改成「`FK(def 家族) vs 控制器自报 XYZ + cfg`」对拍 —— 本次已实测能把
-   330L 与其他工位分开，且**只用已证可用的读数**。**建议 ②**，`require_identity` 改成读数对拍。
+2. ✅ **已改：身份核对从「读 KCL 名字」改成「FK 对拍」**（`require_identity(def_path, expect_model)`）。
+   修好 `kcl()` 调用后暴露出第二层——`PRINT TASK 1;SHOW VAR $FEATURE` 被本 VRC 拒
+   （`Undefined parse syntax error`），`SHOW VAR $FEATURE` 单独返回空 ⇒ **机型核对没有可用的 KCL 形式**。
+   现在不再赌 KCL 语法，改用已证可用的读数：**控制器自报 XYZ vs `rgx kin fk <def>` 用同一组关节算出的 XYZ**。
+   - **实测正例**（本机 330L，2026-12-02）：`M-900iB_330L-3d.def` ⇒ **位置差 0.0002mm**，通过；
+   - **实测负例**（同姿态换 280L def）⇒ **差 100.000mm**，报错且信息里带期望机型、def 文件名、
+     两侧 XYZ、差、容差、当前关节角（排障不用再问一遍）；
+   - ⚠ 前提：`$UTOOL`/`$MNUFRAME` 必须为零（本工位成立）；非零时会报「不符」，那是帧没算进去，不是连错工位；
+   - ⚠ 只比位置不比姿态：`Formats(2)` 的 `W`/`R` 与仓库口径**正好互换**，比姿态只会制造假失败；
+   - ⚠ 环境税：本机 Rust 只在 WSL ⇒ Windows 侧须 `RGX_BIN="wsl.exe -e /mnt/d/rgx-target/debug/rgx"`，
+     `path_for_rgx()` 负责把 `C:\…` 翻成 `/mnt/c/…`（非 wsl 前缀原样不动）；
+   - 离线回归 `scripts/test_rgx_com_identity.py`（**7 条**，含「假 robot + 假 FK」「argv 前缀与路径翻译」），已进 CI。
+
 
 ---
 
