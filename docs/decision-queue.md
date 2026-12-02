@@ -9,7 +9,9 @@
 
 | 编号 | 一句话 | 现在卡在哪 | 状态 |
 |---|---|---|---|
-| D-001 | `pair` 姿的 WPR **180° 翻转**该不该算模型误差 | 只能用手挑「干净族」进 fit，全量 196 会炸 | ✅ **已闭环，但根因改判**（E1→**E2**）：是**选择伪影**（`6f27762`），不是表示分支；判定器保留为**诊断计数**。证据落卷：`g13x_fit_input.jsonl` 上 `branch_flip_rows`=**23/156**（selrate `--require-arrived`）=**40/196**（efit / selrate 不加该旗标）——同一计数器、**分母不同**（含不含 arrived:false），非工具不一致（T-08 已核）；`model_ori_ok=156/156`；330L 51 姿 16 |
+| D-001 | `pair` 姿的 WPR **180° 翻转**该不该算模型误差 | 只能用手挑「干净族」进 fit，全量 196 会炸 | ✅ **已闭环，但根因改判**（E1→**E2**）：是**选择伪影**（`6f27762`），不是表示分支；判定器保留为**诊断计数**。证据落卷：`g13x_fit_input.jsonl` 上 `branch_flip_rows`=**23/156**（selrate `--require-arrived`）=**40/196**（efit / selrate 不加该旗标）——同一计数器、**分母不同**（含不含 arrived:false），非工具不一致（T-08 已核）；`model_ori_ok=156/156`；330L 51 姿 16；**330L def 链 1226 到位行 = 65/1226（全量 85/1283）**，
+且用 `t08_branch_analysis.py` 分类：**53 `gimbal_WR_split(P=-90)` + 12 `std_flip` + 0 个 other**（T-08 坐实；
+⚠ 早前流传的「70」是未复算的陈旧数字） |
 | D-002 | `bulk` 深 J3 的 **490mm** 发散怎么记 | `model_ok=106/156` 的分母含义不清 | ✅ **已闭环，但根因改判**（E1→**E2**）：是 **J4 链模型 bug**（`ff34751`），不是适用域外；域机制保留为**分账工具**。证据落卷：`g13x_fit_input.jsonl` 上 `out_of_domain_rows`=0、`model_ok`=156/156（330L 49/49） |
 
 ---
@@ -190,7 +192,7 @@
 
 | 项 | 结果 |
 |---|---|
-| G3.1① def 链 1226 点 | **1226/1226**、`model_gate_pass=true`、`branch_flip_rows=70`、`domain_defined=false`（def 链无域，符合预期） |
+| G3.1① def 链 1226 点 | **1226/1226**、`model_gate_pass=true`、`branch_flip_rows`=**65/1226**（全量 85/1283）、`domain_defined=false`（def 链无域，符合预期） |
 | G3.1② 独立留出 | **32/32 = 100%**（门 ≥95%） |
 | `golden selfcheck` 合成夹具 | `SELFCHECK OK` |
 | 多机型泛化门 | **117 通过 / 0 未归类失败** |
