@@ -415,7 +415,9 @@ PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py bulk330l_all.jsonl 
 
 ---
 
-## T-02（✅ 已由 hp 侧结论取代）`pair`/`bulk` 各 5 条原始行
+## T-12（✅ 已由 hp 侧结论取代）`pair`/`bulk` 各 5 条原始行
+
+> 原误编 T-02（Cindy 线），2026-12-02 改号防撞。
 
 **原要什么**：向 hp 线要 `pair`/`bulk` 各 5 条原始行做复核。
 **hp 线 12-01 已答**：数据就在采集机 `D:/roboguide-rust-data/kin_calib/g13x_fit_input.jsonl`
