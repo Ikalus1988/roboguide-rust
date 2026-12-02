@@ -134,11 +134,18 @@ jobs:
           case "$hd" in
             */.cindy-worktrees) echo "::error::HOME_DIR resolved to $hd (worktree layer, not the workspace root)"; exit 1 ;;
           esac
-          if [ ! -f "$hd/AGENTS.md" ]; then
+          # ⚠ **CI 里不存在工作区层**（2026-12-01 修）：`AGENTS.md` 在**工作区根**
+          # （本机是 `C:\Users\Eric Jia\AGENTS.md`），**不在仓库里** ⇒ CI 的
+          # `HOME=/home/runner` 永远没有它 ⇒ 这条断言在 CI 上**必然失败**
+          # ⇒ 实录：**main 从 12-01 09:54 起每一次 push 的 CI 都红**，
+          #    唯一报错就是这一条（其它判据全过）。
+          # ⇒ 「AGENTS.md 存在」是**本地不变量**（worktree 回归的判据）⇒ CI 上不适用；
+          #    CI 保留上面那条**真回归保护**（`hd` 不得解析到 `.cindy-worktrees` 层）。
+          if [ "${CI:-}" != "true" ] && [ ! -f "$hd/AGENTS.md" ]; then
             echo "::error::HOME_DIR ($hd) has no AGENTS.md — memory checks would look in the wrong place"
             exit 1
           fi
-          echo "HOME_DIR -> $hd"
+          echo "HOME_DIR -> $hd (CI=${CI:-unset})"
           # 通道层接口判据（2026-12-01 抽层引入）：**纯离线、不接控制器**。
           # 它钉两件事：① 协议不含 COM 参数（编排层能只对着接口写）；
           # ② ComChannel 的 KCL 序列/字段口径与原 fire_run/readback 逐条一致。
