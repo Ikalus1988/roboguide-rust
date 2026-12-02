@@ -181,6 +181,10 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
 
 ## 进度时间线
+- 2026-12-02 16:10: **T-04 剩余 5 根立台账** `docs/t04-remaining-five.md`（只写不练）：
+  五根成色（`CTVI` 幻影 / `CRY` 终止位要另一套契约 / `SIGNAL` 会扩大对拍面 / `RAMPTO`+`UPDET_OFS` 无 example）、
+  「收在 34/39」**零代码/零测试/零门禁**影响（只需三处文字同步）、逐根最小改法与风险、本机无语料的测量命令。
+  ⇒ **裁定权在主人**，pending-todos 已挂「T-04 余量」一行。
 - 2026-12-02 15:20: **T-11 第 1 件已收** —— `Sample` 保留教点+回读两路，`FitOutcome` 报 `arrival_gap_rows / max_deg / target_labelled_rows`；`efit` 报告行 + 诊断表 Δj 列，`selrate` JSON 三字段 + 文本行；老文件打「判定不了」而非 `0/N`。
   实测 330L：**15 / 1226 行、max Δj 0.00093°**，拟合数字逐位未变；workspace **386 passed**（+4）、fmt/clippy 绿、泛化门 117/0、G3.1② 32/32、selfcheck OK。
   自曝：第一版 Δj 拿标签比标签 ⇒ 恒 0（报告 0/1226 看着像没问题），已改回读比教点 + 单测钉住 + 反向验证。
