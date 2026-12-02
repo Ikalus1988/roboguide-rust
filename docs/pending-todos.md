@@ -16,7 +16,7 @@
 | ~~P3~~ | ~~T-09~~ | ~~`efit` 的 `NoZeroPose` 误导性报错~~ | ✅ **12-02 夜场已收**：拆出 `AllCandidatesFailed`，`NoZeroPose` 只剩真缺零位（`dde6688`） | — |
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/156（=40/196，分母不同）；E1→E2 已写回 decision-queue） | — |
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
-| ~~P3~~ | ~~T-04 上半段~~ | ~~`rgx fmt syntax-coverage` 指标~~ | ✅ **12-02 已落地**：尺子 45 条→39 词根 + 指标 **2/39**（非门禁）；「逐条补 33 项」另计 | — |
+| ~~P3~~ | ~~T-04~~ | ~~运动选项词根逐条 typed（`syntax-coverage`）~~ | ✅ **12-02 正式收在 34/39**（非门禁指标）：剩 5 根（`CTVI`/`CRY`/`RAMPTO`/`UPDET_OFS`/`SIGNAL`）**不发明形态**，逐根成色见下方 T-04 节，注册表登记在 `crates/rgx-fmt/src/coverage.rs` | — |
 | P3 | T-05 | 凸包穿透深度（`ConvexPolyhedron` 近似） | 先评估凹面误差 | 待评估 |
 
 > 并发前提：T-01 要独占控制器（`calib_channel.run()` 会强制取运动租约）；其余**全部离线可做**。
@@ -348,7 +348,20 @@ PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py bulk330l_all.jsonl 
 ## T-03 / T-04 / T-05
 
 - **T-03 构型字母真机语义**：`U/D`、`T/B` 的反类样本来自虚拟控制器，不是真机手册口径。要真机手册或真机样本。
-- **T-04 ADR-004 ③** `rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子）：判据已过门（G1.1 零丢失），补它不改变任何门禁结论。
+- **T-04 ADR-004 ③** `rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子）：
+  ✅ **12-02 正式收在 34/39**（本条摘牌）。判据已过门（G1.1 零丢失），补它不改变任何门禁结论
+  ——`StatementKind::Other` 已保证未结构化语句原文带过。**剩 5 根不发明形态**，逐根成色：
+
+  | 根 | 收法 | 一句话依据 |
+  |---|---|---|
+  | `CTVI` | **不注册**（幻影命中拦下） | 与 `CTV` 共用存储拼写 `CTV<n>`（ruler 例即 `CTV100`）；`Ctv(i16)` 已覆盖含 `CTV-50` 值域 ⇒ 注册 = 幻影命中（红线 #5） |
+  | `CRY` | **不注册**（要另套契约） | 存储形 `CR50` 落**终止位**（Corner Region termination）⇒ 要扩 `Termination` 枚举，超出 `MotionOption` 逐项契约 |
+  | `RAMPTO` | **不注册**（证据不足） | ruler 无 example 行；存储拼写与单位文法（`RAMPTO200mm/sec` vs `RampTo(200mm/sec)`）未知 ⇒ 不发明 |
+  | `UPDET_OFS` | **不注册**（证据不足） | 无 example 行；`=R[n]` 只是对 R725 兄弟的类比 ⇒ 不发明 |
+  | `SIGNAL` | **不注册**（证据不足） | 真 token 是 `DO[i]=ON`（ruler 自述是描述性名字）；值形态（ON/OFF/R[i]，至多五路输出）实证不足；且扩大 crosscheck 比较面需另做审计 |
+
+  ⇒ 将来要补的**唯一**入口：语料/真机证据到位后，按红线 #5（禁幻影命中）+
+  #6（合成覆盖不标已证）走；详版成色表见 `docs/handoff-2026-12-02-hp.md` §二。
 - **T-05 凸包穿透深度** → ✅ **12-02 已评估（第一问收口）**：
   **ACCEPTABLE ONLY FOR NARROW USE** —— 凸包穿透深度**只**能当「标注清楚的、
   仅报告用的上界」（且必须在真网格二值判定已说「碰撞」之后才报）；
