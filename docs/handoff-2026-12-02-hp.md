@@ -191,7 +191,7 @@ logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC
 | T-01 动态对拍（跨仓欠账） | ✅ 清零 | 本文件 §五 + `handoff-2026-12-01-hp.md` §五 |
 | T-05 凸包穿透 | ✅ **关闭** | `error-bands.md` **D10** |
 | T-06 / T-07 / T-08 / T-09 | ✅ 全收 | `pending-todos.md` |
-| T-04 `syntax-coverage` | ✅ 上半段 + 批次 2/3/4（18 根） | coverage **30/39（76.9%）** |
+| T-04 `syntax-coverage` | ✅ 上半段 + 批次 2/3/4 + PTH | coverage **31/39（79.5%）** |
 | T-10 BULK `.pc` 注册 | ⏸ 一次尝试已封顶，转白班 | `pending-todos.md` T-10 |
 | misakanet | ✅ **7 条**（6081-6084/6086/6089/6097） | `docs/pending-lessons.md` + issue |
 
@@ -201,7 +201,7 @@ cargo test --workspace   22 套件 **358 passed**
 fmt crosscheck           pairs=1162 ok=1162 (of which deferred=290) mismatch=0
 fmt roundtrip            files=4122 programs=2928 skipped=1194 motions=36114 positions=34199
 fmt / clippy -D warnings 绿
-syntax-coverage          **30/39（76.9%）**（非门禁）
+syntax-coverage          **31/39（79.5%）**（非门禁）
 ```
 
 ## 二、白班接手清单（按建议顺序）
@@ -211,7 +211,7 @@ syntax-coverage          **30/39（76.9%）**（非门禁）
 **现状（批次 4 后）**：`recognized (30)` = `ACC, AP_LD, BREAK, CNT, COORD, CTV, EV, FINE, FPLIN,
 INC, IND.EV, INPOS, MROT, OFFSET, ORNT_BASE, PR_END, PR_STRT, PR_SYNC, PSPDXXX, RTCP,
 RT_LD, SEARCH, SKIP, SOFTFLOAT, SPTCH_OFS, SPTCH_RSD, TOOL_OFFSET, VOFFSET, WJNT, WV`。
-`missing (9)` = `ANTIC, BACKUP, CRY, CTVI, DB, PTH, RAMPTO, SIGNAL, UPDET_OFS`。
+`missing (8)` = `ANTIC, BACKUP, CRY, CTVI, DB, RAMPTO, SIGNAL, UPDET_OFS`。
 
 ⚠ **CTVI 不是漏网**：它与 CTV 共用存储拼写 `CTV<n>`（同 `CRy`→`CR50` 约定），
 `Ctv(i16)` 已覆盖；注册 `CTVI` 根 = **幻影计数**（解析器见不到字面 token）。

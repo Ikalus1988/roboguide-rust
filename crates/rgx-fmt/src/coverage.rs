@@ -66,6 +66,7 @@ pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
     "PR_STRT",
     "PR_SYNC",
     "PSPDXXX",
+    "PTH",
     "RTCP",
     "RT_LD",
     "SEARCH",
@@ -154,6 +155,7 @@ mod tests {
 : L P[29] 100mm/sec FINE SPTCH_RSD=R[2] ;\n\
 : L P[30] 500mm/sec FINE VOFFSET,VR[1] ;\n\
 : L P[31] 100mm/sec FINE PSPD1 ;\n\
+: L P[32] 100mm/sec FINE PTH ;\n\
 /POS\n/END\n";
         let f = LsFile::parse(src).expect("synthetic program parses");
         let mut terms = Vec::new();
@@ -179,6 +181,7 @@ mod tests {
                 Termination::Cnt(5),
                 Termination::Cnt(10),
                 Termination::Cnt(100),
+                Termination::Fine,
                 Termination::Fine,
                 Termination::Fine,
                 Termination::Fine,
@@ -241,6 +244,7 @@ mod tests {
                 vec![MotionOption::SptchRsd(2)],
                 vec![MotionOption::VOffset(1)],
                 vec![MotionOption::Pspd(1)],
+                vec![MotionOption::Pth],
             ],
             "every registry root must land in a typed field"
         );
@@ -269,6 +273,7 @@ mod tests {
                 "PR_STRT",
                 "PR_SYNC",
                 "PSPDXXX",
+                "PTH",
                 "RTCP",
                 "RT_LD",
                 "SEARCH",

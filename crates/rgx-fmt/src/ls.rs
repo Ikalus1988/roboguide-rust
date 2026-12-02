@@ -132,6 +132,13 @@ pub enum MotionOption {
     /// RTCP（退化侧连占位 token 都没有）⇒ 对拍归 `deferred`，见
     /// [`options_swallow_native_only`]。
     Rtcp,
+    /// `PTH`（Pass Through：按可达速度规划短 CNT 段，提速并保路径精度）——
+    /// 裸旗标。词表例 `L P[1] 100mm/sec FINE PTH`；**产线拼写** `PTH`（大写，
+    /// 语料 42 行 / 21 文件实测），42/42 全部出现在 DB 尾巴尾随位
+    /// （`… RTCP DB   10.0mm,GO[22:0:Para Number 1]=n PTH    ;`）。tpLs oracle
+    /// 整条吞 DB 尾巴（连 PTH 在内，退化侧无任何占位 token）⇒ 对拍归
+    /// `deferred`，见 [`options_swallow_db_tail`]。
+    Pth,
     /// `MROT`（最小转角：腕轴取限位内最短关节移动，忽略 turn 数）——裸旗标。
     /// 词表例 `J P[1] 100% FINE MROT`；**产线语料 0 命中（synthetic only）**。
     Mrot,
@@ -552,6 +559,11 @@ fn parse_motion_option(tok: &str) -> Option<MotionOption> {
     if arg.is_none() && head.eq_ignore_ascii_case("RTCP") {
         return Some(MotionOption::Rtcp);
     }
+    // `PTH` 裸旗标（词表例 + 产线拼写一致）；带操作数形态（`PTH,FOO`）无
+    // 证据 ⇒ 整 token 留 `rest`（见负例测试）。
+    if arg.is_none() && head.eq_ignore_ascii_case("PTH") {
+        return Some(MotionOption::Pth);
+    }
     if arg.is_none() && head.eq_ignore_ascii_case("SE") {
         return Some(MotionOption::Search(SearchOpt::End));
     }
@@ -709,6 +721,22 @@ fn parse_tail(tail: &str) -> (Vec<MotionOption>, String) {
 /// 解析运动语句内容（`:` 之后的部分），失败返回 `None`。
 /// 形态：`J|L|C|A <posref>+ <speed> <term> <tail>`，posref 支持 P/PR 带注释变体。
 fn parse_motion(body: &str) -> Option<MotionStmt> {
+    let (motion, pos_refs, speed, termination, tail) = split_motion_head(body)?;
+    let (options, rest) = parse_tail(tail);
+    Some(MotionStmt {
+        motion,
+        pos_refs,
+        speed,
+        termination,
+        options,
+        rest,
+    })
+}
+
+/// 运动语句的头段切分：类型/位置引用/速度/终止 + **原 token 序的尾段原文**
+/// （终止 token 之后的切片，含 `;`）。[`parse_motion`] 与 [`motion_tail`]
+/// 共用这一条切分路径——尾段只此一处切，杜绝两套走法漂移。
+fn split_motion_head(body: &str) -> Option<(MotionType, Vec<PosRef>, Speed, Termination, &str)> {
     let body = body.trim_start();
     let (motion, after_type) = if let Some(r) = body.strip_prefix("J ") {
         (MotionType::Joint, r)
@@ -734,29 +762,14 @@ fn parse_motion(body: &str) -> Option<MotionStmt> {
     rest = rest[sp_end..].trim_start();
     let tm_end = token_end(rest);
     let termination = parse_termination(&rest[..tm_end]);
-    let (options, rest) = parse_tail(&rest[tm_end..]);
-    Some(MotionStmt {
-        motion,
-        pos_refs,
-        speed,
-        termination,
-        options,
-        rest,
-    })
+    Some((motion, pos_refs, speed, termination, &rest[tm_end..]))
 }
 
 fn parse_statement(raw: &str) -> Statement {
-    let mut body = raw.trim_start();
-    // 去行号前缀（导出形态 `3: : J ...`）
-    if let Some(i) = body.find(':') {
-        let prefix = &body[..i];
-        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
-            body = body[i + 1..].trim_start();
-        }
-    }
+    let head = strip_line_no(raw);
     // 语句冒号 `: ...`
-    let is_stmt_line = body.starts_with(':');
-    let body = body.strip_prefix(':').unwrap_or(body).trim();
+    let is_stmt_line = head.starts_with(':');
+    let body = stmt_body(raw);
     let kind = if body.is_empty() || body == ";" {
         StatementKind::Comment(String::new())
     } else if let Some(m) = parse_motion(body) {
@@ -770,6 +783,34 @@ fn parse_statement(raw: &str) -> Statement {
         raw: raw.to_string(),
         kind,
     }
+}
+
+/// 去行号前缀（导出形态 `3: : J ...`；前缀须全数字），返回 `:` 及其后的原文。
+fn strip_line_no(raw: &str) -> &str {
+    let mut body = raw.trim_start();
+    if let Some(i) = body.find(':') {
+        let prefix = &body[..i];
+        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+            body = body[i + 1..].trim_start();
+        }
+    }
+    body
+}
+
+/// 语句原文行 → 语句体（再剥语句冒号，两端 trim）。[`parse_statement`] 与
+/// [`motion_tail`] 共用，保证两条路径拿到同一段体。
+fn stmt_body(raw: &str) -> &str {
+    let body = strip_line_no(raw);
+    body.strip_prefix(':').unwrap_or(body).trim()
+}
+
+/// 语句原文行 → 运动尾段的**原 token 序**切片（终止 token 之后，含 `;`；
+/// 非运动语句 = `None`）。吞 DB 尾巴签名专用：`options`/`rest` 拆分会丢
+/// 交错顺序，`DB` 又按范围口径整 token 留 `rest`，只有原序才能钉住
+/// 「`DB` 紧跟 `<距离>mm,`」的尾巴头（见 [`options_swallow_db_tail`]）。
+fn motion_tail(raw_line: &str) -> Option<&str> {
+    let (_, _, _, _, tail) = split_motion_head(stmt_body(raw_line))?;
+    Some(tail)
 }
 
 /// 解析带单位后缀的数值（`2414.108  mm` / `-171.348 deg`），取前导数值。
@@ -1127,26 +1168,26 @@ pub fn crosscheck_positions(a: &[PosRecord], b: &[PosRecord]) -> Vec<String> {
 /// （UF/UT/CONFIG/XYZWPR±0.01/注释/关节形态）。返回不匹配清单（空 = 全对）。
 pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
     let mut out = Vec::new();
-    let am: Vec<&MotionStmt> = a
+    let am: Vec<(&MotionStmt, &str)> = a
         .statements
         .iter()
         .filter_map(|s| match &s.kind {
-            StatementKind::Motion(m) => Some(m),
+            StatementKind::Motion(m) => Some((m, s.raw.as_str())),
             _ => None,
         })
         .collect();
-    let bm: Vec<&MotionStmt> = b
+    let bm: Vec<(&MotionStmt, &str)> = b
         .statements
         .iter()
         .filter_map(|s| match &s.kind {
-            StatementKind::Motion(m) => Some(m),
+            StatementKind::Motion(m) => Some((m, s.raw.as_str())),
             _ => None,
         })
         .collect();
     if am.len() != bm.len() {
         out.push(format!("motion count {} vs {}", am.len(), bm.len()));
     }
-    for (i, (x, y)) in am.iter().zip(bm.iter()).enumerate() {
+    for (i, ((x, xraw), (y, yraw))) in am.iter().zip(bm.iter()).enumerate() {
         if x.motion != y.motion {
             out.push(format!("motion[{i}] type {:?} vs {:?}", x.motion, y.motion));
         }
@@ -1175,12 +1216,20 @@ pub fn crosscheck_fields(a: &LsFile, b: &LsFile) -> Vec<String> {
             ));
         }
         if !options_eq(&x.options, &y.options) {
-            // 选项失配先过「tpLs 吞尾签名」：命中归 deferred（退化侧无 token
+            // 选项失配先过「tpLs 吞尾签名」（search 占位锚），再过「吞 DB 尾巴
+            // 签名」（原生侧 DB 尾巴正向锚）：命中归 deferred（退化侧无 token
             // 可比，逐行记 native-only 供审计），其余照报 mismatch。
-            match options_swallow_native_only(&x.options, &y.options) {
-                Some(native_only) => out.push(format!(
-                    "deferred motion[{i}] options (tpLs swallows trailing option \
-                     after search placeholder); native-only: {native_only:?}"
+            let swallowed = options_swallow_native_only(&x.options, &y.options)
+                .map(|no| ("tpLs swallows trailing option after search placeholder", no))
+                .or_else(|| {
+                    let xt = motion_tail(xraw).unwrap_or("");
+                    let yt = motion_tail(yraw).unwrap_or("");
+                    options_swallow_db_tail(xt, &x.options, yt, &y.options)
+                        .map(|no| ("tpLs swallows DB tail", no))
+                });
+            match swallowed {
+                Some((why, native_only)) => out.push(format!(
+                    "deferred motion[{i}] options ({why}); native-only: {native_only:?}"
                 )),
                 None => out.push(format!(
                     "mismatch motion[{i}] options {:?} vs {:?}",
@@ -1248,7 +1297,8 @@ fn opt_equiv(x: &MotionOption, y: &MotionOption) -> bool {
 /// **不会误伤真差异**：退化侧只要渲染出了对不上原生侧的 token
 /// （如 `SS[...] ACC100` vs `SS[5] ACC80`）——条件 2 配对失败 ⇒ 仍报
 /// mismatch；两侧都具体且不等（`SS[21]` vs `SS[5]`）没有占位 ⇒ 条件 1
-/// 不满足，也仍报。无占位的整尾丢失（DB/PTH 悬案形态）不属本签名。
+/// 不满足，也仍报。无占位的整尾丢失不属本签名——DB 尾巴整条被吞的形态
+/// 见 [`options_swallow_db_tail`]（窄签名二，锚在原生侧 DB 尾巴形态）。
 fn options_swallow_native_only(
     x: &[MotionOption],
     y: &[MotionOption],
@@ -1259,6 +1309,116 @@ fn options_swallow_native_only(
     {
         return None;
     }
+    let mut used = vec![false; x.len()];
+    for yo in y {
+        let slot = x
+            .iter()
+            .zip(used.iter_mut())
+            .find(|(xo, u)| !**u && opt_equiv(xo, yo))?;
+        *slot.1 = true;
+    }
+    let native_only: Vec<MotionOption> = x
+        .iter()
+        .zip(&used)
+        .filter(|(_, u)| !**u)
+        .map(|(o, _)| (*o).clone())
+        .collect();
+    (!native_only.is_empty()).then_some(native_only)
+}
+
+/// 尾段 token 流（原 token 序；[`token_end`] 同款切分，括号/引号内空白不切）。
+fn tail_tokens(tail: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let b = tail.as_bytes();
+    let mut i = 0usize;
+    while i < tail.len() {
+        while i < tail.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        if i >= tail.len() {
+            break;
+        }
+        let end = i + token_end(&tail[i..]);
+        out.push(&tail[i..end]);
+        i = end;
+    }
+    out
+}
+
+/// DB 尾巴的 operand 头形状（词表 DB 语法 `DB <距离>mm,<动作>` 的第二个
+/// token）：`<距离>mm,` 前缀 + 非空动作。距离取产线实测拼写 `10.0mm` /
+/// `.5mm`（前导点小数）/ 词表例 `100.0mm`，单位**只认小写 `mm`**（语料
+/// 452/452 全小写；大写不猜——不命中走 mismatch，不误吞）。动作本体不猜
+/// （DB 不 typed）。
+fn is_db_operand_head(tok: &str) -> bool {
+    let Some((num, action)) = tok.split_once("mm,") else {
+        return false;
+    };
+    !action.is_empty()
+        && num.bytes().any(|b| b.is_ascii_digit())
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && num.matches('.').count() <= 1
+}
+
+/// DB 尾巴区域 token（原 token 序）：从 `DB` 头 token 到第一个 `;` 之前
+/// （无 `;` 到尾段末）。找不到头 = `None`（本尾段无 DB 尾巴）。头 = token
+/// `DB` **紧跟** `<距离>mm,` 形 operand——顺序按原 token 流判，`DB ACC80
+/// 10.0mm,...` 这类假相邻不算（见负例测试）。
+fn db_tail_region(tail: &str) -> Option<Vec<&str>> {
+    let toks = tail_tokens(tail);
+    let head = (0..toks.len()).find(|&i| {
+        toks[i].eq_ignore_ascii_case("DB") && toks.get(i + 1).is_some_and(|n| is_db_operand_head(n))
+    })?;
+    let end = toks[head..]
+        .iter()
+        .position(|t| *t == ";")
+        .map(|p| head + p)
+        .unwrap_or(toks.len());
+    Some(toks[head..end].to_vec())
+}
+
+/// **tpLs 吞 DB 尾巴签名**（2026-12-02 窄口径第二签名；与
+/// [`options_swallow_native_only`] 并列，不改其语义）：tpLs oracle 整条吞掉
+/// DB 尾巴（`DB <距离>mm,<动作>` 起到 `;` 之前），退化侧连占位 token 都没有
+/// （实测 `ls_pairs_rg_all` 5 对：原生 `… RTCP DB   10.0mm,GO[22:0:Para
+/// Number 1]=n PTH    ;` → 退化 `… RTCP ;`）。这类行不在可比面 ⇒ 归
+/// `deferred`，逐行记 `native-only: [...]`（被吞的 typed token；DB 尾巴里
+/// 未 typed 的部分等以后 typed 时自动进清单）供审计。
+///
+/// 命中条件（三条全满足，缺一即 `None` ⇒ 照报 mismatch）：
+/// 1. **原生侧**尾段含 DB 尾巴（[`db_tail_region`]：`DB` 紧跟 `<距离>mm,`
+///    的词表语法头）——正向锚点，只认原生侧形态；「退化侧恰好少东西」不是
+///    锚点；
+/// 2. **退化侧**对 DB 尾巴区域的**任何** token 都没有对应物（整条尾巴全丢；
+///    退化侧留了区域里任何 token——`DB` 头/动作/尾随旗标——则整条被吞的
+///    解释不成立）；
+/// 3. 退化侧每个 typed token 都能在原生侧配到不同的等价 token（配对纪律同
+///    [`options_swallow_native_only`]），且原生侧剩有 native-only 清单
+///    （= 被吞 typed token，逐行 Debug 记名）。
+///
+/// 顺序锚定走**原 token 序**（[`motion_tail`] 从原文行重取尾段）：typed/
+/// `rest` 拆分会丢交错顺序，`DB` 又按范围口径整 token 留 `rest`，只有原序
+/// 才能区分真尾巴头与 `DB ACC80 10.0mm,...` 这类假相邻（负例测试钉住）。
+/// 无 DB 尾巴的丢失（词表裸 `PTH` 例、`ACC100` 例）不属本签名 ⇒ 照报
+/// mismatch——宽化成「退化侧少了就算不可比」会吞真差异，故锚点必须是
+/// 原生侧的正向形态。
+fn options_swallow_db_tail(
+    x_tail: &str,
+    x: &[MotionOption],
+    y_tail: &str,
+    y: &[MotionOption],
+) -> Option<Vec<MotionOption>> {
+    let region = db_tail_region(x_tail)?;
+    // 条件 2：退化侧 token 流（原 token 序，typed 与否都算）不得含区域里
+    // 任何 token 的对应物。
+    let y_toks = tail_tokens(y_tail);
+    if y_toks
+        .iter()
+        .any(|yt| region.iter().any(|rt| yt.eq_ignore_ascii_case(rt)))
+    {
+        return None;
+    }
+    // 条件 3：贪心配对 + native-only 非空（纪律同 options_swallow_native_only）。
     let mut used = vec![false; x.len()];
     for yo in y {
         let slot = x
@@ -1967,11 +2127,197 @@ P[10]{
             .unwrap();
         let diffs = crosscheck_fields(&a, &b);
         assert!(diffs.iter().any(|d| d.starts_with("mismatch")), "{diffs:?}");
-        // 无占位的整尾丢失（DB/PTH 悬案形态）不属吞尾签名 ⇒ 照报 mismatch
+        // 无 DB 尾巴锚点的整尾丢失（单选项形态）不属任何吞尾签名 ⇒ 照报
+        // mismatch（DB 尾巴形态的窄签名见 options_swallow_db_tail 负例测试）
         let a = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE RTCP ;\n/END\n").unwrap();
         let b = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE ;\n/END\n").unwrap();
         let diffs = crosscheck_fields(&a, &b);
         assert!(diffs.iter().any(|d| d.starts_with("mismatch")), "{diffs:?}");
+    }
+
+    #[test]
+    fn parses_pth_flag_into_typed_field() {
+        // 词表例裸形（`L P[1] 100mm/sec FINE PTH`）+ 产线拼写（大写 PTH）。
+        let m = parse_motion("L P[1] 100mm/sec FINE PTH").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Pth]);
+        assert!(!m.rest.contains("PTH"), "typed 后不许再留 rest: {}", m.rest);
+        // 产线实测形态（42/42 全在 DB 尾巴尾随位）；DB 本体仍整 token 留
+        // rest（DB 不 typed，范围外）。
+        let m = parse_motion(
+            "L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;",
+        )
+        .unwrap();
+        assert_eq!(m.options, vec![MotionOption::Rtcp, MotionOption::Pth]);
+        assert!(m.rest.contains("DB"), "DB 须留 rest: {}", m.rest);
+        assert!(
+            m.rest.contains("10.0mm,GO[22:0:Para Number 1]=4"),
+            "DB operand 须留 rest: {}",
+            m.rest
+        );
+        // 大小写不敏感收裸形
+        let m = parse_motion("L P[1] 100mm/sec FINE pth").unwrap();
+        assert_eq!(m.options, vec![MotionOption::Pth]);
+        // 带操作数/异形：无证据不猜，整 token 留 rest（裸旗标口径）
+        let m = parse_motion("L P[1] 100mm/sec FINE PTH,FOO").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("PTH,FOO"), "{}", m.rest);
+        let m = parse_motion("L P[1] 100mm/sec FINE PTHX").unwrap();
+        assert!(m.options.is_empty(), "got {:?}", m.options);
+        assert!(m.rest.contains("PTHX"), "{}", m.rest);
+    }
+
+    #[test]
+    fn pth_db_tail_survives_parse_emit_roundtrip() {
+        // 回归安全：DB 尾巴 + PTH 拆出 typed 后 parse → emit 仍逐字节不变
+        let src = "/PROG PTHRT\n\
+/MN\n\
+64:L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;\n\
+/END\n";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.to_bytes(), src.as_bytes(), "byte-identical round-trip");
+    }
+
+    #[test]
+    fn db_tail_swallow_defers_with_per_row_reason() {
+        // 5 对实测形态（ls_pairs_rg_all，temp 副本 5 台）：原生整条 DB 尾巴
+        // `DB 10.0mm,GO[...]=n PTH` 被 tpLs 吞，退化侧只剩 `RTCP`。
+        // 归 deferred 不归 mismatch，逐行 reason 记 PTH。
+        let a = LsFile::parse(
+            "/PROG A\n/MN\n\
+64:L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;\n\
+/END\n",
+        )
+        .unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n64:  L P[10] 500mm/sec CNT10 RTCP ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs
+                .iter()
+                .all(|d| d.starts_with("deferred") || d.starts_with("info")),
+            "swallow row must defer, got: {diffs:?}"
+        );
+        assert_eq!(
+            diffs,
+            vec![
+                "deferred motion[0] options (tpLs swallows DB tail); native-only: [Pth]"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn db_tail_swallow_does_not_hide_disagreement_elsewhere() {
+        // 负例①（Lead 口径）：有 DB 尾巴，但**别处**有真选项分歧（ACC 值不同）
+        // ⇒ 照报 mismatch，不许借吞尾溜进 deferred。
+        let a = LsFile::parse(
+            "/PROG A\n/MN\n\
+: L P[10] 500mm/sec CNT10 ACC100 RTCP DB   10.0mm,GO[22:0:Para Number 1]=4 PTH    ;\n\
+/END\n",
+        )
+        .unwrap();
+        let b =
+            LsFile::parse("/PROG A\n/MN\n: L P[10] 500mm/sec CNT10 ACC80 RTCP ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs.iter().any(|d| d.starts_with("mismatch")),
+            "value disagreement elsewhere must survive: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn db_tail_swallow_requires_db_tail_anchor() {
+        // 负例②（Lead 口径）：无 DB 尾巴的丢 token ⇒ 照报 mismatch。词表裸
+        // `PTH` 例（无 DB）丢 PTH 就是真差异，不属吞尾。
+        let a = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE PTH ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs.iter().any(|d| d.starts_with("mismatch")),
+            "bare PTH loss without DB tail must mismatch: {diffs:?}"
+        );
+        // 同理：无 DB 尾巴丢 ACC 也是真差异
+        let a = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE ACC100 ;\n/END\n").unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[1] 100mm/sec FINE ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs.iter().any(|d| d.starts_with("mismatch")),
+            "option loss without DB tail must mismatch: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn db_tail_swallow_requires_wholesale_loss() {
+        // 条件②钉死：退化侧只要留了 DB 尾巴区域里的**任何** token（未 typed
+        // 的头/动作也算），整条被吞的解释就不成立 ⇒ 照报 mismatch。
+        // (a) 退化侧留了未 typed 的尾巴本体（DB + 动作），只丢 PTH
+        let a = LsFile::parse(
+            "/PROG A\n/MN\n\
+: L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,CALL A PTH    ;\n\
+/END\n",
+        )
+        .unwrap();
+        let b = LsFile::parse(
+            "/PROG A\n/MN\n\
+: L P[10] 500mm/sec CNT10 RTCP DB   10.0mm,CALL A ;\n\
+/END\n",
+        )
+        .unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs.iter().any(|d| d.starts_with("mismatch")),
+            "kept DB blob + lost PTH is partial keep, not swallow: {diffs:?}"
+        );
+        // (b) 退化侧留了区域尾随旗标（PTH）却丢了别处的 ACC ⇒ 照报 mismatch
+        let a = LsFile::parse(
+            "/PROG A\n/MN\n\
+: L P[10] 500mm/sec CNT10 ACC100 RTCP DB   10.0mm,CALL A PTH    ;\n\
+/END\n",
+        )
+        .unwrap();
+        let b =
+            LsFile::parse("/PROG A\n/MN\n: L P[10] 500mm/sec CNT10 RTCP PTH ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs.iter().any(|d| d.starts_with("mismatch")),
+            "kept PTH (region token) + lost ACC elsewhere must mismatch: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn db_tail_head_needs_operand_adjacency_in_raw_order() {
+        // 锚点头 = `DB` **紧跟** `<距离>mm,`（词表 DB 语法头），顺序按原 token
+        // 流判：typed/rest 拆分后的 rest 里 `DB` 与 operand 会假相邻，只有原序
+        // 能钉住。`DB ACC80 10.0mm,...` 不是 DB 尾巴头 ⇒ 照报 mismatch。
+        let a = LsFile::parse(
+            "/PROG A\n/MN\n\
+: L P[10] 500mm/sec CNT10 RTCP DB ACC80 10.0mm,CALL A PTH    ;\n\
+/END\n",
+        )
+        .unwrap();
+        let b = LsFile::parse("/PROG A\n/MN\n: L P[10] 500mm/sec CNT10 RTCP ;\n/END\n").unwrap();
+        let diffs = crosscheck_fields(&a, &b);
+        assert!(
+            diffs.iter().any(|d| d.starts_with("mismatch")),
+            "typed token between DB and operand breaks the head: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn db_tail_head_is_whole_token_not_substring() {
+        // `DB` 须是整 token：`DBOX`/`XDB` 之类子串噪声不构成锚点 ⇒ 照报 mismatch
+        for noise in ["DBOX", "XDB"] {
+            let a = LsFile::parse(&format!(
+                "/PROG A\n/MN\n: L P[10] 500mm/sec CNT10 RTCP {noise} 10.0mm,CALL A PTH    ;\n/END\n"
+            ))
+            .unwrap();
+            let b =
+                LsFile::parse("/PROG A\n/MN\n: L P[10] 500mm/sec CNT10 RTCP ;\n/END\n").unwrap();
+            let diffs = crosscheck_fields(&a, &b);
+            assert!(
+                diffs.iter().any(|d| d.starts_with("mismatch")),
+                "{noise} must not count as a DB tail head: {diffs:?}"
+            );
+        }
     }
 
     #[test]
