@@ -49,7 +49,9 @@
 - [x] **T-02（P3）`pair`/`bulk` 各 5 条原始行** —— ✅ **hp 侧 12-01 已收**（数据就在采集机，无需再送 5+5）
 - [x] **T-04 ADR-004③** —— ✅ **12-02 正式收在 34/39**：剩 5 根（`CTVI`/`CRY`/`RAMPTO`/`UPDET_OFS`/`SIGNAL`）
       **不发明形态**、不注册（逐根成色见 `docs/pending-todos.md` T-04 节；登记在 `crates/rgx-fmt/src/coverage.rs`）
-- [ ] T-03 构型字母真机语义（需真机手册/样本）；T-05 凸包穿透深度
+- [x] **T-05 凸包穿透深度** —— ✅ **12-02 已关闭（不实现）**：深度非门 + 真实连杆网格不存在 + 误差单向
+      ⇒ 保持 `OverlappingNoDepth`（适用边界与失效条件见 `docs/error-bands.md` D10）
+- [ ] T-03 构型字母真机语义（需真机手册/样本）
 - [ ] `kin_calib_sample.py` 迁移 roboguide-mcp（**已知违例**）：
       ✅ 覆盖确认（`docs/six-pitfalls-coverage.md`）✅ 分层（`123fd32`）
       ✅ mcp 侧 cfg 通道 + 机型身份（`a4d0a62`）✅ `McpChannel` 读半边对拍（`cbce352`）

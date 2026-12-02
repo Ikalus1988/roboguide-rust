@@ -17,7 +17,7 @@
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/156（=40/196，分母不同）；E1→E2 已写回 decision-queue） | — |
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
 | ~~P3~~ | ~~T-04~~ | ~~运动选项词根逐条 typed（`syntax-coverage`）~~ | ✅ **12-02 正式收在 34/39**（非门禁指标）：剩 5 根（`CTVI`/`CRY`/`RAMPTO`/`UPDET_OFS`/`SIGNAL`）**不发明形态**，逐根成色见下方 T-04 节，注册表登记在 `crates/rgx-fmt/src/coverage.rs` | — |
-| P3 | T-05 | 凸包穿透深度（`ConvexPolyhedron` 近似） | 先评估凹面误差 | 待评估 |
+| ~~P3~~ | ~~T-05~~ | ~~凸包穿透深度（`ConvexPolyhedron` 近似）~~ | ✅ **12-02 已关闭（不实现）**：适用边界与失效条件见 `error-bands.md` D10 | — |
 
 > 并发前提：T-01 要独占控制器（`calib_channel.run()` 会强制取运动租约）；其余**全部离线可做**。
 > 规则见 [`docs/agent-sop.md` §3.1/§3.1.1](agent-sop.md) 与 `scripts/rg_lease.py`。
@@ -376,8 +376,9 @@ PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py bulk330l_all.jsonl 
   **处置**：G2.1 路径**不动**（真网格二值判定，已是 ADR-004 规则）；
   若要做深度，三硬条件=真网格二值命中后才算、输出标「凸包上界」、绝不进门禁/validate_chunk；
   若将来要定量（VLA lookahead 排序）⇒ 回退 **V-HACD 逐连杆凸分解**。
-  **今天最便宜且可能最对**：保持 `OverlappingNoDepth`，**关闭 T-05**——
-  「没有门也没有消费者需要穿透深度」，诚实的「深度不可用」比错的数字好。
+  **处置（已裁决，12-02）**：保持 `OverlappingNoDepth`，**T-05 已关闭（不实现）**——
+  「没有门也没有消费者需要穿透深度」，诚实的「深度不可用」比错的数字好
+  （裁决落卷：红线 #9 + `error-bands.md` D10）。
   ⚠ 不确定性：真实连杆凹度**未测量**（网格不存在），10-50mm/数百 mm 是
   六轴机器人连杆结构的**域推断**，不是实测数据。
 
