@@ -16,7 +16,7 @@
 | ~~P3~~ | ~~T-09~~ | ~~`efit` 的 `NoZeroPose` 误导性报错~~ | ✅ **12-02 夜场已收**：拆出 `AllCandidatesFailed`，`NoZeroPose` 只剩真缺零位（`dde6688`） | — |
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/156（=40/196，分母不同）；E1→E2 已写回 decision-queue） | — |
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
-| P3 | T-11 | 采集链 `readback()` 关节与笛卡尔的**同刻性**（数据侧尾巴的唯一来源） | **第 1 件（报数）已收**（efit/selrate 自报 15/1226、max Δj 0.00093°）；第 2/3 件卡采集线 | 半天（余） |
+| P3 | T-11 | 采集链 `readback()` 关节与笛卡尔的**同刻性**（数据侧尾巴的唯一来源） | **第 1 件（报数）已收**（efit/selrate 自报 15/1226、max Δj 0.00093°）；**第 2 件走了离线支**（身份核对改 FK 对拍，正例 0.0002mm / 负例 100mm，PR #12 CI 绿）；帧内同刻性仍要运动窗口 | 半天（余） |
 | ~~P3~~ | ~~T-04~~ | ~~运动选项词根逐条 typed（`syntax-coverage`）~~ | ✅ **12-02 正式收在 34/39**（非门禁指标）：剩 5 根（`CTVI`/`CRY`/`RAMPTO`/`UPDET_OFS`/`SIGNAL`）**不发明形态**；`CTVI` 按裁定**永不注册**（幻影）；逐根成色见下方 T-04 节，台账见 [`t04-remaining-five.md`](t04-remaining-five.md)，注册表登记在 `crates/rgx-fmt/src/coverage.rs` | — |
 | ~~P3~~ | ~~T-05~~ | ~~凸包穿透深度（`ConvexPolyhedron` 近似）~~ | ✅ **12-02 已关闭（不实现）**：适用边界与失效条件见 `error-bands.md` D10 | — |
 
