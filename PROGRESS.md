@@ -190,3 +190,7 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   修两个真 bug（`McpChannel.run/unlock_http_kcl` 缺 `self.connect()` ⇒ 假绿；判据脚本三处）；
   订正三条口径（PRGSTATE 真实格式 `status = ABORTED`、坑 1b 本工位不成立、原子性=原子）；
   roboguide-mcp 仓回执 `8de3c2e`。详见 handoff §三十二。
+- 2026-12-02 11:28 + 11:43: **main 转绿** —— 挖出三道独立 CI 障碍（pythoncom 无条件 import /
+  workflow 断言 CI 里不存在的 AGENTS.md / preflight 在无 HOME 的 env 下崩）⇒ 拆两笔合：
+  #11（只解红灯，4 文件）→ `43dac65` CI success；#10（T-07/T-08/T-01 + 三线合流）→ `0c07b0d` CI success。
+  ⇒ main 自 12-01 09:54 起**第一次变绿**；主工作区已快进到 0c07b0d。
