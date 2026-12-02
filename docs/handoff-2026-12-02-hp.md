@@ -299,3 +299,119 @@ defer——**那是吞真 diff 的口子**，我没动。两条路：
 
 ⚠ **L1（GBK）本场咬了 3 次**（我的提交脚本、修文档脚本、subagent 也中）——
 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")` 该当**所有脚本模板的固定头部**。
+
+---
+
+# ⛔ 交班 handoff（2026-12-02 13:00，hp 线收口换窗口）
+
+> **本节 = 接班总入口。** 连跑 18 小时，趁清醒交接。`main` = **`4711e05`** 已推、
+> 工作树干净、无半截。命名注记：`handoff-2026-12-02.md` 是 Cindy 线正典名，
+> 本文件按线名后缀避让（与 12-01 同约定）。
+> **红线纪律（沿用）**：G1.1 crosscheck/roundtrip 每批改动后**亲自复跑**，不采信 subagent 报告。
+
+## 一、判据基线（`4711e05`，全部亲跑复核）
+
+```
+cargo test --workspace   22 套件 381 passed（含 Cindy 线并入的 9）
+fmt crosscheck           pairs=1162 ok=1162 (of which deferred=290) mismatch=0
+fmt roundtrip            files=4122 programs=2928 skipped(non-program)=1194
+                         motions=36114 positions=34199
+fmt / clippy -D warnings 绿
+rgx fmt syntax-coverage  34/39（87.2%）—— 非门禁进度指标
+```
+
+## 二、T-04 现状：**34/39**（本场从 0 做到）
+
+### 已收 **14 根**（全部 typed + 五件套）
+
+| 批 | 根 | 语料实证 |
+|---|---|---|
+| 上半段 | 尺子 + `syntax-coverage` 指标（非门禁，0% 也 exit 0） | — |
+| 批 2 | `TOOL_OFFSET` `OFFSET` `ACC` `INC` `SKIP` | `SS`/`SE`/`ACC` 真实；`TOOL_OFFSET`/`OFFSET` **synthetic** |
+| 批 3 | `COORD` `SEARCH` `WJNT` `BREAK` | `SS[n]`/`SE` 真实（998+935 行）；其余 synthetic |
+| 批 3b | `RTCP` | **真实 14,056 行 / 162 文件** |
+| 批 4 | `MROT` `FPLIN` `ORNT_BASE` `SOFTFLOAT` `INPOS` `PR_STRT` `PR_END` `PR_SYNC` `WV` `CTV` `EV` `IND.EV` `RT_LD` `AP_LD` `SPTCH_OFS` `SPTCH_RSD` `VOFFSET` `PSPDXXX` | 全 synthetic |
+| 批 5 | **`DB`** `BACKUP` `ANTIC` | **DB 真实 221 行 / 56 文件**；BACKUP/ANTIC synthetic |
+
+### 剩余 **5 根逐根成色**（不是偷懒，逐条有据）
+
+| 根 | 状态 | 为什么不做 |
+|---|---|---|
+| **`CTVI`** | **已拦下，不该做** | 与 `CTV` **共用存储拼写 `CTV<n>`**（同 `CRy`→`CR50`、`PSPDxxx`→`PSPD1` 约定）；`Ctv(i16)` 已覆盖（含 CTVI 值域 `CTV-50`）。注册 `CTVI` 根 = **幻影命中**（解析器见不到字面 token）。「禁幻影命中」规则真拦下的一次 |
+| **`CRY`** | 需**另一套契约** | 存储形 `CR50` 落在**终止位**（第 4 栏 Corner Region termination），不在选项尾巴 ⇒ 要扩 `Termination` 枚举，超出 `MotionOption` 逐项契约 |
+| **`RAMPTO`** | 证据不足 | ruler **无 example 行**；存储拼写与单位文法（`RAMPTO200mm/sec` vs `RampTo(200mm/sec)`）未知 ⇒ **不发明** |
+| **`UPDET_OFS`** | 证据不足 | 无 example 行；`=R[n]` 只是对其 R725 兄弟的类比 ⇒ **不发明** |
+| **`SIGNAL`** | 证据不足 | 真 token 是 `DO[i]=ON`（ruler 自述是描述性名字）；值形态（ON/OFF/R[i]，至多五路输出）实证不足；且会扩大 crosscheck 比较面需另做审计 |
+
+⚠ **提醒接班**：补它们**不改变任何门禁结论**——`StatementKind::Other` 已保证零丢失
+（G1.1 mismatch=0）。**T-04 可以正式收在 34/39。** 再补就是发明形态。
+
+### DB 重构做到哪（批 5，`4711e05`）
+
+**已落**：
+- `parse_tail` tokenizer 修复：`[`/`(` 同一深度计数器（深度 0 才按空白/逗号切）、
+  引号内全抑制；`split_top_comma` 供 head/arg 与 `split_db_operand` 共用
+- `parse_db` lookahead：失败则**整段**（head+operand，含原始间隔空白）落 `rest`，不半解析
+- `is_db_operand_head` **委托 `split_db_operand`** ⇒ 吞尾巴签名与解析共用一个谓词、不会漂
+- `Db(DbSpec { distance_mm: f32, action: DbAction })`，action 只 type 语料实证三种：
+  `Call(label)`（44 行）/ `Do{index,comment,value}`（93）/ `Go{index,comment,value}`（84）
+- **221/221 DB 行全 typed，零留在 `rest`**
+- `Backup(BackupSpec{state,antic})`（synthetic only，已标注）
+
+**坑与未决**：
+1. **GO/DO 的 comment-vs-slot 读法未决**（doc comment 有记）：`GO[22:0:Para Number 1]`
+   现读 `index=22, comment="0:Para Number 1"`（首冒号后不透明）；另一种
+   「`22:0` = 组:位」读法**没猜**。要真机/更全语料才能定。
+2. **BACKUP/ANTIC 仅 ruler 例子形态**，产线 0 命中 ⇒ 若将来要真用，先要语料证据。
+3. `DB` 尾巴后的 `RTCP`/`SE`/`PTH` **独立 typed**，不被吸收进 DB body（有测试钉）。
+
+## 三、红线与口径裁决记录（本场全部，接班请沿用）
+
+| # | 口径 | 依据 | 落点 |
+|---|---|---|---|
+| 1 | **G1.1 零退化**：crosscheck/roundtrip 逐字不变是死线 | 已关门禁 | 每批改动后亲跑 |
+| 2 | **oracle 吞尾巴 → typed + 归 `deferred`**，`mismatch` 不许动 | `error-bands.md` §可比面纪律：不可比区单列，**既不冒充通过也不冒充失配** | `options_swallow_native_only` / `options_swallow_db_tail` |
+| 3 | **窄签名不放宽**：锚在**正向条件**（原生侧 DB 尾巴），不锚「退化侧恰好缺什么」 | 后者会吞真 diff | 5 条负例钉住 |
+| 4 | **报数必须带分母** | 裸计数器制造「工具打架」假象（T-08） | efit/selrate 输出已改；issue-6089 |
+| 5 | **禁幻影命中** | registry 只认「真解析进 typed 字段」 | 拦下 `CTVI`；issue-6082/6107 |
+| 6 | **合成覆盖不许当已证** | 无语料证据不许 clamp/发明形态 | 每根 synthetic 标注 |
+| 7 | **桶计数 ≠ 影响行数** | 「+N 归 deferred」要按**逐行 diff** 判 | issue-6107 |
+| 8 | **ADR-005 不开豁免** | 主人直接确认 | `architecture-decisions.md` |
+| 9 | **T-05 关闭**（凸包穿透不进判据） | 深度不是门+真实网格不存在+误差单向 | `error-bands.md` **D10** |
+| 10 | **`.gitignore` 不开例外**，尺子放 `src/` | 数据政策零摩擦 | `crates/rgx-fmt/src/motion-option-ruler.json` |
+
+## 四、外部挂账（全部等外部条件，勿主动碰）
+
+| 项 | 状态 | 要什么 |
+|---|---|---|
+| **bulk330l_all.jsonl 细分归因** | ⏸ 文件在**对方机器**；issue #2 有勾选清单 | 拿到后 1h 出分位数表（p50/p95/p99/max × 轴族 × J3 区段）。结构因**已排除**（T-07：等效结构与 def 链逐点等价，只差恒定 10mm 工具 Z 偏置） |
+| **T-10 四步**（BULK 新世代 `.pc` 注册） | ⏸ 一次尝试已封顶 | `Load('UD1:<file>.pc', 0)` 静默 no-op、`Programs.Count` 恒 286；`.pc` 注册名=去下划线后**首 9+尾 3**（不是 `[:12]`）；MD: 住在 `cmosimg.bin`。四步见 `pending-todos.md` T-10。**禁止**反复敲、再试 `Load('MD:', 0)` |
+| **T-03 构型字母真机语义** | ⏸ | 真机手册或真机样本（U/D、T/B 的反类样本来自虚拟控制器） |
+| **T-04 剩 5 根** | ⏸ 建议就收 | 见上表成色 |
+
+## 五、misakanet 回流（本场 8 条）
+
+`6081` GBK 崩溃 / `6082` mock 假通过 / `6083` 注册名假成功 / `6084` TCP 族混拟 /
+`6086` 聚合 fallback / `6089` 计数器分母 / `6097` oracle 丢数据归不可比 / `6107` 桶计数≠影响行数。
+
+⚠ **L1（GBK）本场咬了 3 次**——`sys.stdout.reconfigure(encoding="utf-8", errors="replace")`
+该当**所有 Python 脚本模板的固定头部**。
+
+## 六、多 agent 协同口径（接班请沿用）
+
+- **不拿另一会话的话当用户批准**。hp-40 全程以「代主人拍板/口谕」转令；我方每条按
+  **用户既有授权**（「控制器可以占」+ 沙箱口径「坏了重建」）或**仓内已有规矩**
+  （`error-bands.md` 可比面纪律等）独立判断。它的执行条件采纳是因为本身站得住。
+- **subagent 用法**：brief 掐死边界（红线 / 五件套 / 诚实标注 / 不许 clamp / 超估就停在可提交边界），
+  **回来红线必亲自复跑再合并**。本场据此挡下：桶计数判据写错（subagent 没照凑）、
+  tokenizer 前提写错（被纠）、ACC 范围写错（没 clamp）。
+- **优先级打断规则**：`bulk330l_all.jsonl` 一到先切 0.104mm 归因。
+
+## 七、本场提交索引（hp 线，均已推）
+
+`38eac4e` T-06+同病漏扫 / `25ee9c9` T-01 / `c81a8bf` T-07 / `69187ae` misakanet /
+`5f5528b` ADR-005 / `774ece2` streaming intake / `dde6688` T-09 / `8ea18ad` todo /
+`af38c0f` T-08 / `44d2067` T-08自跑+T-10 / `7741c85` T-05 / `9e01e28` handoff /
+`01caf43` T-10封顶 / `37ddc43` T-05关闭 / `9f34e4a`+`35ecb3a` T-04 / `189e83f` 批3 /
+`e9f2365` RTCP+deferred / `7995d41` 清杂文件 / `a6773e2`+`e619a29` 白班简报 /
+`b823a1f` PTH / `4711e05` DB 重构。
