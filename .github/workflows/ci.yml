@@ -172,6 +172,12 @@ jobs:
           echo "--- rgx_com: kcl() shape + FK identity check ---"
           python scripts/test_rgx_com_identity.py
 
+          # 跨平台路径 API（2026-12-02 实测）：`Path(text).drive` 在 POSIX 上是空串，
+          # 第一版 `path_for_rgx()` 因此本地 Windows 全过、CI 静默不翻译。
+          # 判据用 tokenize 只看**代码位**（docstring 里提到不算），命中要求同行写 `posix-ok:`。
+          echo "--- path APIs must be POSIX-safe (tokenize, code positions only) ---"
+          python scripts/test_path_portability.py
+
           # 退化分支（2026-12-01，ADR-005 裁定后「写死」）：preflight 每条判据都要回答
           # 「依据什么时候会失去信息量」。这些退化在本仓里造不出来（本仓 crates/ 在、
           # 预算表在、git 好）⇒ 脚本自己建迷你仓造出来跑，断言必须报「无法判定」或「✗」，
