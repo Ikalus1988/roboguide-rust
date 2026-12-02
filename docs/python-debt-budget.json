@@ -10,7 +10,7 @@
   "budget": {
     "lines": 10629,
     "measured_at": "2026-12-02",
-    "note": "三线合流 + CI 三道障碍修复后重测：10614 → 10629（+15 = calib_channel.py 的 `_invoke` 抗 pythoncom 修复与注释）"
+    "note": "三线合流 + CI 解红后重测（取并集登记）：预算 = 10629"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -55,6 +55,7 @@
     "kin_moveto_capture.py",
     "kin_probe.py",
     "kin_readback_probe.py",
+    "misaka_stream_intake.py",
     "rg_desktop.py",
     "rg_ipendant.py",
     "rg_lease.py",
@@ -67,13 +68,12 @@
     "sv_crosscheck.py",
     "sv_probe.py",
     "sv_walk.py",
-    "win_input_probe.py",
     "t01_channel_dynamic.py",
     "t01_dynamic_parity.py",
     "t01_inproc_transport.py",
     "t08_branch_analysis.py",
     "t10_try_register.py",
-    "misaka_stream_intake.py"
+    "win_input_probe.py"
   ],
   "items": [
     {
@@ -91,6 +91,13 @@
       "repaid_by": "G13X 战役收口后归档（或并入 roboguide-mcp 的工位工具）"
     },
     {
+      "file": "g13x_answer3.py",
+      "class": "one-off",
+      "delta": 136,
+      "reason": "hp 线 e9f111b：answer3 判题区改**窗口相对定位**（漂移跟随 + 失配自愈，issue-6026）；此前固定屏幕坐标在 TP 窗口漂移时静默失明",
+      "repaid_by": "G13X 采集战役收口后归档（与 g13x_* 一组）"
+    },
+    {
       "file": "g13x_startcold.py",
       "class": "one-off",
       "delta": 123,
@@ -105,20 +112,6 @@
       "repaid_by": "同上：战役型工具，收口后归档"
     },
     {
-      "file": "kin_calib_sample.py",
-      "class": "orchestration",
-      "delta": 54,
-      "reason": "采集编排唯一真源（六个坑）；仍在 rgx 侧连 COM ⇒ ADR-001 已知违例，见 ledger",
-      "repaid_by": "搬迁到 roboguide-mcp 通道（McpChannel 读半边已验证，写半边待动态对拍）"
-    },
-    {
-      "file": "rg_lease.py",
-      "class": "one-off",
-      "delta": 247,
-      "reason": "多会话并发协调：控制器租约（status/take/release）+ 三态判定；配合 docs/agent-sop.md §3 的独占协议，防同机多会话抢 RGCore",
-      "repaid_by": "多会话协作稳定后并入 SOP 的手工检查（或改写为 rgx 子命令）"
-    },
-    {
       "file": "gen_equiv_fixture.py",
       "class": "one-off",
       "delta": 5,
@@ -126,11 +119,25 @@
       "repaid_by": "合成夹具生成器并入 efit 的 next 时删除"
     },
     {
-      "file": "g13x_answer3.py",
+      "file": "kin_calib_sample.py",
+      "class": "orchestration",
+      "delta": 54,
+      "reason": "采集编排唯一真源（六个坑）；仍在 rgx 侧连 COM ⇒ ADR-001 已知违例，见 ledger",
+      "repaid_by": "搬迁到 roboguide-mcp 通道（McpChannel 读半边已验证，写半边待动态对拍）"
+    },
+    {
+      "file": "misaka_stream_intake.py",
       "class": "one-off",
-      "delta": 136,
-      "reason": "hp 线 e9f111b：answer3 判题区改**窗口相对定位**（漂移跟随 + 失配自愈，issue-6026）；此前固定屏幕坐标在 TP 窗口漂移时静默失明",
-      "repaid_by": "G13X 采集战役收口后归档（与 g13x_* 一组）"
+      "delta": 160,
+      "reason": "12-02 借 MisakaNet 的 lesson 流式提交通道（会话自省侧的一次性工具）。",
+      "repaid_by": "lesson 提交通道稳定后归档；或随 lesson-intake 技能收编"
+    },
+    {
+      "file": "rg_lease.py",
+      "class": "one-off",
+      "delta": 247,
+      "reason": "多会话并发协调：控制器租约（status/take/release）+ 三态判定；配合 docs/agent-sop.md §3 的独占协议，防同机多会话抢 RGCore",
+      "repaid_by": "多会话协作稳定后并入 SOP 的手工检查（或改写为 rgx 子命令）"
     },
     {
       "file": "t01_channel_dynamic.py",
@@ -166,13 +173,6 @@
       "delta": 92,
       "reason": "夜场 12-02 的 T-10 一次性尝试（BULK00006/013 新世代 .pc 注册）—— **一次尝试已封顶**，转白班。",
       "repaid_by": "T-10 已封顶转白班 ⇒ 归档（一次性战役工具）"
-    },
-    {
-      "file": "misaka_stream_intake.py",
-      "class": "one-off",
-      "delta": 160,
-      "reason": "12-02 借 MisakaNet 的 lesson 流式提交通道（会话自省侧的一次性工具）。",
-      "repaid_by": "lesson 提交通道稳定后归档；或随 lesson-intake 技能收编"
     }
   ],
   "history": [

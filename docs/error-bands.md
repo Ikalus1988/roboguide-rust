@@ -13,7 +13,7 @@
 | 节拍（总计） | 逐程序 ≤7%，搬运类目标 ≤3% | acceptance-gates.md G3.3；golden-schema.md | 未建模（速度包络缺，见 D5） |
 | 节拍（分段） | 不设门，只记 `max_segment_delta_pct` 供参考 | golden-schema.md「差分容差」 | 未建模（同上） |
 | 碰撞间隙 | 1mm 边界三连钉死：0.999mm→碰撞、恰好 1.0mm→不碰撞、1.001mm→不碰撞；穷举 20/20、实时模式无漏报 | acceptance-gates.md G2.1；handoff-2026-11-26.md §六.1 | 已校准（合成用例）；本体网格未建模（见 D6） |
-| 解析结果（.ls/.tp 往返） | 语句级 100% 对拍：`crosscheck` 1162/1162 mismatch=0（deferred=290。2026-12-02：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。）、`tpcheck` 527/527、`tpbytes` 9842 位置 bad=0、`roundtrip` 4122 文件字节往返 OK | acceptance-gates.md G1.1/G1.2；handoff-2026-11-24.md §六.1 | 已校准（可比面）；deferred 属 tpLs 占位/跨形态/吞尾天花板 |
+| 解析结果（.ls/.tp 往返） | 语句级 100% 对拍：`crosscheck` 1162/1162 mismatch=0（deferred=290（2026-12-02：+5 行新增 deferred 选项差异（tpLs oracle 整条吞 DB 尾巴，退化侧无任何占位 token；签名锚在原生侧 DB 尾巴形态，见 ls.rs::options_swallow_db_tail）——**5 行本已因跨形态位置差异在 deferred 桶内，桶计数不变 290**，mismatch 仍 0。PTH 已 typed（21 行真实语料）。⚠ 教训：桶计数不等于影响行数——「+N 归 deferred」这类判据要按**逐行 diff** 判，不能按桶数判（issue-6107）。）。2026-12-02：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。）、`tpcheck` 527/527、`tpbytes` 9842 位置 bad=0、`roundtrip` 4122 文件字节往返 OK | acceptance-gates.md G1.1/G1.2；handoff-2026-11-24.md §六.1 | 已校准（可比面）；deferred 属 tpLs 占位/跨形态/吞尾天花板 |
 | 时间栅格（对拍口径） | 插值对齐（在 a 的栅格上对 b 线性插值）；b 缺覆盖或空洞 >250ms 记 violation | golden-schema.md；crates/rgx-drive/src/golden.rs 默认 `max_gap_ms=250` | 已校准（管道）；采集本底 ~4–5Hz（200–250ms/点），<200ms 转移带不可分辨（g15-verdict.md §三） |
 
 ## 二、已知偏差清单
