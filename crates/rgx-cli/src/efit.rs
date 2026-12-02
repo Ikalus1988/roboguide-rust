@@ -26,9 +26,11 @@ use rgx_kin::equiv_fit::{self, FIT_COMMON_CAUSES, FitError, GATE_ORI_DEG, GATE_P
 
 const USAGE: &str = "usage: rgx kin efit --samples <jsonl> --out <model.json> \
     [--name <label>] [--report-only] [--diagnose] [--top <n>]\n\n\
-  --diagnose  即使过不了门也打印逐行残差分位数（按轴族 / 按 J3 区段 / 最差 N 行），\n\
+  --diagnose  打印逐行残差分位数（按轴族 / 按 J3 区段 / 最差 N 行），\n\
               用于判定 worst 是「少数离群点」还是「系统性偏差」（T-07）。\n\
-              此时退出码 1 仍表示「不过门」，但报告可读。";
+              **过门时也打**：worst 0.014mm 是 1 行撑的还是整片尾巴，过门后照样要归因；\n\
+              只在失败分支打，等于把归因工具锁在「已经过门」的场景之外。\n\
+              不过门时退出码 1 仍表示「不过门」，只是报告可读。";
 
 pub fn run(args: &[&str]) -> ExitCode {
     let mut samples: Option<String> = None;
@@ -112,39 +114,41 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             // T-07：「过不了门」必须能进一步判归因。没有这一步，`worst` 是个哑数——
             // 它既可能是 1~2 个离群点，也可能是整片系统性偏差，两种处置完全相反。
-            if diagnose && matches!(e, equiv_fit::FitError::GateFailed { .. }) {
-                match equiv_fit::fit_diagnostic(&parsed, &name) {
-                    Ok(run) => {
-                        println!("\n=== 诊断（不判门）：{} ===", run.order.as_str());
-                        for (o, wp, wo) in &run.candidates {
-                            if wp.is_finite() {
-                                println!(
-                                    "order={}: worst pos {wp:.6} mm, worst ori {wo:.6} deg",
-                                    o.as_str()
-                                );
-                            } else {
-                                println!("order={}: 结构定不出来（跳过）", o.as_str());
-                            }
-                        }
-                        println!(
-                            "\n最差：位置 {:.6} mm、姿态 {:.6} deg（门 位置≤{}mm、姿态≤{}°）",
-                            run.worst_pos(),
-                            run.worst_ori(),
-                            GATE_POS_MM,
-                            GATE_ORI_DEG
-                        );
-                        print!("{}", run.diagnosis_text(top));
+            if diagnose {
+                match &e {
+                    equiv_fit::FitError::GateFailed {
+                        worst_pos_mm,
+                        worst_ori_deg,
+                    } => {
+                        let expect = Some((*worst_pos_mm, *worst_ori_deg));
+                        let _ = print_diagnosis(&parsed, &name, top, expect);
                     }
-                    Err(e2) => eprintln!("诊断也失败：{e2}（结构定不出来，不是门问题）"),
+                    _ => {
+                        eprintln!(
+                            "--diagnose 只在「过不了门」时才做归因；本次失败原因不是门（{e}）"
+                        )
+                    }
                 }
-            } else if diagnose {
-                eprintln!("--diagnose 只适用于「过不了门」；本次失败原因不是门（{e}）");
             }
             return ExitCode::FAILURE;
         }
     };
 
     print!("{}", outcome.report_text(outcome.samples));
+
+    // T-07：**过门之后同样要能归因**。`worst 0.014177mm` 到底是 1 行离群还是整片尾巴，
+    // 报告里的 p99 与 max 只差两行数字，看不出那 20 倍差距是谁贡献的。
+    if diagnose
+        && print_diagnosis(
+            &parsed,
+            &name,
+            top,
+            Some((outcome.worst_pos_mm, outcome.worst_ori_deg)),
+        )
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
 
     if report_only {
         return ExitCode::SUCCESS;
@@ -180,6 +184,55 @@ pub fn run(args: &[&str]) -> ExitCode {
     }
     println!("wrote {out_path}");
     ExitCode::SUCCESS
+}
+
+/// 诊断正文（T-07）：两种读法的候选、最差、分位数、按轴族、按 J3 区段、最差 N 行。
+///
+/// `expect` = **门禁侧**的 worst。诊断与门禁必须是同一份几何（血债 ④ 同型：
+/// 两份实现能让「拟合说 0.001mm」与「门禁说 1mm」同时成立）⇒ 对不上就报内部错误，
+/// 不给一张互相矛盾的表。
+fn print_diagnosis(
+    parsed: &[equiv_fit::Sample],
+    name: &str,
+    top: usize,
+    expect: Option<(f64, f64)>,
+) -> Result<(), ExitCode> {
+    let run = match equiv_fit::fit_diagnostic(parsed, name) {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("诊断也失败：{e}（结构定不出来，不是门问题）");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    if let Some((wp, wo)) = expect {
+        let (dp, dow) = (run.worst_pos(), run.worst_ori());
+        if (dp - wp).abs() > 1e-9 || (dow - wo).abs() > 1e-9 {
+            eprintln!(
+                "内部错误：诊断与门禁算的不是同一份残差（门禁 {wp:.6}mm/{wo:.6}°，诊断 {dp:.6}mm/{dow:.6}°）——两份几何，报告不可信"
+            );
+            return Err(ExitCode::FAILURE);
+        }
+    }
+    println!("\n=== 诊断（不判门）：{} ===", run.order.as_str());
+    for (o, wp, wo) in &run.candidates {
+        if wp.is_finite() {
+            println!(
+                "order={}: worst pos {wp:.6} mm, worst ori {wo:.6} deg",
+                o.as_str()
+            );
+        } else {
+            println!("order={}: 结构定不出来（跳过）", o.as_str());
+        }
+    }
+    println!(
+        "\n最差：位置 {:.6} mm、姿态 {:.6} deg（门 位置≤{}mm、姿态≤{}°）",
+        run.worst_pos(),
+        run.worst_ori(),
+        GATE_POS_MM,
+        GATE_ORI_DEG
+    );
+    print!("{}", run.diagnosis_text(top));
+    Ok(())
 }
 
 fn usage(msg: &str) -> ExitCode {

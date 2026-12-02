@@ -203,3 +203,71 @@ fn a_good_fit_produces_a_model_that_selrate_can_consume() {
     assert!(code2 == 0 || code2 == 1, "{text2}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-07：`--diagnose` 在**过门之后**也要给归因表。
+///
+/// 为什么：夜场只在「过不了门」的分支打诊断。等 worst 从 0.104mm 降到 0.0142mm
+/// **过门之后**，「这 0.0142mm 是 1 行撑起来的还是整片尾巴」反而没工具回答——
+/// 归因工具被锁在「已经不需要归因」的场景之外（T-07 细分归因就卡在这）。
+///
+/// 夹具用 `equiv_synth_model.json` 自造采样（模型自己算出的位姿当实测 ⇒ 自洽必过门），
+/// 不走「合成 def 未必与等效结构同构」那条不确定路径。
+#[test]
+fn diagnose_prints_attribution_even_when_the_fit_passes() {
+    let dir = tmp("diag-pass");
+    let model_json = std::fs::read_to_string(fx("equiv_synth_model.json")).expect("fixture model");
+    let model = rgx_kin::equiv::EquivModel::from_json(&model_json).expect("parse fixture model");
+
+    // 零位 + 六根单轴族（各 4 个幅值，弧长够拟合圆）+ 两个组合姿
+    let mut js: Vec<[f64; 6]> = vec![[0.0; 6]];
+    for axis in 0..6 {
+        for v in [10.0f64, 30.0, -10.0, -30.0] {
+            let mut j = [0.0f64; 6];
+            j[axis] = v;
+            js.push(j);
+        }
+    }
+    js.push([10.0, 20.0, 15.0, 5.0, -10.0, 8.0]);
+    js.push([-15.0, -20.0, 25.0, -8.0, 12.0, -20.0]);
+
+    let mut lines = String::new();
+    for (i, j) in js.iter().enumerate() {
+        let chain = model.forward(j).expect("equiv forward");
+        let p = rgx_kin::pose::Pose::from_mat4(&chain.tcp);
+        lines.push_str(&format!(
+            "{{\"id\":\"d{i}\",\"j_deg\":{j:?},\"xyzwpr_f2\":[{},{},{},{},{},{}]}}\n",
+            p.x, p.y, p.z, p.r, p.p, p.w
+        ));
+    }
+    let samples = dir.join("samples.jsonl");
+    std::fs::write(&samples, lines).expect("write samples");
+
+    for extra in [&["--report-only"][..], &[][..]] {
+        let mut args = vec![
+            "kin",
+            "efit",
+            "--samples",
+            samples.to_str().unwrap(),
+            "--diagnose",
+        ];
+        args.extend_from_slice(extra);
+        let (code, text) = rgx(&args);
+        assert_eq!(
+            code, 0,
+            "自洽采样必过门（这是夹具前提，不是被测契约）：\n{text}"
+        );
+        for needle in ["按单轴族", "按 J3 区段", "位置残差分位", "最差"] {
+            assert!(
+                text.contains(needle),
+                "过门后 `--diagnose` 必须给归因表（缺「{needle}」）：\n{text}"
+            );
+        }
+        // 自洽数据的残差应当 ≈ 0：若诊断表把「诊断模型」和「门禁模型」算成两份几何，
+        // 这里会看出差异（`print_diagnosis` 的内部一致性检查也会报错退出）。
+        assert!(
+            !text.contains("内部错误"),
+            "诊断与门禁必须是同一份几何：\n{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
