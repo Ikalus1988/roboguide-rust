@@ -8,9 +8,9 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 10629,
+    "lines": 10854,
     "measured_at": "2026-12-02",
-    "note": "三线合流 + CI 解红后重测（取并集登记）：预算 = 10629"
+    "note": "2026-12-02 白班：T-07 细分归因的判据脚本 t07_residual_attribution.py（225 行）→ 10629 + 225 = 10854。前情：三线合流 + CI 解红后重测（取并集登记）为 10629"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -71,6 +71,7 @@
     "t01_channel_dynamic.py",
     "t01_dynamic_parity.py",
     "t01_inproc_transport.py",
+    "t07_residual_attribution.py",
     "t08_branch_analysis.py",
     "t10_try_register.py",
     "win_input_probe.py"
@@ -173,6 +174,13 @@
       "delta": 92,
       "reason": "夜场 12-02 的 T-10 一次性尝试（BULK00006/013 新世代 .pc 注册）—— **一次尝试已封顶**，转白班。",
       "repaid_by": "T-10 已封顶转白班 ⇒ 归档（一次性战役工具）"
+    },
+    {
+      "file": "t07_residual_attribution.py",
+      "class": "one-off",
+      "delta": 225,
+      "reason": "T-07 细分归因的判据脚本（2026-12-02 白班）。为什么必须是脚本而不是一次性分析：三种处置（离群 / 系统性 / 混装帧）完全相反，而“max 是 p99 的 20 倍”本身分不出是哪种；手算的结论无法复核、也无法在 G13X/280L 上重跑。它把三条视角固定下来（分位数 / 按轴族与批次 / **标签同刻性 Δj + 换回读对照**），其中只有第三条是 Rust 侧 `efit --diagnose` 现在还不能给的（Rust 的 `Sample` 不保留 target/arrived），所以本条是**临时代办**而不是重复实现。",
+      "repaid_by": "T-11 第 1 件（efit/selrate 输出 arrival_gap_rows + arrival_gap_max_deg）落地后，Δj 视角由 Rust 自报 ⇒ 脚本退化成薄驱动或归档"
     }
   ],
   "history": [
