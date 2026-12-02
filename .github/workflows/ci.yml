@@ -164,6 +164,12 @@ jobs:
           echo "--- COM conn reuse (factory= / invalidate() compatibility) ---"
           python scripts/test_com_conn_reuse.py
 
+          # KCL 方法名（2026-12-02 实测）：`rgx_com.kcl()` 曾写 `r.Execute(cmd)`，而本机 FRRobot
+          # 没有 `Execute` 成员 ⇒ `AttributeError`。只有 `require_identity()` 走这条路
+          # （防「连错工位」的唯一闸门）⇒ 坏了很久没人发现。**纯离线假 robot**，不接控制器。
+          echo "--- rgx_com.kcl must call KCL(cmd, timeout) ---"
+          python scripts/test_rgx_com_kcl.py
+
           # 退化分支（2026-12-01，ADR-005 裁定后「写死」）：preflight 每条判据都要回答
           # 「依据什么时候会失去信息量」。这些退化在本仓里造不出来（本仓 crates/ 在、
           # 预算表在、git 好）⇒ 脚本自己建迷你仓造出来跑，断言必须报「无法判定」或「✗」，

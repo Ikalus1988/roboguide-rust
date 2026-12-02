@@ -125,8 +125,15 @@
 - **但这不构成缺陷**：未识别语句我们**不丢**——`StatementKind::Other` 连原文带过，
   G1.1 往返零丢失已 1162 对 mismatch=0。⇒ 覆盖度**不是正确性问题，是结构化深度问题**。
 - ⇒ **借法**：把它的 45 条运动选项当成 **G1.1 的「结构化覆盖度尺子」**（新增一条
-  非门禁的进度指标：`rgx fmt syntax-coverage` 报 8/41 → 逐条补）。**优先级最低**，
+  非门禁的进度指标：`rgx fmt syntax-coverage`）。**优先级最低**，
   因为判据已过门、补它不改变任何门禁结论。
+- **裁定（2026-12-02，主人电话裁定）**：
+  1. **`CTVI` 永不注册** —— 它与 `CTV` 共用存储拼写 `CTV<n>`（`Ctv(i16)` 已覆盖），
+     注册独立词根只会得到一个解析器永远见不到的名字（幻影命中）。
+  2. **T-04 就地收在 34/39**（`syntax-coverage` 报 34/39 = 87.2%）：**这是终值，不是进度**；
+     「RUKUS 45 条全覆盖」不是目标。剩 5 根逐根归档原因（幻影 1 / 另一套契约 1 /
+     要扩对拍面 1 / 缺证据 2）见 [`t04-remaining-five.md`](t04-remaining-five.md) ——
+     **缺 example 就是不补的正当理由，不许现编例子凑覆盖**。
 - 它的 `.ls` **解析器本身**（TypeScript）**不借**：我们是 Rust 重写、且已对拍过 tpLs oracle。
 
 ### ④ `fanuc_motion_program_exec`（J/L/CNT 边界）：**借不到我们要的东西**
@@ -160,7 +167,7 @@ ADR-004 写的是「该借什么 / 不该借什么」。**写完之后有一条�
 |---|---|---|
 | ② 借 `singularity/` 的几何分类当 `IkError` 分诊 | **没做**（0 处） | ✅ **已落地**：`ik::SingularFace` + `classify_singular_faces`（腕部 J5≈0/±180 按 `cos` 符号分开、肘部用模型的 `elbow_angle_deg` 而非 `J3≈0` 代理）；`NotConverged`/`Unreachable` 都带 `faces`；CLI 输出具体处方（commit `23d1781`） |
 | ① `parry3d` 可选后端 | **没做** | ✅ **已落地**（`2026-12-01`）：`rgx-geom/parry_backend.rs` + `--features parry-backend`。**G2.1 的 20/20 在两种配置下都仍走自研**（默认 45 测试 / 开 parry 49 测试，判据不变）。**实测发现一条真限制**：`TriMesh × TriMesh` 上 parry 恒报 `dist = 0`（只做三角对相交、不做 EPA）⇒ 单列 `OverlappingNoDepth` 态，不给 0.0 |
-| ③ RUKUS 语法清单当尺子（`rgx fmt syntax-coverage`） | **没做** | ✅ **已落地（2026-12-02，上半段）**：尺子=RUKUS `tp-syntax-verified.json` 派生最小件（45 条 motion-option → 39 词根，MIT，`@8ecc0bb`）；`rgx fmt syntax-coverage` 报 **2/39**（CNT、FINE），**非门禁**（0% 也 exit 0）。⚠ 两个数字都对但量的是不同东西：ADR 原「8/41」=源码里**提到**的词；「2/39」=解析器**结构化**进 typed 字段的词。RUKUS 的 `id` 有误导（`motion-option:J` 实为 MROT、`motion-option:SPOT` 实为 ANTIC）⇒ 词根取 catalog `keyword` 而非 id。**「逐条补 33 项」未做**（另计） |
+| ③ RUKUS 语法清单当尺子（`rgx fmt syntax-coverage`） | **没做** | ✅ **已落地（2026-12-02，上半段）**：尺子=RUKUS `tp-syntax-verified.json` 派生最小件（45 条 motion-option → 39 词根，MIT，`@8ecc0bb`）；`rgx fmt syntax-coverage` 报 **2/39**（CNT、FINE），**非门禁**（0% 也 exit 0）。⚠ 两个数字都对但量的是不同东西：ADR 原「8/41」=源码里**提到**的词；「2/39」=解析器**结构化**进 typed 字段的词。RUKUS 的 `id` 有误导（`motion-option:J` 实为 MROT、`motion-option:SPOT` 实为 ANTIC）⇒ 词根取 catalog `keyword` 而非 id。**「逐条补 33 项」未做**（另计）。**裁定（2026-12-02，主人电话）**：**收在 34/39（87.2%），终值**；`CTVI` **永不注册**（幻影）；剩 5 根逐根归档原因、最小改法与风险见 `t04-remaining-five.md` |
 | ④ `fanuc_motion_program_exec` 验 CNT | 结论（借不到）仍成立 | ✅ 不变（它是执行器不是插补模型） |
 
 **流程缺口（已改进）**：ADR 里写了「该借什么」不等于借了。以后 ADR 里的可执行条款

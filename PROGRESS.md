@@ -181,6 +181,13 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
 
 ## 进度时间线
+- 2026-12-02 16:00: **T-04 裁定落卷**（主人电话）：`CTVI` **永不注册**（幻影）+ **收在 34/39（终值）**；
+  ADR-004③ 与条款表补裁定句、pending-todos 摘牌、台账加裁定头 ⇒ 零代码/零测试/零门禁影响。
+  **T-11 第 2 件前置确认（只读）**：无人在占（services.txt 停在引导时刻、logfile 静默 15h）、租约 free、
+  COM 可连、静止连读 5 次关节与笛卡尔**逐位相同**、FK(330L.def) 与控制器自报 XYZ 一致 ⇒ 确认是 330L 工位；
+  结论「同刻性只在运动/落位时可见」⇒ 必须占运动窗口（协议已写进 pending-todos，等时段）。
+  顺带修真 bug：`rgx_com.kcl()` 调不存在的 `r.Execute`（`require_identity` 一直坏）→ `r.KCL(cmd, timeout)`
+  + 离线回归 `test_rgx_com_kcl.py`（进 CI，反向验证过）；另一层 KCL 串被本 VRC 拒 ⇒ 记未修不猜。
 - 2026-12-02 16:10: **T-04 剩余 5 根立台账** `docs/t04-remaining-five.md`（只写不练）：
   五根成色（`CTVI` 幻影 / `CRY` 终止位要另一套契约 / `SIGNAL` 会扩大对拍面 / `RAMPTO`+`UPDET_OFS` 无 example）、
   「收在 34/39」**零代码/零测试/零门禁**影响（只需三处文字同步）、逐根最小改法与风险、本机无语料的测量命令。

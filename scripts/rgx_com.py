@@ -55,6 +55,9 @@ CONNECT_WAIT = False
 CONNECT_TIMEOUT_S = float(os.environ.get("RGX_RG_TIMEOUT_S", "5"))
 CONNECT_RETRY = float(os.environ.get("RGX_RG_RETRY", "2.0"))
 
+#: KCL 单条命令超时（秒）。`KCL(cmd, timeout)` 的第二参**必填**（不传是本机实测的 TypeError/无响应面）。
+KCL_TIMEOUT_S = float(os.environ.get("RGX_RG_KCL_TIMEOUT_S", "5"))
+
 
 class CoInit:
     """`with CoInit():` —— 自动 `CoInitialize` / `CoUninitialize`。
@@ -129,9 +132,19 @@ def _troubleshoot() -> str:
 
 
 def kcl(command: str, robot=None) -> str:  # noqa: ANN001 - 故意的：不引 COM 类型
-    """执行一条 KCL 命令并返回原文（不解析、不吞错）。"""
+    """执行一条 KCL 命令并返回原文（不解析、不吞错）。
+
+    ⚠ **方法名是 `KCL(cmd, timeout)`，不是 `Execute(cmd)`**（2026-12-02 实测）：
+    本机 FRRobot（`D:/program/fanuc roboguide`，V9.40 R-30iB Plus 系）**没有 `Execute` 成员**
+    ⇒ 旧实现 `r.Execute(command)` 抛 `AttributeError: FRRobot.FRCRobot.Execute`。
+    这个 bug 一直没被发现，是因为**只有 `require_identity()` 走这条路**，而采集主链
+    （`calib_channel` / `kin_readback_probe` / `t01_*`）各自直接写 `r.KCL(...)` ⇒
+    「单入口」在 KCL 这一项上早就破了，且破在最该用的地方（核对机型）。
+
+    离线回归：`scripts/test_rgx_com_kcl.py`（假 robot，不接控制器）。
+    """
     r = robot or connect()
-    return r.Execute(command)
+    return r.KCL(command, KCL_TIMEOUT_S)
 
 
 def require_identity(expect_model: str, robot=None) -> str:  # noqa: ANN001
