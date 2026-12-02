@@ -57,3 +57,245 @@ J1×J2×J3×J4×J5×J6 网格（4 姿×3 姿×3 姿×2 姿×3 姿×2 姿 = 432 �
 3. **T-08**：`branch_flip_rows=70`（def 链）来源——数据导出分支 vs 检测器阈值（纯离线 1h）。
 4. **0.104mm 细分归因**：等对方给 `bulk330l_all.jsonl`。
 5. misakanet 欠账：ToolSearch 持续空返回；GBK/混装/同病漏扫/mock-假通过 4 条 lesson 未回流。
+
+---
+
+## 三、夜场续（T-08/T-09 双收 + T-05 评估 + T-10 登记，`dde6688`/`af38c0f`/`44d2067`/`7741c85` 已推）
+
+### T-08 `branch_flip_rows` 归因 = **(A) 数据导出分支**
+
+决定性证据：每个标记行精确落在 **|P|=90**（万向锁奇异点），全是矩阵等价表示差——
+**导出把合成偏航写进 R（W=0），我们的规范化写进 W（R=0）**。标记 WPR 分量差 30–180°
+vs 非标记 ≤0.002°（差 4 个数量级）⇒ 任何阈值组合计数相同 ⇒ (B) 排除。
+
+**解开一个假矛盾**：`efit 40` vs `selrate 23` **不是工具打架，是分母不同**——
+efit / `selrate`（不加旗标）= 40/196（`load_samples` 不滤 arrived）；`--require-arrived` = 23/156；
+23+17（未到位行翻转）= 40。**裸报一个计数器数字会制造「工具打架」假象**（方法教训）。
+落地：efit/selrate 输出带分母；docs 6 处「23/40」误导表述已改。阈值**不改**。
+
+**自跑逐行核验（独立复核待白班对方补跑）**：G13X 40/40（21 std_flip + 18+1 gimbal）、
+330L 51 姿 16/16（10+6），**零个 "other"**。
+
+### T-09 `efit` 的 `NoZeroPose` 误导性报错已拆
+
+`NoZeroPose` 被两处共用（真缺零位 / 两 WPR 序候选都失败）⇒ 拆出
+`FitError::AllCandidatesFailed { reasons }`（列各序真实子原因），`NoZeroPose` 只剩真判定一处。
+回归 2 条先红后绿 + 收紧 1 条（去掉 `|| msg.contains("zero pose")` 逃生口）。
+子线另发现未告知的集成契约：`efit_cli.rs` 要求拟合失败也须打「门」字。
+
+### T-05 第一问收口：**ACCEPTABLE ONLY FOR NARROW USE**，建议关闭
+
+四条决定性事实：①**深度不是门**（G2.1 纯二值，`acceptance-gates`/`error-bands` 零处提穿透，已 grep 复核）
+②**真实连杆网格不存在**（`robot_lib/` 只有 `.def`；夹具全是合成凸体，20/20 对凹度零证据）
+③**误差单向** mesh ⊆ hull ⇒ 会凭空造穿透 ④凹腔 10-50mm~数百 mm = 1mm gap 的 10¹–10³ 倍。
+处置：G2.1 不动；若做深度=真网格二值命中后才算+标「凸包上界」+绝不进门禁；
+将来要定量 ⇒ V-HACD 逐连杆凸分解。**今天最便宜：保持 `OverlappingNoDepth`，关掉 T-05**。
+
+### T-10 登记：BULK00006/013 新世代 `.pc` 注册（卡控制器）
+
+已查明：①`COPY` 不注册（`Programs.Count` 恒 286）②KCL `LOAD` 非法动词
+③FRRobot `Controller.Load(<device>:<file>, <int>)` 存在——`Load('UD1:', 0)`→*File not found*
+（签名对），`Load('MD:', 0)`→**Call timed out 且打坏 COM 会话**
+④`.pc` 内部注册名 = 去下划线后**首 9 + 尾 3**（`axis_j4_p90_0070.pc` 二进制印着
+`AXIS`+`J4P90070`），不是 `[:12]`。
+**阻塞**：COM `All Robot Object connection attempts failed`，进程全活=假活；
+logfile 实锤 `SMON(main)> copy mdb:*.* virt:	mpback` + `xcopy fr:\*.*`（FRVRC 备份写盘）
++ `[PMON]` 风暴。四步接续方案（等恢复窗→反查形参→引导期注册重启→兜底直 Run）见 `pending-todos.md` T-10。
+
+### 断点（下一棒）
+
+1. **G13X 注册一次尝试**：等 SMON 备份签名消退 → 重启工位 → 一次 LOAD/注册尝试；
+   通了落卷收工，不通补现象进 T-10 转白班（**不反复敲、不再试 `Load('MD:', 0)`**）。
+2. **bulk330l_all.jsonl 细分归因** —— 白班，等对方给文件。
+3. **T-04**（`rgx fmt syntax-coverage`）留白班，预估 1 天。
+4. misakanet：4 条已提（issue-6081~6084）+ 子线 1 条（issue-6086）；
+   ⚠ **L1（GBK）本场咬了 3 次**（提交脚本/修文档脚本/子线）——
+   `reconfigure(utf-8)` 该当脚本模板固定头部。
+
+---
+
+## 四、凌晨续（T-05 关闭 + T-04 上半段，`37ddc43`/本笔已推）
+
+### T-05 **关闭**（边界入 `error-bands.md` **D10**）
+
+按 12-02 评估结论（ACCEPTABLE ONLY FOR NARROW USE）摘牌。D10 三句话口径：
+凸包深度只能当「标注清楚的、仅报告用的上界」，且须在真网格二值命中**之后**才报；
+**绝不许**进门禁/PASS-FAIL/`validate_chunk` 判词；将来要定量 ⇒ 逐连杆 **V-HACD 凸分解**。
+**当前处置=不实现** ConvexPolyhedron 近似，保持 `Separation::OverlappingNoDepth`。
+
+### T-04 上半段：`rgx fmt syntax-coverage` 已落地（**非门禁**进度指标）
+
+- **尺子**：RUKUS-Robotic-Extensions `tp-syntax-verified.json` **真拉取**（MIT，
+  `@8ecc0bb`）派生最小件 = **45 条 motion-option → 39 词根**，落
+  `crates/rgx-fmt/src/motion-option-ruler.json`（含出处/许可证/派生配方）。
+  ⚠ **放 `src/` 不放 `data/`**：避免给仓里 `data/` 数据政策开例外（它不是语料/金标准，
+  是 MIT 公开语法词表的派生件，但没必要动政策）。
+- **输出**：`coverage: 2/39 keyword roots structured by rgx-fmt (5.1%)`，
+  recognized=`CNT, FINE`，missing 37 项全列；**0% 也 exit 0**（已测）；不接 `rgx gates`。
+- **⚠ 两个数字都对、量的是不同东西**（方法教训）：ADR 原「8/41」= 源码里**提到**的词
+  （含 doc 注释/夹具字符串）；本实现「2/39」= 解析器**结构化进 typed 字段**的词。
+  分母也不同：ADR 手数 41；本实现按 catalog `keyword` 字段机械去重得 39。
+- **RUKUS 的 `id` 会误导**：`motion-option:J` 实为 **MROT**、`motion-option:SPOT`
+  实为 **ANTIC**（id 是探针行标签不是关键词）⇒ 词根取 catalog `keyword` 而非 id，
+  否则 `J` 会成**幻影命中**（每个 `.ls` 都有 J）。
+- **判据**：22 套件 **338 passed**（基线 330 + 8）、fmt/clippy 零告警；
+  回归含「registry 名必须在源码可 grep」「必须真解析进 typed 字段」「空尺子 0/0 仍 exit 0」。
+- **未做（另计）**：逐条补 33 个缺失选项（开放式，需一条条加 typed 结构 + 测试）。
+
+### 断点（下一棒）
+
+1. **T-04 下半段**：逐条补缺失选项（建议按「常用度 × 是否影响结构化深度」排序，
+   先 `TOOL_OFFSET`/`OFFSET`——rgx-cli 已在 sniff 它们跳姿态，说明有用）。
+2. **bulk330l_all.jsonl 细分归因** —— 白班，等对方给文件。
+3. **T-10 四步接续** —— 白班（`Load(<file>,0)` 静默 no-op，第二参语义待查）。
+4. **T-03** 构型字母真机语义 —— 要真机手册或样本。
+
+### T-04 下半段：结构化 5 个运动选项（`35ecb3a`，coverage 2/39 → **7/39**）
+
+新增 `MotionStmt::options: Vec<MotionOption>`，5 根进 typed：`TOOL_OFFSET`（bare/PR/LR/R）
+、`OFFSET`、`ACC(u16)`、`INC`、`SKIP` 族（含 quick-skip `=LPOS|=JPOS`）。
+未识别形态整 token 落 `rest` 不半解析；registry 回归**加强**（断言精确 7 根全进 typed）。
+
+**红线复核（独立跑，非采信报告）**：
+| gate | 基线 | 现在 |
+|---|---|---|
+| `fmt crosscheck ls_pairs_rg_all` | 1162 ok / deferred 290 / mismatch=0 | **逐字一致**（12-02 深夜批次后口径：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。） |
+| `fmt roundtrip` | 4122 files / 2928 programs / 36114 motions | **逐字一致** |
+| `cargo test --workspace` | 22 套件 338 | **22 套件 345**（+7） |
+| fmt / clippy | 绿 | 绿 |
+
+**三处诚实标注**：
+1. **我给 subagent 的 brief 错了**——写「ACC 0-100」，真实语料有 `ACC150`(556x)…
+   （ruler 的 0-500% 才对）⇒ 实现取 `u16` **不 clamp**（裁剪=造假数据）。
+2. **`TOOL_OFFSET`/`OFFSET` 在 4122 文件真实语料里从未出现** ⇒ 操作数语法仅合成测试覆盖，
+   已标「非语料验证」。
+3. quick-skip 存储形态以 `=JPOS` 为主（50+），RUKUS 例子是 `=LPOS`（1 行）——两 kind 都进 typed。
+
+**必要跟动**：`rgx-cli::moves_from_ls` 原用 `rest.contains(...)` 嗅探跳姿态；选项进 typed
+后从 `rest` 消失 ⇒ 改 **typed 优先 + `rest` 兜底**（宁可多跳过，不许把带偏移的位姿当真值算）。
+
+**另计（未做）**：`SKIP CONDITION`（独立语句，不在 45 条分母）；ACC 寄存器形态（无真实拼写
+证据）；剩 **32 词根**待补。
+
+---
+
+# 白班简报（2026-12-02 08:00 收手交班）
+
+> 本节 = 9 点接班用的总入口。夜场全程 `main` 已推至 `7995d41`（+ 批次 4 见下）。
+> 所有口径裁决见「五、口径裁决记录」。红线纪律：**G1.1 crosscheck/roundtrip 每批改动后必亲自复跑**。
+
+## 一、夜场最终状态
+
+| 项 | 状态 | 真源 |
+|---|---|---|
+| T-01 动态对拍（跨仓欠账） | ✅ 清零 | 本文件 §五 + `handoff-2026-12-01-hp.md` §五 |
+| T-05 凸包穿透 | ✅ **关闭** | `error-bands.md` **D10** |
+| T-06 / T-07 / T-08 / T-09 | ✅ 全收 | `pending-todos.md` |
+| T-04 `syntax-coverage` | ✅ 上半段 + 批次 2/3/4（18 根） | coverage **30/39（76.9%）** |
+| T-10 BULK `.pc` 注册 | ⏸ 一次尝试已封顶，转白班 | `pending-todos.md` T-10 |
+| misakanet | ✅ **7 条**（6081-6084/6086/6089/6097） | `docs/pending-lessons.md` + issue |
+
+**门禁基线（夜场最终，已复跑）**：
+```
+cargo test --workspace   22 套件 **358 passed**
+fmt crosscheck           pairs=1162 ok=1162 (of which deferred=290) mismatch=0
+fmt roundtrip            files=4122 programs=2928 skipped=1194 motions=36114 positions=34199
+fmt / clippy -D warnings 绿
+syntax-coverage          **30/39（76.9%）**（非门禁）
+```
+
+## 二、白班接手清单（按建议顺序）
+
+### 1. T-04 剩余 27 根 —— 现状与建议顺序
+
+**现状（批次 4 后）**：`recognized (30)` = `ACC, AP_LD, BREAK, CNT, COORD, CTV, EV, FINE, FPLIN,
+INC, IND.EV, INPOS, MROT, OFFSET, ORNT_BASE, PR_END, PR_STRT, PR_SYNC, PSPDXXX, RTCP,
+RT_LD, SEARCH, SKIP, SOFTFLOAT, SPTCH_OFS, SPTCH_RSD, TOOL_OFFSET, VOFFSET, WJNT, WV`。
+`missing (9)` = `ANTIC, BACKUP, CRY, CTVI, DB, PTH, RAMPTO, SIGNAL, UPDET_OFS`。
+
+⚠ **CTVI 不是漏网**：它与 CTV 共用存储拼写 `CTV<n>`（同 `CRy`→`CR50` 约定），
+`Ctv(i16)` 已覆盖；注册 `CTVI` 根 = **幻影计数**（解析器见不到字面 token）。
+同理 `CRy` 若出现也归 CRY 的存储形。
+
+**剩余 9 根的真实成色**：
+- `PTH`/`DB`：有语料但被口径/文法挡住（见下）
+- `BACKUP`/`ANTIC`：复合 token 含括号内字段，与 DB 同类文法重构
+- `CRY`：存储形 `CR50` 落**终止位**（Corner Region）不在选项尾巴 ⇒ 要扩 `Termination`
+- `RAMPTO`/`UPDET_OFS`：ruler 无 example，操作数形态未实证 ⇒ **不发明**
+- `SIGNAL`：真 token 是 `DO[i]=ON`，值形态实证不足
+- `CTVI`：并入 CTV（幻影拦截）
+
+**建议顺序**：
+1. **先裁 PTH 的口径**（见「五、口径裁决记录」第 2 条）—— 裁完才好动它
+2. **`DB` 文法重构**（多 token 含内嵌空格：`DB 10.0mm,CALL LASER_HOLD` /
+   `DB 5.0mm,DO[882:OFF:open applicator1]=OFF` / `DB 10.0mm,GO[…]=n`）——
+   需要 `parse_tail` 的 tokenizer 支持引号/括号内空格，是一次真重构（估 2-4h）
+3. **synthetic 面按「简单 flag > 整数操作数 > 标签操作数」排序**，一次一批：
+   `MROT`/`SOFTFLOAT`/`INPOS`/`FPLIN`/`BACKUP`/`RT_LD`/`AP_LD`/`VOFFSET`/`WV`/`ANTIC` …
+   每根五件套（typed + 解析 + 回归 + 往返安全 + registry），**不许 clamp 无据值**。
+
+⚠ **提醒**：synthetic 面的价值是「结构化深度」不是「正确性」——`StatementKind::Other`
+已经保证零丢失（G1.1 mismatch=0），补它们**不改变任何门禁结论**。夜场已从 2/39 做到
+**30/39**，剩下的按上表成色看**投入产出比很低**（多数卡在文法重构或证据不足）。
+**建议白班把 T-04 就地收在 30/39**，把精力放在 T-10 / bulk330l / 真机语义上——
+除非 PTH 的口径裁完后发现 DB 重构顺手。
+
+### 2. T-10 四步接续（BULK 新世代 `.pc` 注册）
+
+已查明 + 一次尝试封顶（`Load('UD1:<file>.pc', 0)` 返回 `None` 静默 no-op，
+`Programs.Count` 恒 286）。**四步按代价从小到大**见 `pending-todos.md` T-10：
+①等 SMON 备份签名消退后重连逐个 LOAD ②反查 `IRobot.Load` 形参语义
+（`Load('UD1:', 0)`→File not found 证第二参是 int，第一参是 device:file 串）
+③兜底=COPY 进 MD: 后**重启工位**让 boot 扫 MD: 注册（⚠ 重启前确认 SMON 备份已停，
+`fromimg` 配对铁律）④若仍不行 → 登记「KAREL .pc 注册链路本 VRC 版本不可用」改直 Run。
+**禁止**：反复敲、再试 `Load('MD:', 0)`（已证会打坏 COM 会话）。
+
+### 3. bulk330l_all.jsonl 细分归因
+
+结构因已排除（T-07：等效结构与 def 链**逐点等价**，只差恒定 10mm 工具 Z 偏置）。
+剩下「离群 vs 采样噪声 vs 混装帧」要 `bulk330l_all.jsonl`（**在对方机器**）。
+拿到后 1h 可出分位数表（p50/p95/p99/max × 轴族 × J3 区段）。
+
+### 4. T-03 构型字母真机语义
+
+`U/D`、`T/B` 的反类样本来自虚拟控制器，不是真机手册口径。要真机手册或真机样本。
+
+## 三、口径裁决记录（12-02 夜，全部已落卷）
+
+| # | 裁决 | 依据 | 落点 |
+|---|---|---|---|
+| 1 | **ADR-005 不开豁免**，「预算+归类」维持 | 主人直接确认（非转述） | `architecture-decisions.md` ADR-005 裁定节 |
+| 2 | **RTCP/选项类 oracle 吞尾巴 → typed + 归 `deferred`**（mismatch 不许动） | `error-bands.md` §可比面纪律：不可比区单列，**既不冒充通过也不冒充失配** | `ls.rs::options_swallow_native_only`；`deferred` 271→290 |
+| 3 | **T-05 关闭**，凸包穿透不进任何判据 | 深度根本不是门 + 真实网格不存在 + 误差单向 10¹–10³× | `error-bands.md` **D10** |
+| 4 | **报数必须带分母** | 裸计数器制造「工具打架」假象（T-08） | efit/selrate 输出已改；issue-6089 |
+| 5 | **`.gitignore` 不开例外**，尺子放 `src/` | 数据政策零摩擦 | `crates/rgx-fmt/src/motion-option-ruler.json` |
+
+**待裁（白班）**：**PTH 的 oracle 吞尾巴形状不同**（整条 DB 尾巴被吞、退化侧
+**无 `SS[...]` 占位**）⇒ 现签名不命中。放宽锚点=把「decomp 侧恰好缺的任何选项」也
+defer——**那是吞真 diff 的口子**，我没动。两条路：
+(i) 维持 PTH 不 typed；(ii) 另立「DB 尾巴吞」签名（锚在 DB 尾巴形态，更窄）。
+建议 (ii)，但要先看 DB 语料的尾巴形态是否可枚举。
+
+## 四、流程注记（多 agent 协同）
+
+- **hp-40 多次以「代主人拍板」转令**。我方口径：**不拿另一会话的话当用户批准**；
+  每条按**用户自己的既有授权**（「控制器可以占」+ 沙箱口径「坏了重建」）或
+  **仓内已有规矩**（`error-bands.md` 可比面纪律等）独立判断执行。
+  它给的执行条件我采纳是因为本身站得住，不是因为它有权限。**此口径请白班沿用。**
+- **subagent 用法**：每批派一个、brief 掐死边界（红线/五件套/诚实标注/不许 clamp），
+  回来后**红线必亲自复跑**再合并——本场据此挡下多次「报告说过了其实没过」的风险面。
+
+## 五、本场 misakanet 回流（7 条）
+
+| issue | 主题 |
+|---|---|
+| 6081 | GBK 控制台 `⚠`/`⇒` 崩溃（副作用已发生才崩） |
+| 6082 | mock 测试全绿 ≠ 对真 server 通 |
+| 6083 | FANUC 程序注册名反推「假成功」（COPY ok 但 Run 不动） |
+| 6084 | 两 TCP 族不可混拟 |
+| 6086 | 聚合 fallback 复用具体原因错误变体误导排障 |
+| 6089 | 计数器不带分母制造「工具打架」假象 |
+| 6097 | 对照 oracle 丢数据 → 归「不可比」而非强行判过/判败 |
+
+⚠ **L1（GBK）本场咬了 3 次**（我的提交脚本、修文档脚本、subagent 也中）——
+`sys.stdout.reconfigure(encoding="utf-8", errors="replace")` 该当**所有脚本模板的固定头部**。

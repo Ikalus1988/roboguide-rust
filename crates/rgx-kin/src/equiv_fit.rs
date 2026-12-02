@@ -95,6 +95,11 @@ pub struct Sample {
     pub wpr: [f64; 3],
 }
 
+/// 拟合失败的「常见原因」提示（[`FitError::AllCandidatesFailed`] 的 Display 与
+/// `rgx kin efit` 的 FAIL 块共用**同一份**文本，防两处漂移）。
+pub const FIT_COMMON_CAUSES: &str = "常见原因：① 单轴族覆盖的幅值太小（拟合圆的弧太短 ⇒ crank 反解不准）；\
+② 采样里用了两种 WPR 读法混着；③ 位姿与关节角不同源（时间戳错位）。";
+
 /// 拟合失败的原因。
 #[derive(Debug, Clone, PartialEq)]
 pub enum FitError {
@@ -112,6 +117,15 @@ pub enum FitError {
     GateFailed {
         worst_pos_mm: f64,
         worst_ori_deg: f64,
+    },
+    /// **每个被试 WPR 读法都没能产出模型**（缺单轴族 / 点不够 / 圆退化 / forward 失败）。
+    ///
+    /// ⚠ **不是**「样本里没零位」——那是 [`FitError::NoZeroPose`]。此前这个 case
+    /// 误报 "no zero pose in the samples"（`fit()` 的 `best else` 分支），
+    /// 把读者引向错误方向（样本里明明有零位），T-09 修。
+    AllCandidatesFailed {
+        /// 每个被试读法各自的失败原因（人读排障用：真根因在这里面）。
+        reasons: Vec<(WprOrder, FitError)>,
     },
     /// 序列化失败。
     Serialize(String),
@@ -147,6 +161,16 @@ impl fmt::Display for FitError {
                 "model does not meet the gate: worst {worst_pos_mm:.6}mm / {worst_ori_deg:.6}deg \
                  (gate {GATE_POS_MM}mm / {GATE_ORI_DEG}deg)"
             ),
+            FitError::AllCandidatesFailed { reasons } => {
+                write!(
+                    f,
+                    "no WPR-order candidate produced a model (this is NOT a missing-zero-pose error)"
+                )?;
+                for (order, e) in reasons {
+                    write!(f, "; {}: {e}", order.as_str())?;
+                }
+                write!(f, " {FIT_COMMON_CAUSES}")
+            }
             FitError::Serialize(m) => write!(f, "{m}"),
         }
     }
@@ -1008,7 +1032,14 @@ fn search_signs(
             }
         }
     }
-    best.ok_or(FitError::NoSamples)
+    // `residuals` 的错误都用 `?` 直接冒泡 ⇒ 走到这里说明四个符号组合一个都没评出来
+    // （当前不可达，但真到这儿也不能谎报 "no usable samples"——那是 [`FitError::NoSamples`]）
+    best.ok_or(FitError::AllCandidatesFailed {
+        reasons: vec![(
+            order,
+            FitError::Serialize("internal: sign search evaluated no candidate".to_string()),
+        )],
+    })
 }
 
 /// 拟合一台等效模型。
@@ -1061,6 +1092,9 @@ pub fn fit(samples: &[Sample], name: &str) -> Result<FitOutcome, FitError> {
 /// 「诊断说 0.05、门禁说 0.104」的分家。
 pub fn fit_diagnostic(samples: &[Sample], name: &str) -> Result<FitRun, FitError> {
     let mut candidates = Vec::new();
+    // 每个被试读法的失败原因：两种读法都失败时要**如实**报出来（T-09：
+    // 此前 `best else` 一律误报 NoZeroPose，样本里有零位也照报，误导排障方向）
+    let mut failures: Vec<(WprOrder, FitError)> = Vec::new();
     let mut best: Option<(EquivModel, WprOrder, f64, f64)> = None;
     for order in [WprOrder::Rpw, WprOrder::Wpr] {
         let base = match build_model(samples, order, name) {
@@ -1071,6 +1105,7 @@ pub fn fit_diagnostic(samples: &[Sample], name: &str) -> Result<FitRun, FitError
                 if matches!(e, FitError::NoZeroPose | FitError::NoSamples) {
                     return Err(e);
                 }
+                failures.push((order, e));
                 continue;
             }
         };
@@ -1081,6 +1116,7 @@ pub fn fit_diagnostic(samples: &[Sample], name: &str) -> Result<FitRun, FitError
                 if matches!(e, FitError::NoSamples) {
                     return Err(e);
                 }
+                failures.push((order, e));
                 continue;
             }
         };
@@ -1093,8 +1129,11 @@ pub fn fit_diagnostic(samples: &[Sample], name: &str) -> Result<FitRun, FitError
             best = Some((model, order, wp, wo));
         }
     }
+
     let Some((mut model, order, _wp, _wo)) = best else {
-        return Err(FitError::NoZeroPose);
+        // 两种读法都没产出模型 —— **不是**缺零位（缺零位在 build_model 第一步
+        // 就会以 NoZeroPose 提前 return，走不到这里）
+        return Err(FitError::AllCandidatesFailed { reasons: failures });
     };
     // 诊断路径**不判门**：模型照样带上适用域（否则「域内/域外」的分解做不了）。
     model.calibrated = true;
@@ -1182,8 +1221,8 @@ impl FitOutcome {
             s.push_str("适用域：**未定义**（消费者会报 undefined，不许当域内）\n");
         }
         s.push_str(&format!(
-            "表示分支行（矩阵一致、仅 WPR 落在另一分支）：{} 行（不算误差）\n",
-            self.branch_alias_rows
+            "表示分支行（矩阵一致、仅 WPR 落在另一分支）：{}/{} 行（不算误差；分母=加载行数，含 arrived:false）\n",
+            self.branch_alias_rows, self.samples
         ));
         // T-07：超门行数与分位数**过门时也要报**——
         // “超门 0 行”必须能区分于“没统计”。（本仓踩过：计数器为 0 当成“没问题”的证据，被推翻过两次。）
@@ -1460,8 +1499,59 @@ mod tests {
         let err = fit(&samples, "NOJ2").expect_err("缺 J2 族必须报错");
         let msg = err.to_string();
         assert!(
-            msg.contains("J2") || msg.contains("zero pose"),
-            "错误信息要点名缺哪根轴：{msg}"
+            msg.contains("J2"),
+            "错误信息要点名缺哪根轴（T-09 后 `zero pose` 逃生口已随误导报错一起删掉）：{msg}"
+        );
+    }
+
+    /// 回归（T-09）：**有零位**、但两种 WPR 读法都定不出结构（缺 J2 单轴族）⇒ 必须报
+    /// [`FitError::AllCandidatesFailed`] 并点名真根因；**不许**再报 "no zero pose"
+    /// （样本里明明有零位，那句会把读者引向错误方向）。
+    #[test]
+    fn both_candidate_orders_failing_reports_all_candidates_failed_not_no_zero_pose() {
+        let truth = synth_model();
+        let samples: Vec<Sample> = synth_samples(&truth)
+            .into_iter()
+            .filter(|s| s.j.iter().all(|v| v.abs() < ZERO_TOL_DEG) || s.j[0].abs() > 0.0)
+            .filter(|s| s.j[1].abs() < ZERO_TOL_DEG)
+            .collect();
+        // 前提：样本里确实有零位（否则测的就不是这个 bug）
+        assert!(
+            samples
+                .iter()
+                .any(|s| s.j.iter().all(|v| v.abs() < ZERO_TOL_DEG)),
+            "测试前提：样本集必须含零位"
+        );
+        let err = fit(&samples, "NOJ2").expect_err("缺 J2 单轴族必须报错");
+        assert!(
+            matches!(err, FitError::AllCandidatesFailed { .. }),
+            "两种读法都失败必须报 AllCandidatesFailed，实得 {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("J2"),
+            "错误信息必须点名真根因（缺 J2 族）：{msg}"
+        );
+        assert!(
+            msg.contains("r-p-w") && msg.contains("w-p-r"),
+            "逐读法的失败原因都要报出来：{msg}"
+        );
+    }
+
+    /// 回归（T-09）：**真**缺零位 ⇒ 仍报 [`FitError::NoZeroPose`]（新变体不许抢这个 case）。
+    #[test]
+    fn a_genuinely_missing_zero_pose_still_reports_no_zero_pose() {
+        let truth = synth_model();
+        let samples: Vec<Sample> = synth_samples(&truth)
+            .into_iter()
+            .filter(|s| !s.j.iter().all(|v| v.abs() < ZERO_TOL_DEG))
+            .collect();
+        assert!(!samples.is_empty(), "测试前提：样本集非空");
+        let err = fit(&samples, "NOZERO").expect_err("缺零位必须报错");
+        assert_eq!(
+            err,
+            FitError::NoZeroPose,
+            "真缺零位只许报 NoZeroPose，实得 {err:?}"
         );
     }
 

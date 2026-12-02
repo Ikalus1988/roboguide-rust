@@ -160,7 +160,7 @@ ADR-004 写的是「该借什么 / 不该借什么」。**写完之后有一条�
 |---|---|---|
 | ② 借 `singularity/` 的几何分类当 `IkError` 分诊 | **没做**（0 处） | ✅ **已落地**：`ik::SingularFace` + `classify_singular_faces`（腕部 J5≈0/±180 按 `cos` 符号分开、肘部用模型的 `elbow_angle_deg` 而非 `J3≈0` 代理）；`NotConverged`/`Unreachable` 都带 `faces`；CLI 输出具体处方（commit `23d1781`） |
 | ① `parry3d` 可选后端 | **没做** | ✅ **已落地**（`2026-12-01`）：`rgx-geom/parry_backend.rs` + `--features parry-backend`。**G2.1 的 20/20 在两种配置下都仍走自研**（默认 45 测试 / 开 parry 49 测试，判据不变）。**实测发现一条真限制**：`TriMesh × TriMesh` 上 parry 恒报 `dist = 0`（只做三角对相交、不做 EPA）⇒ 单列 `OverlappingNoDepth` 态，不给 0.0 |
-| ③ RUKUS 语法清单当尺子（`rgx fmt syntax-coverage`） | **没做** | ⏳ 未做（判据已过门，优先级最低） |
+| ③ RUKUS 语法清单当尺子（`rgx fmt syntax-coverage`） | **没做** | ✅ **已落地（2026-12-02，上半段）**：尺子=RUKUS `tp-syntax-verified.json` 派生最小件（45 条 motion-option → 39 词根，MIT，`@8ecc0bb`）；`rgx fmt syntax-coverage` 报 **2/39**（CNT、FINE），**非门禁**（0% 也 exit 0）。⚠ 两个数字都对但量的是不同东西：ADR 原「8/41」=源码里**提到**的词；「2/39」=解析器**结构化**进 typed 字段的词。RUKUS 的 `id` 有误导（`motion-option:J` 实为 MROT、`motion-option:SPOT` 实为 ANTIC）⇒ 词根取 catalog `keyword` 而非 id。**「逐条补 33 项」未做**（另计） |
 | ④ `fanuc_motion_program_exec` 验 CNT | 结论（借不到）仍成立 | ✅ 不变（它是执行器不是插补模型） |
 
 **流程缺口（已改进）**：ADR 里写了「该借什么」不等于借了。以后 ADR 里的可执行条款

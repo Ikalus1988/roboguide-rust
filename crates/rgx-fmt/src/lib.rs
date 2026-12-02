@@ -4,6 +4,7 @@
 //! 6 种 `.sv`、备份目录契约。对拍 oracle：tpLs.js（真源 ai-robot-backup-checker）、
 //! kconvars 文本输出（`.sv`）。
 
+pub mod coverage;
 pub mod ls;
 pub mod sv;
 pub mod tp;

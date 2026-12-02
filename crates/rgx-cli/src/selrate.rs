@@ -900,6 +900,11 @@ pub fn run(args: &[&str]) -> ExitCode {
             selection_total
         );
         // ── 分账（D-001 / D-002）：分母要能说清"排除了几行、为什么" ──
+
+        // ⚠ 计数器**必须带分母**（T-08 实测教训）：efit 报 40/196、selrate
+        // `--require-arrived` 报 23/156 —— 两个数都对，差在分母（含不含 arrived:false）。
+        // 裸写一个数会让人误以为工具互相打架。
+
         let gimbal = rows
             .iter()
             .filter(|r| r.alias_kind == Some("gimbal_lock"))
@@ -912,15 +917,17 @@ pub fn run(args: &[&str]) -> ExitCode {
             .iter()
             .filter(|r| r.alias_kind == Some("wpr_unclassified"))
             .count();
+
         println!(
-            "  适用域：{}；域外 {} 行（**未参评**）；表示分支 {} 行（矩阵一致、仅 WPR 落在另一分支 ⇒ 不算误差）",
+            "  适用域：{}；域外 {} 行（**未参评**）；表示分支 {}/{} 行（矩阵一致、仅 WPR 落在另一分支 ⇒ 不算误差；分母=参评行，含 arrived:false）",
             if domain_defined {
                 "已定义（来自拟合样本覆盖）"
             } else {
                 "**未定义**（老模型 JSON / def 链）⇒ 无法分账"
             },
             out_of_domain_rows,
-            branch_flip_rows
+            branch_flip_rows,
+            rows.len()
         );
         if branch_flip_rows > 0 {
             println!(

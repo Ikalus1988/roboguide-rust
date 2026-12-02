@@ -13,7 +13,7 @@
 | 节拍（总计） | 逐程序 ≤7%，搬运类目标 ≤3% | acceptance-gates.md G3.3；golden-schema.md | 未建模（速度包络缺，见 D5） |
 | 节拍（分段） | 不设门，只记 `max_segment_delta_pct` 供参考 | golden-schema.md「差分容差」 | 未建模（同上） |
 | 碰撞间隙 | 1mm 边界三连钉死：0.999mm→碰撞、恰好 1.0mm→不碰撞、1.001mm→不碰撞；穷举 20/20、实时模式无漏报 | acceptance-gates.md G2.1；handoff-2026-11-26.md §六.1 | 已校准（合成用例）；本体网格未建模（见 D6） |
-| 解析结果（.ls/.tp 往返） | 语句级 100% 对拍：`crosscheck` 1162/1162 mismatch=0（deferred=271）、`tpcheck` 527/527、`tpbytes` 9842 位置 bad=0、`roundtrip` 4122 文件字节往返 OK | acceptance-gates.md G1.1/G1.2；handoff-2026-11-24.md §六.1 | 已校准（可比面）；deferred 属 tpLs 占位/跨形态天花板 |
+| 解析结果（.ls/.tp 往返） | 语句级 100% 对拍：`crosscheck` 1162/1162 mismatch=0（deferred=290。2026-12-02：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。）、`tpcheck` 527/527、`tpbytes` 9842 位置 bad=0、`roundtrip` 4122 文件字节往返 OK | acceptance-gates.md G1.1/G1.2；handoff-2026-11-24.md §六.1 | 已校准（可比面）；deferred 属 tpLs 占位/跨形态/吞尾天花板 |
 | 时间栅格（对拍口径） | 插值对齐（在 a 的栅格上对 b 线性插值）；b 缺覆盖或空洞 >250ms 记 violation | golden-schema.md；crates/rgx-drive/src/golden.rs 默认 `max_gap_ms=250` | 已校准（管道）；采集本底 ~4–5Hz（200–250ms/点），<200ms 转移带不可分辨（g15-verdict.md §三） |
 
 ## 二、已知偏差清单
@@ -30,6 +30,8 @@
 | D9 | 关节限位数据未入库 | 机制已备：`rgx-kin::limits`（JSON 表，机型名归一化、表里没有就报错不回落）+ `rgx reach --limits-file` + `LIMIT` 判定；IK 收敛解已归一化到 (−180,180]，多圈解不再污染输出。**限位数值本身是机型数据（FANUC 手册/`$PARAM_GROUP`），仓库只有合成夹具表** | G3.1（IK 选解一致率）、G2.2（可达性）、`rgx plan`/`selfcheck` 的关节序列 | 后果：未给限位表时 `OK` 只代表「位姿可达」，不代表真机能执行 → 解锁：各机型限位表（手册号写 `source`）+ 构型映射（S4） |
 | D8 | 帧上下文（$UTOOL/$MNUFRAME）不可读 | COM 属性无 UToolNum、VMIP_READVA/9000 RPC 全超时，`frame_ctx=null`；FK 暂假定「法兰在基座」（UT=0），靠零位锚点几何反证 | G3.1、G3.2（工具偏置会整体平移 TCP） | 后果：若真实 UT≠0，TCP 误差带整体偏置而非随机散布 → 解锁：FK(零位) 与实测 `(465, 0, 365)` 合则假定成立；不合再追读通道（handoff-2026-11-26.md §四.2 待办 2、§四.3） |
 
+| D10 | 凸包穿透深度（`ConvexPolyhedron` 近似）**不进任何判据** | 2026-12-02 评估（T-05）：**深度根本不是门** —— G2.1 纯二值「碰撞判对」，`acceptance-gates.md`/`error-bands.md` 原零处提穿透；ADR-004①「自研给判据、parry 给连续量」。**真实连杆网格不存在**（`robot_lib/` 只有 `.def`，夹具全是合成凸体）⇒ 20/20 对凹度零证据。误差**单向**：mesh ⊆ hull ⇒ MTD(hull) ≥ MTD(mesh)，且会**凭空造出**穿透（障碍物合法地待在叉形耳之间）。凹腔 10–50mm（浅槽）到数百 mm（叉/轭）= 1mm gap 容差的 **10¹–10³ 倍** | G2.1 **不受影响**（真网格二值判定不动）；任何「深度/严重度/安全裕度」类输出 | 后果：凸包深度只能当**标注清楚的、仅报告用的上界**，且必须在真网格二值判定已说「碰撞」之后才报；**绝不许**进门禁、PASS/FAIL 或 `validate_chunk` 判词 → 解锁（若将来要定量）：逐连杆 **V-HACD 凸分解**（深度=max over parts，误差降到分解粒度 ~mm 级）。**当前处置=不实现**，保持 `Separation::OverlappingNoDepth`（诚实的「深度不可用」优于错的数字） |
+
 ## 三、引用纪律
 
 - **任何估算输出必须带误差带与口径标注**：节拍、轨迹、碰撞结论落卷时写明量、带、出处与
@@ -39,9 +41,11 @@
   CLAUDE.md「命名与口径」同款），ROBOGUIDE/Profiler 在验收期是裁判（golden oracle）。
 - **门禁判据只认 `DiffTolerances` 默认值**（关节 0.1°、节拍 7%、空洞 250ms，
   `crates/rgx-drive/src/golden.rs`）；CLI 可临时传容差，但那只算调试口径，不算判据。
-- **可比面纪律**：不可比区（CNT 转移带、tpLs 占位、跨形态 joint-vs-xyz、采集空窗）一律
+- **可比面纪律**：不可比区（CNT 转移带、tpLs 占位、跨形态 joint-vs-xyz、采集空窗、
+  tpLs 吞 search 尾巴后的选项——退化侧对被吞选项连占位 token 都没有）一律
   deferred 单列计数，既不冒充通过也不冒充失配（g15-verdict.md §三、acceptance-gates.md
-  G1.1/G1.2）。
+  G1.1/G1.2）。吞尾行须逐行记 `native-only: [...]` 供审计
+  （`ls.rs::options_swallow_native_only`，2026-12-02 裁定）。
 - **未校准输出带机器可读标记**：`calibrated: false` + `calibration_note`；S4 差分脚本据此
   拒绝把输出当 G3.1 证据（kin-model.md §5）。
 

@@ -16,6 +16,7 @@ mod program;
 mod reach;
 mod selfcheck;
 mod selrate;
+mod syntax_coverage;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
         ["fmt", "tpbody", tp] => fmt_tpbody(Path::new(tp)),
         ["fmt", "tpbytes", jsonl] => fmt_tpbytes(Path::new(jsonl)),
         ["fmt", "svcheck", sv, txt] => fmt_svcheck(Path::new(sv), Path::new(txt)),
+        ["fmt", "syntax-coverage", rest @ ..] => syntax_coverage::run(rest),
         ["kin", "models", rest @ ..] => kin_models(rest),
         ["kin", "fk", rest @ ..] => kin_fk(rest),
         ["kin", "trace", golden, rest @ ..] => kin_trace(Path::new(golden), rest),
@@ -92,7 +94,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--config '<cfg>'] [--convention <json>] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>']|kin selrate --samples <jsonl> --model <label|def> [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate r] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|check <program.ls|moves.json> --model <label|def> [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--json]|mcp]"
+        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|fmt syntax-coverage [--json] [--source <ruler.json>]|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--config '<cfg>'] [--convention <json>] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>']|kin selrate --samples <jsonl> --model <label|def> [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate r] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|check <program.ls|moves.json> --model <label|def> [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--json]|mcp]"
     );
 }
 
@@ -2079,8 +2081,18 @@ fn moves_from_ls(
             }
         }
         // 目标偏移（Tool_Offset/Offset 带 PR）会改位姿，偏移量同样拿不到 ⇒ 同样跳过。
+        // T-04 起已识别形态拆进了 typed `options`（从 `rest` 消失）⇒ 两路都查：
+        // typed 优先；`rest` 残段嗅探兜住未识别的偏移形态（宁可多跳过，
+        // 不许把带偏移的位姿当真值算）。
         let tail = m.rest.to_ascii_uppercase();
-        if tail.contains("TOOL_OFFSET") || tail.contains("OFFSET") {
+        let has_offset = m.options.iter().any(|o| {
+            matches!(
+                o,
+                rgx_fmt::ls::MotionOption::ToolOffset(_) | rgx_fmt::ls::MotionOption::Offset(_)
+            )
+        }) || tail.contains("TOOL_OFFSET")
+            || tail.contains("OFFSET");
+        if has_offset {
             unresolved.push(Unresolved {
                 line_no: stmts_line_no(st),
                 raw: st.raw.trim().to_string(),
