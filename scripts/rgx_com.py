@@ -273,7 +273,11 @@ def path_for_rgx(path, prefix):  # noqa: ANN001
 
     只在 `RGX_BIN` 是 `wsl.exe ...` 前缀时动手（本机 Rust 工具链只在 WSL 里，
     Windows 侧脚本必须 `wsl.exe -e /mnt/d/.../rgx` 才能调到离线内核）：
-    `C:/ProgramData/x.def` → `/mnt/c/ProgramData/x.def`。
+    `C:/ProgramData/x.def` -> `/mnt/c/ProgramData/x.def`。
+
+    ⚠ **纯字符串判断，不碰 `pathlib` 的 `drive`**：CI 跑在 Linux 上，
+    `Path("C:/x").drive` 在 POSIX 里是空串 ⇒ 拿 `drive` 判盘符会在 CI 静默不翻译
+    （第一版就是这么红的：本地 Windows 全过、CI 里直接断言失败）。
 
     这是**环境税**，不是设计：等 rgx 有 Windows 构建（或有货真价实的 mcp 通道）就该删。
     非 wsl 前缀时**原样返回**（不做任何猜测）。
@@ -281,14 +285,12 @@ def path_for_rgx(path, prefix):  # noqa: ANN001
     text = str(path)
     if not prefix:
         return text
-    head = str(prefix[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    head = str(prefix[0]).replace('\\', "/").rsplit("/", 1)[-1].lower()
     if head not in ("wsl", "wsl.exe"):
         return text
-    p = Path(text)
-    drive = p.drive
-    if len(drive) == 2 and drive[1] == ":":  # C:\... 形式
-        rest = p.as_posix().split(":", 1)[1].lstrip("/")
-        return f"/mnt/{drive[0].lower()}/{rest}"
+    norm = text.replace('\\', "/")
+    if len(norm) > 3 and norm[1] == ":" and norm[2] == "/" and norm[0].isalpha():
+        return f"/mnt/{norm[0].lower()}/{norm[3:]}"
     return text
 
 
