@@ -17,9 +17,8 @@
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/156（=40/196，分母不同）；E1→E2 已写回 decision-queue） | — |
 | P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
 | P3 | T-11 | 采集链 `readback()` 关节与笛卡尔的**同刻性**（数据侧尾巴的唯一来源） | **第 1 件（报数）已收**（efit/selrate 自报 15/1226、max Δj 0.00093°）；第 2/3 件卡采集线 | 半天（余） |
-| ~~P3~~ | ~~T-04 上半段~~ | ~~`rgx fmt syntax-coverage` 指标~~ | ✅ **12-02 已落地**：尺子 45 条→39 词根 + 指标 **2/39**（非门禁）；「逐条补 33 项」另计 | — |
-| ~~P3~~ | ~~T-04 余量~~ | ~~剩余 5 根要不要补、34/39 是否就地收口~~ | ✅ **12-02 主人裁定：收在 34/39（终值）+ `CTVI` 永不注册**；台账 [`t04-remaining-five.md`](t04-remaining-five.md) | — |
-| P3 | T-05 | 凸包穿透深度（`ConvexPolyhedron` 近似） | 先评估凹面误差 | 待评估 |
+| ~~P3~~ | ~~T-04~~ | ~~运动选项词根逐条 typed（`syntax-coverage`）~~ | ✅ **12-02 正式收在 34/39**（非门禁指标）：剩 5 根（`CTVI`/`CRY`/`RAMPTO`/`UPDET_OFS`/`SIGNAL`）**不发明形态**；`CTVI` 按裁定**永不注册**（幻影）；逐根成色见下方 T-04 节，台账见 [`t04-remaining-five.md`](t04-remaining-five.md)，注册表登记在 `crates/rgx-fmt/src/coverage.rs` | — |
+| ~~P3~~ | ~~T-05~~ | ~~凸包穿透深度（`ConvexPolyhedron` 近似）~~ | ✅ **12-02 已关闭（不实现）**：适用边界与失效条件见 `error-bands.md` D10 | — |
 
 > 并发前提：T-01 要独占控制器（`calib_channel.run()` 会强制取运动租约）；其余**全部离线可做**。
 > 规则见 [`docs/agent-sop.md` §3.1/§3.1.1](agent-sop.md) 与 `scripts/rg_lease.py`。
@@ -481,11 +480,26 @@ PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py bulk330l_all.jsonl 
 ## T-03 / T-04 / T-05
 
 - **T-03 构型字母真机语义**：`U/D`、`T/B` 的反类样本来自虚拟控制器，不是真机手册口径。要真机手册或真机样本。
-- **T-04 ADR-004 ③** `rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子）：判据已过门（G1.1 零丢失），
-  补它不改变任何门禁结论。**剩余 5 根（`CRY`/`CTVI`/`RAMPTO`/`SIGNAL`/`UPDET_OFS`）的成色、收口口径影响面、
-  逐根最小改法与风险已立台账：[`t04-remaining-five.md`](t04-remaining-five.md)**（12-02，只写不练）。
-  ✅ **裁决（2026-12-02 主人电话）：收在 34/39（终值）+ `CTVI` 永不注册**。台账 §三 已核过影响面：
-  只需三处文字同步（ADR §③ / 本节 / handoff 表格），零代码、零测试、零门禁影响。
+- **T-04 ADR-004 ③** `rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子）：
+  ✅ **12-02 正式收在 34/39**（本条摘牌）。判据已过门（G1.1 零丢失），补它不改变任何门禁结论
+  ——`StatementKind::Other` 已保证未结构化语句原文带过。**剩 5 根不发明形态**，逐根成色：
+
+  | 根 | 收法 | 一句话依据 |
+  |---|---|---|
+  | `CTVI` | **不注册**（幻影命中拦下） | 与 `CTV` 共用存储拼写 `CTV<n>`（ruler 例即 `CTV100`）；`Ctv(i16)` 已覆盖含 `CTV-50` 值域 ⇒ 注册 = 幻影命中（红线 #5） |
+  | `CRY` | **不注册**（要另套契约） | 存储形 `CR50` 落**终止位**（Corner Region termination）⇒ 要扩 `Termination` 枚举，超出 `MotionOption` 逐项契约 |
+  | `RAMPTO` | **不注册**（证据不足） | ruler 无 example 行；存储拼写与单位文法（`RAMPTO200mm/sec` vs `RampTo(200mm/sec)`）未知 ⇒ 不发明 |
+  | `UPDET_OFS` | **不注册**（证据不足） | 无 example 行；`=R[n]` 只是对 R725 兄弟的类比 ⇒ 不发明 |
+  | `SIGNAL` | **不注册**（证据不足） | 真 token 是 `DO[i]=ON`（ruler 自述是描述性名字）；值形态（ON/OFF/R[i]，至多五路输出）实证不足；且扩大 crosscheck 比较面需另做审计 |
+
+  ⇒ 将来要补的**唯一**入口：语料/真机证据到位后，按红线 #5（禁幻影命中）+
+  #6（合成覆盖不标已证）走；详版成色表见 `docs/handoff-2026-12-02-hp.md` §二。
+
+  ⚠ **台账（12-02 立）**：逐根成色、**「收在 34/39」的口径变化与 7 个受影响消费者**逐条核对、
+  若要补的最小改法与风险、以及本机缺的证据（`ls_pairs_rg_all.jsonl` 不在本机）与测量命令，
+  全部在 [`t04-remaining-five.md`](t04-remaining-five.md)（只写不练，含实测：5 根真形态同程序往返逐字一致）。
+  裁定（主人 2026-12-02 电话）：**`CTVI` 永不注册；34/39 是终值不是进度**；影响面核过 =
+  零代码/零测试/零门禁，只需三处文字同步。
 - **T-05 凸包穿透深度** → ✅ **12-02 已评估（第一问收口）**：
   **ACCEPTABLE ONLY FOR NARROW USE** —— 凸包穿透深度**只**能当「标注清楚的、
   仅报告用的上界」（且必须在真网格二值判定已说「碰撞」之后才报）；
@@ -500,8 +514,9 @@ PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py bulk330l_all.jsonl 
   **处置**：G2.1 路径**不动**（真网格二值判定，已是 ADR-004 规则）；
   若要做深度，三硬条件=真网格二值命中后才算、输出标「凸包上界」、绝不进门禁/validate_chunk；
   若将来要定量（VLA lookahead 排序）⇒ 回退 **V-HACD 逐连杆凸分解**。
-  **今天最便宜且可能最对**：保持 `OverlappingNoDepth`，**关闭 T-05**——
-  「没有门也没有消费者需要穿透深度」，诚实的「深度不可用」比错的数字好。
+  **处置（已裁决，12-02）**：保持 `OverlappingNoDepth`，**T-05 已关闭（不实现）**——
+  「没有门也没有消费者需要穿透深度」，诚实的「深度不可用」比错的数字好
+  （裁决落卷：红线 #9 + `error-bands.md` D10）。
   ⚠ 不确定性：真实连杆凹度**未测量**（网格不存在），10-50mm/数百 mm 是
   六轴机器人连杆结构的**域推断**，不是实测数据。
 

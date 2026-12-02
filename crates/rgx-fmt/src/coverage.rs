@@ -44,8 +44,15 @@ pub const MOTION_OPTION_RULER_JSON: &str = include_str!("motion-option-ruler.jso
 ///   `CTV` is registered — `CTVI` gets no phantom count. Batch-4 roots are
 ///   all corpus-absent (synthetic only); their typed shapes carry that flag
 ///   in `ls::MotionOption` docs.
-/// - Growing this list is exactly the T-04 "fill in one by one" work; the
-///   coverage command only reports the ratio and never fails on it.
+/// - T-04 registration (closed 2026-12-02 at **34/39**): the five unregistered
+///   ruler roots are **deliberate, not backlog** — do not invent shapes for
+///   them: `CTVI` (merged into `CTV`; a separate root would be a phantom hit),
+///   `CRY` (stored form `CR50` lands on the termination slot, needs its own
+///   `Termination` contract), `RAMPTO`, `UPDET_OFS`, `SIGNAL` (no example-line
+///   or corpus evidence). Revisit only with corpus/real-controller evidence.
+///   Per-root rationale + minimal fix/risk per root + what evidence is missing:
+///   `docs/t04-remaining-five.md` (ledger), summary in `docs/pending-todos.md`
+///   T-04. The coverage command only reports the ratio and never fails on it.
 pub const HANDLED_MOTION_OPTIONS: &[&str] = &[
     "ACC",
     "ANTIC",
