@@ -8,9 +8,9 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 11002,
+    "lines": 11004,
     "measured_at": "2026-12-02",
-    "note": "2026-12-02 白班二：rgx_com 两项（kcl 修真 bug + `require_identity` 从读 KCL 名字改成 FK 对拍，含 wsl 路径翻译）合计 +148 行 ⇒ 11002。前情：+13（kcl）= 10867；再前：+225（t07 归因脚本）= 10854；再前：三线合流 + CI 解红后重测 = 10629"
+    "note": "2026-12-02 白班三：rgx_com 的 `path_for_rgx` 改纯字符串判断（CI 红那次）又 +2 行 ⇒ 11004（rgx_com 累计 +150）。白班二：rgx_com 两项（kcl 修真 bug + `require_identity` 改 FK 对拍）合计 +148 ⇒ 11002。前情：+13（kcl）= 10867；再前：+225（t07 归因脚本）= 10854；再前：三线合流 + CI 解红后重测 = 10629"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -178,7 +178,7 @@
     {
       "file": "rgx_com.py",
       "class": "channel-adapter",
-      "delta": 148,
+      "delta": 150,
       "reason": "2026-12-02 白班二（两项）：①`kcl()` 一直调 `r.Execute(cmd)`，而本机 FRRobot 没有 `Execute` 成员（实测 AttributeError）⇒ 改 `r.KCL(cmd, KCL_TIMEOUT_S)`；②`require_identity()` 原来读 `SHOW VAR $FEATURE`，修好调用后发现该 KCL 串被本 VRC 拒（parse syntax error）⇒ 改成 **FK 对拍**（控制器自报 XYZ vs `rgx kin fk <def>` 用同一组关节算出的 XYZ）。为什么该写：它是防「连错工位」的唯一闸门，此前一直抛 AttributeError（采集主链各自直接写 `r.KCL(...)`，没人走这条路）。代价含 `path_for_rgx()`（本机 Rust 只在 WSL，Windows 侧须 `RGX_BIN=\"wsl.exe -e ...\"`，路径要翻 /mnt/<drive>）——这是环境税，不是设计。",
       "repaid_by": "随 rgx_com.py 整体迁 roboguide-mcp（ADR-001/ADR-005 已知违例）⇒ 本文件连同这 148 行一起消失；届时身份核对应在 mcp 侧由 robot_identity 三态对账承担"
     },

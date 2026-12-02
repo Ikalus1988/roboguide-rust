@@ -120,6 +120,13 @@ python scripts/rg_lease.py release --owner cindy
   口径提到共享模块（如 `crates/rgx-cli/src/program.rs`），别在新命令里重写一遍——
   口径分叉 = 同一程序两个结论（11-27 §七）。
 - 验收不一致必须归因归档（采集口径 or 实现 bug），不许悬空。
+- **跨平台路径 API 要有 POSIX 判据**（2026-12-02 实测踩到）：`.drive` / `.anchor` /
+  `os.path.splitdrive` 这类**Windows 上有值、POSIX 上退化或换语义**的 API，要么不用，
+  要么在同一行写 `# posix-ok: <为什么 POSIX 也没问题>`。
+  判据是机器跑的：`python scripts/test_path_portability.py`（CI 在 ubuntu runner 上跑，
+  **用 tokenize 只看代码位**——写进 docstring 不算命中，免得被人 `# noqa` 关掉）。
+  ⚠ 教训的形状是「本地 Windows 全过、CI 才红」：**改完的脚本要在 CI 那个环境亲跑**
+  （本仓 = WSL `python3`），别只在本机验。
 
 ## 5. 版本与打包
 
