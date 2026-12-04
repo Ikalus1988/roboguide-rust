@@ -79,7 +79,7 @@ def main() -> int:
         p = subprocess.run(
             [sys.executable, "-I", str(RGXDIR / "scripts" / "capture_offscreen.py"),
              "--title-like", "ROBOGUIDE", "--out", str(OUT / f"dense_{tag}.png")],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         ok = p.returncode == 0
         try:

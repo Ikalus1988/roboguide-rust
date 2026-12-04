@@ -8,9 +8,9 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 11004,
-    "measured_at": "2026-12-02",
-    "note": "2026-12-02 白班三：rgx_com 的 `path_for_rgx` 改纯字符串判断（CI 红那次）又 +2 行 ⇒ 11004（rgx_com 累计 +150）。白班二：rgx_com 两项（kcl 修真 bug + `require_identity` 改 FK 对拍）合计 +148 ⇒ 11002。前情：+13（kcl）= 10867；再前：+225（t07 归因脚本）= 10854；再前：三线合流 + CI 解红后重测 = 10629"
+    "lines": 11275,
+    "measured_at": "2026-12-05",
+    "note": "2026-12-05 W5 sweep：+271（sweep_same_disease.py 新增 ~210 + calib_channel mcp_repo_dir 发现 + GBK encoding 十一处一行 + t01 路径发现）=> 11275。前情：2026-12-02 白班三：rgx_com 的 `path_for_rgx` 改纯字符串判断（CI 红那次）又 +2 行 ⇒ 11004（rgx_com 累计 +150）。白班二：rgx_com 两项（kcl 修真 bug + `requ"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -68,6 +68,7 @@
     "sv_crosscheck.py",
     "sv_probe.py",
     "sv_walk.py",
+    "sweep_same_disease.py",
     "t01_channel_dynamic.py",
     "t01_dynamic_parity.py",
     "t01_inproc_transport.py",
@@ -188,6 +189,13 @@
       "delta": 225,
       "reason": "T-07 细分归因的判据脚本（2026-12-02 白班）。为什么必须是脚本而不是一次性分析：三种处置（离群 / 系统性 / 混装帧）完全相反，而“max 是 p99 的 20 倍”本身分不出是哪种；手算的结论无法复核、也无法在 G13X/280L 上重跑。它把三条视角固定下来（分位数 / 按轴族与批次 / **标签同刻性 Δj + 换回读对照**），其中只有第三条是 Rust 侧 `efit --diagnose` 现在还不能给的（Rust 的 `Sample` 不保留 target/arrived），所以本条是**临时代办**而不是重复实现。",
       "repaid_by": "T-11 第 1 件已收（12-02：efit/selrate 自报 arrival_gap_rows + 分母）⇒ Δj 计数不再需要本脚本；本文件只剩「换回读对照 + 可疑行明细」的增量价值，T-11 第 2/3 件落地后归档"
+    },
+    {
+      "file": "sweep_same_disease.py",
+      "class": "orchestration",
+      "delta": 210,
+      "reason": "W5 同病横扫器（五类病灶规则化扫描）；2026-12-05 24h 战役交付物，配合 test_sweep_same_disease.py 当回归门",
+      "repaid_by": "规则若沉入 CI/既有工具后可删；否则长期保留（横扫规则库的机器可跑形态）"
     }
   ],
   "history": [
@@ -214,6 +222,12 @@
       "py_all": 9843,
       "py_prod": 8513,
       "note": "本轮裁定：预算 + 归类"
+    },
+    {
+      "at": "2026-12-05",
+      "lines": 11275,
+      "by": "w5-sweep-24h",
+      "why": "同病横扫器 + GBK/路径修复；G3.4 空位置块 typed 只动 rgx-fmt 不计 py 预算"
     }
   ]
 }

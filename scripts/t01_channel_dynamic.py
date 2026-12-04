@@ -234,7 +234,9 @@ class Runner:
             out["tool_err"] = f"{type(e).__name__}: {str(e)[:200]}"
         # 独立复核（不经 mcp 工具）：直接读审查表
         try:
-            sys.path.insert(0, r"C:\Users\Eric Jia\roboguide-mcp")
+            from calib_channel import mcp_repo_dir
+
+            sys.path.insert(0, str(mcp_repo_dir()))
             import rg_core as rg
 
             wc = rg.find_workcell(self.workcell)
@@ -257,7 +259,9 @@ class Runner:
     # -- 工位信息 ----------------------------------------------------------
     def bind_workcell(self) -> None:
         """从 roboguide-mcp 取工位路径与 Web 端口（不写死端口）。"""
-        sys.path.insert(0, r"C:\Users\Eric Jia\roboguide-mcp")
+        from calib_channel import mcp_repo_dir
+
+        sys.path.insert(0, str(mcp_repo_dir()))
         import rg_core as rg
 
         wc = rg.find_workcell(self.workcell)

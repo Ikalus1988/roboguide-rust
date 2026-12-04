@@ -699,6 +699,37 @@ def _mcp_pose_fields(pose: dict) -> dict:
     return out
 
 
+
+def mcp_repo_dir() -> Path:
+    """`roboguide-mcp` 仓位置：env > 扫已知位，**不写死某台机器的用户目录**。
+
+    同病口径（2026-12-05 W5 横扫）：`rg_lease._default_workcells` /
+    `kin_calib_sample` 已修过「硬编码 Eric Jia 路径换机即坏」，这里是同款。
+    顺序：`RGX_MCP_REPO`（仓根）> `RGX_MCP_SERVER`（server.py 路径，取其父目录）
+    > D:/roboguide-mcp 两处 > C:/Users/*/roboguide-mcp。
+    """
+    import os
+    env = os.environ.get("RGX_MCP_REPO")
+    if env:
+        return Path(env)
+    srv = os.environ.get("RGX_MCP_SERVER")
+    if srv:
+        return Path(srv).resolve().parent
+    cands = [Path(r"D:\roboguide-mcp"), Path(r"D:\roboguide-mcp\roboguide-mcp-t01")]
+    users = Path(r"C:\Users")
+    if users.is_dir():
+        cands += sorted(p / "roboguide-mcp" for p in users.iterdir() if p.is_dir())
+    for c in cands:
+        if (c / "server.py").is_file():
+            return c
+    return Path(r"D:\roboguide-mcp")
+
+
+def default_mcp_server() -> Path:
+    """`server.py` 的默认位置（`mcp_repo_dir` / `RGX_MCP_SERVER`）。"""
+    return mcp_repo_dir() / "server.py"
+
+
 class McpChannel:
     """通道层的 `roboguide-mcp` 实现（四个动作 + 两个可选能力）。
 
@@ -713,8 +744,9 @@ class McpChannel:
     `call(tool, **args) -> str`）。
     """
 
-    #: roboguide-mcp 仓的默认位置（可用环境变量 `RGX_MCP_SERVER` 覆盖）
-    DEFAULT_SERVER = r"C:/Users/Eric Jia/roboguide-mcp/server.py"
+    #: roboguide-mcp 的 server.py 默认位置：走 `default_mcp_server()`（env+扫已知位）。
+    #: 属性保留给老调用方；值是**发现结果**，不再写死任何机器的用户目录。
+    DEFAULT_SERVER = None  # 运行时由 default_mcp_server() 发现（见 __init__）
 
     def __init__(self, transport: McpTransport | None = None, workcell: str | None = None,
                  server_py: str | None = None, call_timeout: float = 240.0):
@@ -723,7 +755,8 @@ class McpChannel:
         self._t = transport
         self._workcell = workcell
         self._call_timeout = call_timeout
-        self._server_py = server_py or os.environ.get("RGX_MCP_SERVER") or self.DEFAULT_SERVER
+        self._server_py = (server_py or os.environ.get("RGX_MCP_SERVER")
+                           or str(default_mcp_server()))
         self._connected = False
         self.kcl_unlocked = False
 

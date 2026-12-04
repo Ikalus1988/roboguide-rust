@@ -1155,7 +1155,18 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     // 字段提取只在 {} 花括号体内做——头部注释可含 "UF"/"X =" 等字样，会毒化字段查找
     let brace = raw.find('{')?;
     let body = &raw[brace..raw.rfind('}')? + 1];
-    if !(body.contains("GP1") || body.contains("UF") || body.contains("CONFIG")) {
+    // 空体位置记录（P[n] 花括号体为空，2026-12-05 G3.4 横扫：RG 语料 99 文件 153 块）
+    // = 未示教/占位记录：计入 positions、字段全 None（与 tpLs 占位同形），
+    // **不走**「seen≠parsed 静默丢失」防护——那条防护只留给「有字段却解析不出」的真缺口。
+    // 非空体又没有 GP1/UF/CONFIG 的块仍是坏块（见 parses_unit_suffixed 测试的 BROKEN 块）。
+    let body_inner_empty = body
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim()
+        .is_empty();
+    if !body_inner_empty
+        && !(body.contains("GP1") || body.contains("UF") || body.contains("CONFIG"))
+    {
         return None; // 坏块交给 seen!=parsed 防护报警
     }
     let head = raw.trim_start();
@@ -1171,6 +1182,19 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
         None => (idx_part, None),
     };
     let index: u32 = idx_str.trim().parse().ok()?;
+    if body_inner_empty {
+        return Some(PosRecord {
+            raw: raw.to_string(),
+            index,
+            comment,
+            uf: 0,
+            ut: 0,
+            config: String::new(),
+            xyzwpr: None,
+            joints: None,
+            e1: None,
+        });
+    }
     let uf = field_after(body, "UF")
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
@@ -2000,6 +2024,68 @@ P[1]{\n\
         assert_eq!(f.positions.len(), 1);
         assert_eq!(f.positions[0].xyzwpr.unwrap()[0], 2414.108);
         assert_eq!(f.positions[0].xyzwpr.unwrap()[1], -102.739);
+    }
+
+    /// 规则（G3.4 横扫 2026-12-05）：空体位置记录（花括号体为空）= 未示教/占位，
+    /// 必须计入 positions（seen==parsed），字段全 None；不许当静默丢失。
+    /// 语料证据：RG 备份 99 文件 153 块（Tesla_bl3_hod_020rb01_SSW / bor050r1 的
+    /// Touch-fixture / Zero-calib Macro，P[n] 运行时才示教）。
+    #[test]
+    fn parses_empty_body_pos_block_as_untaught_placeholder() {
+        let src = "/PROG U
+/MN
+: L P[1] 500mm/sec CNT0 ;
+/POS
+P[1]{
+};
+P[2]{ };
+/END
+";
+        let f = LsFile::parse(src).unwrap();
+        assert_eq!(f.pos_blocks_seen, 2);
+        assert_eq!(
+            f.positions.len(),
+            2,
+            "empty-body blocks must be typed, not dropped (seen!=parsed guard)"
+        );
+        for p in &f.positions {
+            assert!(p.xyzwpr.is_none() && p.joints.is_none() && p.config.is_empty());
+            assert_eq!(p.e1, None);
+        }
+        assert_eq!(f.positions[0].index, 1);
+        assert_eq!(f.positions[1].index, 2);
+        // 非空体但无字段 = 坏块，仍然不解析（防护报警口径不变）
+        let bad = "/PROG U
+/MN
+/POS
+P[2]{
+BROKEN};
+/END
+";
+        let g = LsFile::parse(bad).unwrap();
+        assert_eq!(g.pos_blocks_seen, 1);
+        assert_eq!(
+            g.positions.len(),
+            0,
+            "non-empty field-less block must stay unparsed"
+        );
+    }
+
+    /// 两侧都是空体占位时 crosscheck 必须无 diff（既不冒充通过的字段差，
+    /// 也不把占位判成 mismatch）。
+    #[test]
+    fn empty_body_pos_blocks_crosscheck_equal() {
+        let src = "/PROG U
+/MN
+: L P[1] 500mm/sec CNT0 ;
+/POS
+P[1]{
+};
+/END
+";
+        let a = LsFile::parse(src).unwrap();
+        let b = LsFile::parse(src).unwrap();
+        assert!(crosscheck_fields(&a, &b).is_empty());
     }
 
     #[test]
