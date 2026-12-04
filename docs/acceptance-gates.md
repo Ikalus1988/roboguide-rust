@@ -21,7 +21,7 @@
 | G1.3 | workcell 字段表 v0 | ✅ 已收口（11-24）：位姿真源=控制器 `$MNUFRAME[组,帧]`，定位+改写+回读生效实证（KCL `SET VAR` 写 111/222/333/10/20/30 全中，`docs/workcell-fields.md` §2.1）；`.frw` UserFrames=工位布局层、与控制器帧表双向解耦证伪；`.frw` 外改被内嵌校验和判负（§4.3，A/B 实锤） |
 | G1.4 | B1 全链演示 | 自研 CLI → RG 验证 → Profiler → 真机下载 1 次成功 |
 | G1.5 | 差分管道可信 | B1 模式轨迹差分恒等于 0；不为 0 先修管道。**11-24 0 宣证成立**：`rgx golden selfcheck` 双判据（自差分+中点加密自差分）5/5 报告恰好零偏差；同程序双跑脏判据全部归因采集口径天花板（窗口截断+转移带相位，共线性取证），非管道偏差——详见 [g15-verdict.md](g15-verdict.md)。余下=采集器升级（≥20Hz/整窗）后复验严格 0，G1.4 前置 |
-| G1.6 | .sv 解析对拍 | `rgx fmt svcheck` 对 kconvars 逐叶一致：sysmast/sysservo/sysspot/syspress 100%；sysvars ≥95%（当前 97.7%，余量见 docs/sv-format.md §4）；门禁一键复跑 |
+| G1.6 | .sv 解析对拍 | `rgx fmt svcheck` 对 kconvars 逐叶一致：sysmast/sysservo/sysspot/syspress 100%；sysvars ≥95%（当前 97.5% = 93360/95777，2026-12-05 实测订正——旧括注 97.7% 系算术陈旧；门槛 ≥95% 不变；余量见 docs/sv-format.md §4）；门禁一键复跑 |
 
 ## 门 2 · 可视化 + 碰撞 + 工具链（P2）
 

@@ -13,7 +13,7 @@
 | 别人 `unprotect_http_kcl` | `[HTTPKCL] CMDS` 被清 | 你的执行类命令突然"能用/不能用"不定 |
 | 别人开着 TP 客户端 | `MCTL-001 TP is enabled` | 你的远程运动全被拒 |
 
-⇒ **读**可以并行（多进程连同一台控制器读状态基本无害）；**写/动**必须独占。
+=> **读**可以并行（多进程连同一台控制器读状态基本无害）；**写/动**必须独占。
 
 ## 用法
 
@@ -45,8 +45,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# GBK 控制台（zh-CN）默认 cp936 ⇒ print("⚠ …") 直接 UnicodeEncodeError 崩，
-# 而租约**已经写盘**⇒「认领成功却回执崩溃」看起来像失败（2026-12-01 T-01 实录）。
+# GBK 控制台（zh-CN）默认 cp936 => print("⚠ …") 直接 UnicodeEncodeError 崩，
+# 而租约**已经写盘**=>「认领成功却回执崩溃」看起来像失败（2026-12-01 T-01 实录）。
 # 与 config_fit/selection_report 同病（经验：强制 UTF-8，别改文案绕）。
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -201,10 +201,10 @@ def cmd_status(args) -> int:
     print("控制器进程: " + ("; ".join(live_controllers()) or "(无)"))
     print(f"租约状态: {state} —— {why}")
     if state == "bad":
-        print("⇒ **无法判定**（租约文件坏了）⇒ 不许据此开工；先手工看进程与服务时间")
+        print("=> **无法判定**（租约文件坏了）=> 不许据此开工；先手工看进程与服务时间")
         return 2
     if state == "held":
-        print("⇒ 别人占着运动位；只能读，不许发运动/执行类命令")
+        print("=> 别人占着运动位；只能读，不许发运动/执行类命令")
         return 1
     return 0
 
@@ -213,7 +213,7 @@ def cmd_take(args) -> int:
     doc, err = read_lease()
     state, why = lease_state(doc)
     if err:
-        print(f"⚠ 现有租约读不出来（{err}）⇒ 拒绝覆盖；先人工确认", file=sys.stderr)
+        print(f"⚠ 现有租约读不出来（{err}）=> 拒绝覆盖；先人工确认", file=sys.stderr)
         return 2
     if state == "held":
         print(f"拒绝：{why}", file=sys.stderr)
@@ -240,7 +240,7 @@ def cmd_release(args) -> int:
         print("没有租约文件，无需释放")
         return 0
     if err:
-        print(f"⚠ 租约读不出来（{err}）⇒ 删除前请人工确认", file=sys.stderr)
+        print(f"⚠ 租约读不出来（{err}）=> 删除前请人工确认", file=sys.stderr)
         return 2
     if doc.get("owner") != args.owner:
         print(f"拒绝：租约属于 {doc.get('owner')!r}，不是 {args.owner!r}", file=sys.stderr)

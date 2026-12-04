@@ -25,6 +25,11 @@ wsl 前缀下把 `C:\\...` 原样喂进 WSL 里的 rgx（真机上表现就是�
 
 跑法：`python3 scripts/test_path_portability.py`（退出码 0 = 全过）
 """
+import sys as _sys
+if hasattr(_sys.stdout, "reconfigure"):
+    _sys.stdout.reconfigure(errors="replace")
+    _sys.stderr.reconfigure(errors="replace")
+
 
 import io
 import sys

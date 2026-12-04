@@ -28,8 +28,13 @@
 ⚠ 需要 `bulk280l_all_clean.jsonl`（数据真源，`D:\\roboguide-rust-data\\kin_calib\\`，
 **不入库**）。文件不在就**非零退出**——不许静默跳过（假通过比没有更糟）。
 """
-
 from __future__ import annotations
+
+import sys as _sys
+if hasattr(_sys.stdout, "reconfigure"):
+    _sys.stdout.reconfigure(errors="replace")
+    _sys.stderr.reconfigure(errors="replace")
+
 
 import argparse
 import importlib.util

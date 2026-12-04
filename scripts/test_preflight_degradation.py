@@ -25,6 +25,12 @@
 """
 from __future__ import annotations
 
+import sys as _sys
+if hasattr(_sys.stdout, "reconfigure"):
+    _sys.stdout.reconfigure(errors="replace")
+    _sys.stderr.reconfigure(errors="replace")
+
+
 import datetime
 import json
 import shutil
