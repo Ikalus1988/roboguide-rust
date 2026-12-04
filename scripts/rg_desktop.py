@@ -103,7 +103,7 @@ def run_ps(code: str, args: list[str]) -> str:
     try:
         r = subprocess.run(
             ["pwsh", "-NoProfile", "-File", tmp] + args,
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         return (r.stdout + r.stderr).strip()
     finally:

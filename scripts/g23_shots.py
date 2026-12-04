@@ -79,6 +79,8 @@ def wait_window(pid: int, timeout_s: float = 30.0) -> int:
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if str(pid) not in proc.stdout:
             sys.exit(f"process {pid} died before showing a window")
@@ -170,6 +172,8 @@ def main() -> None:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=60,
             )
             if r.returncode != 0:
