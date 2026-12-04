@@ -33,6 +33,7 @@ if hasattr(_sys.stdout, "reconfigure"):
 
 import datetime
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,28 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+
+def bash_argv() -> list[str]:
+    """POSIX bash that can exec local scripts + see Windows env/paths.
+
+    On Windows the bare name `bash` may resolve via app-execution-alias to
+    **WSL** bash (uname=linux, paths /mnt/c/...): it does not see Windows
+    env or `C:\...` paths the way Git Bash does, so fake-binary fixtures
+    look "missing" and the exit-code tail is never reached. Prefer Git Bash
+    explicitly. Fail loud if none.
+    """
+    import shutil
+    if os.name != "nt":
+        return ["bash"]
+    for cand in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ):
+        if Path(cand).exists():
+            return [cand]
+    found = shutil.which("bash")
+    return [found or "bash"]
+
 PREFLIGHT = REPO / "scripts" / "preflight.sh"
 TODAY = datetime.date.today().isoformat()
 FAILED: list[str] = []
@@ -108,7 +131,7 @@ def ok_lines(out: str) -> list[str]:
 
 def main() -> int:
     print("== 0 前提：本仓的 preflight 语法 OK（迷你仓直接复制它）")
-    r = subprocess.run(["bash", "-n", str(PREFLIGHT)], capture_output=True)
+    r = subprocess.run(bash_argv() + ["-n", str(PREFLIGHT)], capture_output=True)
     check("bash -n preflight.sh 通过", r.returncode == 0,
           r.stderr.decode("utf-8", "replace")[:200])
     if r.returncode != 0:
@@ -214,7 +237,7 @@ def main() -> int:
         bad_git.write_text("#!/bin/sh\necho 'fatal: not a git repository' >&2\nexit 128\n",
                            encoding="utf-8")
         bad_git.chmod(0o755)
-        r = subprocess.run(["bash", "scripts/preflight.sh"], cwd=str(root), capture_output=True,
+        r = subprocess.run(bash_argv() + ["scripts/preflight.sh"], cwd=str(root), capture_output=True,
                            env={"PATH": f"{bad_git.parent}:{__import__('os').environ.get('PATH','')}"})
         out = (r.stdout + r.stderr).decode("utf-8", "replace")
         check("git 不可用 ⇒ ③ 报「无法判定 工作区…」",
