@@ -1265,7 +1265,10 @@ impl LsFile {
 
     /// 解析 `.ls` 文本（测试便利入口）。
     pub fn parse(text: &str) -> Result<Self, String> {
-        let first = text.trim_start();
+        // UTF-8 BOM 是编码工件、不是程序形态：只在认头时跳过行首 BOM；
+        // `raw` 往返仍保留原始字节（W2 良性怪异口径：BOM 不丢不加）。
+        let text_body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let first = text_body.trim_start();
         if !first.starts_with("/PROG") {
             return Err("not an LS program (no /PROG header)".to_string());
         }

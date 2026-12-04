@@ -198,6 +198,11 @@ fn decode_config(raw: &[u8]) -> SvValue {
     SvValue::Str(format!("{l1} {l2} {l3} {l4}, {t1}, {t2}, {t3}"))
 }
 
+/// 嵌套结构体最大深度（schema 自嵌套/互嵌套的防御上限）。
+/// 真实 schema 嵌套 ≤3 层；再深按解析失败收场（返回 None，逐记录隔离），
+/// 不许无限递归把栈打爆（W2 回归 sv_recursive_schema）。
+const MAX_STRUCT_NEST: usize = 24;
+
 /// 一个实例体内按 schema 字段序解码。返回 (next_off, 叶子)；失败 None（不污染输出）。
 fn parse_instance(
     buf: &[u8],
@@ -207,7 +212,11 @@ fn parse_instance(
     types: &[SvType],
     prefix: &str,
     out: &mut BTreeMap<String, SvValue>,
+    depth: usize,
 ) -> Option<usize> {
+    if depth > MAX_STRUCT_NEST {
+        return None;
+    }
     let start_len = out.len();
     let result = (|| {
         for f in &t.fields {
@@ -238,7 +247,7 @@ fn parse_instance(
                         p,
                         0,
                     )?;
-                    p = parse_instance(buf, p, sub, types_by_id, types, &key, out)?;
+                    p = parse_instance(buf, p, sub, types_by_id, types, &key, out, depth + 1)?;
                 }
                 0x31..=0x33 => {
                     // 嵌套结构体数组：<cnt:u16be><size:u16be> + cnt×实例
@@ -264,8 +273,16 @@ fn parse_instance(
                     for i in 0..cnt {
                         let sub_prefix = format!("{key}[{}]", i + 1);
                         let start = if size > 0 { base + i * size } else { p };
-                        let np =
-                            parse_instance(buf, start, sub, types_by_id, types, &sub_prefix, out)?;
+                        let np = parse_instance(
+                            buf,
+                            start,
+                            sub,
+                            types_by_id,
+                            types,
+                            &sub_prefix,
+                            out,
+                            depth + 1,
+                        )?;
                         if size == 0 {
                             p = np;
                         }
@@ -425,7 +442,7 @@ fn pick_type_verified<'a>(
         let t = &types[i];
         scratch.clear();
         if let Some(np) =
-            parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch)
+            parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch, 0)
             && (size == 0 || np - inst_off == size)
         {
             return Some(t);
@@ -435,7 +452,8 @@ fn pick_type_verified<'a>(
     for &i in cands {
         let t = &types[i];
         scratch.clear();
-        if parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch).is_some() {
+        if parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch, 0).is_some()
+        {
             return Some(t);
         }
     }
@@ -524,6 +542,17 @@ fn is_record_name(name: &str) -> bool {
         && cs.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$')
 }
 
+/// 记录扫描游标推进：记录声明的延伸越过 EOF ⇒ Err（带记录名/偏移/实有长度），
+/// 不静默钳到文件尾（钳 = 把截断吞成「解析完了」）。
+fn advance_off(name: &str, next: usize, fc: usize, body_len: usize) -> Result<usize, String> {
+    if next > body_len {
+        return Err(format!(
+            "sv: record {name} extent past EOF at offset {next} (len={body_len})"
+        ));
+    }
+    Ok(next.max(fc + 1))
+}
+
 impl SvFile {
     /// 解析 `.sv` 原始文件字节（FE EF 00 01 压缩的先解压）。
     pub fn parse(buf: &[u8]) -> Result<Self, String> {
@@ -545,9 +574,14 @@ impl SvFile {
         }
         let mut leaves = BTreeMap::new();
         let mut records = Vec::new();
-        // 数据段记录：0xFC + 名字（自带 $ 前缀）
+        // 数据段记录：0xFC + 名字（自带 $ 前缀）。
+        // 游标 off 永不越出 body：记录声明的延伸长度越过 EOF 一律 Err
+        //（W2 回归 sv_truncated_instance——旧代码 `body[off..]` 直接 panic）。
         let mut off = 0usize;
-        while let Some(rel) = body[off..].iter().position(|&b| b == 0xFC) {
+        while off < body.len() {
+            let Some(rel) = body[off..].iter().position(|&b| b == 0xFC) else {
+                break;
+            };
             let fc = off + rel;
             let Some((name, mut p)) = cstr_at(body, fc + 1) else {
                 off = fc + 1;
@@ -593,6 +627,7 @@ impl SvFile {
                             &types,
                             &prefix,
                             &mut leaves,
+                            0,
                         ) {
                             Some(np) => {
                                 if size == 0 {
@@ -610,7 +645,7 @@ impl SvFile {
                     }
                     if ok {
                         records.push(name.clone());
-                        off = p.max(fc + 1);
+                        off = advance_off(&name, p, fc, body.len())?;
                     } else {
                         off = fc + 1;
                     }
@@ -669,9 +704,10 @@ impl SvFile {
                             &types,
                             &name,
                             &mut leaves,
+                            0,
                         ) {
                             records.push(name.clone());
-                            off = np.max(fc + 1);
+                            off = advance_off(&name, np, fc, body.len())?;
                             done = true;
                             break;
                         }
@@ -705,7 +741,7 @@ impl SvFile {
                         p = end;
                     }
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = advance_off(&name, p, fc, body.len())?;
                 }
                 // 二维结构体数组（PGTRACEDT）：5B 前缀 + dim1 u16 + slice_size u16
                 // + dim1 × <cnt u16 + width u16 + cnt×元素体>。键 [i,j]。
@@ -751,6 +787,7 @@ impl SvFile {
                                 &types,
                                 &prefix,
                                 &mut leaves,
+                                0,
                             )
                             .is_none()
                             {
@@ -766,7 +803,7 @@ impl SvFile {
                     }
                     if ok {
                         records.push(name.clone());
-                        off = p.max(fc + 1);
+                        off = advance_off(&name, p, fc, body.len())?;
                     } else {
                         off = fc + 1;
                     }
@@ -812,7 +849,7 @@ impl SvFile {
                     }
                     p += cnt * elsize;
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = advance_off(&name, p, fc, body.len())?;
                 }
                 // 字符串数组：5B 前缀 + cnt u16 + elsize u16 + cnt×字符串
                 0x3f => {
@@ -848,7 +885,7 @@ impl SvFile {
                     }
                     p += cnt * elsize;
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = advance_off(&name, p, fc, body.len())?;
                 }
                 // 单字符串：5B 前缀 + <maxlen:u8><len:u8><内容>
                 0x1f => {
@@ -856,7 +893,7 @@ impl SvFile {
                     let (v, np) = decode_string(body, p, c);
                     leaves.insert(name.clone(), v);
                     records.push(name.clone());
-                    off = np.max(fc + 1);
+                    off = advance_off(&name, np, fc, body.len())?;
                 }
                 // 标量：5B 前缀 + 4B 值
                 0x00 => {
@@ -867,7 +904,7 @@ impl SvFile {
                     leaves.insert(name.clone(), decode_scalar(c, &body[p..p + 4]));
                     p += 4;
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = advance_off(&name, p, fc, body.len())?;
                 }
                 _ => {
                     off = fc + 1;

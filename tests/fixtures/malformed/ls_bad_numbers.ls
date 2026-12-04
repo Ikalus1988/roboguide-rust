@@ -1,0 +1,7 @@
+/PROG BADNUM
+/MN
+: J P[1] 999999999999999999999% FINE
+: L P[2] 1e999mm/sec FINE
+: J P[3] nan% CNTx
+: L P[4] -0.0deg/sec FINE
+/END

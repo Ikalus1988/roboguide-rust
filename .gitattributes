@@ -48,3 +48,8 @@ Cargo.lock linguist-generated=true
 *.ps1  text eol=crlf
 *.bat  text eol=crlf
 *.cmd  text eol=crlf
+
+# ----- 畸形输入夹具（W2 robust 2026-12-05）-----
+# 夹具就是「字节原样」的被测物：CRLF/LF 混用、坏编码字节、UTF-8 BOM 都是
+# 用例本体，行尾/内容一律不许被 git 转换。
+tests/fixtures/malformed/* -text

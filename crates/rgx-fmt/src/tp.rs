@@ -246,7 +246,7 @@ impl TpFile {
         };
         let b = &container[..];
         if b.len() < 44 {
-            return Err("tp container too short".to_string());
+            return Err(format!("tp container too short: len={} < 44", b.len()));
         }
         if b[0] != 0x00 || b[1] != 0x00 {
             return Err(format!("tp magic mismatch: {:02x}{:02x}", b[0], b[1]));
@@ -256,15 +256,33 @@ impl TpFile {
         let name_area = if revision == 1 { 14 } else { 38 };
         let name = cstr(&b[4..4 + name_area]);
         let mut pos = 4 + name_area;
-        // 段1：属性区
+        // 段1：属性区（5B 头 = FF FF 01 + u16 长度）。头本身也要在文件内——
+        // rev≠1 短容器曾在此越界读（W2 回归 tp_short_rev2）。
+        if pos + 5 > b.len() {
+            return Err(format!(
+                "tp: segment 1 header truncated at offset {pos} (len={})",
+                b.len()
+            ));
+        }
         if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x01 {
-            return Err("tp: segment 1 marker missing".to_string());
+            return Err(format!("tp: segment 1 marker missing at offset {pos}"));
         }
         let seg1_len = read_u16be(b, pos + 3) as usize;
         let attr_start = pos + 5;
-        let attr = &b[attr_start..attr_start + seg1_len.min(b.len() - attr_start)];
+        // 段长是输入可控的：声明长度越过 EOF 即报错（带偏移/声明/实有三元），
+        // 不许钳到文件尾后继续拿越界 pos 往下读（W2 回归 tp_seg1_len_overflow）。
+        if attr_start + seg1_len > b.len() {
+            return Err(format!(
+                "tp: segment 1 length past EOF at offset {attr_start}: declared {seg1_len}, have {}",
+                b.len() - attr_start
+            ));
+        }
+        let attr = &b[attr_start..attr_start + seg1_len];
         if attr.len() < 52 {
-            return Err("tp: attr area too short".to_string());
+            return Err(format!(
+                "tp: attr area too short at offset {attr_start}: len={} < 52",
+                attr.len()
+            ));
         }
         let owner = cstr(&attr[0..10]);
         let comment = attr[10..26]
@@ -276,20 +294,33 @@ impl TpFile {
         let modified = read_u32be(attr, 36);
         let instruction_count_attr = read_u16be(attr, 46);
         pos = attr_start + seg1_len;
-        // 段2：指令区（条数 = 属性区偏移 46）
+        // 段2：指令区（条数 = 属性区偏移 46）。头 3B 同样要有界
+        //（W2 回归 tp_seg2_truncated：pos 恰在 EOF 上时旧代码越界读）。
+        if pos + 3 > b.len() {
+            return Err(format!(
+                "tp: segment 2 header truncated at offset {pos} (len={})",
+                b.len()
+            ));
+        }
         if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x02 {
-            return Err("tp: segment 2 marker missing".to_string());
+            return Err(format!("tp: segment 2 marker missing at offset {pos}"));
         }
         pos += 3;
         let mut instructions = Vec::new();
         for _ in 0..instruction_count_attr {
             if pos + 2 > b.len() {
-                return Err("tp: instruction truncated".to_string());
+                return Err(format!(
+                    "tp: instruction truncated at offset {pos} (len={})",
+                    b.len()
+                ));
             }
             let len = read_u16be(b, pos) as usize;
             pos += 2;
             if pos + len > b.len() {
-                return Err("tp: instruction body truncated".to_string());
+                return Err(format!(
+                    "tp: instruction body truncated at offset {pos}: declared {len}, have {}",
+                    b.len() - pos
+                ));
             }
             instructions.push(b[pos..pos + len].to_vec());
             pos += len;
@@ -304,7 +335,10 @@ impl TpFile {
             let len = read_u16be(b, pos) as usize;
             pos += 2;
             if pos + len > b.len() {
-                return Err("tp: position body truncated".to_string());
+                return Err(format!(
+                    "tp: position body truncated at offset {pos}: declared {len}, have {}",
+                    b.len() - pos
+                ));
             }
             if let Some(p) = parse_pos_body(&b[pos..pos + len]) {
                 positions.push(p);

@@ -23,6 +23,11 @@ __pycache__/
 # 连坐吞掉（2026-11-27）：测试只在夹具作者本机绿，main 全红。此例外只覆盖
 # tests/fixtures/ 下自造数值的夹具，厂商 .def 仍永不入库。
 !tests/fixtures/*-3d.def
+# 例外 2（W2 robust 2026-12-05）：畸形输入回归夹具 tests/fixtures/malformed/ 下
+# 的 .tp/.sv 全部**合成**（生成脚本见提交说明），按第 6 行政策入库；产线 .tp/.sv
+# 仍永不入库。
+!tests/fixtures/malformed/*.tp
+!tests/fixtures/malformed/*.sv
 
 # Gas Bridge 出站/入站暂存（机器本地，含整仓打包内容 ⇒ 永不入库）
 .neon_inbox/
