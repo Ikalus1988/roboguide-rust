@@ -58,16 +58,21 @@ $SYSTEM_TIME 24、$UI_BBL_NOTE 10、$SGTMPSTAT1 6、$SGTMPRTIME 3，其余 ~200 
 | tpcheck（527 .tp vs tpLs） | 全过 |
 | tpbytes（1368 位置字节回环） | bad=0 |
 
-### 290 对 deferred 构成（逐处统计）
+### 290 对 deferred 构成（2026-12-05 W5 逐行 diff 审计；桶计数 ≠ 影响行数，issue-6107）
 
-2026-12-02：+19 行归 deferred（tpLs oracle 吞 search 尾巴后的选项，退化侧无占位 token）；
-mismatch 仍 0。RTCP 已 typed（14,056 行真实语料）。
+复跑：`rgx fmt crosscheck D:oboguide-rust-data\ls_pairs_rg_all.jsonl`
+=> pairs=1162 ok=1162（deferred=290）mismatch=0。**逐行 diff 合计 1155 行**。
 
-| 类 | 处数 | 性质 | 解法归属 |
-|---|---|---|---|
-| joint/extended 形态 → tpLs 渲染占位符 | **1075** | **oracle 侧不可比**（tpLs.js 不渲染该形态的值；我方解析不缺） | 边界协商：tpLs.js 归 checker 领地（repo-boundaries「引用不合并」）——要么 checker 升级 oracle 渲染，要么永久标「oracle 不可比」收口 |
-| 跨形态 joint-vs-xyz | **22** | 当年 FK 未建，改 deferred；**现在 rgx-kin FK/IK 已落地 ⇒ 可激活** | hp 线可做：按程序机型 FK 桥接后对拍（机型归属逐程序核） |
-| tpLs 吞 search 尾巴后的选项（`SE RTCP`/`SS[n] RTCP` → `SS[...]`） | **21**（19 对） | **oracle 侧不可比**（吞尾缺陷，退化侧对被吞选项无占位 token） | 已按可比面纪律归 deferred，逐行记 `native-only: [Rtcp]`（`ls.rs::options_swallow_native_only`）；根治=tpLs 补渲染 |
+| 类（成因） | 逐行 diff | 影响对 | 性质 | 解法归属 |
+|---|---|---|---|---|
+| joint/extended 形态 → tpLs 渲染占位符 | **1075** | 249 | **oracle 侧不可比**（tpLs.js 不渲染该形态的值；我方解析不缺） | 边界协商：tpLs.js 归 checker 领地（repo-boundaries「引用不合并」）——要么 checker 升级 oracle 渲染，要么永久标「oracle 不可比」收口 |
+| 跨形态 joint-vs-xyz | **22** | 22（1 文件 FRES_PED_TIPCHANG_GUN1） | 当年 FK 未建，改 deferred；**现在 rgx-kin FK/IK 已落地 ⇒ 可激活** | hp 线可做：按程序机型 FK 桥接后对拍（机型归属逐程序核） |
+| tpLs 吞 search 尾巴后的选项（`SE RTCP`/`SS[n] RTCP` → `SS[...]`） | **21** | 19 | **oracle 侧不可比**（吞尾缺陷，退化侧对被吞选项无占位 token） | 已归 deferred，逐行记 `native-only: [Rtcp]`（`ls.rs::options_swallow_native_only`）；根治=tpLs 补渲染 |
+| tpLs 整条吞 DB 尾巴 | **21** | 5 | **oracle 侧不可比**（退化侧对被吞选项无占位 token；2026-12-02 +5 行签名锚定） | 已归 deferred，逐行记 `native-only: [...]`（`ls.rs::options_swallow_db_tail`） |
+| info 级：变速度渲染（`R[n]mm/sec` vs `Percent(n)`） | **16** | 2（MOV_2PNT/MOV_4PNT） | tpLs 已知渲染局限，**info 不判失配**（`crosscheck_fields` 的 `var_speed ⇒ info`） | 口径固化在 ls.rs；不进 deferred 判词但挂在 deferred 对里 |
+| **合计** | **1155** | **290 对**（桶可重叠：249+22+19+5+2=297） | mismatch 0 | — |
+
+2026-12-02 前情：+19 行归 deferred（search 尾巴）；RTCP 已 typed（14,056 行真实语料）。
 
 ## 四、判断与优先级（轴板用）
 
