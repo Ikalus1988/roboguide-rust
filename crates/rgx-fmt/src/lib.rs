@@ -5,10 +5,13 @@
 //! kconvars 文本输出（`.sv`）。
 
 pub mod coverage;
+pub mod error;
 pub mod ls;
 pub mod sv;
 pub mod tp;
 pub mod va;
+
+pub use error::ParseError;
 
 /// `.ls` 文本的顶层段标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

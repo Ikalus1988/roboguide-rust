@@ -335,6 +335,12 @@ struct BenchState {
 /// 退出路径：测满即发 `AppExit::Success`（窗口自然关闭），结果经
 /// [`BenchShared`] 回传主线程。
 pub fn run_app(cfg: BenchConfig) -> Option<BenchOutcome> {
+    // 入参校验在进 Bevy 前收口（W2：工具入口对用户输入 = 可读错误 + 非 0 退出，
+    // 不 panic；None 的既有语义是「没采到帧」，不能拿来报参数错）。
+    if cfg.scene == SceneKind::GltfArm && cfg.gltf.is_none() {
+        eprintln!("FAIL GltfArm 需要 --gltf <path>");
+        std::process::exit(2);
+    }
     // 网格场景即时生成；glTF 场景走 AssetServer 真装载（M2 管线）。
     let mut mesh_data = match cfg.scene {
         SceneKind::Heightfield => Some(heightfield(cells_for_tris(cfg.tris))),
@@ -352,12 +358,17 @@ pub fn run_app(cfg: BenchConfig) -> Option<BenchOutcome> {
         }
     };
     // Bevy AssetServer 以 asset 根解析相对路径（默认 assets/）——把根钉到 glb
-    // 所在目录、按文件名装载；路径不存在在启动前就 panic（不进假测量）。
+    // 所在目录、按文件名装载；路径不存在在启动前就报错退出（不进假测量）。
     let mut gltf_path = cfg.gltf.clone();
     let mut gltf_asset_root = gltf_path.as_ref().map(|p| {
-        let abs = p
-            .canonicalize()
-            .unwrap_or_else(|e| panic!("gltf 路径不可解析 {}: {e}", p.display()));
+        let abs = match p.canonicalize() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("FAIL gltf 路径不可解析 {}: {e}", p.display());
+                std::process::exit(2);
+            }
+        };
+        // 内部不变量：canonicalize 成功的路径必含文件名与父目录（OS 路径契约）。
         let name = abs
             .file_name()
             .expect("gltf 路径须含文件名")

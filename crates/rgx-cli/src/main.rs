@@ -200,7 +200,7 @@ fn scan_file(f: &Path) -> ExitCode {
             }
         },
         "tp" => match rgx_fmt::tp::TpFile::parse(&raw) {
-            Err(e) if e.starts_with("blank") => {
+            Err(e) if e.is_blank() => {
                 println!("  – 空白 .tp（全 0xFF），无可检查内容");
                 ExitCode::SUCCESS
             }
@@ -341,7 +341,7 @@ fn scan_dir(root: &Path) -> ExitCode {
                     }
                 };
                 match rgx_fmt::tp::TpFile::parse(&raw) {
-                    Err(e) if e.starts_with("blank") => tp_blank += 1,
+                    Err(e) if e.is_blank() => tp_blank += 1,
                     Err(e) => issues.push(format!("{}: 解析失败 {e}", f.display())),
                     Ok(tp) => {
                         for p in &tp.positions {
@@ -760,17 +760,33 @@ fn fmt_tpbytes(jsonl: &Path) -> ExitCode {
     };
     let (mut files, mut positions, mut bad_pos, mut shown, mut blank) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
+    // 坏 JSON/缺字段行不许静默丢（W2 吞错红线）：计数进 bad_json 并判败。
+    let mut bad_json = 0usize;
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
         let v: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                if shown < 20 {
+                    println!("FAIL json parse: {e}");
+                    shown += 1;
+                }
+                bad_json += 1;
+                continue;
+            }
         };
         let tp_path = match v["tp_path"].as_str() {
             Some(p) => p,
-            None => continue,
+            None => {
+                if shown < 20 {
+                    println!("FAIL row missing/invalid tp_path");
+                    shown += 1;
+                }
+                bad_json += 1;
+                continue;
+            }
         };
         if v.get("error").is_some() {
             continue;
@@ -785,7 +801,7 @@ fn fmt_tpbytes(jsonl: &Path) -> ExitCode {
         };
         let tp = match rgx_fmt::tp::TpFile::parse(&bytes) {
             Ok(t) => t,
-            Err(e) if e.starts_with("blank") => {
+            Err(e) if e.is_blank() => {
                 blank += 1;
                 continue;
             }
@@ -811,8 +827,10 @@ fn fmt_tpbytes(jsonl: &Path) -> ExitCode {
             }
         }
     }
-    println!("tp-files={files} positions={positions} bad={bad_pos} blank={blank}");
-    if files == 0 || bad_pos > 0 {
+    println!(
+        "tp-files={files} positions={positions} bad={bad_pos} blank={blank} bad_json={bad_json}"
+    );
+    if files == 0 || bad_pos > 0 || bad_json > 0 {
         ExitCode::FAILURE
     } else {
         println!("TPBYTES OK");
@@ -837,7 +855,14 @@ fn fmt_tpcheck(jsonl: &Path) -> ExitCode {
         total += 1;
         let v: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                // 坏 JSON 行计入 total（进 mismatch 分母）且可见（W2 吞错红线）
+                if shown < 20 {
+                    println!("FAIL json parse: {e}");
+                    shown += 1;
+                }
+                continue;
+            }
         };
         let tp_path = v["tp_path"].as_str().unwrap_or("?");
         if v.get("error").is_some() {
@@ -852,7 +877,7 @@ fn fmt_tpcheck(jsonl: &Path) -> ExitCode {
         };
         let tp = match rgx_fmt::tp::TpFile::parse(&bytes) {
             Ok(t) => t,
-            Err(e) if e.starts_with("blank") => {
+            Err(e) if e.is_blank() => {
                 blank += 1;
                 continue;
             }
@@ -963,7 +988,10 @@ fn fmt_crosscheck(jsonl: &Path, report: Option<&Path>) -> ExitCode {
         ) {
             (Ok(a), Ok(b)) => (a, b),
             (ra, rb) => {
-                let (ea, eb) = (ra.err().unwrap_or_default(), rb.err().unwrap_or_default());
+                let (ea, eb) = (
+                    ra.err().map(|e| e.to_string()).unwrap_or_default(),
+                    rb.err().map(|e| e.to_string()).unwrap_or_default(),
+                );
                 if shown < 30 {
                     println!("FAIL {ls_path}: parse {ea} / {eb}");
                     shown += 1;

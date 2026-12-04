@@ -1255,7 +1255,7 @@ fn quoted_double(s: &str) -> Option<String> {
 
 impl LsFile {
     /// 解析 `.ls` 原始字节（GBK/UTF-8 通吃）。
-    pub fn parse_bytes(raw: &[u8]) -> Result<Self, String> {
+    pub fn parse_bytes(raw: &[u8]) -> Result<Self, crate::ParseError> {
         let text = String::from_utf8_lossy(raw);
         let text = text.as_ref();
         let mut out = Self::parse(text)?;
@@ -1264,13 +1264,13 @@ impl LsFile {
     }
 
     /// 解析 `.ls` 文本（测试便利入口）。
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, crate::ParseError> {
         // UTF-8 BOM 是编码工件、不是程序形态：只在认头时跳过行首 BOM；
         // `raw` 往返仍保留原始字节（W2 良性怪异口径：BOM 不丢不加）。
         let text_body = text.strip_prefix('\u{feff}').unwrap_or(text);
         let first = text_body.trim_start();
         if !first.starts_with("/PROG") {
-            return Err("not an LS program (no /PROG header)".to_string());
+            return Err(crate::ParseError::NotLsProgram);
         }
         let program_name = first
             .lines()

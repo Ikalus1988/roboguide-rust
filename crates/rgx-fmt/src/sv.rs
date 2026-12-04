@@ -204,6 +204,9 @@ fn decode_config(raw: &[u8]) -> SvValue {
 const MAX_STRUCT_NEST: usize = 24;
 
 /// 一个实例体内按 schema 字段序解码。返回 (next_off, 叶子)；失败 None（不污染输出）。
+/// （递归 walker 的参数面天然宽：buf/游标/类型表/前缀/输出/深度各自独立，
+/// 捆成上下文结构体是纯搬家不减复杂度——留给后续重构，先保递归深度防御。）
+#[allow(clippy::too_many_arguments)]
 fn parse_instance(
     buf: &[u8],
     mut p: usize,
@@ -441,9 +444,16 @@ fn pick_type_verified<'a>(
     for &i in cands {
         let t = &types[i];
         scratch.clear();
-        if let Some(np) =
-            parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch, 0)
-            && (size == 0 || np - inst_off == size)
+        if let Some(np) = parse_instance(
+            buf,
+            inst_off,
+            t,
+            types_by_id,
+            types,
+            "$probe",
+            &mut scratch,
+            0,
+        ) && (size == 0 || np - inst_off == size)
         {
             return Some(t);
         }
@@ -452,7 +462,17 @@ fn pick_type_verified<'a>(
     for &i in cands {
         let t = &types[i];
         scratch.clear();
-        if parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch, 0).is_some()
+        if parse_instance(
+            buf,
+            inst_off,
+            t,
+            types_by_id,
+            types,
+            "$probe",
+            &mut scratch,
+            0,
+        )
+        .is_some()
         {
             return Some(t);
         }
@@ -544,18 +564,25 @@ fn is_record_name(name: &str) -> bool {
 
 /// 记录扫描游标推进：记录声明的延伸越过 EOF ⇒ Err（带记录名/偏移/实有长度），
 /// 不静默钳到文件尾（钳 = 把截断吞成「解析完了」）。
-fn advance_off(name: &str, next: usize, fc: usize, body_len: usize) -> Result<usize, String> {
+fn advance_off(
+    name: &str,
+    next: usize,
+    fc: usize,
+    body_len: usize,
+) -> Result<usize, crate::ParseError> {
     if next > body_len {
-        return Err(format!(
-            "sv: record {name} extent past EOF at offset {next} (len={body_len})"
-        ));
+        return Err(crate::ParseError::RecordPastEof {
+            record: name.to_string(),
+            offset: next,
+            len: body_len,
+        });
     }
     Ok(next.max(fc + 1))
 }
 
 impl SvFile {
     /// 解析 `.sv` 原始文件字节（FE EF 00 01 压缩的先解压）。
-    pub fn parse(buf: &[u8]) -> Result<Self, String> {
+    pub fn parse(buf: &[u8]) -> Result<Self, crate::ParseError> {
         let body: Vec<u8> = if buf.len() >= 8 && buf[..4] == [0xfe, 0xef, 0x00, 0x01] {
             let declared = read_u32be_local(buf, 4) as usize;
             decompress_lzss(&buf[8..], declared)?
@@ -566,7 +593,7 @@ impl SvFile {
     }
 
     /// 解析已解压的容器体。
-    pub fn parse_body(body: &[u8]) -> Result<Self, String> {
+    pub fn parse_body(body: &[u8]) -> Result<Self, crate::ParseError> {
         let types = parse_schema(body);
         let mut types_by_id: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
         for (i, t) in types.iter().enumerate() {

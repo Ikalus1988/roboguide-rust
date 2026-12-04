@@ -63,7 +63,8 @@ const SV_FIXTURES: &[&str] = &[
 ];
 
 /// 断言错误可定位：非空 + 点名段位/长度/原因之一。
-fn assert_locatable(e: &str, kws: &[&str]) {
+fn assert_locatable(e: &impl std::fmt::Display, kws: &[&str]) {
+    let e = e.to_string();
     assert!(!e.trim().is_empty(), "错误文案不能为空");
     assert!(
         kws.iter().any(|k| e.contains(k)),
@@ -105,7 +106,15 @@ fn sweep_all_malformed_zero_panic() {
 #[test]
 fn tp_truncated_header_errors() {
     let e = rgx_fmt::tp::TpFile::parse(&fx("tp_truncated_header.tp")).unwrap_err();
-    assert_locatable(&e, &["too short", "len"]);
+    assert_locatable(&e, &["truncated", "need"]);
+    // typed error 可 match（不是数字符串前缀）
+    assert!(matches!(
+        e,
+        rgx_fmt::ParseError::Truncated {
+            what: "tp container",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -164,6 +173,7 @@ fn tp_truncated_instruction_errors() {
 fn tp_blank_and_empty_error_as_blank() {
     for name in ["tp_blank.tp", "tp_empty.tp"] {
         let e = rgx_fmt::tp::TpFile::parse(&fx(name)).unwrap_err();
+        assert!(e.is_blank(), "{name} 须是 BlankTp，得到 {e:?}");
         assert_locatable(&e, &["blank"]);
     }
 }
@@ -212,7 +222,10 @@ fn sv_oversized_string_maps_to_uninit_sentinel() {
         .leaves
         .get("$S")
         .expect("string leaf must exist (sentinel is a value)");
-    assert!(v.is_uninit(), "clen>maxlen 须落 Uninitialized 哨兵，得到 {v:?}");
+    assert!(
+        v.is_uninit(),
+        "clen>maxlen 须落 Uninitialized 哨兵，得到 {v:?}"
+    );
 }
 
 #[test]
@@ -258,10 +271,9 @@ fn ls_illegal_instruction_keeps_other_and_raw() {
     // 文档口径（parse_statement）：大写开头的未识别语句 = Other（不发明形态）；
     // 非大写开头的语句行 = Comment。两者都必须留原文、不许吞。
     assert!(
-        ls.statements.iter().any(|s| matches!(
-            s.kind,
-            rgx_fmt::ls::StatementKind::Other
-        )),
+        ls.statements
+            .iter()
+            .any(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Other)),
         "XYZZY 这类非法指令须落 Other: {:?}",
         ls.statements
     );
@@ -270,8 +282,7 @@ fn ls_illegal_instruction_keeps_other_and_raw() {
         assert!(
             matches!(
                 s.kind,
-                rgx_fmt::ls::StatementKind::Other
-                    | rgx_fmt::ls::StatementKind::Comment(_)
+                rgx_fmt::ls::StatementKind::Other | rgx_fmt::ls::StatementKind::Comment(_)
             ),
             "非法语句只许 Other/Comment，得到 {:?}",
             s.kind
@@ -330,10 +341,11 @@ fn ls_truncated_mid_is_tolerated() {
 fn ls_comments_only_parses_to_comments() {
     let ls = rgx_fmt::ls::LsFile::parse_bytes(&fx("ls_comments_only.ls")).expect("comments only");
     assert!(ls.statements.len() >= 2);
-    assert!(ls.statements.iter().all(|s| matches!(
-        s.kind,
-        rgx_fmt::ls::StatementKind::Comment(_)
-    )));
+    assert!(
+        ls.statements
+            .iter()
+            .all(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Comment(_)))
+    );
 }
 
 #[test]
