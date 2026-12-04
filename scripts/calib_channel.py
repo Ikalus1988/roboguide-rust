@@ -504,7 +504,7 @@ def ensure_motion_lease(owner: str | None = None, purpose: str = "channel.run",
 
     if (os.environ.get("RGX_LEASE") or "").strip().lower() in ("off", "0", "no"):
         if not _LEASE.get("noted_off"):
-            print("note: RGX_LEASE=off ⇒ 不取运动租约（只在确认没有别的会话动控制器时用）",
+            print("note: RGX_LEASE=off => 不取运动租约（只在确认没有别的会话动控制器时用）",
                   flush=True)
             _LEASE["noted_off"] = True
         return False
@@ -516,15 +516,15 @@ def ensure_motion_lease(owner: str | None = None, purpose: str = "channel.run",
     minutes = int(minutes or os.environ.get("RGX_LEASE_MINUTES") or _LEASE["minutes"])
     doc, err = lease.read_lease()
     if err:
-        raise LeaseDenied(f"租约文件读不出来（{err}）⇒ **无法判定**，不许发运动；"
+        raise LeaseDenied(f"租约文件读不出来（{err}）=> **无法判定**，不许发运动；"
                           f"先人工确认控制器没人在用（改 {lease.LEASE_FILE}）")
     state, why = lease.lease_state(doc)
     if state == "held":
-        raise LeaseDenied(f"控制器被别的会话占着：{why} ⇒ 不许发运动。"
+        raise LeaseDenied(f"控制器被别的会话占着：{why} => 不许发运动。"
                           "确认对方已收工后 `python scripts/rg_lease.py status` 再看；"
                           "或等租约到期（**到期不等于对方真停了**，接手前要重扫进程）")
     if state == "bad":
-        raise LeaseDenied(f"租约状态无法判定：{why} ⇒ 不许发运动")
+        raise LeaseDenied(f"租约状态无法判定：{why} => 不许发运动")
     now = lease._utcnow()
     lease.write_lease({
         "owner": owner,
