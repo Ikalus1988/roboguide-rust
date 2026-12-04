@@ -8,14 +8,14 @@ P0 基线与地基（0–3 周）──门0──▶ P1 格式层+B1首闭环（
 P2 可视化+碰撞+工具链（8–20 周）──门2──▶ P3 运动学内核渐进替换（20–45 周）──门3
 ```
 
-## 现状与分工（2026-11-26 更新）
+## 现状与分工（2026-12-05 更新；原 2026-11-26）
 
 > 判据真源仍是 [acceptance-gates.md](acceptance-gates.md)；本节只写**谁在做、做到哪、
 > 下一刀切哪里**。轴板见 issue #3，细则见 [agent-sop.md](agent-sop.md) §11。
 
 | 线 | 归属 | 现状 |
 |---|---|---|
-| 离线内核（kin/fmt/CLI/mcp） | Cindy 线 | FK 骨架 + 轨迹插补 + `.ls`→轨迹 + `rgx plan` + `rgx mcp` 已落；**IK 未开**，FK 待 S4 校准 |
+| 离线内核（kin/fmt/CLI/mcp） | Cindy 线 | FK/IK 已闭合（G3.1① def 链 **1226/1226** 零拟合参数、G3.1② 独立留出 **32/32**；2026-12-05 复测口径）+ 轨迹插补 + `.ls`→轨迹 + `rgx plan` + `rgx mcp`；构型字母真机语义仍挂账（T-03） |
 | 采集与执行（S4/语料/控制器） | hp-71 线 | S4 42 姿已采（口径待钉）、语料侧扫描已合、执行腿走 roboguide-mcp（ADR-001） |
 | 几何与碰撞 | 共享（hp-71 开线） | 内核 v0 已收口（20/20 + 无漏报）；**整体包含假阴性**已补 `interference`（11-26） |
 | 可视化 | 冻结范围（ADR-003） | 只读预览 + 回放/截图；不新增报表/表单 |
@@ -45,7 +45,7 @@ P2 可视化+碰撞+工具链（8–20 周）──门2──▶ P3 运动学内
 
 1. `rgx-fmt`：.ls 全语法读写（字段对照 tpLs.js + kl-TPE t_MOTIONSTAT）、.tp 二进制读
    （写 = 控制器/RG 编译回环 oracle）、6 种 .sv（✅ 对拍门禁 `rgx fmt svcheck` 上线，
-   见 docs/sv-format.md；sysvars 97.7% 余量归档）、备份目录契约
+   见 docs/sv-format.md；sysvars **97.5%**（93360/95777，2026-12-05 复测；旧文 97.7% 系算术误差）余量归档）、备份目录契约
 2. workcell 格式侦察：克隆 R558LAB 工位二进制 diff，定位机器人基座/工具/工件位姿存储
 3. `rgx-drive`：CGTP/Telnet/HTTP KCL Rust 客户端 + tp_sm 驱动封装（golden oracle 接口）
 4. B1 全链：自研 CLI 建/改程序 → RG 工位加载验证 → Profiler → 真机下载

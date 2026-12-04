@@ -142,8 +142,10 @@
 - **2026-12-01 复核**：泛化门 **117 通过 / 38 按轴数拒绝 / 1 结构缺失 / 0 未归类失败**
 - **2026-12-01 复核**：`scripts/*.py` 7709 行 vs `crates/*.rs` 27650 行（**21.8%**）；
   COM 入口 = 1（`scripts/rgx_com.py`）
-- ⚠ **真金标准 `D:\roboguide-rust-data\golden` 本机不存在**（真源在采集机）
-  ⇒ 「真金标准差分」本机跑不了，只能跑 `golden_synth.json` 管道自检 + 真数据 FK
+- ⚠ ~~真金标准 `D:\roboguide-rust-data\golden` 本机不存在~~ **2026-12-05 复测已更正**：
+  `golden/` **在本机**（5 份报告：RGXMOVE__HandlingPRO1_r1 + RGXMOVE2 r1/r2 + RGXMOVE4 r1/r2），
+  `rgx golden selfcheck D:\roboguide-rust-data\golden` = **reports=5 ok=5 SELFCHECK OK**。
+  （12-01 当时的「本机不存在」是过时陈述；「真金标准差分」的采集器升级复验仍待 ≥20Hz/整窗。）
 
 ## 关键文件与备份
 
