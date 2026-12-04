@@ -8,9 +8,9 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 11275,
+    "lines": 12537,
     "measured_at": "2026-12-05",
-    "note": "2026-12-05 W5 sweep：+271（sweep_same_disease.py 新增 ~210 + calib_channel mcp_repo_dir 发现 + GBK encoding 十一处一行 + t01 路径发现）=> 11275。前情：2026-12-02 白班三：rgx_com 的 `path_for_rgx` 改纯字符串判断（CI 红那次）又 +2 行 ⇒ 11004（rgx_com 累计 +150）。白班二：rgx_com 两项（kcl 修真 bug + `requ"
+    "note": "2026-12-05 24h 战役合流口径（Lead 并账）：基线 11004 + W5 sweep +271（sweep_same_disease.py ~210 + calib_channel mcp_repo_dir + GBK 十一处 + t01 路径发现）+ W3 repro +1262（repro_gate.py 复现清单执行器）= **12537**。W3 偿还条件：①收口后可改写 `rgx reproduce` 子命令（Rust）回调预算；②保留为门禁入口则不得叠加同类工具；③下轮减债优先 t01/t07/t08。W5 侧：规则沉入 CI 后可删，否则为横扫规则库机器形态。前情：11004（12-02 rgx_com +2）；10854（t07 +225）；10629（合流重测）"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -56,6 +56,7 @@
     "kin_probe.py",
     "kin_readback_probe.py",
     "misaka_stream_intake.py",
+    "repro_gate.py",
     "rg_desktop.py",
     "rg_ipendant.py",
     "rg_lease.py",
@@ -196,6 +197,13 @@
       "delta": 210,
       "reason": "W5 同病横扫器（五类病灶规则化扫描）；2026-12-05 24h 战役交付物，配合 test_sweep_same_disease.py 当回归门",
       "repaid_by": "规则若沉入 CI/既有工具后可删；否则长期保留（横扫规则库的机器可跑形态）"
+    },
+    {
+      "file": "repro_gate.py",
+      "class": "one-off",
+      "delta": 1262,
+      "reason": "2026-12-05 W3 repro 战役：门禁数字复现清单执行器（27 条登记数字一键复跑 + 三向归因 + 双报告）。为什么必须是脚本：战役判据是「复现率 ≥95% 且报数带分母」，人肉复跑无法保证口径一致、也无法复核；且 CLAUDE.md 要求判据可机器判定。不是重复实现 Rust 能力——它只编排已有 rgx/cargo/node 命令并解析摘要行。",
+      "repaid_by": "战役收口后二选一：①改写为 `rgx reproduce` 子命令（Rust）⇒ 删本文件并回调预算；②保留为门禁入口则不得再叠加同类工具。下轮减债优先清 t01/t07/t08 系列"
     }
   ],
   "history": [
@@ -228,6 +236,18 @@
       "lines": 11275,
       "by": "w5-sweep-24h",
       "why": "同病横扫器 + GBK/路径修复；G3.4 空位置块 typed 只动 rgx-fmt 不计 py 预算"
+    },
+    {
+      "ref": "c4286f0",
+      "py_all": 14626,
+      "py_prod": 12266,
+      "note": "W3 repro_gate.py +1262 登记（预算 11004→12266，理由与偿还条件见 budget.note）"
+    },
+    {
+      "at": "2026-12-05-merge",
+      "lines": 12537,
+      "by": "lead",
+      "why": "W5+W3 双线并账：11004+271+1262=12537（两条登记互不重叠）"
     }
   ]
 }
