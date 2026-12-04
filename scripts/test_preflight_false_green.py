@@ -58,6 +58,28 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 REPO = Path(__file__).resolve().parent.parent
+
+def bash_argv() -> list[str]:
+    """POSIX bash that can exec local scripts + see Windows env/paths.
+
+    On Windows the bare name `bash` may resolve via app-execution-alias to
+    **WSL** bash (uname=linux, paths /mnt/c/...): it does not see Windows
+    env or `C:\...` paths the way Git Bash does, so fake-binary fixtures
+    look "missing" and the exit-code tail is never reached. Prefer Git Bash
+    explicitly. Fail loud if none.
+    """
+    import shutil
+    if os.name != "nt":
+        return ["bash"]
+    for cand in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ):
+        if Path(cand).exists():
+            return [cand]
+    found = shutil.which("bash")
+    return [found or "bash"]
+
 SCRIPTS = REPO / "scripts"
 
 FAILED: list[str] = []
@@ -89,7 +111,7 @@ def run_preflight(extra_env: dict | None = None) -> str:
     if extra_env:
         env.update(extra_env)
     r = subprocess.run(
-        ["bash", "scripts/preflight.sh", "--closing"],
+        bash_argv() + ["scripts/preflight.sh", "--closing"],
         cwd=str(REPO), capture_output=True, env=env,
     )
     return r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
@@ -101,7 +123,7 @@ def git_dir() -> Path:
 
 def main() -> int:
     print("== 0 前提：bash 能跑这个脚本（CRLF 会让 bash 直接语法错）")
-    r = subprocess.run(["bash", "-n", "scripts/preflight.sh"], cwd=str(REPO), capture_output=True)
+    r = subprocess.run(bash_argv() + ["-n", "scripts/preflight.sh"], cwd=str(REPO), capture_output=True)
     check(
         "bash -n scripts/preflight.sh 通过",
         r.returncode == 0,
@@ -248,7 +270,7 @@ def main() -> int:
                 "selrate_local330l_ik.sh",
             ):
                 r = subprocess.run(
-                    ["bash", f"scripts/{name}"],
+                    bash_argv() + [f"scripts/{name}"],
                     cwd=str(REPO), capture_output=True, env=env_fake,
                 )
                 check(
@@ -266,18 +288,20 @@ def main() -> int:
         # ⇒ 报「✓ 工作区干净」，③④⑧⑨ 一起空转。本仓的 Rust 门禁**只能在 WSL** 跑
         # ⇒ 这个组合是常态，不是边角场景。
         #
-        # 注：用「PATH 上放一个只会失败的 git」制造退化，比真去造一个 Windows
-        # worktree 便宜且平台无关；它测的正是「git 不可用」这个分支本身。
+        # 用 bash 函数覆盖 `git`，不用 PATH shim：
+        # MSYS 会把 /mingw64/bin:/usr/bin 狠狠插在 PATH 前面 ⇒ shim 里的 `git`
+        # 永远输给真 git；Linux 同理（/usr/bin/git 优先）。函数 > 外部命令，
+        # 平台无关，且测的就是「git 调用失败」这个分支本身。
         shim = Path(tempfile.mkdtemp(prefix="rgx_fakegit_"))
-        fake_git = shim / "git"
-        fake_git.write_text(
-            "#!/bin/sh\necho 'fatal: not a git repository' >&2\nexit 128\n", encoding="utf-8"
+        nogit = shim / "nogit.sh"
+        nogit.write_text(
+            "git() { echo 'fatal: not a git repository' >&2; return 128; }\n",
+            encoding="utf-8",
         )
-        fake_git.chmod(0o755)
         env_nogit = dict(os.environ)
-        env_nogit["PATH"] = f"{shim}{os.pathsep}{env_nogit.get('PATH', '')}"
+        env_nogit["BASH_ENV"] = str(nogit)
         try:
-            out5 = run_preflight({"PATH": env_nogit["PATH"]})
+            out5 = run_preflight({"BASH_ENV": env_nogit["BASH_ENV"]})
         finally:
             shutil.rmtree(shim, ignore_errors=True)
         ok5 = [l for l in out5.splitlines() if "✓" in l]
