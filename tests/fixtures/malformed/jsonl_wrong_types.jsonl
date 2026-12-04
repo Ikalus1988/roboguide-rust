@@ -1,0 +1,5 @@
+{"ls_path": 123, "decompiled_ls": {"a": 1}, "meta": "oops"}
+[]
+"just a string"
+{"ls_path": null, "decompiled_ls": null, "meta": {"instructionCount": "many"}}
+{"error": 42}

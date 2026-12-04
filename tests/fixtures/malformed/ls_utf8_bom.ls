@@ -1,0 +1,4 @@
+﻿/PROG BOMTEST
+/MN
+: J P[1] 50% FINE
+/END

@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::error::ParseError;
+
 /// 空白/擦除残留（全 0xFF）：真实备份里存在，不是程序也不是解析失败。
 pub fn is_blank_tp(buf: &[u8]) -> bool {
     buf.iter().all(|&b| b == 0xff)
@@ -30,9 +32,12 @@ fn read_f32be(b: &[u8], off: usize) -> f32 {
 
 /// LZSS 解压（FANUC .tp 容器流）：8 flag 一组，bit=1 字面量 / bit=0 回溯。
 /// 匹配对 = 12bit 环形缓冲**绝对位置** + 4bit(长度-3)；窗口 4096、游标初值 4078、0 填充。
-pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, String> {
+pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, ParseError> {
     if declared_size == 0 || declared_size > 64 * 1024 * 1024 {
-        return Err(format!("lzss: bad declared size {declared_size}"));
+        return Err(ParseError::Lzss {
+            kind: "bad declared size",
+            detail: format!(" {declared_size}"),
+        });
     }
     const WIN: usize = 4096;
     let mut window = vec![0u8; WIN];
@@ -43,7 +48,10 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
     let mut guard = 0usize;
     while written < declared_size {
         if p >= stream.len() {
-            return Err("lzss: stream truncated".to_string());
+            return Err(ParseError::Lzss {
+                kind: "stream truncated",
+                detail: format!(" (offset {p}, written {written}/{declared_size})"),
+            });
         }
         let flags = stream[p];
         p += 1;
@@ -53,11 +61,17 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
             }
             guard += 1;
             if guard > declared_size * 4 {
-                return Err("lzss: runaway loop".to_string());
+                return Err(ParseError::Lzss {
+                    kind: "runaway loop",
+                    detail: format!(" (guard {guard})"),
+                });
             }
             if flags & (1 << bit) != 0 {
                 if p >= stream.len() {
-                    return Err("lzss: stream truncated".to_string());
+                    return Err(ParseError::Lzss {
+                        kind: "stream truncated",
+                        detail: format!(" (offset {p}, written {written}/{declared_size})"),
+                    });
                 }
                 let c = stream[p];
                 p += 1;
@@ -67,7 +81,10 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
                 r = (r + 1) & (WIN - 1);
             } else {
                 if p + 2 > stream.len() {
-                    return Err("lzss: pair out of bounds".to_string());
+                    return Err(ParseError::Lzss {
+                        kind: "pair out of bounds",
+                        detail: format!(" (offset {p}, stream len {})", stream.len()),
+                    });
                 }
                 let pos = stream[p] as usize | (((stream[p + 1] & 0xf0) as usize) << 4);
                 let len = (stream[p + 1] & 0x0f) as usize + 3;
@@ -234,9 +251,9 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
 
 impl TpFile {
     /// 解析 `.tp` 原始文件字节（压缩的先解压）。
-    pub fn parse(buf: &[u8]) -> Result<Self, String> {
+    pub fn parse(buf: &[u8]) -> Result<Self, ParseError> {
         if is_blank_tp(buf) {
-            return Err("blank tp (all 0xFF)".to_string());
+            return Err(ParseError::BlankTp);
         }
         let container: Vec<u8> = if is_compressed_tp(buf) {
             let declared = read_u32be(buf, 4) as usize;
@@ -246,25 +263,62 @@ impl TpFile {
         };
         let b = &container[..];
         if b.len() < 44 {
-            return Err("tp container too short".to_string());
+            return Err(ParseError::Truncated {
+                what: "tp container",
+                offset: 0,
+                len: b.len(),
+                need: 44,
+            });
         }
         if b[0] != 0x00 || b[1] != 0x00 {
-            return Err(format!("tp magic mismatch: {:02x}{:02x}", b[0], b[1]));
+            return Err(ParseError::BadMarker {
+                what: "tp magic mismatch",
+                offset: 0,
+                got: format!("{:02x}{:02x}", b[0], b[1]),
+            });
         }
         let revision = b[2];
         let program_type = b[3];
         let name_area = if revision == 1 { 14 } else { 38 };
         let name = cstr(&b[4..4 + name_area]);
         let mut pos = 4 + name_area;
-        // 段1：属性区
+        // 段1：属性区（5B 头 = FF FF 01 + u16 长度）。头本身也要在文件内——
+        // rev≠1 短容器曾在此越界读（W2 回归 tp_short_rev2）。
+        if pos + 5 > b.len() {
+            return Err(ParseError::Truncated {
+                what: "segment 1 header",
+                offset: pos,
+                len: b.len().saturating_sub(pos),
+                need: 5,
+            });
+        }
         if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x01 {
-            return Err("tp: segment 1 marker missing".to_string());
+            return Err(ParseError::BadMarker {
+                what: "segment 1 marker missing",
+                offset: pos,
+                got: format!("{:02x}{:02x}{:02x}", b[pos], b[pos + 1], b[pos + 2]),
+            });
         }
         let seg1_len = read_u16be(b, pos + 3) as usize;
         let attr_start = pos + 5;
-        let attr = &b[attr_start..attr_start + seg1_len.min(b.len() - attr_start)];
+        // 段长是输入可控的：声明长度越过 EOF 即报错（带偏移/声明/实有三元），
+        // 不许钳到文件尾后继续拿越界 pos 往下读（W2 回归 tp_seg1_len_overflow）。
+        if attr_start + seg1_len > b.len() {
+            return Err(ParseError::DeclaredPastEof {
+                what: "segment 1 length",
+                offset: attr_start,
+                declared: seg1_len,
+                have: b.len() - attr_start,
+            });
+        }
+        let attr = &b[attr_start..attr_start + seg1_len];
         if attr.len() < 52 {
-            return Err("tp: attr area too short".to_string());
+            return Err(ParseError::Truncated {
+                what: "attr area",
+                offset: attr_start,
+                len: attr.len(),
+                need: 52,
+            });
         }
         let owner = cstr(&attr[0..10]);
         let comment = attr[10..26]
@@ -276,27 +330,62 @@ impl TpFile {
         let modified = read_u32be(attr, 36);
         let instruction_count_attr = read_u16be(attr, 46);
         pos = attr_start + seg1_len;
-        // 段2：指令区（条数 = 属性区偏移 46）
+        // 段2：指令区（条数 = 属性区偏移 46）。头 3B 同样要有界
+        //（W2 回归 tp_seg2_truncated：pos 恰在 EOF 上时旧代码越界读）。
+        if pos + 3 > b.len() {
+            return Err(ParseError::Truncated {
+                what: "segment 2 header",
+                offset: pos,
+                len: b.len().saturating_sub(pos),
+                need: 3,
+            });
+        }
         if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x02 {
-            return Err("tp: segment 2 marker missing".to_string());
+            return Err(ParseError::BadMarker {
+                what: "segment 2 marker missing",
+                offset: pos,
+                got: format!("{:02x}{:02x}{:02x}", b[pos], b[pos + 1], b[pos + 2]),
+            });
         }
         pos += 3;
         let mut instructions = Vec::new();
         for _ in 0..instruction_count_attr {
             if pos + 2 > b.len() {
-                return Err("tp: instruction truncated".to_string());
+                return Err(ParseError::Truncated {
+                    what: "instruction header",
+                    offset: pos,
+                    len: b.len().saturating_sub(pos),
+                    need: 2,
+                });
             }
             let len = read_u16be(b, pos) as usize;
             pos += 2;
             if pos + len > b.len() {
-                return Err("tp: instruction body truncated".to_string());
+                return Err(ParseError::DeclaredPastEof {
+                    what: "instruction body",
+                    offset: pos,
+                    declared: len,
+                    have: b.len() - pos,
+                });
             }
             instructions.push(b[pos..pos + len].to_vec());
             pos += len;
         }
         // 段3：位置区（跳过 ff ff 03 标记，循环到下一段标记为止）
-        if pos + 3 > b.len() || read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x03 {
-            return Err("tp: segment 3 marker missing".to_string());
+        if pos + 3 > b.len() {
+            return Err(ParseError::Truncated {
+                what: "segment 3 header",
+                offset: pos,
+                len: b.len().saturating_sub(pos),
+                need: 3,
+            });
+        }
+        if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x03 {
+            return Err(ParseError::BadMarker {
+                what: "segment 3 marker missing",
+                offset: pos,
+                got: format!("{:02x}{:02x}{:02x}", b[pos], b[pos + 1], b[pos + 2]),
+            });
         }
         pos += 3;
         let mut positions = Vec::new();
@@ -304,7 +393,12 @@ impl TpFile {
             let len = read_u16be(b, pos) as usize;
             pos += 2;
             if pos + len > b.len() {
-                return Err("tp: position body truncated".to_string());
+                return Err(ParseError::DeclaredPastEof {
+                    what: "position body",
+                    offset: pos,
+                    declared: len,
+                    have: b.len() - pos,
+                });
             }
             if let Some(p) = parse_pos_body(&b[pos..pos + len]) {
                 positions.push(p);
