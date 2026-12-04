@@ -17,8 +17,13 @@
 
     python scripts/test_channel_iface.py
 """
-
 from __future__ import annotations
+
+import sys as _sys
+if hasattr(_sys.stdout, "reconfigure"):
+    _sys.stdout.reconfigure(errors="replace")
+    _sys.stderr.reconfigure(errors="replace")
+
 
 import sys
 from pathlib import Path

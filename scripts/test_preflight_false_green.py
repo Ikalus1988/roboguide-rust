@@ -41,6 +41,11 @@ r"""preflight 的「假绿」回归测试（2026-12-01 横扫产物）。
 
 from __future__ import annotations
 
+import sys as _sys
+if hasattr(_sys.stdout, "reconfigure"):
+    _sys.stdout.reconfigure(errors="replace")
+    _sys.stderr.reconfigure(errors="replace")
+
 import os
 import shutil
 import subprocess

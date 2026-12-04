@@ -26,6 +26,11 @@
 
 跑法：`python3 scripts/test_rgx_com_identity.py`（退出码 0 = 全过）
 """
+import sys as _sys
+if hasattr(_sys.stdout, "reconfigure"):
+    _sys.stdout.reconfigure(errors="replace")
+    _sys.stderr.reconfigure(errors="replace")
+
 
 import math
 import sys
