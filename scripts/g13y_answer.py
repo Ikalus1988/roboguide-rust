@@ -18,6 +18,10 @@
   3 = logfile 新增断言签名且链未完成（竞速失败，报告停在第几题）
   4 = 超时（默认 600s）
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import ctypes
 import ctypes.wintypes
 import subprocess
@@ -28,7 +32,7 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DATA = Path(r"D:\roboguide-rust-data\kin_calib")
+DATA = corpus("kin_calib")
 ROBOT = Path(r"D:\Documents\My Workcells\G13Y\Robot_1")
 LOGFILE = ROBOT / "logfile.txt"
 SERVICES = ROBOT / "services.txt"

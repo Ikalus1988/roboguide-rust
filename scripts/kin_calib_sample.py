@@ -25,6 +25,11 @@ Usage:
   python scripts/kin_calib_sample.py --run --only KC03
 """
 
+import sys as _sys
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
+
 import argparse
 import json
 import os
@@ -88,8 +93,8 @@ def _default_out_dir() -> Path:
     env = os.environ.get("RGX_KIN_DATA")
     if env:
         return Path(env)
-    for cand in (Path(r"D:\roboguide-rust-data\kin_calib"),
-                 Path("D:/roboguide-rust-data/kin_calib")):
+    for cand in (corpus("kin_calib"),
+                 corpus("kin_calib")):
         if cand.parent.exists():
             return cand
     return Path("kin_calib")

@@ -20,6 +20,10 @@
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import os
@@ -34,8 +38,8 @@ import calib_channel as cc  # noqa: E402
 # 没有 get_pose）—— 别改回 D:\roboguide-mcp\server.py，那是 T-01 实测的接口错位根源。
 MCP_SERVER = os.environ.get("RGX_MCP_SERVER") or r"D:\roboguide-mcp\roboguide-mcp-t01\server.py"
 MCP_SERVER_DIR = str(Path(MCP_SERVER).parent)
-SAMPLES = Path(r"D:\roboguide-rust-data\kin_calib\g13x_fit_input.jsonl")
-OUT_DIR = Path(r"D:\roboguide-rust-data\kin_calib")
+SAMPLES = corpus("kin_calib/g13x_fit_input.jsonl")
+OUT_DIR = corpus("kin_calib")
 
 # 5 姿：腕部大角 ×2 + J2/J3 组合 ×2 + J1 大角 ×1（判据要求的覆盖面）。
 # ⚠ 用**控制器已注册**的名字（12-01 实测：UD1 里 4 位序号的新件没被注册成程序，

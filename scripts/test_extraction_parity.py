@@ -28,6 +28,7 @@
 ⚠ 需要 `bulk280l_all_clean.jsonl`（数据真源，`D:\\roboguide-rust-data\\kin_calib\\`，
 **不入库**）。文件不在就**非零退出**——不许静默跳过（假通过比没有更糟）。
 """
+
 from __future__ import annotations
 
 import sys as _sys
@@ -35,6 +36,9 @@ if hasattr(_sys.stdout, "reconfigure"):
     _sys.stdout.reconfigure(errors="replace")
     _sys.stderr.reconfigure(errors="replace")
 
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 
 import argparse
 import importlib.util
@@ -53,8 +57,8 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 # 数据真源（不入库）；两个候选路径覆盖 WSL 与 Windows 两种跑法。
-DATA = Path("/mnt/d/roboguide-rust-data/kin_calib/bulk280l_all_clean.jsonl")
-ALT_DATA = Path(r"D:\roboguide-rust-data\kin_calib\bulk280l_all_clean.jsonl")
+DATA = corpus("kin_calib/bulk280l_all_clean.jsonl")
+ALT_DATA = DATA  # 旧 WSL 挂载点形式已收口到 RGX_CORPUS_DIR
 
 #: 抽层前的基线版本。**从 git 取**而不是留一份 /tmp 快照：
 #: - `/tmp` 在 Windows Python 下被解析成 `C:\tmp`（实测踩到，路径根本不存在）；

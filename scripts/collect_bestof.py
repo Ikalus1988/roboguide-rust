@@ -19,6 +19,10 @@ RGXMOVE4 J1=J2=J3=10 | RGXMOVE5 J1=20. FULL = key joints within 2deg.
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import shutil
@@ -29,7 +33,7 @@ from pathlib import Path
 
 RGMCP = Path(r"D:\roboguide-mcp")
 SAMPLE = Path(r"D:\roboguide-rust") / "scripts" / "sample_cycle.py"
-DATA = Path(r"D:\roboguide-rust-data\golden_raw")
+DATA = corpus("golden_raw")
 ATTEMPT = DATA / "attempt"
 
 TARGETS: dict[str, dict[int, float]] = {

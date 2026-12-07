@@ -22,6 +22,10 @@ Usage:
 输出真源目录 `D:\\roboguide-rust-data\\kin_calib\\`（数据不入库，数据政策）。
 """
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import math
@@ -39,7 +43,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-OUT_DIR = Path(r"D:\roboguide-rust-data\kin_calib")
+OUT_DIR = corpus("kin_calib")
 
 # 与 S4 数据集同一批 id（kin_calib_sample.py 的 POSES 子集），覆盖：
 # 零位锚点 / J2 单轴 / J3 单轴（矛盾现场）/ J4 过 TCP / J2×J3 耦合。
