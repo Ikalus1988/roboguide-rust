@@ -17,8 +17,13 @@
 ## 二、发版检查单（v0.1.0 起执行）
 
 1. 版本号 bump：只改 `workspace.package.version` 一处，新增 `docs/release-notes/v{X.Y.Z}.md`
-2. **`pwsh scripts/release-gate.ps1` 全绿**——对应当前阶段的门禁层，红了不可发版
-3. 产物交付：固定名 `rgx.exe` + SHA256 与 `target/release/` 比对 + `--version` 冒烟
+2. **门禁全绿**——`bash scripts/gate.sh`（Unix/WSL）与 `pwsh scripts/release-gate.ps1`（Windows）
+   调的是**同一份** `scripts/gate_core.py`，判据只有一份；红了不可发版。
+   ⚠ 无真源语料的机器只能得到 `PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`：**SKIP ≠ PASS**。
+3. 产物交付：固定名 `rgx`（Windows 为 `rgx.exe`）+ SHA256 实测校验 + `--version` 冒烟。
+   **产物位置不看写死的 `target/release`**：门禁侧真源是 `gate_core.py::_rgx_release_bin()`
+   （`RGX_RELEASE_BIN` > `CARGO_TARGET_DIR/release` > 仓内 `target/release`）；
+   打包脚本不重写这套决议，而是 **`cargo build --message-format=json` 让 cargo 自己报可执行文件路径**。
 4. GitHub Release：tag `v{X.Y.Z}` → 传 zip + SHA256SUMS + release notes
 5. 发版后自检：从 Release 页下载 zip，解压跑 `--version`，核对 hash 与版本号
    （防"下载页=旧窗旧代码"，先验产物再答疑，不一致先换 exe）
@@ -39,3 +44,20 @@
 - 版本纪律：0.x 期间 minor = breaking（Cargo 约定），README 声明
 - 分支/提交：单人+AI 流水线，沿用 Decompile-pcode 的 PR squash 制或直接 push main；
   修 bug 按修复批次独立 commit，不攒大提交
+
+## 五、两个发包入口与「已知未对齐」
+
+| 入口 | 平台 | 产物集合 | 门禁 |
+|---|---|---|---|
+| `pwsh scripts/package-release.ps1` | Windows | `rgx.exe` + **`rgx-gui.exe`** + `rgx-v<ver>-win-x64.zip` + `SHA256SUMS` | 默认跑 `release-gate.ps1`（同 `gate_core.py`） |
+| `bash scripts/package-release.sh` | Linux / macOS / WSL | `rgx` + `rgx-v<ver>-<os>-<arch>.tar.gz` + `SHA256SUMS`（**默认不含 `rgx-gui`**，`--with-gui` 才含） | 默认跑 `gate.sh`（同一份判据） |
+
+**产物集合不一致是已知未对齐，不是 bug**：ps1 侧无条件构建 `rgx-gui`（`--features workbench`，
+即 Bevy），在没有 ALSA/无显示环境的 Linux 上会直接失败 ⇒ sh 侧默认**不拉** workbench，需要时显式 `--with-gui`。
+要对齐两个入口的产物集合，必须同时动 Windows 发版面（另开一条，不混进本线）。
+
+两边都守同一条铁律：**能力指纹自检不过就不许发**（`rgx --version` 版本号对得上、命令/工具真的在产物里）。
+sh 侧的指纹清单是 `emit ls` / `validate-chunk` / `check` + `rgx mcp` 的 `emit_ls` / `check_program` / `validate_chunk`
+⇒ 任一缺项时脚本会打 `FINGERPRINT FAILED` 并以非 0 退出（`dist/` 可以生成，但**不许发**）。
+
+`dist/` 已在 `.gitignore`（`/dist`）；打包产物**永不入库**，对外分发走 GitHub Release。

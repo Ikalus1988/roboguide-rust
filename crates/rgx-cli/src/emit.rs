@@ -29,12 +29,15 @@ const USAGE: &str = "usage: rgx emit ls <moves.json> --name <PROG> [--out <file.
     [--comment <ascii>] [--joint-speed <100%|200mm/sec|0.5sec>] [--config '<N U T, 0, 0, 0>'] \
     [--positions-to-pr] [--pr-table-out <path>] [--json]";
 
-/// 两条固定 `notes[]`：交付顶格与 END 语义。**不许省**（否则使用方会以为「能跑」）。
-const NOTES: [&str; 2] = [
+/// 三条固定 `notes[]`。**不许省**（否则使用方会以为「能跑」或「姿态是我要的」）。
+const NOTES: [&str; 3] = [
     "ASCII 装载器注册的程序 RUN 即 ABORTED（F90③，3 次复现）⇒ 只有原生 .TP 能跑运动 ⇒ \
      本工具交付顶格是「可编译 + 可注册 + 可离线校验」，不是「能跑」。",
     "默认单程：END 收尾 ⇒ 程序跑完 ABORTED，这是控制器语义不是 bug；\
      循环形态（LBL/JMP）尚未实现，且需控制器窗口验证。",
+    "moves.json 中未指定姿态角（W/P/R）的笛卡尔点会按 0,0,0 写入（这是 moves.json 既有\
+     解析语义，不是本工具引入）：姿态角决定工具朝向，若与实际不一致请在 moves.json 里\
+     显式写出 w/p/r。",
 ];
 
 /// 命令行选项（MCP 侧复用同一份字段语义）。
@@ -101,7 +104,6 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     }
 }
-
 fn parse_args(args: &[&str]) -> Result<Opts, String> {
     let mut opts = Opts::default();
     let mut i = 0usize;
@@ -192,14 +194,37 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
     Ok(opts)
 }
 
+/// 输出：`--json` 打摘要；落了盘就只打「notes/warn」；否则 stdout 打 `.ls` 正文，
+/// 而 notes/warn 走 **stderr**（不能污染程序正文：`rgx emit ls … > x.ls` 必须得到纯 .ls）。
 fn emit_stdout(out: &EmitOutput, opts: &Opts) {
     if opts.json {
-        let summary = summary_json(out, opts);
-        println!("{summary}");
+        println!("{}", summary_json(out, opts));
         return;
     }
-    let text = String::from_utf8_lossy(&out.ls);
-    print!("{text}");
+    match opts.out {
+        Some(_) => report_notes(out, false),
+        None => {
+            print!("{}", String::from_utf8_lossy(&out.ls));
+            report_notes(out, true);
+        }
+    }
+}
+
+/// 把 `warn[]` 与 `notes[]` 打到人看得到的地方（`to_stderr` 时走 stderr）。
+fn report_notes(out: &EmitOutput, to_stderr: bool) {
+    let mut lines: Vec<String> = Vec::new();
+    for w in &out.warnings {
+        lines.push(format!("warn: {w}"));
+    }
+    for n in NOTES {
+        lines.push(format!("note: {n}"));
+    }
+    let text = lines.join("\n");
+    if to_stderr {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
 }
 
 fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {

@@ -296,6 +296,64 @@ fn positions_to_pr_emits_table() {
     assert!(va.contains("J1 = "), "关节块角度即度：{va}");
 }
 
+#[test]
+fn pose_zero_note_is_visible_in_json_and_text() {
+    let dir = tmp_dir("pose_note");
+    let out = dir.join("RGXDEMO01.ls");
+    let out_s = out.to_str().expect("utf8");
+    let input = fixture("moves_synth.json");
+
+    // `--json` 的 notes 里必须有「姿态角」与「0,0,0」两个关键词（防被误删）。
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
+    let notes = v["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter_map(|n| n.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(notes.contains("姿态角"), "{notes}");
+    assert!(notes.contains("0,0,0"), "{notes}");
+
+    // 落盘模式：notes 打在 stdout（人能看见）。
+    let (code, stdout, stderr) = emit_ok_into(&input, out_s);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(
+        stdout.contains("姿态角"),
+        "落盘后 stdout 应带 note：{stdout}"
+    );
+
+    // 不落盘：stdout 是纯 .ls，notes 走 stderr（不污染程序正文）。
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.starts_with("/PROG  RGXDEMO01\r\n"), "{stdout}");
+    assert!(stderr.contains("姿态角"), "{stderr}");
+    assert!(!stdout.contains("姿态角"), "note 不能混进程序正文");
+}
+
 /// B3 接上 mcp.rs 后才会出现 emit_ls 工具；先 ignore，别让红测试卡 CI。
 #[test]
 #[ignore = "等 B3 把 emit_ls 注册进 mcp.rs 的 tools/list"]
