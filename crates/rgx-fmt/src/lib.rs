@@ -5,6 +5,7 @@
 //! kconvars 文本输出（`.sv`）。
 
 pub mod coverage;
+pub mod emit;
 pub mod ls;
 pub mod sv;
 pub mod tp;
