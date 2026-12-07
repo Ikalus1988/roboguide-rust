@@ -198,6 +198,7 @@ pub struct EmitPoint {
     ///
     /// 为什么不让写面自己算：`CONFIG`（`F/N`·`U/D`·`T/B`）是 IK 解支语义，
     /// 写面没有运动学（零依赖）⇒ 编不出正确值，编错就是「能装载但跑到别的姿态」。
+    /// ⇒ 口径是「**给了就原样写；没给就不写且返回 warning**」，不代编。
     pub config: Option<String>,
 }
 
@@ -635,14 +636,23 @@ fn render_motion_line(mi: usize, m: &MotionStmt, req: &EmitRequest) -> Result<St
         }
     }
     // 帧号（运动行的 UF/UT 由 /POS 记录承载；这里只记录引用）。
+    // 圆弧中点行（`C P[via]`）**不能带尾部 `    ;`**：读面把「速度/终止都空」当圆弧
+    // 中点的识别条件，尾部冒号会让速度变成 `Other(";")`，于是 `rgx check` 判
+    // 「未识别的终止类型」（实测）。`tests/fixtures/program_synth.ls:3` 就是无 `;` 的写法。
+    if via_line {
+        return Ok(format!("{:>4}:  {body}", mi + 1));
+    }
     Ok(format!("{:>4}:  {body}    ;", mi + 1))
 }
 
 /// 一个 `/POS` 块的文本（不含结尾换行）。
 ///
 /// 关节块：`GP1:` + `UF/UT` + `J1..J6`（**度**、3 位小数、`J1 = ` 带空格），
-/// **绝不写 `CONFIG`**（`ASBN-082`）。笛卡尔块：`GP1:` + `UF/UT` + 可选
-/// `CONFIG` + `X/Y/Z/W/P/R`。
+/// **绝不写 `CONFIG`**（`ASBN-082`）。
+///
+/// 笛卡尔块：`GP1:` + `UF/UT` + 可选 `CONFIG` + `X/Y/Z/W/P/R`；口径是
+/// 「**给了 CONFIG 就原样写；没给就不写且必须带 warning**」——写面无运动学，
+/// 代编解支会把机器人送到同一姿态的另一个关节解上。
 pub fn render_position_block(p: &EmitPoint) -> String {
     let mut s = String::new();
     let name = p
@@ -818,9 +828,14 @@ mod tests {
         let mut req = cartesian_req();
         req.points[0].config = Some("N U T, 0, 0, 0".to_string());
         let out = render(&req).expect("render");
-        let text = String::from_utf8(out.ls).expect("ascii");
+        let text = String::from_utf8(out.ls.clone()).expect("ascii");
+        // 真的断言输出里有那一行（不是只断言「请求里填了」）。
         assert!(text.contains("CONFIG : 'N U T, 0, 0, 0',"), "{text}");
-        assert!(req.points[0].config.is_some());
+        let parsed = crate::ls::LsFile::parse_bytes(&out.ls).expect("parse");
+        assert_eq!(
+            parsed.positions[0].config, "N U T, 0, 0, 0",
+            "CONFIG 必须能被读回"
+        );
     }
 
     #[test]
@@ -1204,6 +1219,78 @@ mod tests {
     }
 
     #[test]
+    fn l_or_c_missing_speed_is_rejected() {
+        // L 段空速度：不许渲染出「无速度运动行」。
+        let mut req = cartesian_req();
+        req.motions[0].speed = Speed::Other(String::new());
+        assert!(matches!(render(&req), Err(EmitError::UnrenderableSpeed(_))));
+        // C 段（非中点行，2 个引用）空速度：同样拒绝。
+        let mut req = cartesian_req();
+        req.points.push(EmitPoint::cartesian(
+            2,
+            [415.0, 50.0, 115.0, -180.0, -90.0, 0.0],
+        ));
+        req.motions[0].motion = MotionType::Circle;
+        req.motions[0].speed = Speed::Other(String::new());
+        req.motions[0].pos_refs = vec![
+            PosRef {
+                reg: false,
+                index: 1,
+            },
+            PosRef {
+                reg: false,
+                index: 2,
+            },
+        ];
+        assert!(matches!(render(&req), Err(EmitError::UnrenderableSpeed(_))));
+    }
+
+    #[test]
+    fn circle_midpoint_branch_is_narrow() {
+        // 唯一合法：Circle + 单引用 + 速度与终止都空（圆弧中点行）。
+        let mut ok = cartesian_req();
+        ok.motions[0].motion = MotionType::Circle;
+        ok.motions[0].speed = Speed::Other(String::new());
+        ok.motions[0].termination = Termination::Other(String::new());
+        assert!(render(&ok).is_ok(), "圆弧中点行应当允许双空");
+
+        // 同组合但终止非空 ⇒ 不是中点行 ⇒ 拒绝。
+        let mut bad = ok.clone();
+        bad.motions[0].termination = Termination::Fine;
+        assert!(matches!(render(&bad), Err(EmitError::UnrenderableSpeed(_))));
+
+        // 双空用在 J 段 ⇒ 拒绝（后门不许被别的形态用上）。
+        let mut joint = joint_req();
+        joint.motions[0].speed = Speed::Other(String::new());
+        joint.motions[0].termination = Termination::Other(String::new());
+        assert!(matches!(
+            render(&joint),
+            Err(EmitError::MissingJointSpeed { motion: 0 })
+        ));
+
+        // Circle 但 2 个引用 + 双空 ⇒ 拒绝（中点行必须恰好 1 个引用）。
+        let mut two = cartesian_req();
+        two.points.push(EmitPoint::cartesian(
+            2,
+            [415.0, 50.0, 115.0, -180.0, -90.0, 0.0],
+        ));
+        two.motions[0].motion = MotionType::Circle;
+        two.motions[0].speed = Speed::Other(String::new());
+        two.motions[0].termination = Termination::Other(String::new());
+        two.motions[0].pos_refs = vec![
+            PosRef {
+                reg: false,
+                index: 1,
+            },
+            PosRef {
+                reg: false,
+                index: 2,
+            },
+        ];
+        assert!(matches!(render(&two), Err(EmitError::UnrenderableSpeed(_))));
+    }
+
+    #[test]
     fn circle_via_line_carries_no_speed() {
         let mut req = cartesian_req();
         req.points.push(EmitPoint::cartesian(
@@ -1230,7 +1317,9 @@ mod tests {
         ];
         let out = render(&req).expect("render");
         let text = String::from_utf8(out.ls.clone()).expect("ascii");
-        assert!(text.contains("C P[2]    ;"), "{text}");
+        // 中点行不许带尾部 `    ;`（否则速度会被读成 Other(";")，check 判终止类型未知）。
+        assert!(text.contains("C P[2]\r\n"), "中点行应无 `;`：{text}");
+        assert!(!text.contains("C P[2]    ;"), "中点行不许带 `;`：{text}");
         assert!(text.contains("C P[3] 100mm/sec FINE"), "{text}");
     }
 }
