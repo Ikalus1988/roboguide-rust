@@ -141,9 +141,21 @@ def _cargo(*args: str) -> int:
 
 
 def _rgx_release_bin() -> Path:
+    """定位 release 产物：RGX_RELEASE_BIN > CARGO_TARGET_DIR > REPO/target。
+
+    CARGO_TARGET_DIR 必须支持 —— 本仓铁律把产物放仓外（仓内 target 一次全量
+    4.3G，C 盘曾只剩 3G）；旧版只拼 REPO/target/release，在正确用法下必然找不到
+    ⇒ artifact smoke 门恒 FAIL。找不到时必须 FAIL（见 gate_artifact_smoke 的
+    missing 文案），绝不允许静默回落成 PASS。
+    """
     exe = "rgx.exe" if os.name == "nt" else "rgx"
     env = os.environ.get("RGX_RELEASE_BIN")
-    return Path(env) if env else REPO / "target" / "release" / exe
+    if env:
+        return Path(env)
+    target = os.environ.get("CARGO_TARGET_DIR")
+    if target:
+        return Path(target) / "release" / exe
+    return REPO / "target" / "release" / exe
 
 
 def gate_fmt() -> int:
