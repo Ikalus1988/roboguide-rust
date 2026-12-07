@@ -14,6 +14,23 @@
 //! - 结果按「节序号对」去重汇总，附第一次撞上的采样序号与接触对数，便于回查。
 //! - 网格缺失的节直接跳过，并在 [`SelfCollisionReport::missing_links`] 里点名
 //!   （「没做」和「没撞」必须能区分开）。
+//!
+//! ## 「看得到机器人动」这条链
+//!
+//! 1. 网格与绑定：`crate::gltf::bind_gltf_scene` 把 glTF 节点烘成 [`LinkMesh`]
+//!    （网格进连杆坐标系，`local` 为单位阵）；STL/OBJ 则用 [`LinkMesh::with_local`]
+//!    显式给本地摆放。
+//! 2. 关节角 → 帧：由 `rgx-kin` 算（本库不依赖它，也不需要依赖）。
+//! 3. 帧 → 世界顶点：[`place_links`] / [`RobotMesh::place`]，产出 [`Placement`]，
+//!    每节一块 `PlacedLink { world, vertices }`，顶点可直接上传 GPU。
+//!
+//! 还有一条更短的路：模型本身的节点层级就是连杆链时，用 `crate::gltf::GltfRig`
+//! 把**关节角直接**变成各节点世界变换与顶点（`place_all` / `place_bound`），
+//! 不经过 `rgx-kin` 的帧——两条路算的不是同一个量：这里是**场景图关节**，
+//! 那里是机器人 FK 帧。选哪条取决于模型有没有把连杆链写成节点层级。
+//!
+//! 这条链上**没有任何一环需要非刚体变换**：glTF 的 `scale` 在绑定时就烘进顶点（见
+//! `crate::gltf::GltfScene::node_mesh`），所以这里的 `world` 始终是 [`Transform`]。
 
 use std::collections::BTreeMap;
 
@@ -119,6 +136,11 @@ impl RobotMesh {
         RobotMesh { links, bvhs }
     }
 
+    /// 单帧摆放（窗口/渲染路径：不建 BVH、只算世界变换与世界系顶点）。
+    pub fn place(&self, frames: &[[[f64; 4]; 4]]) -> Result<Placement, GeomError> {
+        place_links(&self.links, frames)
+    }
+
     /// 在一串采样的**逐节帧**下做自碰撞。
     ///
     /// `chains[s]` = 第 `s` 个采样的 `rgx_kin::fk::Chain::frames`（每个元素是一节的
@@ -196,6 +218,67 @@ impl RobotMesh {
     }
 }
 
+/// 一个连杆在给定 FK 帧下的**世界摆放**（窗口/渲染要用它：网格顶点直接可上传 GPU）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedLink {
+    /// 节序号（`rgx_kin::fk::Chain::frames` 下标）。
+    pub link_index: usize,
+    /// `world = FK 帧 ∘ LinkMesh.local`。
+    pub world: Transform,
+    /// 世界系顶点（已施加 `world`；顺序与网格顶点表一致）。
+    pub vertices: Vec<[f64; 3]>,
+}
+
+impl PlacedLink {
+    /// 世界系顶点转 `f32`（渲染管线惯例）。
+    pub fn vertices_f32(&self) -> Vec<[f32; 3]> {
+        self.vertices
+            .iter()
+            .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+            .collect()
+    }
+}
+
+/// 一次摆放的结果（含「有几节因为帧不够而没摆放」——「没算」要和「算了」分开）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placement {
+    /// 成功摆放的连杆（顺序与 `links` 一致）。
+    pub links: Vec<PlacedLink>,
+    /// 帧不足以覆盖某个连杆的次数。
+    pub frames_missing_link: usize,
+}
+
+/// 用一串 `rgx-kin` 帧摆放连杆（不建 BVH 的轻量路径：窗口每帧都要摆，别为它造 BVH）。
+///
+/// 这是任务 B 的「变换应用」半边：关节角 → FK 帧 由 `rgx-kin` 算（`rgx-kin` 不依赖
+/// `rgx-geom`，本库也不反向依赖它），本函数只做 `world = 帧[link_index] ∘ local`。
+pub fn place_links(links: &[LinkMesh], frames: &[[[f64; 4]; 4]]) -> Result<Placement, GeomError> {
+    let mut placed: Vec<PlacedLink> = Vec::with_capacity(links.len());
+    let mut frames_missing_link = 0usize;
+    for link in links {
+        let Some(frame) = frames.get(link.link_index) else {
+            frames_missing_link += 1;
+            continue;
+        };
+        let world = frame_to_transform(frame)?.compose(&link.local);
+        let vertices: Vec<[f64; 3]> = link
+            .mesh
+            .vertices()
+            .iter()
+            .map(|v| world.apply_point(*v))
+            .collect();
+        placed.push(PlacedLink {
+            link_index: link.link_index,
+            world,
+            vertices,
+        });
+    }
+    Ok(Placement {
+        links: placed,
+        frames_missing_link,
+    })
+}
+
 /// 相邻节：序号相差 1（关节两端本来就接触）。
 fn adjacent(a: usize, b: usize) -> bool {
     a.abs_diff(b) == 1
@@ -271,6 +354,19 @@ mod tests {
         m[0][3] = t[0];
         m[1][3] = t[1];
         m[2][3] = t[2];
+        m
+    }
+
+    /// 带旋转的帧（4×4 行主序，与 `rgx-kin` 口径一致）。
+    fn frame_with_rotation(rotation: [[f64; 3]; 3], t: [f64; 3]) -> [[f64; 4]; 4] {
+        let mut m = [[0.0f64; 4]; 4];
+        for (i, row) in m.iter_mut().enumerate().take(3) {
+            for (j, cell) in row.iter_mut().enumerate().take(3) {
+                *cell = rotation[i][j];
+            }
+            row[3] = t[i];
+        }
+        m[3][3] = 1.0;
         m
     }
 
@@ -462,5 +558,70 @@ mod tests {
             .check(&[chain(&at_origin())], SelfCollisionOptions::default())
             .expect("check");
         assert!(report.is_clear(), "{report:?}");
+    }
+
+    #[test]
+    fn place_moves_vertices_with_the_fk_frame() {
+        // 任务 B 的可机器判核心：`world = 帧 ∘ local`，顶点跟着世界变换走。
+        let links = vec![link_from_soup(1, &box_tris(0.0, 100.0)).expect("link")];
+        let identity = place_links(&links, &chain(&[[0.0; 3], [0.0; 3]])).expect("place");
+        assert_eq!(identity.frames_missing_link, 0);
+        assert_eq!(identity.links.len(), 1);
+        assert_eq!(identity.links[0].world, Transform::identity());
+        assert_eq!(identity.links[0].vertices, links[0].mesh.vertices());
+
+        // 第 1 节平移 1000mm ⇒ 所有顶点跟着走（不是只有「变换对象」变了）
+        let moved = place_links(&links, &chain(&[[0.0; 3], [1000.0, 0.0, 0.0]])).expect("place");
+        let world = moved.links[0].world;
+        assert_eq!(world.translation, [1000.0, 0.0, 0.0]);
+        assert_eq!(
+            moved.links[0].vertices.len(),
+            links[0].mesh.vertices().len()
+        );
+        for (p, q) in moved.links[0]
+            .vertices
+            .iter()
+            .zip(links[0].mesh.vertices().iter())
+        {
+            assert!((p[0] - (q[0] + 1000.0)).abs() < 1e-12, "{p:?} vs {q:?}");
+            assert_eq!(p[1], q[1]);
+            assert_eq!(p[2], q[2]);
+        }
+        // f32 通道也要真的能用（渲染惯例）
+        let f32_vertices = moved.links[0].vertices_f32();
+        assert_eq!(f32_vertices.len(), moved.links[0].vertices.len());
+        assert!(f32_vertices.iter().all(|v| v[0] >= 1000.0 - 1e-3));
+    }
+
+    #[test]
+    fn place_composes_frame_with_link_local() {
+        // local 是「网格在该节坐标系里的摆放」，帧是「该节在世界里的位姿」
+        let local = Transform::from_translation([0.0, 50.0, 0.0]).expect("t");
+        let links = vec![LinkMesh::with_local(0, soup(&box_tris(0.0, 10.0)), local)];
+        // 帧：绕 Z 转 90° 后平移到 (100, 0, 0) —— 手工构造，不靠其它模块
+        let quarter =
+            Transform::from_axis_angle([0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).expect("r");
+        let frame = frame_with_rotation(quarter.rotation, [100.0, 0.0, 0.0]);
+        let placed = place_links(&links, &[frame]).expect("place");
+        // local 平移 (0,50,0) 在转 90° 后变成 (-50,0,0) ⇒ 世界 (50,0,0)
+        let origin = placed.links[0].world.apply_point([0.0, 0.0, 0.0]);
+        assert!((origin[0] - 50.0).abs() < 1e-12, "{origin:?}");
+        assert!(origin[1].abs() < 1e-12, "{origin:?}");
+        // 网格里的点也必须落在同一位置：拿网格顶点 0（0,0,0 本地）验证
+        let p = placed.links[0].vertices[0];
+        assert!((p[0] - 50.0).abs() < 1e-12, "{p:?}");
+        assert!(p[1].abs() < 1e-12, "{p:?}");
+    }
+
+    #[test]
+    fn place_reports_missing_frames_instead_of_inventing_a_pose() {
+        let robot = RobotMesh::new(vec![
+            link_from_soup(0, &box_tris(0.0, 10.0)).expect("a"),
+            link_from_soup(3, &box_tris(500.0, 510.0)).expect("b"),
+        ]);
+        let placed = robot.place(&chain(&[[0.0; 3], [0.0; 3]])).expect("place");
+        assert_eq!(placed.links.len(), 1, "第 3 节缺帧就不能凭空摆一个");
+        assert_eq!(placed.links[0].link_index, 0);
+        assert_eq!(placed.frames_missing_link, 1);
     }
 }

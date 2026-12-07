@@ -28,12 +28,20 @@
 //! `gap = 0` 退化为接触/穿透判定（含点/边相触）。
 //! 1mm 边界用例按此裁定：0.999mm → 碰撞；恰好 1.0mm → 不碰撞；1.001mm → 不碰撞。
 //!
-//! # 网格导入（STL / OBJ）
+//! # 网格导入（STL / OBJ / glTF / GLB）
 //!
 //! 真实工位数据是 STL/OBJ（ROBOGUIDE 能直接导出连杆实体），见 [`import`]：
 //! 二进制/ASCII STL 自动判别 + 长度交叉校验，OBJ 支持 `v`/`f`（含 `v/vt/vn` 与多边形扇形
 //! 三角化）。退化三角形默认报错、显式 `drop_degenerate` 才丢并**如实报告丢弃数量**；
 //! 单位不做任何换算（调用方负责缩放）。
+//!
+//! 「机器人动起来」需要的**节点图**走 [`gltf`]（glTF 2.0 / GLB，最小解析器、零新增依赖）：
+//! 节点层级 + 每节点网格 + `matrix`/TRS 变换，另加两层绑定：
+//! [`gltf::bind_gltf_scene`]（节点 → 连杆节，静止姿态/碰撞用）与
+//! [`gltf::GltfRig`]（节点 → 关节轴，`joints[]` 直接驱动显示）。
+//! 关节角 → 世界变换在这里只是**场景图乘法**；机器人运动学（程序/位姿 → 关节角）仍由
+//! `rgx-kin` 负责，本 crate 不反向依赖它。
+//! 明确不支持的项（材质/动画/骨骼/压缩）在模块文档里逐条列清，且**坏输入不静默兜底**。
 //!
 //! # 本体自碰撞（连杆 ↔ 关节绑定）
 //!
@@ -49,6 +57,7 @@
 pub mod aabb;
 pub mod bvh;
 pub mod collide;
+pub mod gltf;
 pub mod import;
 pub mod mesh;
 /// **可选后端**（ADR-004 条款①）：只补「最小距离 / 最小平移深度」，判据仍走自研。
@@ -65,11 +74,16 @@ pub use collide::{
     Interference, PlacedMesh, colliding_pairs_exhaustive, colliding_pairs_realtime, interference,
     point_inside,
 };
+pub use gltf::{
+    Affine, BindSpace, GltfImport, GltfJointBinding, GltfLinkBinding, GltfMesh, GltfNode,
+    GltfPrimitive, GltfRig, GltfScene, GltfStats, PlacedNode, bind_gltf_scene, import_gltf_bytes,
+    import_gltf_path,
+};
 pub use import::{ImportError, ImportOptions, Imported, import_obj, import_path, import_stl};
 pub use mesh::TriMesh;
 pub use rig::{
-    LinkMesh, RobotMesh, SelfCollisionOptions, SelfCollisionReport, frame_to_transform,
-    link_from_soup,
+    LinkMesh, PlacedLink, Placement, RobotMesh, SelfCollisionOptions, SelfCollisionReport,
+    frame_to_transform, link_from_soup, place_links,
 };
 pub use transform::Transform;
 

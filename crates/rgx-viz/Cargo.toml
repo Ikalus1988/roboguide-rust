@@ -17,6 +17,15 @@ workbench = ["dep:bevy", "dep:bevy_egui"]
 [dependencies]
 rerun = { version = "=0.43.2", optional = true }
 rgx-drive = { path = "../rgx-drive" }
+# 工作台「机器人模型 + 程序回放」所需（studio 模块，无 feature 门）：
+# - rgx-kin：逐节世界帧（`fk::forward().frames`）与笛卡尔段补关节角（`traj::attach_joints`）。
+#   ⚠ 只读使用：**不是**在窗口里另写一套 FK（同源 = 与 CLI 同一个 crate）。
+# - rgx-geom：STL/OBJ 导入（`import_path`）+ 连杆摆位（`rig::place_links`）。
+# - serde_json：解析 `rgx kin traj --out` 吐出的 JSONL（**只**解析 CLI 的输出格式，
+#   不重写 .ls/moves.json 解析器 —— 那条纪律见 docs/p2-workbench-charter.md §五）。
+rgx-geom = { path = "../rgx-geom" }
+rgx-kin = { path = "../rgx-kin" }
+serde_json = "1"
 # 版本锁（章程附录 A）：bevy_egui 0.43 只认 ^0.20 ⇒ 锁 0.20.1；
 # 下个 bevy minor 出来后按「滞后 1 版」策略单独排期升级。
 bevy = { version = "=0.20.1", optional = true }
@@ -26,6 +35,12 @@ bevy_egui = { version = "=0.43.1", optional = true }
 name = "rgx-replay"
 path = "src/bin/rgx-replay.rs"
 required-features = ["replay"]
+
+# 工作台的无头冒烟（不需 workbench/Bevy）：本机 WSL 无显示器时的唯一可跑证路。
+# 它编译进来的只是 studio 模块（纯 Rust），与 bevy 无关 ⇒ 门禁快层照旧不拉 Bevy。
+[[bin]]
+name = "rgx-studio-selftest"
+path = "src/bin/rgx-studio-selftest.rs"
 
 [[bin]]
 name = "rgx-gui"
