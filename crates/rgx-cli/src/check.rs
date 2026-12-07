@@ -22,22 +22,22 @@ const USAGE: &str = "usage: rgx check <program.ls|moves.json> --model <label|def
     [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] \
     [--assume-seconds d] [--json]";
 
-/// 命令行选项。
-struct CheckOpts {
-    model: Option<String>,
-    robot_mesh: Option<String>,
-    obstacle: Option<String>,
-    tcp_radius: f64,
-    gap: f64,
-    dt_ms: f64,
-    check_adjacent: bool,
-    limits_file: Option<String>,
-    assume_seconds: Option<f64>,
+/// 命令行选项（`pub` 是因为 `rgx mcp` 的 `check_program` 与 CLI 共用同一个 [`run_check`]）。
+pub struct CheckOpts {
+    pub model: Option<String>,
+    pub robot_mesh: Option<String>,
+    pub obstacle: Option<String>,
+    pub tcp_radius: f64,
+    pub gap: f64,
+    pub dt_ms: f64,
+    pub check_adjacent: bool,
+    pub limits_file: Option<String>,
+    pub assume_seconds: Option<f64>,
     /// 控制器回读的 PR 表（`.va` 文本或 JSON）；有它 `J PR[n]` 就能算。
-    pr_table: Option<String>,
+    pub pr_table: Option<String>,
     /// 控制器回读的帧表（`$MNUFRAME`/`$MNUTOOL`）；有它非零 UF/UT 才会被应用。
-    frames: Option<String>,
-    json: bool,
+    pub frames: Option<String>,
+    pub json: bool,
 }
 
 impl Default for CheckOpts {
@@ -61,14 +61,14 @@ impl Default for CheckOpts {
 
 /// 一个检查项的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub enum Status {
     Pass,
     Fail,
     Skipped,
 }
 
 impl Status {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Status::Pass => "PASS",
             Status::Fail => "FAIL",
@@ -78,39 +78,65 @@ impl Status {
 }
 
 /// 可达性检查的结果。
-struct ReachSection {
-    status: Status,
-    total: usize,
-    ok: usize,
-    limit: usize,
-    fail: usize,
-    details: Vec<String>,
-    limits_applied: bool,
-    limits_source: Option<String>,
-    skip_reason: Option<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReachSection {
+    pub status: Status,
+    pub total: usize,
+    pub ok: usize,
+    pub limit: usize,
+    pub fail: usize,
+    pub details: Vec<String>,
+    pub limits_applied: bool,
+    pub limits_source: Option<String>,
+    pub skip_reason: Option<String>,
 }
 
 /// 本体自碰撞的结果。
-struct SelfSection {
-    status: Status,
-    samples: usize,
-    pairs_checked: usize,
-    links_with_mesh: Vec<usize>,
-    missing_links: Vec<usize>,
-    hits: Vec<(usize, usize, usize, String)>,
-    ik_filled: usize,
-    skip_reason: Option<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelfSection {
+    pub status: Status,
+    pub samples: usize,
+    pub pairs_checked: usize,
+    pub links_with_mesh: Vec<usize>,
+    pub missing_links: Vec<usize>,
+    pub hits: Vec<(usize, usize, usize, String)>,
+    pub ik_filled: usize,
+    pub skip_reason: Option<String>,
 }
 
 /// 刀尖（工具）碰撞的结果。
-struct ToolSection {
-    status: Status,
-    samples: usize,
-    violations: Vec<(usize, [f64; 3], String)>,
-    skip_reason: Option<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSection {
+    pub status: Status,
+    pub samples: usize,
+    pub violations: Vec<(usize, [f64; 3], String)>,
+    pub skip_reason: Option<String>,
 }
 
-/// `rgx check <program.ls|moves.json> --model <M> [...]`
+/// 一次程序体检的**纯数据**结果（无 stdout、无退出码）。
+///
+/// 为什么要这个类型：CLI（`rgx check`）与 MCP（`check_program`）必须对同一份输入给出**同一个结论**
+/// （ADR-002 / SOP §11.3「同一口径只留一份实现」）。判据留在 [`run_check`] 里，两边只负责把
+/// [`CheckReport`] 拿去打印或序列化。
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    pub program: String,
+    pub model: String,
+    pub dt_ms: f64,
+    /// `PASS` / `FAIL` / `INCOMPLETE`（三态；没有 `ERR`，用法错是退出码 2）。
+    pub verdict: &'static str,
+    /// 与 `verdict` 配套：0 / 1 / 3。
+    pub exit_code: u8,
+    pub notes: Vec<String>,
+    pub unresolved: Vec<crate::Unresolved>,
+    pub reach: ReachSection,
+    pub self_collision: SelfSection,
+    pub tool_collision: ToolSection,
+    pub failed_sections: Vec<&'static str>,
+    pub skipped_sections: Vec<&'static str>,
+}
+
+/// `rgx check <program.ls|moves.json> --model <M> [...]`（薄壳：解析参数 → run_check → 打印）。
 pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
     let opts = match parse_args(args) {
         Ok(o) => o,
@@ -120,59 +146,50 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(model_spec) = opts.model.clone() else {
-        eprintln!("rgx check 需要 --model（要用 FK/IK 把程序算成位姿）");
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let model = match crate::kin_resolve_model(&model_spec) {
-        Ok(m) => m,
+    match run_check(spec, &opts) {
+        Ok(report) => {
+            print_report(&report, opts.json);
+            ExitCode::from(report.exit_code)
+        }
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
+    }
+}
+
+/// 只算不打印：把体检结果算成 [`CheckReport`]；输入问题一律 `Err`（不产生半份结论）。
+///
+/// 退出码语义不变：0=PASS / 1=FAIL / 2=用法或输入错 / 3=INCOMPLETE（见 [`CheckReport::exit_code`]）。
+pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
+    let Some(model_spec) = opts.model.clone() else {
+        return Err(format!(
+            "rgx check 需要 --model（要用 FK/IK 把程序算成位姿）\n{USAGE}"
+        ));
     };
+    let model = crate::kin_resolve_model(&model_spec)?;
     // PR 表：控制器 `read_reg(n,'PR')` 的原样回读，或等价 JSON。
     // 没有它 ⇒ `J PR[n]` 只能是 unresolved（值在控制器）；有它 ⇒ 与 `P[n]` 等价。
     let prs = match &opts.pr_table {
-        Some(path) => match crate::load_pr_table(std::path::Path::new(path)) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
-        },
+        Some(path) => Some(crate::load_pr_table(std::path::Path::new(path))?),
         None => None,
     };
     // 帧表：非零 UF/UT 的位姿要换算到基座系（语义来自控制器 A/B 实测）。
     let frames = match &opts.frames {
-        Some(path) => match crate::load_frames(std::path::Path::new(path)) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
-        },
+        Some(path) => Some(crate::load_frames(std::path::Path::new(path))?),
         None => None,
     };
-    let (moves, notes, unresolved) = match crate::load_moves_full(
+    let (moves, notes, unresolved) = crate::load_moves_full(
         spec,
         opts.assume_seconds,
         Some(&model),
         prs.as_ref(),
         frames.as_ref(),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-    };
+    )?;
 
     let dt_s = opts.dt_ms / 1000.0;
     if !dt_s.is_finite() || dt_s <= 0.0 {
-        eprintln!("--dt must be a positive number of milliseconds");
-        return ExitCode::from(2);
+        return Err("--dt must be a positive number of milliseconds".to_string());
     }
 
     // ---- 1. 可达性 ----
@@ -181,13 +198,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
         ..ReachOptions::default()
     };
     let limits_source =
-        match crate::reach::apply_limits(&mut reach_opts, &model, opts.limits_file.as_deref()) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
-        };
+        crate::reach::apply_limits(&mut reach_opts, &model, opts.limits_file.as_deref())?;
     let targets = if is_ls(spec) {
         // 有 PR 表就让它也进分母：否则「12/13」的分母是 /POS 记录数，
         // 与运动语句数不对应（`J PR[n]` 没有 /POS 记录）。
@@ -195,13 +206,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
     } else {
         Ok(crate::program::move_targets(&moves, &model))
     };
-    let targets = match targets {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(2);
-        }
-    };
+    let targets = targets?;
     let reach = if targets.is_empty() {
         ReachSection {
             status: Status::Skipped,
@@ -282,19 +287,11 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
     // ---- 采样（本体碰撞与刀尖碰撞共用同一批采样点）----
     let need_samples = opts.robot_mesh.is_some() || opts.obstacle.is_some();
     let samples = if need_samples {
-        match crate::program::sample_program(&model, &moves, dt_s) {
-            Ok(s) => {
-                if s.is_empty() {
-                    eprintln!("no samples to check");
-                    return ExitCode::from(2);
-                }
-                Some(s)
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
+        let s = crate::program::sample_program(&model, &moves, dt_s)?;
+        if s.is_empty() {
+            return Err("no samples to check".to_string());
         }
+        Some(s)
     } else {
         None
     };
@@ -313,23 +310,13 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
         },
         Some(rig_path) => {
             let samples = samples.as_ref().expect("rig 存在时一定采样过");
-            let rig = match crate::selfcheck::load_rig(Path::new(rig_path)) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(2);
-                }
-            };
+            let rig = crate::selfcheck::load_rig(Path::new(rig_path))?;
             let mut chains: Vec<Vec<[[f64; 4]; 4]>> = Vec::new();
             for s in &samples.samples {
                 if let Some(j) = s.joints {
-                    match rgx_kin::fk::forward(&model, &j) {
-                        Ok(c) => chains.push(c.frames),
-                        Err(e) => {
-                            eprintln!("FK failed: {e}");
-                            return ExitCode::from(2);
-                        }
-                    }
+                    let c =
+                        rgx_kin::fk::forward(&model, &j).map_err(|e| format!("FK failed: {e}"))?;
+                    chains.push(c.frames);
                 }
             }
             let robot = RobotMesh::new(
@@ -343,19 +330,15 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
                     })
                     .collect(),
             );
-            let report = match robot.check(
-                &chains,
-                SelfCollisionOptions {
-                    gap: opts.gap,
-                    check_adjacent: opts.check_adjacent,
-                },
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("self-collision failed: {e}");
-                    return ExitCode::from(2);
-                }
-            };
+            let report = robot
+                .check(
+                    &chains,
+                    SelfCollisionOptions {
+                        gap: opts.gap,
+                        check_adjacent: opts.check_adjacent,
+                    },
+                )
+                .map_err(|e| format!("self-collision failed: {e}"))?;
             SelfSection {
                 status: if report.is_clear() {
                     Status::Pass
@@ -387,34 +370,19 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
         },
         Some(obs_path) => {
             let samples = samples.as_ref().expect("obstacle 存在时一定采样过");
-            let (obs_mesh, obs_bvh) = match crate::load_obstacle(Path::new(obs_path)) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let (mk_mesh, mk_bvh) = match crate::tcp_marker(opts.tcp_radius) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(2);
-                }
-            };
+            let (obs_mesh, obs_bvh) = crate::load_obstacle(Path::new(obs_path))?;
+            let (mk_mesh, mk_bvh) = crate::tcp_marker(opts.tcp_radius)?;
             let mut violations = Vec::new();
             let mut checked = 0usize;
             for (i, s) in samples.samples.iter().enumerate() {
                 let Some(p) = s.tcp else { continue };
                 checked += 1;
-                match crate::program::tcp_collision(
+                let hit = crate::program::tcp_collision(
                     &p, &mk_mesh, &mk_bvh, &obs_mesh, &obs_bvh, opts.gap,
-                ) {
-                    Ok(Some(kind)) => violations.push((i, [p.x, p.y, p.z], kind.to_string())),
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("collision check failed: {e}");
-                        return ExitCode::from(2);
-                    }
+                )
+                .map_err(|e| format!("collision check failed: {e}"))?;
+                if let Some(kind) = hit {
+                    violations.push((i, [p.x, p.y, p.z], kind.to_string()));
                 }
             }
             ToolSection {
@@ -457,11 +425,42 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
         _ => 0,
     };
 
-    if opts.json {
+    Ok(CheckReport {
+        program: spec.display().to_string(),
+        model: model.name,
+        dt_ms: opts.dt_ms,
+        verdict,
+        exit_code: exit,
+        notes,
+        unresolved,
+        reach,
+        self_collision: self_sec,
+        tool_collision: tool_sec,
+        failed_sections: failed,
+        skipped_sections: skipped,
+    })
+}
+
+/// 打印一份体检结果（CLI 专属；MCP 的 `check_program` 把 [`CheckReport`] 序列化成 JSON）。
+fn print_report(report: &CheckReport, json_out: bool) {
+    let program = &report.program;
+    let model = &report.model;
+    let dt_ms = report.dt_ms;
+    let verdict = report.verdict;
+    let exit = report.exit_code;
+    let notes = &report.notes;
+    let unresolved = &report.unresolved;
+    let reach = &report.reach;
+    let self_sec = &report.self_collision;
+    let tool_sec = &report.tool_collision;
+    let failed = &report.failed_sections;
+    let skipped = &report.skipped_sections;
+
+    if json_out {
         let out = serde_json::json!({
-            "program": spec.display().to_string(),
-            "model": model.name,
-            "dt_ms": opts.dt_ms,
+            "program": program,
+            "model": model,
+            "dt_ms": dt_ms,
             "verdict": verdict,
             "exit_code": exit,
             "calibrated": false,
@@ -478,9 +477,9 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
                     "limit": reach.limit,
                     "fail": reach.fail,
                     "limits_applied": reach.limits_applied,
-                    "limits_source": reach.limits_source,
-                    "skip_reason": reach.skip_reason,
-                    "details": reach.details,
+                    "limits_source": &reach.limits_source,
+                    "skip_reason": &reach.skip_reason,
+                    "details": &reach.details,
                 },
                 "self_collision": {
                     "status": self_sec.status.as_str(),
@@ -489,7 +488,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
                     "links_with_mesh": self_sec.links_with_mesh,
                     "missing_links": self_sec.missing_links,
                     "ik_filled_samples": self_sec.ik_filled,
-                    "skip_reason": self_sec.skip_reason,
+                    "skip_reason": &self_sec.skip_reason,
                     "hits": self_sec.hits.iter().map(|(a, b, n, kind)| serde_json::json!({
                         "a_link": a, "b_link": b, "samples": n, "first_kind": kind
                     })).collect::<Vec<_>>(),
@@ -498,7 +497,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
                     "status": tool_sec.status.as_str(),
                     "samples": tool_sec.samples,
                     "violation_count": tool_sec.violations.len(),
-                    "skip_reason": tool_sec.skip_reason,
+                    "skip_reason": &tool_sec.skip_reason,
                     "violations": tool_sec.violations.iter().map(|(i, p, kind)| serde_json::json!({
                         "sample": i, "tcp": p, "kind": kind
                     })).collect::<Vec<_>>(),
@@ -511,9 +510,7 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
     } else {
         println!(
             "check: program={} model={} dt={:.0}ms",
-            spec.display(),
-            model.name,
-            opts.dt_ms
+            program, model, dt_ms
         );
         println!("──────── 程序体检 ─────────────────────────");
         // 可达性
@@ -599,13 +596,11 @@ pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
             ),
             _ => println!("结论      PASS（三项检查都跑过且通过）"),
         }
-        for n in &notes {
+        for n in notes {
             println!("note: {n}");
         }
         println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 结论只在这套运动学下成立");
     }
-
-    ExitCode::from(exit)
 }
 
 /// `.ls` 输入？（moves.json 输入走运动指令取点）
