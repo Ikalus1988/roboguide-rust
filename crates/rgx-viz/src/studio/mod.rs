@@ -27,22 +27,34 @@
 //!
 //! ## 明确没做的
 //!
-//! - 实体网格渲染（Bevy `Mesh3d`）：本版用 **Gizmos 线框**（真三角面边，不是伪 3D）。
-//!   理由：`Mesh3d`/`Mesh::new` 的 Bevy 0.20 API 无法在本机编译验证，而线框用的是
-//!   `rgx-gui.rs` 里**已经跑过**的那套 Gizmos 调用。
+//! - 窗口内的**实体网格**渲染（Bevy `Mesh3d`）：本版窗口用 **Gizmos 线框**（真三角面边，
+//!   不是伪 3D）。理由：`Mesh3d`/`Mesh::new` 的 Bevy 0.20 API 无法在本机编译验证，
+//!   而线框用的是 `rgx-gui.rs` 里**已经跑过**的那套 Gizmos 调用。
 //! - glTF/GLB：等 `rgx-geom` 的 gltf 分支落地（`import_path` 会自动多吃一种后缀）。
+//!
+//! ## 可断言的图像证据（[`raster`] + [`camera`]）
+//!
+//! 本机无显示器 ⇒ 「窗口长什么样」永远无法截图自证。所以另带一套**纯 CPU 软光栅**：
+//! 世界三角面 → z-buffer → 480×360 RGBA → **PPM 文件**。它不替窗口渲染（差异见
+//! [`raster`] 模块头），只把「能看见」降级成机器可判的数字（非背景像素数、两帧差异）。
 
+pub mod camera;
 pub mod edit;
+pub mod math;
 pub mod model;
 pub mod playback;
+pub mod raster;
 pub mod scene;
 pub mod selftest;
 pub mod studio;
 pub mod traj;
 
+pub use camera::Camera;
 pub use edit::{PointRow, PointTable};
+pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};
 pub use playback::Playback;
+pub use raster::Image;
 pub use scene::{Frame, frame_of};
 pub use studio::Studio;
 pub use traj::Traj;

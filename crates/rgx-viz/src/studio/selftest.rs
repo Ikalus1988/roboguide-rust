@@ -8,10 +8,14 @@
 //! | 2 占位几何 | 每节都有面，总面数 > 100 |
 //! | 3 真实 FK | 零位与姿态点 TCP 有限，位移 > 50mm |
 //! | 4 载入 traj.jsonl | 走 CLI / 指定文件 / 内置兜底三条路之一，采样数 > 10，时长 > 0.5s |
-//! | 5 逐帧连杆世界变换 | 跨时间的 20 帧全部摆出，≥3 节世界原点位移 > 1mm |
+//! | 5 逐帧连杆世界变换 | 跨时间的 20 帧全部摆出，首帧 vs 差异最大帧 ≥3 节世界原点位移 > 1mm |
 //! | 6 TCP 轨迹点 | 幽灵线点数 = 有 tcp 的采样数；与本地 FK 偏差 < 0.01mm |
 //! | 7 时间轴 | 播 1s 关节角变化 > 1°；越过末尾能回到 0 |
-//! | 8 点位表 + 导出 | 点位数 = 运动段数；导出的 moves.json 段数 = 点位数-1 且可回读 |
+//! | 8 点位表 + 导出 | 点位数 = 起始点 + 运动段数；导出的 moves.json 段数 = 运动段数 且可回读 |
+//! | 9 渲染出图 | 软光栅 480×360：非背景像素 > 3000；首帧 vs 差异最大帧**图像不同**；写出 PPM |
+//!
+//! 第 9 条是「窗口未在真显示器验证」的替代证据：把「能看见」降级成像素数与差异像素数
+//! 两个数字（口径边界见 [`super::raster`] 模块头）。
 //!
 //! 窗口（Bevy）本身**不在这条命令里**：`--features workbench` 在本机 WSL 编不了
 //! （Bevy 默认 feature 里的 audio → ALSA），所以「窗口未在真实显示器上验证过」这句话
@@ -102,14 +106,14 @@ pub fn run(
                 None => (String::new(), 0, 0),
             };
             r.check(
-                "1/8 载入模型",
+                "1/9 载入模型",
                 joints == 6 && links > 0,
                 format!("name={name:?} links={links} joints={joints}"),
                 format!("机型不可用：links={links} joints={joints}"),
             );
         }
         Err(e) => {
-            r.fail("1/8 载入模型", e);
+            r.fail("1/9 载入模型", e);
             println!();
             println!("模型都载不进来，后面无从谈起。先确认 def 路径。");
             return 1;
@@ -126,7 +130,7 @@ pub fn run(
         (m.links.len(), tris, empty)
     };
     r.check(
-        "2/8 占位连杆几何",
+        "2/9 占位连杆几何",
         tris > 100 && empty.is_empty(),
         format!("{link_count} 节 / {tris} 个三角面（程序生成，非厂商 CAD）"),
         format!("三角形 {tris} / 无面节 {empty:?}"),
@@ -143,7 +147,7 @@ pub fn run(
         Ok((z, p)) => {
             let d = dist(z.tcp, p.tcp);
             r.check(
-                "3/8 真实 FK",
+                "3/9 真实 FK",
                 z.tcp.iter().chain(p.tcp.iter()).all(|v| v.is_finite()) && d > 50.0,
                 format!(
                     "零位 TCP=({:.3}, {:.3}, {:.3})；关节 {posed:?} 时 TCP=({:.3}, {:.3}, {:.3})；位移 {d:.2}mm",
@@ -153,12 +157,12 @@ pub fn run(
             );
             if !z.unmodeled.is_empty() {
                 r.note(
-                    "3/8 真实 FK",
+                    "3/9 真实 FK",
                     format!("FK 自己点名的未建模项：{:?}", z.unmodeled),
                 );
             }
         }
-        Err(e) => r.fail("3/8 真实 FK", e),
+        Err(e) => r.fail("3/9 真实 FK", e),
     }
 
     // ④ 载入 traj.jsonl（三条路，按可用性挑；都如实打印用了哪条）
@@ -208,19 +212,19 @@ pub fn run(
                 None => (0, 0, 0.0),
             };
             r.check(
-                "4/8 载入 traj.jsonl",
+                "4/9 载入 traj.jsonl",
                 pts > 10 && dur > 0.5,
                 format!("{how} ⇒ {moves} 段 / {pts} 采样 / {dur:.2}s"),
                 format!("采样不足：{pts} 点 / {dur:.2}s（{how}）"),
             );
         }
-        Err(e) => r.fail("4/8 载入 traj.jsonl", format!("{how} ⇒ {e}")),
+        Err(e) => r.fail("4/9 载入 traj.jsonl", format!("{how} ⇒ {e}")),
     }
 
     // ⑤ 逐帧连杆世界变换（这条就是 Lead 点名要证的链）
     let frames: Vec<super::scene::Frame> = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("5/8 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
+            r.fail("5/9 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let n = 20usize;
@@ -239,7 +243,7 @@ pub fn run(
             ) {
                 Ok(f) => out.push(f),
                 Err(e) => {
-                    r.fail("5/8 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
+                    r.fail("5/9 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
                     out.clear();
                     break;
                 }
@@ -278,7 +282,7 @@ pub fn run(
         .unwrap_or(0);
     let wire = frames.first().map(|f| f.wire.len()).unwrap_or(0);
     r.check(
-        "5/8 逐帧连杆世界变换",
+        "5/9 逐帧连杆世界变换",
         frames.len() == 20 && moved >= 3 && wire > 0,
         format!(
             "{} 帧全部摆出；首帧 vs 差异最大帧（第 {best_idx} 帧，关节偏差 {:.3}°）：{moved}/{} 节世界原点位移 > 1mm；线框 {wire} 条边",
@@ -295,7 +299,7 @@ pub fn run(
     // ⑥ TCP 轨迹点（幽灵线）+ 同源校验
     let (trail, dev) = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("6/8 TCP 轨迹点", "没有轨迹");
+            r.fail("6/9 TCP 轨迹点", "没有轨迹");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let with_tcp = traj.points.iter().filter(|p| p.tcp.is_some()).count();
@@ -319,7 +323,7 @@ pub fn run(
     let (with_tcp, trail, total, dur) = trail;
     let same_source = dev < 0.01;
     r.check(
-        "6/8 TCP 轨迹点",
+        "6/9 TCP 轨迹点",
         with_tcp > 10 && trail.len() == with_tcp && same_source,
         format!(
             "幽灵线 {} 点（= 有 tcp 的采样数 {with_tcp}/{total}）；与本地 FK 最大偏差 {dev:.6}mm",
@@ -355,7 +359,7 @@ pub fn run(
     studio.step(1.0 / 60.0);
     let wrapped = studio.playback.t_s < t_after_play.max(dur);
     r.check(
-        "7/8 时间轴",
+        "7/9 时间轴",
         jmove > 1.0 && wrapped,
         format!(
             "播 1.0s 后最大关节变化 {jmove:.3}°（t={t_after_play:.3}s）；从 {:.3}s 越过末尾后回到 {:.3}s（循环生效）",
@@ -383,7 +387,7 @@ pub fn run(
             let _ = std::fs::remove_file(&out);
             let traj_moves = studio.traj.as_ref().map(|t| t.move_count).unwrap_or(0);
             r.check(
-                "8/8 点位表 + 导出",
+                "8/9 点位表 + 导出",
                 rows == traj_moves + 1 && moves_in_json == traj_moves && exported,
                 format!(
                     "{} 个点位（= 起始点 + {traj_moves} 段）；导出 moves.json {moves_in_json} 段；可回读 = {exported}",
@@ -396,7 +400,7 @@ pub fn run(
             Some(p.summary())
         }
         None => {
-            r.fail("8/8 点位表 + 导出", "点位表没建出来");
+            r.fail("8/9 点位表 + 导出", "点位表没建出来");
             None
         }
     };
@@ -406,7 +410,63 @@ pub fn run(
         } else {
             "找不到 rgx：moves.json 导出可用，`.ls` 导出要 `rgx emit`（界面会如实报错）"
         };
-        r.note("8/8 点位表 + 导出", msg);
+        r.note("8/9 点位表 + 导出", msg);
+    }
+
+    // ⑨ 渲染出图（软光栅，480×360）：把「能看见」变成可断言的数字
+    let shot_ppm = std::env::temp_dir().join("rgx-studio-selftest.ppm");
+    if frames.len() == 20 {
+        let model = studio.model.as_ref().expect("有帧必有模型");
+        let trail = studio.traj.as_ref().map(|t| t.trail()).unwrap_or_default();
+        let f0 = &frames[0];
+        let f1 = &frames[best_idx];
+        // 相机取景：两帧包围盒的并集（否则来回运动的某一帧会被裁出画）
+        let lo = [
+            f0.bounds.0[0].min(f1.bounds.0[0]),
+            f0.bounds.0[1].min(f1.bounds.0[1]),
+            f0.bounds.0[2].min(f1.bounds.0[2]),
+        ];
+        let hi = [
+            f0.bounds.1[0].max(f1.bounds.1[0]),
+            f0.bounds.1[1].max(f1.bounds.1[1]),
+            f0.bounds.1[2].max(f1.bounds.1[2]),
+        ];
+        let mut cam = super::camera::Camera::default();
+        cam.frame_bounds(
+            super::math::V3::new(lo[0] as f32, lo[1] as f32, lo[2] as f32),
+            super::math::V3::new(hi[0] as f32, hi[1] as f32, hi[2] as f32),
+        );
+        let done = trail.len().saturating_sub(1);
+        let shoot = |joints: &[f64]| -> Result<super::raster::Image, String> {
+            let scene = super::scene::raster_scene(model, joints, &trail, done, true)?;
+            Ok(super::raster::render(&scene, &cam, 480, 360))
+        };
+        match (shoot(&f0.joints), shoot(&f1.joints)) {
+            (Ok(i0), Ok(i1)) => {
+                let n = i0.non_background();
+                let diff = i0.diff_count(&i1);
+                let written = std::fs::write(&shot_ppm, i1.to_ppm()).is_ok();
+                r.check(
+                    "9/9 渲染出图（软光栅 480×360）",
+                    n > 3000 && diff > 0 && written,
+                    format!(
+                        "首帧非背景像素 {n}（{:.1}%）；首帧 vs 第 {best_idx} 帧差异 {diff} 个像素；PPM → {}",
+                        n as f64 / (480.0 * 360.0) * 100.0,
+                        shot_ppm.display()
+                    ),
+                    format!("像素 {n} / 差异 {diff} / 写盘 {written}"),
+                );
+            }
+            (a, b) => r.fail(
+                "9/9 渲染出图（软光栅 480×360）",
+                format!("渲染失败：{:?}", a.err().or(b.err())),
+            ),
+        }
+    } else {
+        r.fail(
+            "9/9 渲染出图（软光栅 480×360）",
+            "没有可用帧（第 5 步失败）",
+        );
     }
 
     // 把 studio 的日志尾巴打出来：CLI 的提示行（如「TCP 由 FK 推出，未与 ROBOGUIDE 校准」）

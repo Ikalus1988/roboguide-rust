@@ -10,6 +10,9 @@
 //! `Mesh3d` + `Assets<Mesh>`（API 无法在本机编译验证），而 **Gizmos 是既有的、
 //! 已经跑通的绘制路径**。线框画的是**真三角面的边**，不是「关节空间伪 3D」。
 //! 等实体网格在 Windows 上编过一次，再在这里加 `triangles()` 列表即可，接口不变。
+//!
+//! 注意：**软光栅出图**（[`raster_scene`] + [`super::raster`]）需要**原始三角面**，
+//! 那是另一条只给冒烟/单测用的路径，不占窗口每帧的开销。
 
 use rgx_geom::rig::place_links;
 use rgx_kin::fk;
@@ -142,6 +145,49 @@ pub fn frame_of(model: &StudioModel, joints: &[f64], wire_budget: usize) -> Resu
     })
 }
 
+/// 软光栅用的一帧：世界系三角面 + 幽灵线 + TCP（**只给冒烟与单测出图用**）。
+///
+/// 为什么不复用 [`frame_of`]：`Frame` 只带**抽样后的线框边**（窗口 Gizmos 要的形态），
+/// 而实心渲染要原始三角面。这条路径只被 `--selftest`/单测调用，多一次 `place_links`
+/// 无所谓；窗口每帧调的是 `frame_of`，不为此付代价。
+pub fn raster_scene(
+    model: &StudioModel,
+    joints: &[f64],
+    trail: &[[f64; 3]],
+    trail_done: usize,
+    grid: bool,
+) -> Result<super::raster::Scene, String> {
+    let chain = fk::forward(&model.model, joints).map_err(|e| format!("正运动学失败：{e}"))?;
+    let placement =
+        place_links(&model.links, &chain.frames).map_err(|e| format!("连杆摆位失败：{e}"))?;
+    let mut meshes = Vec::with_capacity(placement.links.len());
+    for placed in &placement.links {
+        let Some(link) = model
+            .links
+            .iter()
+            .find(|l| l.link_index == placed.link_index)
+        else {
+            continue;
+        };
+        meshes.push(super::raster::Mesh {
+            verts: placed.vertices_f32(),
+            tris: link.mesh.triangles().to_vec(),
+            color: palette(placed.link_index),
+        });
+    }
+    let tcp = chain.tcp_position();
+    Ok(super::raster::Scene {
+        meshes,
+        trail: trail
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect(),
+        trail_done,
+        tcp: Some([tcp[0] as f32, tcp[1] as f32, tcp[2] as f32]),
+        grid,
+    })
+}
+
 /// 按预算抽样出线框边（每条边都会画，所以预算按**三角面**算）。
 fn wire_edges(
     placement: &rgx_geom::rig::Placement,
@@ -214,6 +260,9 @@ mod tests {
     use rgx_kin::pose;
     use std::path::Path;
 
+    use crate::studio::camera::Camera;
+    use crate::studio::math::V3;
+
     fn synth() -> StudioModel {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/synth6-3d.def");
         StudioModel::from_def(&p).expect("合成 def 必须能载入")
@@ -279,5 +328,65 @@ mod tests {
         assert_eq!(f.wire.len(), f.triangles_drawn * 3, "每个三角面 3 条边");
         let zero = frame_of(&m, &[0.0; 6], 0).unwrap();
         assert!(zero.wire.is_empty(), "预算 0 = 不画线框");
+    }
+
+    #[test]
+    fn raster_scene_covers_every_link_and_is_driven_by_joints() {
+        let m = synth();
+        let a = raster_scene(&m, &[0.0; 6], &[], 0, false).unwrap();
+        assert_eq!(a.meshes.len(), m.links.len(), "每节都要有一块网格");
+        for mesh in &a.meshes {
+            for tri in &mesh.tris {
+                assert!(
+                    tri.iter().all(|&i| (i as usize) < mesh.verts.len()),
+                    "索引越界：{tri:?}（顶点 {} 个）",
+                    mesh.verts.len()
+                );
+            }
+        }
+        // 关节一动，世界顶点必须跟着变 —— 这是「网格随 FK 变换」在渲染侧的对应判据
+        let b = raster_scene(&m, &[40.0, 15.0, -20.0, 0.0, 45.0, 10.0], &[], 0, false).unwrap();
+        let moved = a
+            .meshes
+            .iter()
+            .zip(b.meshes.iter())
+            .filter(|(x, y)| {
+                x.verts
+                    .iter()
+                    .zip(y.verts.iter())
+                    .any(|(p, q)| (p[0] - q[0]).abs() > 0.5 || (p[1] - q[1]).abs() > 0.5)
+            })
+            .count();
+        assert!(moved >= 3, "至少 3 节网格应随关节移动，实得 {moved}");
+        // 幽灵线原样带进去（数量不变）
+        let trail = vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]];
+        let c = raster_scene(&m, &[0.0; 6], &trail, 1, false).unwrap();
+        assert_eq!(c.trail.len(), 2);
+    }
+
+    #[test]
+    fn renders_the_real_robot_frame() {
+        let m = synth();
+        let f = frame_of(&m, &[0.0; 6], 0).unwrap();
+        let mut cam = Camera::default();
+        cam.frame_bounds(
+            V3::new(
+                f.bounds.0[0] as f32,
+                f.bounds.0[1] as f32,
+                f.bounds.0[2] as f32,
+            ),
+            V3::new(
+                f.bounds.1[0] as f32,
+                f.bounds.1[1] as f32,
+                f.bounds.1[2] as f32,
+            ),
+        );
+        let scene = raster_scene(&m, &[0.0; 6], &[], 0, true).unwrap();
+        let img = super::super::raster::render(&scene, &cam, 320, 240);
+        let n = img.non_background();
+        assert!(
+            n > 3000,
+            "0 位姿的机器人 + 地面网格该画出足够像素，实得 {n}"
+        );
     }
 }
