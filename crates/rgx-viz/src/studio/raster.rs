@@ -45,7 +45,7 @@ impl Image {
     /// 以背景色铺满。
     pub fn new(w: usize, h: usize) -> Image {
         let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
             px[0] = BG[0];
             px[1] = BG[1];
             px[2] = BG[2];
@@ -66,7 +66,9 @@ impl Image {
     /// 与背景色不同的像素数（冒烟断言用：「有没有画出东西」）。
     pub fn non_background(&self) -> usize {
         self.rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] != BG[0] || px[1] != BG[1] || px[2] != BG[2])
             .count()
     }
@@ -77,8 +79,10 @@ impl Image {
             return self.w * self.h;
         }
         self.rgba
-            .chunks_exact(4)
-            .zip(other.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(other.rgba.as_chunks::<4>().0.iter())
             .filter(|(a, b)| a != b)
             .count()
     }
@@ -87,7 +91,7 @@ impl Image {
     pub fn to_ppm(&self) -> Vec<u8> {
         let mut out = format!("P6\n{} {}\n255\n", self.w, self.h).into_bytes();
         out.reserve(self.w * self.h * 3);
-        for px in self.rgba.chunks_exact(4) {
+        for px in self.rgba.as_chunks::<4>().0.iter() {
             out.push(px[0]);
             out.push(px[1]);
             out.push(px[2]);
@@ -486,7 +490,9 @@ mod tests {
         // 标记是暖红：屏幕上必须存在 R 明显高于 B 的像素
         let reddish = img
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 180 && p[2] < 120)
             .count();
         assert!(reddish > 0, "TCP 标记应留下红色像素");

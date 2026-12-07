@@ -38,6 +38,7 @@
 //! 世界三角面 → z-buffer → 480×360 RGBA → **PPM 文件**。它不替窗口渲染（差异见
 //! [`raster`] 模块头），只把「能看见」降级成机器可判的数字（非背景像素数、两帧差异）。
 
+pub mod app;
 pub mod camera;
 pub mod edit;
 pub mod math;
@@ -46,9 +47,9 @@ pub mod playback;
 pub mod raster;
 pub mod scene;
 pub mod selftest;
-pub mod studio;
 pub mod traj;
 
+pub use app::Studio;
 pub use camera::Camera;
 pub use edit::{PointRow, PointTable};
 pub use math::{M4, V3};
@@ -56,5 +57,4 @@ pub use model::{StudioModel, import_mesh, placeholder_links};
 pub use playback::Playback;
 pub use raster::Image;
 pub use scene::{Frame, frame_of};
-pub use studio::Studio;
 pub use traj::Traj;

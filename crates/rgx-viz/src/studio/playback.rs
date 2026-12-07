@@ -29,7 +29,8 @@ impl Default for Playback {
 impl Playback {
     /// 推进 `dt` 秒；`duration_s <= 0`（没载入程序）时什么也不做。
     pub fn advance(&mut self, dt_s: f64, duration_s: f64) {
-        if !self.playing || !(duration_s > 0.0) || !dt_s.is_finite() || dt_s <= 0.0 {
+        let dur_ok = duration_s.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
+        if !self.playing || !dur_ok || !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
         self.t_s += dt_s * self.speed;

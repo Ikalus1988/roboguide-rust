@@ -61,9 +61,7 @@ impl PointTable {
             return Err(format!("{} 里没有可用的运动段", traj.source));
         };
         let Some(first_joints) = first.joints else {
-            return Err(format!(
-                "第 0 段的起点没有关节角（先 complete() 补角再建点位表）"
-            ));
+            return Err("第 0 段的起点没有关节角（先 complete() 补角再建点位表）".to_owned());
         };
         rows.push(PointRow {
             name: "START".to_owned(),

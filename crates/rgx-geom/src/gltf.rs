@@ -648,7 +648,7 @@ impl GltfRig {
         let mut triangles = 0usize;
         for primitive in &mesh.primitives {
             vertices.reserve(primitive.indices.len());
-            for tri in primitive.indices.chunks_exact(3) {
+            for tri in primitive.indices.as_chunks::<3>().0 {
                 for &index in tri {
                     let p = primitive.positions.get(index as usize).ok_or_else(|| {
                         bad(format!(
@@ -801,7 +801,7 @@ impl GltfScene {
         };
         let mut triangles: Vec<crate::Triangle> = Vec::new();
         for primitive in &mesh.primitives {
-            for tri in primitive.indices.chunks_exact(3) {
+            for tri in primitive.indices.as_chunks::<3>().0 {
                 let mut corners = [[0.0f64; 3]; 3];
                 for (k, &index) in tri.iter().enumerate() {
                     let p = primitive.positions.get(index as usize).ok_or_else(|| {
@@ -836,7 +836,7 @@ fn bake_union(scene: &GltfScene, options: &ImportOptions) -> Result<Imported, Im
             .ok_or_else(|| bad(format!("node {node_index} references mesh {mesh_index}")))?;
         let transform = world[node_index];
         for primitive in &mesh.primitives {
-            for tri in primitive.indices.chunks_exact(3) {
+            for tri in primitive.indices.as_chunks::<3>().0 {
                 let mut corners = [[0.0f64; 3]; 3];
                 for (k, &index) in tri.iter().enumerate() {
                     let p = primitive.positions.get(index as usize).ok_or_else(|| {

@@ -408,9 +408,7 @@ impl Traj {
             Err(i) => i.saturating_sub(1),
         };
         let a = &self.points[idx];
-        let Some(aj) = a.joints else {
-            return None;
-        };
+        let aj = a.joints?;
         let Some(b) = self.points.get(idx + 1) else {
             return Some(aj);
         };

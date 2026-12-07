@@ -90,7 +90,7 @@ impl Camera {
     pub fn project(&self, p: V3, width: usize, height: usize) -> Option<([f32; 2], f32)> {
         let aspect = width as f32 / height.max(1) as f32;
         let clip = self.view_proj(aspect).mul_vec4([p.x, p.y, p.z, 1.0]);
-        if !(clip[3] > 1e-3) {
+        if clip[3].partial_cmp(&1e-3) != Some(std::cmp::Ordering::Greater) {
             return None;
         }
         let inv_w = 1.0 / clip[3];

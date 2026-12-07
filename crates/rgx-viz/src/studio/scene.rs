@@ -212,7 +212,7 @@ fn wire_edges(
         let verts = &placed.vertices;
         let color = palette(placed.link_index);
         for tri in link.mesh.triangles() {
-            let take = seen % stride == 0;
+            let take = seen.is_multiple_of(stride);
             seen += 1;
             if !take {
                 continue;
