@@ -10,7 +10,7 @@
 
 ---
 
-## 一、产品定义（v3，2026-12-07）
+## 一、产品定义（v4，2026-12-07）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -21,11 +21,11 @@
 
 | # | 需求要素 | 含义 | 状态 |
 |---|---|---|---|
-| R1 | **「一个软件」** | 交付物是**一个能双击打开的实体程序**，不是只有命令行 + MCP | ✅ 已拍板：**C（纯 Rust 原生窗口）**；Lead 裁定先走 **C1（`egui/eframe`）**（见 §1.5 / §1.8） |
+| R1 | **「一个软件」** | 交付物是**一个能双击打开的实体程序**，不是只有命令行 + MCP | ✅ 已拍板：**C（纯 Rust 原生窗口）**；Lead 裁定先走 **C1（`egui/eframe`）**；**平台节奏 = Windows 优先**（Q2=A，见 §1.5 / §1.8 / §1.9） |
 | R2 | **「Rust 写的」** | 离线内核、程序生成、校验裁判必须是 Rust（跨平台 / 确定性 / 零许可）；**在线与控制器侧继续用 RG** | ✅ 与 [ADR-001](architecture-decisions.md) 一致 |
 | R3 | **「代替 RG」** | 逐项能力矩阵：rgx 替代 / 暂借 RG / 暂不碰，每格带判据 | 🟡 矩阵已补齐，待确认（见 §1.4） |
 | R4 | **「一小部分仍用 RG」** | 明确是哪几块，每条给「为什么不自己写」的可讨论理由 | 🟡 5 块清单已补齐，待确认（见 §1.4） |
-| R5 | **「你得有个软件呀」** | 有一个人能说「这是软件了」的里程碑，带可验收判据 | 🟡 里程碑判据就绪，实体形态已拍板 **C**（Lead 裁定先走 **C1**，见 §1.5） |
+| R5 | **「你得有个软件呀」** | 有一个人能说「这是软件了」的里程碑，带可验收判据 | 🟡 里程碑判据就绪，实体形态已拍板 **C**（Lead 裁定先走 **C1**）、**平台节奏 = Windows 优先**（Q2=A，见 §1.5 / §1.9） |
 
 ### 1.3 已核实的事实（讨论的地基，不是猜测）
 
@@ -98,12 +98,12 @@
 
 *(当前最接近的既有碎片：`rgx` 无参数双击交互批扫 `main.rs:117` + `rgx check` + `rgx-replay` `.rrd` + `eframe 0.37.0`/`egui 0.36.2`/`wgpu 30.0.2` 已在依赖树 + 待落 `rgx emit ls`；缺的是把它们装进 C1 原生桌面窗口实体。)*
 
-### 1.6 待用户拍板区（Q1 已答；Q2–Q4 仍待答，用户「一条条来」不替用户选）
+### 1.6 待用户拍板区（Q1–Q2 已答；Q3–Q4 仍待答，用户「一条条来」不替用户选）
 
 | # | 要拍板的问题 | 状态 / 选项 | 不拍会怎样 |
 |---|---|---|---|
 | **Q1** | **软件第一版实体选哪种形态？** | **✅ 已答（2026-12-07）：C（纯 Rust 原生窗口）**。用户原话：「C：纯 Rust 原生窗口（egui/Bevy）—— 周期最长，且本机实测编译卡在系统音频库」。子路线 **C1（`egui/eframe + wgpu`）/ C2（Bevy 关 `audio`）**，**Lead 裁定先走 C1**，ALSA 障碍订正见 §1.8 | 已落定，进入 C1 实体设计 |
-| **Q2** | **平台节奏：Windows 优先还是 Win + Mac 同步？**（对应 issue #18） | **⏳ 待答**：**A.** 先做好 Windows 主力软件实体，Mac 仅保编译不坏 / **B.** 第一版即 Win + Mac 同步独立可用 | PR #17 与 #18 持续悬置，精力在软件实体与 Mac 发版间拉扯 |
+| **Q2** | **平台节奏：Windows 优先还是 Win + Mac 同步？**（对应 issue #18） | **✅ 已答（2026-12-07）：A（Windows 优先）**。用户原话：「A（推荐）：先把 Windows 主力版做出来（可顺带联动本机 RG），Mac 只保能编译不坏，暂不单独打 Mac 发版包」。结论：**Windows 优先，Mac 只保能编译不坏、暂不单独发版**（工程后果见 §1.9） | 已落定，issue #18 降级为后续阶段 |
 | **Q3** | **离线输出边界：无 RG 电脑交 `.ls` 够不够，还是必须离线编 `.pc`？**（对应 #18 A1/B4/B5） | **⏳ 待答**：**A.** 离线交 `.ls` 文本即可（`kl2pc` 放后期） / **B.** 必须同期自研 `kl2pc` 离线编 `.pc` 并搭内部验证机 | 决定是几天收口导出，还是新开数周级编译器支线 |
 | **Q4** | **「一小部分仍用 RG」在新软件里怎么联动？**（影响界面与 ADR-001 细则） | **⏳ 待答**：**A.** Windows 版软件内嵌一键按钮，后台自动调本机 `roboguide-mcp`（无 RG 电脑置灰） / **B.** 新软件 100% 纯离线，靠导入/导出文件与 `roboguide-mcp` 接力 | 决定主界面是否设计在线控制器栏与跨仓调用方式 |
 
@@ -111,10 +111,11 @@
 
 | 现有文档 / 条款 | 与当前需求定义的关系与处置 | 关联项 |
 |---|---|---|
-| **[ADR-003](architecture-decisions.md)**（`rgx-viz` 冻结为只读预览，禁在 Rust 里手搓表单/IME/报表） | **需修订措辞**（不再是「直接封死」）：允许**纯 Rust 原生桌面窗口作为人类主实体**；**继续禁止**在纯 Rust 里手搓 IME（egui 历史短板）与禁止再开报表工作站 | Q1 已定 C（待同步修订 ADR-003 文本） |
-| **[ADR-002](architecture-decisions.md)**（`rgx mcp` 是一等公民入口） | 内核同源纪律不变，定位改述为「Rust 内核为唯一真源；原生桌面软件是人类主实体，CLI/MCP 是 Agent 侧门，三端同源」——**措辞修订已随 Q1 落地** | Q1 已定 C |
-| **[p2-workbench-charter.md](p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 方向与 Q1=C 一致（纯 Rust 原生窗口）；但首站技术栈按 **Lead 裁定**调整为先走 **C1（`egui/eframe + wgpu`）**，C2（Bevy 关 `audio`）仅在 3D 场景管线代价过高时再评估 | Q1 已定 C / §1.8 |
-| **[ADR-001](architecture-decisions.md)** & **GitHub issue #18** | 离线内核零 COM 原则不变；跨平台节奏、`.pc` 离线边界、软件内是否直连 `roboguide-mcp` 待逐条确认 | Q2 / Q3 / Q4（待答） |
+| **[ADR-003](architecture-decisions.md)**（`rgx-viz` 冻结为只读预览，禁在 Rust 里手搓表单/IME/报表） | **需修订措辞**（不再是「直接封死」）：允许**纯 Rust 原生桌面窗口作为人类主实体**（Windows 优先、三端同源）；**继续禁止**在纯 Rust 里手搓 IME（egui 历史短板）与禁止再开报表工作站；**修订稿已起草待用户签字**（见 [product-definition-2026-12-07.md](product-definition-2026-12-07.md) §七） | Q1=C、Q2=A 已定 |
+| **[ADR-002](architecture-decisions.md)**（`rgx mcp` 是一等公民入口） | 内核同源纪律不变，定位改述为「Rust 内核为唯一真源；原生桌面软件是人类主实体，CLI/MCP 是 Agent 侧门，三端同源」——**措辞修订已随 Q1 落地** | Q1=C 已定 |
+| **[p2-workbench-charter.md](p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 方向与 Q1=C 一致（纯 Rust 原生窗口）；但首站技术栈按 **Lead 裁定**调整为先走 **C1（`egui/eframe + wgpu`）**，C2（Bevy 关 `audio`）仅在 3D 场景管线代价过高时再评估 | Q1=C / §1.8 |
+| **GitHub issue #18**（Mac 独立发版） | **降级为后续阶段**（Q2=A Windows 优先）；PR #17 已合并、跨平台地基成立，但 Mac 现阶段只保能编译不坏、不单独发版（见 §1.9） | Q2=A 已定；`.pc` 边界仍待 Q3 |
+| **[ADR-001](architecture-decisions.md)**（控制器联动形态） | 离线内核零 COM 原则不变；Windows 版如何联动本机 `roboguide-mcp` 待 Q4 拍板 | Q4（待答） |
 
 ### 1.8 ALSA 障碍的真相与订正
 
@@ -123,6 +124,13 @@
 1. **Bevy 侧可一键关闭音频依赖**：`bevy 0.20.1` 的 `default` features 包含 `"audio"`（出处：Lead 实查 `~/.cargo/registry/src/*/bevy-0.20.1/Cargo.toml`），`alsa` 是由 `bevy_audio` 引入的可选依赖 ⇒ 改 `bevy` 依赖为 `default-features = false` 并仅启用所需功能即可彻底绕开 ALSA。
 2. **`egui/eframe` 侧零音频税且依赖已在树里**：`eframe 0.37.0` / `egui 0.36.2` / `wgpu 30.0.2` **已经在本机依赖树里**（由 `rerun = "=0.43.2"` 带入），且**三者均不依赖 `alsa`**（出处：Lead 实查本机依赖树）。
 3. **结论与子路线取舍**：C 完全走得通，分为 **C1（`egui/eframe + wgpu`）** 与 **C2（Bevy 关 `audio` feature）**。**Lead 裁定先走 C1（`egui/eframe`）**——依赖已在树里、零音频税、无 Bevy 大版本升级税（Bevy 每次大升级 2–4 人周，见 [p2-workbench-charter.md](p2-workbench-charter.md) §六）；其 3D 场景管线需自建、中文 IME 为已知短板（同见 §六），若后续 3D 场景管线代价过高再评估 C2。
+
+### 1.9 平台节奏的工程后果（Q2 = A：Windows 优先）
+
+1. **窗口实现只保证 Windows**：原生窗口（Win32 / `egui-winit`）的交互、打包与验收只围绕 Windows 主力版；**Mac 侧只保证「能编译不坏」**，不做 UI 适配，暂不单独打 Mac 发版包。
+2. **Mac 编译不坏是一条硬要求**：暂缓 Mac 发版绝不等于可以把 Mac 编坏 ⇒ 任何新增依赖与核心代码必须保持跨平台可编译，**严禁把 Windows-only API 引入 Rust 离线内核**。
+3. **issue #18 降级，PR #17 地基保留**：issue #18（Mac 独立发版）**降级为后续阶段**，不再分散 Windows 主力软件实体的精力；但 **PR #17 已合并、跨平台地基成立**，不是白做——它正是守住「Mac 编译不坏」的底座。
+4. **Windows 版可顺带联动本机 RG**：因为主力软件实体跑在 Windows 上，后续具备就近调用本机 `roboguide-mcp` 的条件（Rust 离线内核仍零 COM）；具体做成「软件内一键按钮」还是「文件接力」**等 Q4 拍板定形态**。
 
 ---
 
@@ -139,13 +147,14 @@
 | v1 | 2026-12-07 | 记录「FANUC 自己就没有 IDE，写程序＝写 TP ASCII 源码」这条事实 | 回答用户「是不是得有编译器界面、怎么写代码」；并据此确定 rgx 替代的是「离线编程与校验」 | Lead 核实 roboguide-mcp README + 仓内 ADR |
 | **v2** | 2026-12-07 | 补齐 §1.4 能力矩阵判据与 R4 5 块借用理由（含 F90③ 原生 `.TP` 边界与厂商 CAD 版权边界）；补齐 §1.5 四选形态候选（加入 Tauri 独立桌面壳）、`M1-Software` 5 条验收判据，以及收敛原 #18 7 条细项后的 **4 个待用户拍板问题（Q1–Q4）**；链接展开文档 [product-definition-2026-12-07.md](product-definition-2026-12-07.md) | 吸收用户对「无实体 MCP/CLI 交付」的否决与「#18 太细」的反馈，消除文档间各说一套，把拍板项收敛成用户可答的 4 题 | Planner 梳理（[product-definition-2026-12-07.md](product-definition-2026-12-07.md)） |
 | **v3** | 2026-12-07 | **Q1 正式拍板为 C（纯 Rust 原生窗口）**：§1.5 标定 C 已拍板并拆分 C1（`egui/eframe + wgpu`）/ C2（Bevy 关 `audio`）与 **Lead 裁定先走 C1**；§1.6 将 Q1 标为已答、保留 Q2–Q4 待答；§1.7 将 ADR-003 冲突改为「需修订措辞（允许原生桌面窗口作为人类主实体；继续禁止纯 Rust 手搓 IME 与新报表工作站）」、ADR-002 补「措辞修订已随 Q1 落地」；新增 **§1.8 ALSA 障碍的真相与订正**（`bevy 0.20.1` default features 含 `audio` 可关、`eframe 0.37.0`/`egui 0.36.2`/`wgpu 30.0.2` 已在树里且无 `alsa`，并诚实订正此前把 C 代价说重）；同步打补丁更新 [product-definition-2026-12-07.md](product-definition-2026-12-07.md) §2.3/§五/附录 | 用户逐条拍板先定软件主体形态为 C，同时 Lead 依赖树实查证实 ALSA 非 C 路线障碍，需立刻把决策、子路线裁定与代价订正落入需求真源 | 用户原话拍板 Q1=C + Lead 实查 `~/.cargo/registry/src/*/bevy-0.20.1/Cargo.toml` 与本机依赖树 |
+| **v4** | 2026-12-07 | **Q2 正式拍板为 A（Windows 优先）**：§1.2 R1/R5 状态补「平台节奏 = Windows 优先」；§1.6 将 Q2 标为已答（附用户原话）、保留 Q3/Q4 待答；新增 **§1.9 平台节奏的工程后果**（窗口只保 Windows、Mac 编译不坏为硬要求禁 Win-only API 进内核、issue #18 降级后续阶段而 PR #17 跨平台地基成立、Windows 版可顺带联动本机 RG 待 Q4 定形态）；同步更新 [product-definition-2026-12-07.md](product-definition-2026-12-07.md) §五/§六/附录并新增 **§七 ADR-003 修订稿（待用户签字）** | 用户逐条拍板 Q2=A，给 issue #18（Mac 独立发版）定调并明确 Windows 主力版 + Mac 编译不坏硬红线，同时为 Q1=C / Q2=A 准备可供用户签字的 ADR-003 修订正文 | 用户原话拍板 Q2=A + Planner 起草 ADR-003 修订稿（[product-definition-2026-12-07.md](product-definition-2026-12-07.md) §七） |
 
 ### 2.1 已发生但**尚未反映到本文件**的变更（待补）
 
-- （**Q1 = C 已拍板**、**Lead 裁定先走 C1（`egui/eframe`）** 以及 **ALSA 障碍真相与订正**——**均已吸收进本文件 v3**。）
+- （**Q1 = C 已拍板**、**Q2 = A 已拍板（Windows 优先）**、**Lead 裁定先走 C1（`egui/eframe`）** 以及 **ALSA 障碍真相与订正**——**均已吸收进本文件 v4**。）
 - 当前待决：
-  1. 等待用户逐条拍板 §1.6 **Q2 / Q3 / Q4**（每答一条即升版记录）；
-  2. 将已随 Q1 确定的 [ADR-002 / ADR-003](architecture-decisions.md) 措辞修订与 [p2-workbench-charter.md](p2-workbench-charter.md)（C1 先行）同步落入各自文档。
+  1. 等待用户逐条拍板 §1.6 **Q3 / Q4**（每答一条即升版记录）；
+  2. 等待用户审阅并签字 [product-definition-2026-12-07.md](product-definition-2026-12-07.md) §七 **ADR-003 修订稿**，签字后由 Lead 统一落入 [architecture-decisions.md](architecture-decisions.md)（并同步更新 [p2-workbench-charter.md](p2-workbench-charter.md) 为 C1 先行）。
 
 ---
 

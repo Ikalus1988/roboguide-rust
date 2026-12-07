@@ -178,9 +178,9 @@ RGX-Studio/                          # 软件交付目录（或安装包）
   - **Lead 裁定：先走 C1（`egui/eframe`）**（依赖已在树里、零音频税、无 Bevy 升级税；若后续 3D 场景管线代价过高再评估 C2）。详见 [docs/requirements.md](requirements.md) §1.5 / §1.8。
 
 ### 问题 2（平台节奏）：先集中做出 Windows 主力软件，还是从第一版就 Windows + Mac 同步发版？
-- **选项 A（Windows 优先）**：先在 Windows 上把第一个软件实体跑通（可顺带联动本机 RG），Mac 只保持代码能编译不坏，暂不单独打 Mac 发版包。
-- **选项 B（Win + Mac 同步）**：第一版就要求 Mac 电脑（无 ROBOGUIDE）上也能独立打开这个离线软件并完整干活。
-- **不拍会怎样**：PR #17 与 issue #18 会一直悬着，工程精力会在「做软件实体」和「做 Mac 独立发版」之间互相拉扯。
+- **✅ 已答（2026-12-07）：A（Windows 优先）**。
+  - 用户原话：「A（推荐）：先把 Windows 主力版做出来（可顺带联动本机 RG），Mac 只保能编译不坏，暂不单独打 Mac 发版包」。
+  - **工程后果**：原生窗口实现只保证 Windows（Win32 / `egui-winit`）；**Mac 只保「能编译不坏」仍是硬要求**（严禁把 Win-only API 进内核）；issue #18（Mac 独立发版）降级为后续阶段，PR #17 已合并的跨平台地基保留；Windows 版可顺带联动本机 `roboguide-mcp`（形态待 Q4 拍定）。详见 [docs/requirements.md](requirements.md) §1.9。
 
 ### 问题 3（离线输出边界，对应原 #18 A1/B4/B5）：没装 RG 的电脑上，软件导出 `.ls` 文本程序够不够，还是必须离线自己编出 `.pc`？
 - **选项 A（离线交 `.ls` 文本即可）**：离线软件负责写、改、校验并导出合规 `.ls`（拿去控制器或有 RG 的机器编）；KAREL 编译（`.kl → .pc`）放后续阶段慢慢做。
@@ -197,16 +197,71 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 ## 六、给 Lead 的「下一步该干什么」与「立刻该停什么」
 
 ### 一句话产品下一步
-**先停下所有“纯 CLI/MCP 侧门扩张”，拿本文 §五的 4 个问题与用户一次性对齐「软件实体长什么样 + 平台/输出/联动边界」，拍板后正式修订 ADR-002 / ADR-003，立刻启动「M1-Software（第一个能双击打开的软件实体）」立项与排期。**
+**继续暂停纯 CLI/MCP 侧门扩张与 Mac 独立发包；Q1=C（纯 Rust 原生窗口，Lead 裁定先走 C1 `egui/eframe`）与 Q2=A（Windows 优先、Mac 保编译不坏）已拍定，待用户逐条答完 Q3/Q4 并签字 §七 ADR-003 修订稿后，即刻落盘 ADR 修订并启动 Windows 版 `M1-Software` 实体研发。**
 
 ### 现有排期处置清单（避免继续在错方向沉没工时）
 
 | 动作 | 具体工程项 | 原因 |
 |---|---|---|
-| **🛑 立刻暂停** | **B 轨大扩 `rgx mcp`（从 7 工具扩到 10 工具、精修描述、做 Cindy HTTP 桥）** | 用户已明确否决“没实体的 MCP 交付”；主体未定时继续打磨侧门是方向错配 |
-| **🛑 立刻暂停** | **A4 `scripts/package-release.sh`（纯 CLI 跨平台发包）与 issue #18 细项拍板** | 发一个纯命令行包无法满足“你得有个软件呀”；先定问题 1–3 再打包 |
+| **🛑 立刻暂停** | **B 轨大扩 `rgx mcp`（从 7 工具扩到 10 工具、精修描述、做 Cindy HTTP 桥）** | 用户已明确否决“没实体的 MCP 交付”；主体未成型前继续打磨侧门是方向错配 |
+| **🛑 降级后续阶段** | **A4 `scripts/package-release.sh`（纯 CLI 跨平台发包）与 issue #18（Mac 独立发版）** | Q2 已拍板 **A（Windows 优先）**；PR #17 已合并、跨平台地基成立（硬守 Mac 编译不坏），暂不单独打 Mac 发版包 |
 | **🟢 已厘清（改走 C1）** | **先前把 `rgx-gui`（Bevy）在 WSL 的 ALSA 失败当成硬障碍** | 实查 Bevy 关掉 `audio` feature 即可避免 ALSA，且 Q1 已定 C、**Lead 裁定先走零音频税的 C1（`egui/eframe`）**，不再硬啃 ALSA |
 | **✅ 仅做最小收尾（不白干的纯底座）** | **① A0 修完 `scripts/gate_core.py::_rgx_release_bin()`（麦尖 ds 在收口，修完由 Lead 复跑取证）**<br>**② 若有余力只落 `rgx-fmt::emit` 纯函数库（不堆 CLI/打包外壳）** | 门禁不能在 `CARGO_TARGET_DIR` 下假红；`.ls` 写出内核是所有软件实体形态的必用底层，零浪费 |
+
+---
+
+## 七、ADR-003 修订稿（待用户签字）
+
+> **说明**：本节为可直接替换 [docs/architecture-decisions.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54) 中原 ADR-003 正文的完整修订草案；**当前不直接修改 `docs/architecture-decisions.md`**，待用户签字后由 Lead 统一落卷提交。
+
+```markdown
+## ADR-003：原生桌面窗口作为**人类主实体**（2026-12-07 修订：用户拍板 Q1=C 纯 Rust 原生窗口、Q2=A Windows 优先）
+
+> 取代原 2026-11-26 版「`rgx-viz` 范围收敛为极简 3D 预览」。
+
+**背景**：原 ADR-003（2026-11-26）冻结 `rgx-viz` 范围时，产品主体形态尚未定论，
+「禁做表单/编辑器」顺手把**人类操作实体**一并封死，导致仓库长期只剩命令行与 MCP，
+与用户真正要的「一个用 Rust 写的、能双击打开代替 ROBOGUIDE 离线能力的软件」直接冲突。
+2026-12-07 用户逐条拍板 **Q1 = C（纯 Rust 原生窗口）**、**Q2 = A（Windows 优先）**；
+同时依赖实查证实先前 WSL 编 `rgx-gui` 卡在 `alsa-sys` 源于 `bevy 0.20.1` 默认开启
+`"audio"` feature（Lead 实查 `~/.cargo/registry/src/*/bevy-0.20.1/Cargo.toml`），
+而 `eframe 0.37.0` / `egui 0.36.2` / `wgpu 30.0.2` 已在本机依赖树中且零 `alsa` 依赖，
+纯 Rust 原生窗口不存在音频库硬障碍，因此修订本决策的边界与判据。
+
+**决策（修订后）**：
+1. **允许建立纯 Rust 原生桌面窗口作为人类主实体**：采用 `egui/eframe + wgpu`（用户拍板 Q1=C；
+   Lead 裁定先走 **C1 = `egui/eframe + wgpu`**，零音频税且无 Bevy 每次大升级 2–4 人周的维护税，
+   若后续 3D 场景管线代价过高再评估 **C2 = Bevy 关掉 `audio` feature**），承载工程/备份浏览、
+   `.LS` 查看与编辑、体检/碰撞报告展示及 3D 预览。
+2. **继续禁止在纯 Rust 里手搓 IME / 输入法**：`egui` 的 Windows 中文输入法为已知历史短板
+   （原文出处：`docs/p2-workbench-charter.md` §六「Windows 中文输入（IME）｜egui IME 历史短板」；
+   注意该历史短板指 `egui` 而非 `Bevy`），窗口侧只使用系统 IME 或在初期交互中回避，
+   禁止在纯 Rust 中自研输入法组件。
+3. **继续禁止再开一个报表工作站**：面向多备份管理与审计的报表工作站归
+   `ai-robot-backup-checker` 的管理型 UI 领地（见 `docs/repo-boundaries.md`），本仓不重复造轮子。
+4. **继续允许并保留 `rgx-viz` 只读 3D 预览与既有回放**：保留机械臂姿态、轨迹幽灵线、
+   碰撞高亮的只读 3D 预览及 `rgx-replay`（rerun）回放能力（G2.3 判据仍在用）。
+5. **三端同源约束（落实 ADR-002 修订）**：人类主实体（原生窗口）、Agent 侧门（CLI / `rgx mcp`）、
+   离线内核（Rust 纯函数）**必须三端同源**——任何离线能力先在 Rust 内核写成可单测纯函数，
+   再分别被原生窗口与 CLI/MCP 调用，严禁在 UI 层另写一套解析或计算逻辑。
+6. **平台节奏约束（落实 Q2=A Windows 优先）**：原生桌面窗口的交付与交互只保证 **Windows**
+   （Win32 / `egui-winit`）；**Mac 侧只保证「能编译不坏」**（暂不做 Mac UI 适配与独立发版），
+   但「Mac 能编译不坏」是硬要求——**严禁将 Windows-only API 引入 Rust 离线内核**。
+
+**怎么判**：
+- **内核零 Win-only 污染**：离线内核 crate（`rgx-fmt` / `rgx-kin` / `rgx-geom` / `rgx-drive` 等）
+  不得出现 Windows-only API，跨平台编译检查（CI / `cargo check` 与 PR 审查清单）必须保持通过。
+- **三端结果逐字段一致**：原生窗口与 CLI / `rgx mcp` 对同一工程与点位输入产出**逐字段一致**的
+  校验与导出结论（复用既有 JSON 对拍机制）。
+- **IME 不自研**：窗口 crate 内不得引入自研输入法/候选窗组件（PR 人工审查把关）。
+- **可双击实体门槛**：Windows 产物可**双击打开、3 秒内出主界面**，无需敲命令行或安装
+  Rust/Python（对应 `M1-Software` 判据 1）。
+
+**回滚方式**：
+- 若原生窗口路线（C1 `egui/eframe`）研发成本超预期（超过 **2 人周**仍无法产出可用主窗口），
+  回退到「原生窗口只做只读预览 + CLI/MCP 为主」并重新评估实现方案；
+  但**不得回退到「完全没有人类界面」**（用户已明确否决纯 CLI/MCP 无实体交付）。
+```
 
 ---
 
@@ -216,10 +271,10 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 
 | 现有文档 / 条款 | 与用户新定义的关系与处置 | 关联拍板题（见 `requirements.md` §1.6） |
 |---|---|---|
-| **[ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)**（`rgx-viz` 冻结为只读预览，禁做表单/IME/报表） | **需修订措辞**（不再是直接封死）：允许**原生桌面窗口作为人类主实体**；**继续禁止**在纯 Rust 里手搓 IME 与禁止再开报表工作站 | **Q1 已答 = C**（待按此口径修订 ADR-003 文本） |
+| **[ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)**（`rgx-viz` 冻结为只读预览，禁做表单/IME/报表） | **需修订措辞**（不再是直接封死）：允许**原生桌面窗口作为人类主实体**（Windows 优先、三端同源）；**继续禁止**在纯 Rust 里手搓 IME 与禁止再开报表工作站；**完整修订稿见本文 §七（待用户签字）** | **Q1 已答 = C、Q2 已答 = A** |
 | **[p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 方向与 Q1=C 一致；ALSA 已证非障碍（`bevy` 关 `audio` 即可），但首站栈按 **Lead 裁定**切为先走 **C1（`egui/eframe + wgpu`）**，C2（Bevy 关 `audio`）作 3D 管线代价过高时的备选 | **Q1 已答 = C**（§1.8 已订正 ALSA 代价） |
-| **GitHub issue #18**（Mac 独立发版 7 条细项） | 过早沉入 Mac 打包、`kl2pc`、CF Worker/REA 等细枝末节，绕过了主干拍板 | **Q2**（待答：Windows 优先 vs Win+Mac 同步）+ **Q3**（待答：离线交 `.ls` 还是也要编 `.pc`） |
-| **[ADR-001](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L6-L21)** 的软件内联动形态 | 原则不冲突（仍不重写控制器通信），但软件界面要不要内置联动本机 `roboguide-mcp` 属于产品形态选择 | **Q4**（待答：软件内一键联动 RG vs 两套工具文件接力） |
+| **GitHub issue #18**（Mac 独立发版 7 条细项） | **已降级为后续阶段**：Q2 拍板 Windows 优先，PR #17 已合并的跨平台地基保留且硬守 Mac 编译不坏；离线 `.pc` 边界仍待 Q3 | **Q2 已答 = A**（见 `requirements.md` §1.9）+ **Q3**（待答：离线交 `.ls` 还是也要编 `.pc`） |
+| **[ADR-001](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L6-L21)** 的软件内联动形态 | 原则不冲突（仍不重写控制器通信）；Windows 优先使就近调本机 `roboguide-mcp` 成为可行选项，具体联动形态待 Q4 拍定 | **Q4**（待答：软件内一键联动 RG vs 两套工具文件接力） |
 
 ### B. 仓内纠偏裁定（不阻塞用户，可立即执行）
 
