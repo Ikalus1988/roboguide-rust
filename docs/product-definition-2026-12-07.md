@@ -62,23 +62,29 @@
 - **为什么必须修订**：原 [ADR-002](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L23-L38) 标题写「`rgx mcp` 是一等公民入口」，在本会话执行中直接导致团队把「扩充 MCP 工具」当成了产品主体、而把人类软件实体边缘化。
 - **修订建议**：改为 **「Rust 内核为唯一真源；桌面软件界面是人类的主实体，CLI/MCP 是 Agent 与脚本的同源接口——无实体的接口不构成完整产品交付」**。
 
-### 2.3 正面回答「软件界面怎么做？」（四条技术路线直面对比 + ADR-003 冲突）
+### 2.3 正面回答「软件界面怎么做？」（Q1 已拍板 = C：纯 Rust 原生窗口 + ALSA 订正）
 
-> 实查现状：仓内其实**已经存在**一个 Bevy+egui 程序 `crates/rgx-viz/src/bin/rgx-gui.rs`（485 行），但它目前只是个仅吃 `golden` `.json` 的关节空间回放器（不能开 `.ls`、不能改程序、不能体检），且 2026-12-07 Lead 在 WSL 实测 `cargo build -p rgx-viz --features workbench --bin rgx-gui` **耗时 254s 后因 `alsa-sys` 调 `pkg-config` 失败**（`Permission denied os error 13`）。而 `rgx-replay`（`rerun =0.43.2`）仅 **13.45s** 编通。
+> **正式决定（2026-12-07）**：用户已拍板 **Q1 = C（纯 Rust 原生窗口）**，原 A/B/C 三选一已收口，不再推进 Web/Tauri 壳。
+>
+> **⚠ ALSA 障碍订正（诚实修正，同记 [docs/requirements.md](requirements.md) §1.8）**：Lead 此前把 C 的代价说重了，此处订正。2026-12-07 在 WSL 实测 `cargo build -p rgx-viz --features workbench --bin rgx-gui` 耗时 254s 失败于 `alsa-sys-0.3.1`（`pkg-config --libs --cflags alsa`，`Permission denied os error 13`），经实查**并非 C 路线的硬障碍**：
+> 1. **`bevy 0.20.1` 的 `default` features 含 `"audio"`**（Lead 实查 `~/.cargo/registry/src/*/bevy-0.20.1/Cargo.toml`）⇒ ALSA 来自可选的 `bevy_audio`，改 `default-features = false` + 按需开功能即可彻底关掉；
+> 2. **`eframe 0.37.0` / `egui 0.36.2` / `wgpu 30.0.2` 已经在本机依赖树里**（由 `rerun = "=0.43.2"` 带入），且**三者都不依赖 `alsa`**（Lead 实查）⇒ `egui/eframe` 路线**零音频税**。
 
-| 候选界面方案 | 软件实体形态 | 工作量量级（估算） | 能覆盖哪些能力 | 依赖与跨平台代价 | 与现有 ADR-003 / 立项书的冲突 |
-|---|---|---|---|---|---|
-| **方案 A：Tauri 桌面壳 + Web UI（编辑器/体检台 + Three.js 3D）** | **真独立桌面软件**（`rgx-studio.exe` / `.app`，原生窗口、免配浏览器） | **2–4 人周**出首版软件实体（注：[repo-boundaries.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/repo-boundaries.md#L14) 已指明 Tauri/Rust 可与 `ai-robot-backup-checker` 复用技术栈） | **全覆盖**：文件树、`.LS` 编辑（中文输入法零坑）、一页体检报告、3D 机械臂/轨迹/碰撞高亮、一键导出 `.ls`/`.rrd`、联动 `roboguide-mcp` | 需 WebView2（Windows 自带）/ WebKit（Mac 自带）+ 一套前端构建；**无 Bevy/ALSA 编译泥潭**，打包体积远小于 Electron | **直接冲突 ADR-003**（ADR-003 禁在 `rgx-viz` 做表单/编辑器，但反而明言「报表、参数编辑交给 Web 前端」）；**替代** `p2-workbench-charter.md` 的 Bevy 选型 |
-| **方案 B：单文件 `rgx.exe` 内嵌本地 Web 工作台（双击自动起本地回环服务并弹系统浏览器）** | **单文件 EXE 实体**（双击即开工作台页面，无需装 Tauri/前端工具链） | **1–2 人周**出首版可用实体（MVP 表单/体检/编辑 **1–2 人天**，加轻量 Three.js 3D 约 **+3–5 人天**） | 覆盖「看备份、改 `.LS`、跑体检、生成 `.LS`、轻 3D 预览、导 `.rrd`」；中文输入法天然完好 | **最低**：Rust 标准库 `TcpListener`（只绑 `127.0.0.1`）+ 内嵌静态资源，**零原生图形/音频库税**，Win/Mac/Linux 一套代码秒编 | **最顺应 ADR-003**（不膨胀 `rgx-viz`，用 Web 前端承接表单/编辑），但外观是“浏览器标签页”而非独立桌面窗口（用户体验略弱于方案 A） |
-| **方案 C：纯 Rust 原生窗口（`eframe/egui` 或续建 Bevy `rgx-gui`）** | 独立原生 `.exe`（无 WebView） | `eframe` 约 **3–6 人周**（需自搭 3D 管线）；Bevy 按 [p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md#L48-L54) 需 **10–14 人周** | 理论上全覆盖（Bevy 3D 性能上限最高，50 万三角 ≥30fps） | **极高**：Bevy 在本机 WSL 实测 254s 因 `alsa-sys` 炸裂、大版本升级商业实证 **2–4 人周**；`egui` 有 Windows 中文输入法（IME）历史短板（[ui-landscape.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/ui-landscape.md#L69)） | **Bevy 路线直接撞碎 ADR-003**（ADR-003 已把 `rgx-viz` 冻结为只读预览，明确否决在 Rust 里从零搓表单/IME） |
-| **方案 D：只做 CLI + `.rrd`（Rerun Viewer）+ MCP 挂 Cindy** | **无独立软件实体**（零散命令行 + 借用 Rerun 看图 + 依赖 Cindy） | 本会话即可完成 | 只能批扫/命令行校验/只读看回放，**不能在一个软件里看、改、检闭环** | 几乎零新增 | **已被用户明确否定**（「没有实体，肯定不行」） |
+在 **Q1 = C** 下，纯 Rust 原生窗口拆为两条子路线：
 
-#### ⚠ 必须直面的核心冲突与修订建议
+| 子路线 | 技术栈 | 优势 | 已知代价 / 短板 | 决策状态 |
+|---|---|---|---|---|
+| **C1（首站）** | **`egui 0.36.2` / `eframe 0.37.0` + `wgpu 30.0.2`** | 依赖已在本机依赖树里；**零音频税**；**零 Bevy 大版本升级税**；编译与包体显著轻于 Bevy | 3D 场景管线需自建；egui 的 Windows 中文 IME 是已知短板（见 [p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md) §六） | **Lead 裁定：先走 C1**（依赖已在树里、零音频税、无 Bevy 升级税） |
+| **C2（备选）** | **`Bevy 0.20.1`（`default-features = false`，关掉 `audio`）** | 3D 渲染与场景管线上限最高（大场景高帧率） | 每次大版本升级代价 **2–4 人周**（见 [p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md) §六） | **备选**：仅当 C1 后续 3D 场景管线代价过高时再评估切入 C2 |
 
-1. **仓内自身已打架**：[docs/p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)（11-24）立项了完整 3D OLP 桌面软件（含 TP 编辑器与批量检查），而 **2 天后**的 [ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)（11-26）把它砍成了「只读 3D 预览」，导致软件失去了“写和检的界面”。
-2. **建议修订 ADR-003**：
-   - **放开产品目标**：明确本软件**必须有完整的人类操作界面**（工程浏览 + `.LS` 编辑 + 体检/碰撞报告 + 3D 预览）；
-   - **保留工程教训**：不推翻「别在纯 Rust/Bevy 里手搓表单与中文输入法」的血泪教训——**用方案 B（单文件 EXE + 内嵌本地 Web 工作台）快速长出第一个能用的软件实体，需要原生独立桌面窗口时平滑套壳升级为方案 A（Tauri）**，前端代码 100% 复用，彻底避开 Bevy 的系统库/升级泥潭。
+*(原候选 A Tauri、B 单文件内嵌本地 Web 未选用；D 纯 CLI+`.rrd`+MCP 已被用户否决。深度时序回放仍可一键导出 `.rrd` 借用 `rgx-replay` / Rerun Viewer，13.45s 已编通。)*
+
+#### ⚠ 与现有 ADR-003 的关系（由「直接封死」改为「需修订措辞」）
+
+1. **仓内历史打架**：[docs/p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)（11-24）立项了纯 Rust 桌面工作台，而 2 天后的 [ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)（11-26）把 `rgx-viz` 冻结为只读预览并禁做表单/IME/报表。
+2. **ADR-003 修订口径（需修订措辞）**：
+   - **放开**：允许**纯 Rust 原生桌面窗口作为人类主实体**（承载工程浏览、`.LS` 查看/编辑、体检/碰撞报告与 3D 预览，先走 C1 `egui/eframe`）；
+   - **继续禁止**：继续禁止在纯 Rust 里**手搓中文 IME**（正视 egui 历史短板，不在 Rust 里造输入法轮子）与**禁止再开报表工作站**。
 
 ---
 
@@ -105,7 +111,7 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 | 层级 | 语言 / 技术归属 | 为什么 |
 |---|---|---|
 | **核心 OLP 引擎（必须 100% Rust）** | `rgx-fmt`（格式解析与 `.ls` 生成）、`rgx-kin`（FK/IK/构型/插补/节拍估算）、`rgx-geom`（BVH 与碰撞窄相）、`rgx-drive`（金标准差分） | 决定软件的速度（毫秒级）、确定性、零运行时依赖与跨平台（Win/Mac/Linux）能力，是替代 RG 的核心资产 |
-| **软件界面展示壳（允许借用 Web/Tauri）** | 内嵌 Web UI（HTML/JS + Three.js）或 Tauri 壳；深度时序回放可一键调用开源 Rerun Viewer | 展示层不碰核心算法，全部调 Rust 内核；避开纯 Rust 搓中文输入法/复杂表单与 Bevy 254s/ALSA 编译税 |
+| **软件原生窗口层（纯 Rust，Q1 已拍板 C）** | **Lead 裁定先走 C1：`egui 0.36.2` / `eframe 0.37.0` + `wgpu 30.0.2`**（备选 C2：`Bevy 0.20.1` 关 `audio`）；深度时序回放可一键导出 `.rrd` 调用 Rerun Viewer | 展示层不碰核心算法，全部调 Rust 内核；C1 依赖已在本机树里、零音频税、零 Bevy 升级税（若后续 3D 管线代价过高再评估 C2） |
 | **在线 RG 联动桥（允许借用现有 Python 桥）** | 外部调用已有 `roboguide-mcp`（或后续按协议通信，引用不合并） | `roboguide-mcp` 已踩平 5 条通道与 57 个工具（ADR-001）；Rust 内核保持零 Windows COM 污染，没装 RG 的电脑照样能用全部离线功能 |
 
 ### 3.3 「代替 RG」——分能力替代矩阵（标清怎么算替掉了）
@@ -166,10 +172,10 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 > **说明**：以下 4 个问题全部用人话、**不预设答案**，覆盖了软件主体 + 原 issue #18 的真实产品分歧；至于 `ktrans` 放哪台机、用不用 REA 辅助查编码、门禁脚本怎么写这类内部工程细节，待下面 4 题拍定后由团队按红线自行落定，不再拿细枝末节消耗用户精力。
 
 ### 问题 1（最核心）：这个「代替 RG 的 Rust 软件」，第一版实体你要哪种形态？
-- **选项 A（独立桌面软件）**：用 Tauri + Web 界面做成一个标准 `.exe` / `.app` 桌面程序（有原生独立窗口，内置程序编辑、体检、3D 预览）。代价：首版约 2–4 人周，多一层前端工程。
-- **选项 B（单文件轻软件）**：做成一个单文件 `rgx.exe`，双击自动弹出本地网页工作台（界面长在浏览器里，零额外框架，后续可平滑套壳变选项 A）。代价：最快 1–2 人周能用，但形态是浏览器窗口而非独立桌面窗。
-- **选项 C（纯 Rust 原生桌面窗口）**：坚持不碰任何 Web 技术，继续修通 Bevy/egui 原生窗口。代价：研发周期最长（数周至数月）、WSL 实测存在系统音频库编译阻塞且 Bevy 升级维护税高。
-- **不拍会怎样**：软件主体（有没有界面、用什么做界面）一直空着，团队只能继续产出命令行和 MCP，永远交不出你眼里的“软件”。
+- **✅ 已答（2026-12-07）：C（纯 Rust 原生桌面窗口）**。
+  - 用户原话：「C：纯 Rust 原生窗口（egui/Bevy）—— 周期最长，且本机实测编译卡在系统音频库」。
+  - **ALSA 订正与子路线**：实查 `bevy 0.20.1` default features 含 `"audio"`（可 `default-features = false` 关闭），而 `eframe 0.37.0` / `egui 0.36.2` / `wgpu 30.0.2` 已在本机依赖树且无 `alsa`——系统音频库并非障碍。C 拆为 **C1（`egui/eframe + wgpu`）** 与 **C2（Bevy 关 `audio`）**。
+  - **Lead 裁定：先走 C1（`egui/eframe`）**（依赖已在树里、零音频税、无 Bevy 升级税；若后续 3D 场景管线代价过高再评估 C2）。详见 [docs/requirements.md](requirements.md) §1.5 / §1.8。
 
 ### 问题 2（平台节奏）：先集中做出 Windows 主力软件，还是从第一版就 Windows + Mac 同步发版？
 - **选项 A（Windows 优先）**：先在 Windows 上把第一个软件实体跑通（可顺带联动本机 RG），Mac 只保持代码能编译不坏，暂不单独打 Mac 发版包。
@@ -199,26 +205,26 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 |---|---|---|
 | **🛑 立刻暂停** | **B 轨大扩 `rgx mcp`（从 7 工具扩到 10 工具、精修描述、做 Cindy HTTP 桥）** | 用户已明确否决“没实体的 MCP 交付”；主体未定时继续打磨侧门是方向错配 |
 | **🛑 立刻暂停** | **A4 `scripts/package-release.sh`（纯 CLI 跨平台发包）与 issue #18 细项拍板** | 发一个纯命令行包无法满足“你得有个软件呀”；先定问题 1–3 再打包 |
-| **🛑 立刻暂停** | **硬修 `rgx-gui`（Bevy）在 WSL 的 ALSA 编译问题** | 问题 1 界面方案未拍板前，修 Bevy 可能是沉没成本 |
+| **🟢 已厘清（改走 C1）** | **先前把 `rgx-gui`（Bevy）在 WSL 的 ALSA 失败当成硬障碍** | 实查 Bevy 关掉 `audio` feature 即可避免 ALSA，且 Q1 已定 C、**Lead 裁定先走零音频税的 C1（`egui/eframe`）**，不再硬啃 ALSA |
 | **✅ 仅做最小收尾（不白干的纯底座）** | **① A0 修完 `scripts/gate_core.py::_rgx_release_bin()`（麦尖 ds 在收口，修完由 Lead 复跑取证）**<br>**② 若有余力只落 `rgx-fmt::emit` 纯函数库（不堆 CLI/打包外壳）** | 门禁不能在 `CARGO_TARGET_DIR` 下假红；`.ls` 写出内核是所有软件实体形态的必用底层，零浪费 |
 
 ---
 
 ## 附录：与现有仓库文档的冲突清单（按拍板权分流）
 
-### A. 需要用户拍板的冲突（已归口 [docs/requirements.md](requirements.md) §1.5 待拍板区，不替用户选）
+### A. 与用户拍板题关联的冲突（已归口 [docs/requirements.md](requirements.md) §1.6 / §1.7）
 
-| 现有文档 / 条款 | 与用户新定义的冲突点 | 关联拍板题（见 `requirements.md` §1.5） |
+| 现有文档 / 条款 | 与用户新定义的关系与处置 | 关联拍板题（见 `requirements.md` §1.6） |
 |---|---|---|
-| **[ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)**（`rgx-viz` 冻结为只读预览，禁做表单/编辑器） | **最核心冲突**：直接封死了软件的「人类操作实体」，导致仓库只剩黑框和 MCP | **Q1**（选独立桌面壳 Tauri / 单文件内嵌本地 Web / 纯 Rust 原生窗；若选非纯命令行，即需同步修订 ADR-003 放开界面范围） |
-| **[p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 定位贴近用户要的软件实体，但技术选型（Bevy）已在本机 WSL 实测撞墙（254s ALSA 失败）且被 11-26 ADR-003 架空 | **Q1**（若用户选 Tauri/本地 Web，替换 Bevy 选型并对齐 `M1-Software`；若坚持纯 Rust 原生窗则立项解 ALSA/升级税） |
-| **GitHub issue #18**（Mac 独立发版 7 条细项） | 过早沉入 Mac 打包、`kl2pc`、CF Worker/REA 等细枝末节，绕过了「软件实体是什么」 | **Q2**（Windows 优先 vs Win+Mac 同步）+ **Q3**（离线交 `.ls` 还是也要编 `.pc`） |
-| **[ADR-001](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L6-L21)** 的软件内联动形态 | 原则不冲突（仍不重写控制器通信），但软件界面要不要内置联动本机 `roboguide-mcp` 属于产品形态选择 | **Q4**（软件内一键联动 RG vs 两套工具文件接力） |
+| **[ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)**（`rgx-viz` 冻结为只读预览，禁做表单/IME/报表） | **需修订措辞**（不再是直接封死）：允许**原生桌面窗口作为人类主实体**；**继续禁止**在纯 Rust 里手搓 IME 与禁止再开报表工作站 | **Q1 已答 = C**（待按此口径修订 ADR-003 文本） |
+| **[p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 方向与 Q1=C 一致；ALSA 已证非障碍（`bevy` 关 `audio` 即可），但首站栈按 **Lead 裁定**切为先走 **C1（`egui/eframe + wgpu`）**，C2（Bevy 关 `audio`）作 3D 管线代价过高时的备选 | **Q1 已答 = C**（§1.8 已订正 ALSA 代价） |
+| **GitHub issue #18**（Mac 独立发版 7 条细项） | 过早沉入 Mac 打包、`kl2pc`、CF Worker/REA 等细枝末节，绕过了主干拍板 | **Q2**（待答：Windows 优先 vs Win+Mac 同步）+ **Q3**（待答：离线交 `.ls` 还是也要编 `.pc`） |
+| **[ADR-001](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L6-L21)** 的软件内联动形态 | 原则不冲突（仍不重写控制器通信），但软件界面要不要内置联动本机 `roboguide-mcp` 属于产品形态选择 | **Q4**（待答：软件内一键联动 RG vs 两套工具文件接力） |
 
-### B. 建议 Lead 裁定的仓内纠偏（不阻塞用户，可立即执行）
+### B. 仓内纠偏裁定（不阻塞用户，可立即执行）
 
-| 现有文档 / 排期项 | 问题 | **建议 Lead 裁定** |
+| 现有文档 / 排期项 | 问题 | **裁定 / 状态** |
 |---|---|---|
-| **[ADR-002](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L23-L38)**（`rgx mcp` 是一等公民入口） | 措辞易误导团队把 MCP 当产品本身，淡化软件实体 | **建议 Lead 裁定**：修订措辞为「Rust 内核为唯一真源；桌面软件界面是人类主实体，CLI/MCP 是 Agent 侧门，三端同源」 |
+| **[ADR-002](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L23-L38)**（`rgx mcp` 是一等公民入口） | 措辞易误导团队把 MCP 当产品本身，淡化软件实体 | 修订措辞为「Rust 内核为唯一真源；原生桌面软件界面是人类主实体，CLI/MCP 是 Agent 侧门，三端同源」——**措辞修订已随 Q1 落地** |
 | **[prd-2026-12-07.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/prd-2026-12-07.md)** 本会话排期 | 按旧口径把主力排给 B 轨大扩 MCP 工具与 A4 纯 CLI 跨平台打包 | **建议 Lead 裁定**：保留该文档作技术资产参考（不覆写）；本会话立即暂停 B 轨大扩 MCP、A4 纯 CLI 发包与硬修 Bevy ALSA，仅收口 A0 `gate_core.py`（及可选 `rgx-fmt::emit` 纯库） |
 | **ADR-001 补注**（若 Q4 选软件内联动） | 需明确「桌面壳可调 `roboguide-mcp`，但 Rust 离线内核仍零 COM」 | **建议 Lead 裁定**：待 Q4 拍定后在 ADR-001 补一句话，不破离线内核零依赖红线 |
