@@ -33,6 +33,10 @@
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import os
@@ -561,8 +565,8 @@ def _main() -> int:
     ap.add_argument("--rgx-wsl-bin", default=os.environ.get("RGX_WSL_BIN", ""),
                     help="WSL 里的 rgx（如 /home/<u>/.cache/rgx-target-sharp/release/rgx）"
                          "⇒ 本机的 rgx 是 Linux ELF，Windows 侧只能经 wsl.exe 调")
-    ap.add_argument("--build-dir", default=r"D:\roboguide-rust-data\kin_calib\t01_build")
-    ap.add_argument("--out", default=r"D:\roboguide-rust-data\kin_calib\t01_report.json")
+    ap.add_argument("--build-dir", default=str(corpus("kin_calib/t01_build")))
+    ap.add_argument("--out", default=str(corpus("kin_calib/t01_report.json")))
     ap.add_argument("--lease-owner", default=os.environ.get("RGX_LEASE_OWNER", "cindy-t01"),
                     help="租约 owner（写进租约文件，别的会话才认得出是自己人）")
     ap.add_argument("--lease-minutes", type=int, default=60)

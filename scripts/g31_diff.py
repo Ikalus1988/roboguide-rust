@@ -16,6 +16,10 @@
   python scripts/g31_diff.py --model M-900iB_330L --bin target/release/rgx.exe
 """
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import math
@@ -23,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA = Path(r"D:\roboguide-rust-data\kin_calib\kin_calib.jsonl")
+DATA = corpus("kin_calib/kin_calib.jsonl")
 DEFAULT_BIN = Path(r"D:\roboguide-rust\target\release\rgx.exe")
 
 POS_GATE_MM = 0.05

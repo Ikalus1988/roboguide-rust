@@ -24,6 +24,10 @@ Usage:
   python scripts/g23_rg_capture.py --check-only   # CURPOS sanity probe
 """
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import re
@@ -153,8 +157,8 @@ def compose(main: Path, readout: Path, dest: Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--workcell", default="M4_BKTEST")
-    ap.add_argument("--manifest", default=r"D:\roboguide-rust-data\g23\manifest.jsonl")
-    ap.add_argument("--out", default=r"D:\roboguide-rust-data\g23")
+    ap.add_argument("--manifest", default=str(corpus("g23/manifest.jsonl")))
+    ap.add_argument("--out", default=str(corpus("g23")))
     ap.add_argument("--main-title", default="ROBOGUIDE")
     ap.add_argument("--readout-title", default="")
     ap.add_argument("--check-only", action="store_true")

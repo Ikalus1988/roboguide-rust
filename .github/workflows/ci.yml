@@ -201,3 +201,47 @@ jobs:
           python scripts/test_channel_lease.py
 
           echo "gate scripts smoke OK"
+
+  # macOS 可移植性锁（2026-12-02 移植战役）：防止后续合入的代码再次引入
+  # Windows 专属耦合（盘符硬编码 / COM 无隔离 / CRLF 依赖系统换行 / pwsh-only 门禁）。
+  #
+  # 判据面刻意比 ubuntu 窄：只跑「离线内核必须在 darwin/arm64 上活」这一层。
+  # 语料 4 门不在这里跑（CI 无 RGX_CORPUS_DIR 真源）；COM/采集脚本本来就是
+  # Windows 专场，不进本 job。
+  macos-portability:
+    name: macos / clippy / test / gate.sh smoke
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (from rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+
+      - name: Cache cargo (registry + target)
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (deny warnings) — core crates first
+        run: cargo clippy -p rgx-fmt -p rgx-kin -p rgx-geom -p rgx-drive -p rgx-cli --all-targets -- -D warnings
+
+      - name: Tests (core crates; rgx-viz needs rerun download)
+        run: cargo test -p rgx-fmt -p rgx-kin -p rgx-geom -p rgx-drive -p rgx-cli
+
+      - name: FANUC .KL must be CRLF (controller contract)
+        run: |
+          set -euo pipefail
+          cargo test -p rgx-kin kl_source_is_crlf -- --nocapture
+
+      - name: gate.sh syntax + must not silently pass without cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/gate.sh
+          python3 -m py_compile scripts/gate_core.py
+          # 缺语料时 gate.sh 的语料门必须 SKIP，且退出码仍可是 0（SKIP ≠ 但不阻断）。
+          # 这里只冒烟：脚本自己要能起来，不许 bash 语法炸。
+          python3 scripts/gate_core.py --help >/dev/null
+          echo "gate.sh / gate_core.py smoke OK"

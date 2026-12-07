@@ -544,17 +544,21 @@ impl GenResult {
     }
 
     /// 一个姿态的 `.KL` 源码（控制器侧用 `ktrans` 转 `.pc`）。
+    ///
+    /// **换行必须是 `\r\n`**：FANUC 控制器的 `.ls` / `.KL` 文本契约是 CRLF。
+    /// 在 macOS/Linux 上 `writeln!` / `format!("...\n")` 会吐 LF，传回控制器
+    /// 会格式报错。这里显式写 `\r\n`，不依赖平台默认换行。
     pub fn kl_source(&self, p: &Pose) -> String {
         format!(
-            "/PROG  {name}\n/ATTR\nOWNER\t\t= MNEDITOR;\nCOMMENT\t\t= \"rgx calib\";\n\
-PROG_SIZE\t= 0;\nCREATE\t\t= DATE 26-12-01  TIME 00:00:00;\n\
-MODIFIED\t= DATE 26-12-01  TIME 00:00:00;\nFILE_NAME\t= {name};\nVERSION\t\t= 0;\n\
-LINE_COUNT\t= 0;\nMEMORY_SIZE\t= 0;\nPROTECT\t\t= READ_WRITE;\nTCD:  STACK_SIZE\t= 0,\n\
-      TASK_PRIORITY\t= 50,\n      TIME_SLICE\t= 0,\n      BUSY_LAMP_OFF\t= 0,\n\
-      ABORT_REQUEST\t= 0,\n      PAUSE_REQUEST\t= 0;\nDEFAULT_GROUP\t= 1,*,*,*,*;\n\
-CONTROL_CODE\t= 00000000 00000000;\n/APPL\n/MN\n   1:  J P[1] 100% FINE    ;\n\
-/POS\nP[1]{{\n   GP1:\n\tUF : 0, UT : 0,\t\tCONFIG : 'N U T, 0, 0, 0',\n\
-\tX = 0.00 mm,\tY = 0.00 mm,\tZ = 0.00 mm,\n\tW = 0.00 deg,\tP = 0.00 deg,\tR = 0.00 deg\n}};\n/END\n",
+            "/PROG  {name}\r\n/ATTR\r\nOWNER\t\t= MNEDITOR;\r\nCOMMENT\t\t= \"rgx calib\";\r\n\
+PROG_SIZE\t= 0;\r\nCREATE\t\t= DATE 26-12-01  TIME 00:00:00;\r\n\
+MODIFIED\t= DATE 26-12-01  TIME 00:00:00;\r\nFILE_NAME\t= {name};\r\nVERSION\t\t= 0;\r\n\
+LINE_COUNT\t= 0;\r\nMEMORY_SIZE\t= 0;\r\nPROTECT\t\t= READ_WRITE;\r\nTCD:  STACK_SIZE\t= 0,\r\n\
+      TASK_PRIORITY\t= 50,\r\n      TIME_SLICE\t= 0,\r\n      BUSY_LAMP_OFF\t= 0,\r\n\
+      ABORT_REQUEST\t= 0,\r\n      PAUSE_REQUEST\t= 0;\r\nDEFAULT_GROUP\t= 1,*,*,*,*;\r\n\
+CONTROL_CODE\t= 00000000 00000000;\r\n/APPL\r\n/MN\r\n   1:  J P[1] 100% FINE    ;\r\n\
+/POS\r\nP[1]{{\r\n   GP1:\r\n\tUF : 0, UT : 0,\t\tCONFIG : 'N U T, 0, 0, 0',\r\n\
+\tX = 0.00 mm,\tY = 0.00 mm,\tZ = 0.00 mm,\r\n\tW = 0.00 deg,\tP = 0.00 deg,\tR = 0.00 deg\r\n}};\r\n/END\r\n",
             name = p.prog,
         )
     }
@@ -738,6 +742,26 @@ mod tests {
         let b = generate(&o, &[]);
         assert_eq!(a.poses.len(), 20);
         assert_eq!(a.poses, b.poses);
+    }
+
+    #[test]
+    fn kl_source_is_crlf_for_the_controller() {
+        // FANUC 控制器只认 CRLF。macOS/Linux 上若误用 `\n`，传回控制器会格式报错
+        // （2026-12-02 移植 macOS 时抓到的真隐患：原先 format!("...\n")）。
+        let o = Options {
+            count: 1,
+            groups: vec!["bulk".into()],
+            ..Default::default()
+        };
+        let r = generate(&o, &[]);
+        let src = r.kl_source(&r.poses[0]);
+        assert!(src.contains("\r\n"), "must contain CRLF line endings");
+        assert!(
+            !src.split("\r\n").any(|line| line.contains('\n')),
+            "no bare LF allowed alongside CRLF"
+        );
+        assert!(src.starts_with("/PROG  "), "keeps the FANUC header");
+        assert!(src.ends_with("/END\r\n"), "keeps the FANUC trailer");
     }
 
     #[test]

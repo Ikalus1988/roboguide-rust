@@ -20,6 +20,10 @@
 回退 GetWindowRect。锚点失配自愈：有光标但判题超阈值时，在窗内重锚扫描
 （粗到细），命中即写 answer3_anchor.json 缓存修正量。
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import ctypes
 import ctypes.wintypes
 import json
@@ -31,7 +35,7 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DATA = Path(r"D:\roboguide-rust-data\kin_calib")
+DATA = corpus("kin_calib")
 try:
     SIGS = json.load(open(DATA / "prompt_sigs.json", encoding="utf-8"))
 except Exception:

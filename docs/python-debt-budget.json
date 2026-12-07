@@ -8,15 +8,15 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 11004,
-    "measured_at": "2026-12-02",
-    "note": "2026-12-02 白班三：rgx_com 的 `path_for_rgx` 改纯字符串判断（CI 红那次）又 +2 行 ⇒ 11004（rgx_com 累计 +150）。白班二：rgx_com 两项（kcl 修真 bug + `require_identity` 改 FK 对拍）合计 +148 ⇒ 11002。前情：+13（kcl）= 10867；再前：+225（t07 归因脚本）= 10854；再前：三线合流 + CI 解红后重测 = 10629"
+    "lines": 11413,
+    "measured_at": "2026-12-07",
+    "note": "macOS 移植战役 + 门禁 SKIP 文案订正后重测 = 11401（上次登记 11398）；2026-12-07 A0 修 artifact smoke 的产物定位缺陷（_rgx_release_bin 读 CARGO_TARGET_DIR，+12 行）⇒ 11413。"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
     "baseline_py_prod": 7839,
-    "delta_total": 674,
-    "note": "1c163ff 是「拆层作结构投资单列」那笔；此后增量逐条记在 items 里"
+    "delta_total": 1071,
+    "note": "1c163ff 是「拆层作结构投资单列」那笔；此后增量逐条记在 items 里；2026-12-02 macOS 移植 +394（gate_core + rgx_paths + bootstrap）"
   },
   "classes": {
     "orchestration": "编排/调度；ADR-005 允许存在，但必须逐步把通道能力挪走",
@@ -48,6 +48,7 @@
     "g23_state_capture.py",
     "g24_interop.py",
     "g31_diff.py",
+    "gate_core.py",
     "gen_equiv_fixture.py",
     "gen_synth_arm_gltf.py",
     "kin_calib_sample.py",
@@ -63,6 +64,7 @@
     "rg_pose.py",
     "rg_tp_open.py",
     "rgx_com.py",
+    "rgx_paths.py",
     "sample_cycle.py",
     "selection_report.py",
     "sv_crosscheck.py",
@@ -188,6 +190,27 @@
       "delta": 225,
       "reason": "T-07 细分归因的判据脚本（2026-12-02 白班）。为什么必须是脚本而不是一次性分析：三种处置（离群 / 系统性 / 混装帧）完全相反，而“max 是 p99 的 20 倍”本身分不出是哪种；手算的结论无法复核、也无法在 G13X/280L 上重跑。它把三条视角固定下来（分位数 / 按轴族与批次 / **标签同刻性 Δj + 换回读对照**），其中只有第三条是 Rust 侧 `efit --diagnose` 现在还不能给的（Rust 的 `Sample` 不保留 target/arrived），所以本条是**临时代办**而不是重复实现。",
       "repaid_by": "T-11 第 1 件已收（12-02：efit/selrate 自报 arrival_gap_rows + 分母）⇒ Δj 计数不再需要本脚本；本文件只剩「换回读对照 + 可疑行明细」的增量价值，T-11 第 2/3 件落地后归档"
+    },
+    {
+      "file": "gate_core.py",
+      "class": "orchestration",
+      "delta": 304,
+      "reason": "OS 无关发版门禁核心（release-gate.ps1 / gate.sh 共用），避免 pwsh-only 门禁把 macOS 卡死。2026-12-07 +12：修 _rgx_release_bin() 的产物定位——旧版只拼 REPO/target/release、不读 CARGO_TARGET_DIR，而本仓铁律把产物放仓外（仓内 target 一次全量 4.3G，C 盘曾只剩 3G）⇒ artifact smoke 门在正确用法下必然 FAIL（实测 missing …/target/release/rgx，RELEASE GATE FAILED）。改后按 RGX_RELEASE_BIN > CARGO_TARGET_DIR > REPO/target 三级决议，且找不到必须 FAIL 并打印试过的路径。",
+      "repaid_by": "不需要偿还——这是把原先 ps1 里的逻辑下沉；ps1 现为薄壳"
+    },
+    {
+      "file": "rgx_paths.py",
+      "class": "orchestration",
+      "delta": 41,
+      "reason": "RGX_CORPUS_DIR 单一真源；替换 17 处硬编码盘符（macOS 移植硬阻塞）",
+      "repaid_by": "不需要偿还——路径口径的唯一出口"
+    },
+    {
+      "file": "scripts/*.py (bootstrap)",
+      "class": "orchestration",
+      "delta": 61,
+      "reason": "各采集脚本插入 rgx_paths 引导行（约 5 行/文件）",
+      "repaid_by": "随采集脚本迁 roboguide-mcp 一并消失"
     }
   ],
   "history": [

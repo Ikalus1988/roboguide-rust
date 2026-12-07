@@ -11,6 +11,10 @@
 日志：D:/roboguide-rust-data/kin_calib/g13x_watch.log
 截图：D:/roboguide-rust-data/kin_calib/g13x_shots/shot_<ts>.png
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import ctypes
 import ctypes.wintypes as wt
 import subprocess
@@ -21,7 +25,7 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DATA = Path(r"D:\roboguide-rust-data\kin_calib")
+DATA = corpus("kin_calib")
 LOG = DATA / "g13x_watch.log"
 SHOTS = DATA / "g13x_shots"
 ROBOT = Path(r"D:\Documents\My Workcells\G13X\Robot_1")

@@ -9,6 +9,10 @@ the SCRIPT provides the pacing: run -> poll readback until the joints arrive
 
 Usage:  python build/g23_state_capture.py
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import json
 import subprocess
 import sys
@@ -126,7 +130,7 @@ def fire_run(prog_name: str, log: list[str]) -> None:
 
 
 def main() -> int:
-    out = Path(r"D:\roboguide-rust-data\g23")
+    out = corpus("g23")
     manifest_path = out / "manifest.jsonl"
 
     r = rgx_com.connect()

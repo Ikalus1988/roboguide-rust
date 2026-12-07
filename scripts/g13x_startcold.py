@@ -12,6 +12,10 @@
     python g13x_startcold.py --dry      # 只截图不点击
 判据：点击后 TP 屏头部 `CTRL START` 列消失 / 30s 后 COM 笛卡尔直读成功（调用方验）。
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import subprocess
 import sys
@@ -28,7 +32,7 @@ TP_TITLE = "正在开始 Robot Controller1:冷启动"
 BTN_CLICK = 0x00F5  # BM_CLICK
 FCTN_XY = (919, 456)
 DIGIT1_XY = (709, 643)
-SHOTS = Path(r"D:\roboguide-rust-data\kin_calib\g13x_shots")
+SHOTS = corpus("kin_calib/g13x_shots")
 CAPTURE = Path(r"D:\roboguide-rust\scripts\capture_offscreen.py")
 
 

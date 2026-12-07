@@ -9,6 +9,10 @@ the main thread runs the 30/95/160/225 capture schedule.
 
 KCL COPY already proved itself (G23SEQ registered in Programs.Count=33).
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import argparse
 import json
 import subprocess
@@ -147,8 +151,8 @@ def crack_readback(r):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--manifest", default=r"D:\roboguide-rust-data\g23\manifest.jsonl")
-    ap.add_argument("--out", default=r"D:\roboguide-rust-data\g23")
+    ap.add_argument("--manifest", default=str(corpus("g23/manifest.jsonl")))
+    ap.add_argument("--out", default=str(corpus("g23")))
     ap.add_argument("--main-title", default="ROBOGUIDE")
     ap.add_argument("--skip-run", action="store_true")
     args = ap.parse_args()

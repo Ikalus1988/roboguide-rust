@@ -8,6 +8,10 @@
 
 截图：D:/roboguide-rust-data/kin_calib/g13x_shots/prompt_<时间>.png
 """
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from rgx_paths import corpus, corpus_dir  # noqa: E402
 import ctypes, ctypes.wintypes
 import subprocess
 import sys
@@ -17,7 +21,7 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DATA = Path(r"D:\roboguide-rust-data\kin_calib")
+DATA = corpus("kin_calib")
 CMD = DATA / "answer_cmd.txt"
 SHOTS = DATA / "g13x_shots"
 WM_KEYDOWN, WM_KEYUP, WM_CHAR = 0x0100, 0x0101, 0x0102
