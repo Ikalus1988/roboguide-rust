@@ -1,15 +1,18 @@
-//! 网格导入：STL（二进制/ASCII）与 OBJ（`v` / `f`）。
+//! 网格导入：STL（二进制/ASCII）、OBJ（`v` / `f`）与 glTF/GLB（见 [`crate::gltf`]）。
 //!
 //! 为什么需要：碰撞检查目前只能吃本仓自造的 JSON 网格；真实工位数据是 STL/OBJ
 //! （ROBOGUIDE 可以直接导出连杆实体）。有了这一层，夹具/防护罩/连杆本体都能直接
-//! 进来，不必等 `.csb` 私有格式逆推。
+//! 进来，不必等 `.csb` 私有格式逆推。**「机器人动起来」还需要节点图**，那一条走
+//! glTF/GLB（`crate::gltf`）：STL/OBJ 没有层级，glTF 有。
 //!
 //! ## 纪律
 //!
-//! - **单位不改**（STL 无量纲、OBJ 亦然）：调用方负责在导入后缩放，我们要不自作主张。
+//! - **单位不改**（STL 无量纲、OBJ 亦然；glTF 是米、Y 上也不换算）：调用方负责在导入后
+//!   缩放/翻轴，我们要不自作主张。
 //! - 退化三角形（零面积/重复索引）**不静默丢**：默认报错；确需吞掉用
 //!   [`ImportOptions::drop_degenerate`]，此时返回被丢弃的数量，绝不无声无息。
 //! - 二进制 STL 的三角形数会与文件长度**交叉校验**；对不上就报错（避免把 ASCII 当二进制）。
+//!   同理 GLB 头的声明长度与 chunk 长度都要对上（见 [`crate::gltf::import_gltf_bytes`]）。
 //! - 顶点合并（[`ImportOptions::weld_vertices`]）默认关闭：焊接会改变拓扑，
 //!   而 BVH/窄相对「同一顶点重复」没有要求；需要更小的网格时显式打开。
 
@@ -41,7 +44,7 @@ pub struct Imported {
 /// 导入错误。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportError {
-    /// 文件后缀不认识（只支持 stl / obj）。
+    /// 文件后缀不认识（支持 stl / obj / gltf / glb）。
     UnsupportedFormat(String),
     /// 文件内容为空。
     Empty,
@@ -55,13 +58,18 @@ pub enum ImportError {
     BadFace { line: usize, reason: String },
     /// 网格校验失败（由 [`TriMesh::new`] 报的具体原因，转成字符串保留原文）。
     Mesh(String),
+    /// glTF/GLB 结构错误（JSON、容器、accessor、不支持的扩展……原文见载荷）。
+    Gltf(String),
 }
 
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ImportError::UnsupportedFormat(ext) => {
-                write!(f, "unsupported mesh format '{ext}' (supported: stl, obj)")
+                write!(
+                    f,
+                    "unsupported mesh format '{ext}' (supported: stl, obj, gltf, glb)"
+                )
             }
             ImportError::Empty => write!(f, "mesh file contains no triangles"),
             ImportError::BinaryStlSizeMismatch { declared, bytes } => write!(
@@ -74,6 +82,7 @@ impl fmt::Display for ImportError {
             ImportError::BadLine { line, reason } => write!(f, "line {line}: {reason}"),
             ImportError::BadFace { line, reason } => write!(f, "line {line}: {reason}"),
             ImportError::Mesh(msg) => write!(f, "{msg}"),
+            ImportError::Gltf(reason) => write!(f, "glTF: {reason}"),
         }
     }
 }
@@ -100,6 +109,9 @@ pub fn import_path(
             })?,
             options,
         ),
+        // glTF/GLB：节点图 + 每节点网格；这里只返回**烘平后的并集网格**（与 STL/OBJ 同构），
+        // 需要层级/绑定的调用方走 [`crate::gltf::import_gltf_path`]。
+        "gltf" | "glb" => Ok(crate::gltf::import_gltf_bytes(&bytes, path.parent(), options)?.union),
         other => Err(ImportError::UnsupportedFormat(other.to_string())),
     }
 }
@@ -285,7 +297,9 @@ pub fn import_obj(text: &str, options: &ImportOptions) -> Result<Imported, Impor
 }
 
 /// 三角形汤 → 网格（可选焊接 + 可选丢退化），并统计丢弃数。
-fn build_from_triangles(
+///
+/// `pub(crate)`：glTF 导入（[`crate::gltf`]）复用它做烘焙后的同一套校验/丢弃口径。
+pub(crate) fn build_from_triangles(
     triangles: Vec<Triangle>,
     options: &ImportOptions,
 ) -> Result<Imported, ImportError> {
@@ -518,13 +532,33 @@ f -5 -4 -1
 
     #[test]
     fn unsupported_extension_is_named() {
-        // 先写一个真实存在的文件，确保失败原因是「格式不支持」而不是「读不到」
+        // 先写一个真实存在的文件，确保失败原因是「格式不支持」而不是「读不到」。
+        // 注：`.gltf` 曾经是这条测试的样例格式；glTF 现已支持，故改用真正不支持的 `.ply`
+        // （glTF 的真导入由 `gltf.rs` 的 `synth_arm_glb_imports_with_bench_counts` 覆盖）。
         let dir = std::env::temp_dir().join(format!("rgx-geom-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("tmp dir");
-        let path = dir.join("mesh.gltf");
+        let path = dir.join("mesh.ply");
         std::fs::write(&path, b"whatever").expect("write");
         let err = import_path(&path, &ImportOptions::default()).expect_err("unsupported");
-        assert!(matches!(err, ImportError::UnsupportedFormat(ref e) if e == "gltf"));
+        assert!(matches!(err, ImportError::UnsupportedFormat(ref e) if e == "ply"));
+        assert!(
+            err.to_string().contains("stl, obj, gltf, glb"),
+            "错误信息要如实列出支持的格式：{err}"
+        );
         let _ = std::fs::remove_file(&path);
+
+        // 空文件仍报 Empty、坏 JSON 的 `.gltf` 报 glTF 错（不是「不支持」）
+        let block = dir.join("empties.glb");
+        std::fs::write(&block, b"").expect("write");
+        assert!(matches!(
+            import_path(&block, &ImportOptions::default()),
+            Err(ImportError::Empty)
+        ));
+        std::fs::write(&block, b"not a gltf at all").expect("write");
+        assert!(matches!(
+            import_path(&block, &ImportOptions::default()),
+            Err(ImportError::Gltf(_))
+        ));
+        let _ = std::fs::remove_file(&block);
     }
 }

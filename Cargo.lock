@@ -12825,6 +12825,9 @@ dependencies = [
  "bevy_egui",
  "rerun",
  "rgx-drive",
+ "rgx-geom",
+ "rgx-kin",
+ "serde_json",
 ]
 
 [[package]]
