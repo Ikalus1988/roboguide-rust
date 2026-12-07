@@ -8,6 +8,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 
 - 启动：2026-11-17（P0）
 - 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
+- 需求真源与变更历史（要什么）：[docs/requirements.md](docs/requirements.md)
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
 - 仓库规则（agent 入口）：[CLAUDE.md](CLAUDE.md) · 多 agent 协作 SOP：[docs/agent-sop.md](docs/agent-sop.md)
 - 架构决策（执行后端/MCP 入口/viz 范围）：[docs/architecture-decisions.md](docs/architecture-decisions.md)
@@ -15,6 +16,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 - 本体自碰撞口径：[docs/self-collision.md](docs/self-collision.md)
 - 可达性检查：[docs/reach.md](docs/reach.md)
 - 构型串（Config）口径：[docs/config.md](docs/config.md)
+- 使用与接入（人话版：双击批扫 / `emit ls` / `.rrd` 回放 / MCP 接入）：[docs/mcp-guide.md](docs/mcp-guide.md)
 
 ## 仓库结构
 
@@ -29,6 +31,22 @@ crates/
 docs/         计划、验收判据、边界协议、运动学模型口径（kin-model.md）
 ```
 
+## 能力边界（跨平台）
+
+`rgx` 是**纯离线内核**：Windows / Linux / macOS 单一二进制，**零 ROBOGUIDE 许可、零 COM、零 `ktrans.exe` 依赖**。
+
+| 能力 | rgx（离线） | roboguide-mcp（在线，Windows）|
+|---|---|---|
+| `.ls`/`.tp`/`.sv` 解析、批量扫备份 | ✅ | — |
+| FK/IK/可达/限位/碰撞/差分 | ✅（未对拍机型自带 `calibrated=false`）| — |
+| 生成 `.ls`（`rgx emit ls`） | ✅ 可编译+可注册+可离线校验 | — |
+| 程序体检一页结论（`rgx check`） | ✅ 三态 PASS/FAIL/INCOMPLETE | — |
+| `.rrd` 回放（Rerun Viewer） | ✅（当前仅 golden 报告、关节空间伪 3D） | — |
+| 建工位/灌程序/起停/读状态/TP/DI 信号/录屏 | ❌ 不进离线包 | ✅ |
+
+> **交付顶格不是「能跑」**：ASCII 装载器注册的程序跑到 `END` 即 `ABORTED`（实测），只有原生 `.TP` 能跑运动。
+> 边界协议的单一真源：[docs/repo-boundaries.md](docs/repo-boundaries.md)；用法与自救：[docs/mcp-guide.md](docs/mcp-guide.md)。
+
 ## 数据政策（重要）
 
 本仓库在 **GitHub（当前 private，一律按公网口径管）**，只放代码与合成夹具。产线备份语料、INC 金标准、
@@ -42,13 +60,26 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-发版门禁（全绿才可发版）：`pwsh scripts/release-gate.ps1`
+发版门禁（**同一条判据，两个入口**，避免双份脚本漂移）：
+
+```bash
+bash scripts/gate.sh                  # Linux / macOS / WSL（与 pwsh 版同一份 gate_core.py）
+pwsh scripts/release-gate.ps1         # Windows
+bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAIL
+```
+
+发包：Windows 用 `pwsh scripts/package-release.ps1`；Unix/WSL 用 `bash scripts/package-release.sh`
+（产物集合差异是**已知未对齐**，见发包流程）。
 发包流程与检查单：[docs/release-process.md](docs/release-process.md)
+
+⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`
+——**SKIP ≠ PASS**，落卷只能写「N 门绿 + M 门 SKIP」。
 
 常用命令：
 
 ```bash
 rgx mcp                             # MCP 工具服务（stdio；Agent 与人类共用同一内核）
+rgx emit ls <moves.json> --name RGXDEMO01 --joint-speed 100% --config "N U T, 0, 0, 0" --out <file.ls>   # 生成 .ls（写法见 docs/mcp-guide.md）
 rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀尖碰撞（CLEAR/COLLIDING）
 rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰撞（CONTINUOUS / 干涉对）
 rgx kin cfg "N U T, 0, 0, 0"                     # 构型串解析/比较（推导走显式约定）

@@ -1,0 +1,628 @@
+//! `rgx emit ls <moves.json>` —— 把点/指令 JSON 生成 `.ls`（CLI 与 MCP 同一函数）。
+//!
+//! 分工（ADR-002 / SOP §11.3「同一口径只留一份实现」）：
+//! - `rgx_fmt::emit` 负责**写面口径**（CRLF、关节块无 CONFIG、UT≥1、度数、名字规则）；
+//! - 本模块只负责**输入映射**（moves.json 的插补口径 → 文件写法口径）+ 命令行/MCP 外壳。
+//!
+//! ## 为什么这里要多一道 `--config` 闸（而写面不代编 CONFIG）
+//! `CONFIG`（`F/N`·`U/D`·`T/B`）是**解支语义**：同一 XYZWPR 由不同解支到达，姿态一样、
+//! 关节解不同。写面（`rgx-fmt`）没有运动学，编不出正确支；编错就是「能装载但跑到别的
+//! 姿态」——本仓反复吃亏的形态。⇒ 写面的行为是「给了原样写、没给不写 + warning」，
+//! 而**交付路径**（本模块）在此之上加一道闸：笛卡尔点缺 CONFIG ⇒ 直接报错并给出自救文案
+//! （仓内既有合成样本 `tests/fixtures/program_synth.ls` 的每个笛卡尔块都带 CONFIG，
+//! 「不带」是非典型形态，装载行为未核实）。
+//!
+//! ## 速度口径
+//! 插补口径只有「整段秒数」与「mm/s」（`rgx_kin::traj::Speed`）；文件写法口径有 `%`。
+//! **绝不从秒反推百分比**（那是凭空造数）：J 段的 `%` 只能由 `--joint-speed` 显式给；
+//! 不给就沿用输入里的秒数形态，并在 `warn[]` 里写明「J+sec 未在控制器验证过」。
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use rgx_fmt::emit::{EmitOutput, EmitPoint, EmitRequest, PointKind};
+use rgx_fmt::ls::{Speed, Termination};
+use rgx_kin::traj::{Move, Segment, Speed as TrajSpeed, Termination as TrajTerm};
+use serde_json::{Value, json};
+
+const USAGE: &str = "usage: rgx emit ls <moves.json> --name <PROG> [--out <file.ls>] [--uf N] [--ut N] \
+    [--comment <ascii>] [--joint-speed <100%|200mm/sec|0.5sec>] [--config '<N U T, 0, 0, 0>'] \
+    [--positions-to-pr] [--pr-table-out <path>] [--json]";
+
+/// 三条固定 `notes[]`。**不许省**（否则使用方会以为「能跑」或「姿态是我要的」）。
+const NOTES: [&str; 3] = [
+    "ASCII 装载器注册的程序 RUN 即 ABORTED（F90③，3 次复现）⇒ 只有原生 .TP 能跑运动 ⇒ \
+     本工具交付顶格是「可编译 + 可注册 + 可离线校验」，不是「能跑」。",
+    "默认单程：END 收尾 ⇒ 程序跑完 ABORTED，这是控制器语义不是 bug；\
+     循环形态（LBL/JMP）尚未实现，且需控制器窗口验证。",
+    "moves.json 中未指定姿态角（W/P/R）的笛卡尔点会按 0,0,0 写入（这是 moves.json 既有\
+     解析语义，不是本工具引入）：姿态角决定工具朝向，若与实际不一致请在 moves.json 里\
+     显式写出 w/p/r。",
+];
+
+/// 命令行选项（MCP 侧复用同一份字段语义）。
+#[derive(Debug, Clone)]
+struct Opts {
+    input: Option<String>,
+    name: Option<String>,
+    out: Option<String>,
+    uf: u32,
+    ut: u32,
+    comment: Option<String>,
+    joint_speed: Option<Speed>,
+    config: Option<String>,
+    positions_to_pr: bool,
+    pr_table_out: Option<String>,
+    json: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            input: None,
+            name: None,
+            out: None,
+            uf: rgx_fmt::emit::DEFAULT_UF,
+            ut: rgx_fmt::emit::DEFAULT_UT,
+            comment: None,
+            joint_speed: None,
+            config: None,
+            positions_to_pr: false,
+            pr_table_out: None,
+            json: false,
+        }
+    }
+}
+
+/// `rgx emit <args...>`：`args[0]` 必须是 `ls`。
+pub fn run(args: &[&str]) -> ExitCode {
+    let Some((first, rest)) = args.split_first() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    if *first != "ls" {
+        eprintln!("unknown subcommand 'emit {first}'（只支持 emit ls）");
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let opts = match parse_args(rest) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match execute(&opts, false) {
+        Ok(out) => {
+            emit_stdout(&out, &opts);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(2)
+        }
+    }
+}
+fn parse_args(args: &[&str]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--name" | "-n" => {
+                i += 1;
+                opts.name = Some(
+                    args.get(i)
+                        .ok_or("--name needs a value")?
+                        .trim_matches('"')
+                        .to_string(),
+                );
+            }
+            "--out" | "-o" => {
+                i += 1;
+                opts.out = Some(args.get(i).ok_or("--out needs a file path")?.to_string());
+            }
+            "--uf" => {
+                i += 1;
+                opts.uf = args
+                    .get(i)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or("--uf needs a non-negative integer")?;
+            }
+            "--ut" => {
+                i += 1;
+                opts.ut = args
+                    .get(i)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or("--ut needs a non-negative integer")?;
+            }
+            "--comment" => {
+                i += 1;
+                opts.comment = Some(
+                    args.get(i)
+                        .ok_or("--comment needs a value")?
+                        .trim_matches('"')
+                        .to_string(),
+                );
+            }
+            "--joint-speed" => {
+                i += 1;
+                let spec = args.get(i).ok_or("--joint-speed needs a value")?;
+                opts.joint_speed =
+                    Some(rgx_fmt::emit::parse_speed_spec(spec).map_err(|e| e.to_string())?);
+            }
+            "--config" => {
+                i += 1;
+                opts.config = Some(
+                    args.get(i)
+                        .ok_or("--config needs a value")?
+                        .trim_matches('"')
+                        .to_string(),
+                );
+            }
+            "--positions-to-pr" => opts.positions_to_pr = true,
+            "--pr-table-out" => {
+                i += 1;
+                opts.pr_table_out = Some(
+                    args.get(i)
+                        .ok_or("--pr-table-out needs a file path")?
+                        .to_string(),
+                );
+            }
+            "--json" => opts.json = true,
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            other => {
+                if opts.input.is_some() {
+                    return Err(format!("多余的参数 {other}（只接受一个 moves.json）"));
+                }
+                if other.to_ascii_lowercase().ends_with(".ls") {
+                    return Err(format!(
+                        "{other} 已经是 .ls：本命令只从点/指令 JSON 生成；归一现有程序用 `rgx fmt roundtrip`"
+                    ));
+                }
+                opts.input = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    if opts.input.is_none() {
+        return Err("缺 moves.json 路径".to_string());
+    }
+    if opts.name.is_none() {
+        return Err("缺 --name（FANUC 程序名：字母数字、≤12、不许下划线、必带序号）".to_string());
+    }
+    Ok(opts)
+}
+
+/// 输出：`--json` 打摘要；落了盘就只打「notes/warn」；否则 stdout 打 `.ls` 正文，
+/// 而 notes/warn 走 **stderr**（不能污染程序正文：`rgx emit ls … > x.ls` 必须得到纯 .ls）。
+fn emit_stdout(out: &EmitOutput, opts: &Opts) {
+    if opts.json {
+        println!("{}", summary_json(out, opts));
+        return;
+    }
+    match opts.out {
+        Some(_) => report_notes(out, false),
+        None => {
+            print!("{}", String::from_utf8_lossy(&out.ls));
+            report_notes(out, true);
+        }
+    }
+}
+
+/// 把 `warn[]` 与 `notes[]` 打到人看得到的地方（`to_stderr` 时走 stderr）。
+fn report_notes(out: &EmitOutput, to_stderr: bool) {
+    let mut lines: Vec<String> = Vec::new();
+    for w in &out.warnings {
+        lines.push(format!("warn: {w}"));
+    }
+    for n in NOTES {
+        lines.push(format!("note: {n}"));
+    }
+    let text = lines.join("\n");
+    if to_stderr {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {
+    // 往返自检摘要：positions_lost 不是「我们觉得没错」，而是读面如实数出来的。
+    let (positions, lost) = match rgx_fmt::ls::LsFile::parse_bytes(&out.ls) {
+        Ok(ls) => (
+            ls.positions.len(),
+            ls.pos_blocks_seen.saturating_sub(ls.positions.len()),
+        ),
+        Err(_) => (0, 0),
+    };
+    json!({
+        "program": opts.name.clone().unwrap_or_default(),
+        "bytes": out.ls.len(),
+        "crlf": true,
+        "ut": opts.ut,
+        "uf": opts.uf,
+        "positions": positions,
+        "positions_lost": lost,
+        "positions_to_pr": opts.positions_to_pr,
+        "pr_table": out.pr_table.is_some(),
+        "warn": out.warnings,
+        "notes": NOTES,
+        "ls": if opts.out.is_none() { Some(String::from_utf8_lossy(&out.ls).to_string()) } else { None },
+    })
+}
+
+/// 真正干活：读 JSON → 建请求 → 渲染 →（可选）落盘。
+///
+/// `from_cli=false` 时（MCP）不打印，由调用方拿结构化结果。
+fn execute(opts: &Opts, from_mcp: bool) -> Result<EmitOutput, String> {
+    let input = opts.input.as_deref().ok_or("缺 moves.json 路径")?;
+    let name = opts.name.as_deref().ok_or("缺 --name")?;
+    if let Some(out) = &opts.out {
+        rgx_fmt::emit::check_out_name(name, out)
+            .map_err(|e| format!("{e}（--out 与 --name 必须同名）"))?;
+    }
+    if opts.positions_to_pr && opts.pr_table_out.is_none() && opts.out.is_some() {
+        return Err(
+            "用了 --positions-to-pr 就要给 --pr-table-out（PR 灌入表要单独落盘；运动行只有 PR 引用，没有几何）"
+                .to_string(),
+        );
+    }
+    let req = build_request(Path::new(input), name, opts)?;
+    let out = rgx_fmt::emit::render(&req).map_err(|e| e.to_string())?;
+
+    if let Some(path) = &opts.out {
+        std::fs::write(path, &out.ls).map_err(|e| format!("cannot write {path}: {e}"))?;
+    }
+    if let (Some(path), Some(table)) = (&opts.pr_table_out, &out.pr_table) {
+        std::fs::write(path, table.as_bytes()).map_err(|e| format!("cannot write {path}: {e}"))?;
+    }
+    let _ = from_mcp;
+    Ok(out)
+}
+
+/// moves.json → `EmitRequest`（CLI 与 MCP 共用；**唯一的输入映射实现**）。
+fn build_request(path: &Path, name: &str, opts: &Opts) -> Result<EmitRequest, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let doc: Value =
+        serde_json::from_str(&text).map_err(|e| format!("INVALID {}: {e}", path.display()))?;
+    let moves: Vec<Move> = crate::parse_moves(&doc)?;
+
+    let mut points: Vec<EmitPoint> = Vec::new();
+    let mut motions: Vec<rgx_fmt::ls::MotionStmt> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut joint_secs_warned = false;
+
+    for (mi, mv) in moves.iter().enumerate() {
+        let term = ls_term(&mv.termination);
+        let (from_kind, via_kind, to_kind) = segment_points(&mv.segment);
+
+        // 起点：与上一点相同由 `push_point` 复用；不同则单列并在 warn 里说清。
+        if let Some(last) = points.last()
+            && !same_kind(&last.kind, &from_kind)
+        {
+            warnings.push(if std::mem::discriminant(&last.kind)
+                != std::mem::discriminant(&from_kind)
+            {
+                format!(
+                    "第 {} 条运动的起点与前一条终点表示不同（关节↔笛卡尔）：写面不做 FK，连续性未校验",
+                    mi + 1
+                )
+            } else {
+                format!(
+                    "第 {} 条运动的起点与前一条终点不相等（写面不校验几何，只如实落点）",
+                    mi + 1
+                )
+            });
+        }
+        push_point(&mut points, from_kind, opts);
+        let via_idx = via_kind.map(|k| push_point(&mut points, k, opts));
+        let to_idx = push_point(&mut points, to_kind, opts);
+
+        match &mv.segment {
+            Segment::Joint { .. } => {
+                let speed = match &opts.joint_speed {
+                    Some(s) => s.clone(),
+                    None => {
+                        if !joint_secs_warned {
+                            warnings.push(
+                                "J 段沿用输入的秒数形态：J+sec 未在控制器验证过（离线只证往返，实机编译待窗口）；要百分比请给 --joint-speed 100%"
+                                    .to_string(),
+                            );
+                            joint_secs_warned = true;
+                        }
+                        match mv.speed {
+                            TrajSpeed::Seconds(s) if s > 0.0 => Speed::Sec(s),
+                            _ => {
+                                return Err(format!(
+                                    "第 {} 条 J 运动需要 speed（100% / 200mm/sec / 0.5sec 三选一）；本工具不凭空造百分比",
+                                    mi + 1
+                                ));
+                            }
+                        }
+                    }
+                };
+                motions.push(motion(
+                    rgx_fmt::ls::MotionType::Joint,
+                    vec![to_idx],
+                    speed,
+                    term,
+                ));
+            }
+            Segment::Linear { .. } => {
+                let TrajSpeed::MmPerSec(v) = mv.speed else {
+                    return Err(format!(
+                        "第 {} 条 L 运动需要 speed（100% / 200mm/sec / 0.5sec 三选一）",
+                        mi + 1
+                    ));
+                };
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("第 {} 条 L 运动速度必须为正", mi + 1));
+                }
+                motions.push(motion(
+                    rgx_fmt::ls::MotionType::Linear,
+                    vec![to_idx],
+                    Speed::MmPerSec(v),
+                    term,
+                ));
+            }
+            Segment::Circular { .. } => {
+                let Some(via) = via_idx else {
+                    return Err(format!("第 {} 条 C 运动缺 via 点", mi + 1));
+                };
+                let TrajSpeed::MmPerSec(v) = mv.speed else {
+                    return Err(format!(
+                        "第 {} 条 C 运动需要 speed（100% / 200mm/sec / 0.5sec 三选一）",
+                        mi + 1
+                    ));
+                };
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("第 {} 条 C 运动速度必须为正", mi + 1));
+                }
+                // 圆弧中点行：`C P[via]`（不带速度/终止）→ `C P[to] <speed> <term>`。
+                motions.push(motion(
+                    rgx_fmt::ls::MotionType::Circle,
+                    vec![via],
+                    Speed::Other(String::new()),
+                    Termination::Other(String::new()),
+                ));
+                motions.push(motion(
+                    rgx_fmt::ls::MotionType::Circle,
+                    vec![to_idx],
+                    Speed::MmPerSec(v),
+                    term,
+                ));
+            }
+        }
+    }
+
+    // CONFIG 闸：笛卡尔点必须显式（--config 兜底），关节点由写面保证不写。
+    let mut missing = Vec::new();
+    for p in &mut points {
+        if matches!(p.kind, PointKind::Cartesian(_)) && p.config.is_none() {
+            if let Some(cfg) = &opts.config {
+                p.config = Some(cfg.clone());
+            } else {
+                missing.push(p.index);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "笛卡尔点 {} 缺 CONFIG（CONFIG 是解支语义 F/N·U/D·T/B，写面不代编）；\
+             请用 --config \"N U T, 0, 0, 0\" 显式声明，或该点改成关节表示。",
+            missing
+                .iter()
+                .map(|i| format!("P[{i}]"))
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+    }
+
+    Ok(EmitRequest {
+        name: name.to_string(),
+        comment: opts.comment.clone(),
+        uf: opts.uf,
+        ut: opts.ut,
+        points,
+        motions,
+        positions_to_pr: opts.positions_to_pr,
+    })
+}
+
+/// 一段轨迹的（起点, 可选 via, 终点）表示形式。
+fn segment_points(seg: &Segment) -> (PointKind, Option<PointKind>, PointKind) {
+    match seg {
+        Segment::Joint { from, to } => (PointKind::Joint(*from), None, PointKind::Joint(*to)),
+        Segment::Linear { from, to } => (
+            PointKind::Cartesian(pose6(from)),
+            None,
+            PointKind::Cartesian(pose6(to)),
+        ),
+        Segment::Circular { from, via, to } => (
+            PointKind::Cartesian(pose6(from)),
+            Some(PointKind::Cartesian(pose6(via))),
+            PointKind::Cartesian(pose6(to)),
+        ),
+    }
+}
+
+fn pose6(p: &rgx_kin::pose::Pose) -> [f64; 6] {
+    [p.x, p.y, p.z, p.w, p.p, p.r]
+}
+
+fn ls_term(t: &TrajTerm) -> Termination {
+    match t {
+        TrajTerm::Fine => Termination::Fine,
+        TrajTerm::Cnt(n) => Termination::Cnt(*n),
+    }
+}
+
+fn motion(
+    motion: rgx_fmt::ls::MotionType,
+    refs: Vec<u32>,
+    speed: Speed,
+    termination: Termination,
+) -> rgx_fmt::ls::MotionStmt {
+    rgx_fmt::ls::MotionStmt {
+        motion,
+        pos_refs: refs
+            .into_iter()
+            .map(|index| rgx_fmt::ls::PosRef { reg: false, index })
+            .collect(),
+        speed,
+        termination,
+        options: Vec::new(),
+        rest: String::new(),
+    }
+}
+
+/// 追加一个点（与上一个点完全相同则复用，避免 /POS 里出现连续重复块）。
+fn push_point(points: &mut Vec<EmitPoint>, kind: PointKind, opts: &Opts) -> u32 {
+    if let Some(last) = points.last()
+        && same_kind(&last.kind, &kind)
+    {
+        return last.index;
+    }
+    let index = points.len() as u32 + 1;
+    let mut p = EmitPoint {
+        index,
+        kind,
+        uf: opts.uf,
+        ut: opts.ut,
+        comment: None,
+        config: None,
+    };
+    if matches!(kind, PointKind::Cartesian(_)) {
+        p.config = opts.config.clone();
+    }
+    points.push(p);
+    index
+}
+
+fn same_kind(a: &PointKind, b: &PointKind) -> bool {
+    match (a, b) {
+        (PointKind::Joint(x), PointKind::Joint(y)) => x == y,
+        (PointKind::Cartesian(x), PointKind::Cartesian(y)) => x == y,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- MCP
+
+/// MCP 工具 `emit_ls`：与 CLI 同源（同一个 [`execute`] + [`build_request`]）。
+#[allow(dead_code)] // B3 接进 mcp.rs 的 tools/call 后就会被用到
+pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or("missing 'path' (moves.json)")?;
+    let name = args.get("name").and_then(|v| v.as_str()).ok_or(
+        "missing 'name' (FANUC program name: alnum, <=12, no underscore, must carry a number)",
+    )?;
+    let mut opts = Opts {
+        input: Some(path.to_string()),
+        name: Some(name.to_string()),
+        out: args.get("out").and_then(|v| v.as_str()).map(str::to_string),
+        json: true,
+        ..Opts::default()
+    };
+    if let Some(v) = args.get("uf").and_then(|v| v.as_u64()) {
+        opts.uf = v as u32;
+    }
+    if let Some(v) = args.get("ut").and_then(|v| v.as_u64()) {
+        opts.ut = v as u32;
+    }
+    opts.comment = args
+        .get("comment")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    opts.config = args
+        .get("config")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(spec) = args.get("joint_speed").and_then(|v| v.as_str()) {
+        opts.joint_speed = Some(rgx_fmt::emit::parse_speed_spec(spec).map_err(|e| e.to_string())?);
+    }
+    opts.positions_to_pr = args
+        .get("positions_to_pr")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    opts.pr_table_out = args
+        .get("pr_table_out")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let out = execute(&opts, true)?;
+    Ok(summary_json(&out, &opts))
+}
+
+/// `emit_ls` 的 MCP schema（**单点在本文件**：B3 只加一个 match 臂 + 引用这份 spec）。
+#[allow(dead_code)] // B3 接进 mcp.rs 的 tools/list 后就会被用到
+pub fn mcp_tool_spec() -> Value {
+    json!({
+        "name": "emit_ls",
+        "description": "从 moves.json（J/L/C 段）生成 FANUC ASCII .ls；返回 .ls 文本或落盘路径 + 往返自检摘要。\
+                        离线只证「可编译 + 可注册 + 可离线校验」的字节契约，不证「能跑」（ASCII 装载的程序 RUN 即 ABORTED）；\
+                        需要控制器执行/建工位时去用 roboguide-mcp。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "moves.json 路径"},
+            "name": {"type": "string", "description": "FANUC 程序名：字母数字、≤12、不许下划线、必带序号"},
+            "out": {"type": "string", "description": "可选：写入 .ls 的路径；文件名（去 .ls）必须等于 name"},
+            "uf": {"type": "integer", "minimum": 0, "default": 0},
+            "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022"},
+            "comment": {"type": "string", "description": "/ATTR 的 COMMENT（ASCII only）"},
+            "joint_speed": {"type": "string", "description": "J 段速度：100% / 200mm/sec / 0.5sec 三选一；不给则沿用输入秒数（未在控制器验证）"},
+            "config": {"type": "string", "description": "笛卡尔点的 CONFIG（解支语义），如 'N U T, 0, 0, 0'；笛卡尔点缺它会报错"},
+            "positions_to_pr": {"type": "boolean", "default": false, "description": "运动行引用 PR[n]（/POS 逃生口），并额外产出 .va 形态 PR 灌入表"},
+            "pr_table_out": {"type": "string", "description": "optional: PR 灌入表落盘路径（.va）"}
+        }, "required": ["path", "name"]}
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(name: &str) -> Opts {
+        Opts {
+            name: Some(name.to_string()),
+            ..Opts::default()
+        }
+    }
+
+    #[test]
+    fn usage_when_subcommand_missing() {
+        // 只验证参数解析的边界，不碰文件系统。
+        assert!(parse_args(&["--name", "RGXDEMO01"]).is_err());
+        assert!(parse_args(&["moves.json"]).is_err());
+        assert!(parse_args(&["old.ls", "--name", "RGXDEMO01"]).is_err());
+        assert_eq!(opts("RGXDEMO01").ut, 1);
+    }
+
+    #[test]
+    fn joint_speed_spec_is_parsed_through_fmt_layer() {
+        let o = parse_args(&[
+            "tests/fixtures/moves_synth.json",
+            "--name",
+            "RGXDEMO01",
+            "--joint-speed",
+            "100%",
+        ])
+        .expect("parse");
+        assert_eq!(o.joint_speed, Some(Speed::Percent(100.0)));
+    }
+
+    #[test]
+    fn mcp_spec_is_well_formed() {
+        let spec = mcp_tool_spec();
+        assert_eq!(spec["name"], "emit_ls");
+        assert_eq!(spec["inputSchema"]["type"], "object");
+        let req = spec["inputSchema"]["required"]
+            .as_array()
+            .expect("required");
+        assert!(req.iter().any(|v| v == "path"));
+        assert!(req.iter().any(|v| v == "name"));
+    }
+}
