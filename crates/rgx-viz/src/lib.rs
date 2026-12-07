@@ -6,6 +6,14 @@
 /// 视口目标帧率（门 2 判据 G2.3）。
 pub const TARGET_FPS: u32 = 30;
 
+/// 工作台业务层（机器人模型 / 程序回放 / 点位表）：**不依赖窗口，可无头单测**。
+///
+/// 为什么放在无 feature 门的 lib 里：本机 WSL 没有显示器，而且 `workbench`（Bevy）
+/// 在 Linux 上被 ALSA 挡着编不了 ⇒ 如果业务逻辑住在 `--features workbench` 的 bin 里，
+/// 这台机器上就**一条都验不了**。放在这里 ⇒ `cargo test --workspace` 就能跑，
+/// `rgx-studio-selftest` 也能在 WSL 上跑（默认 feature 不拉 Bevy）。
+pub mod studio;
+
 #[cfg(feature = "replay")]
 pub mod replay;
 
