@@ -1,0 +1,214 @@
+//! `rgx validate-chunk` 端到端（issue #7）。
+//!
+//! 判据（与 `rgx check` 同口径）：
+//! - 干净 chunk 且四项输入齐 ⇒ `PASS` / exit 0；
+//! - 越限 ⇒ `FAIL` / exit 1 + **正确首帧号**；
+//! - 缺输入项 ⇒ `INCOMPLETE` / exit 3（不许谎报 PASS）；
+//! - 用法/输入错 ⇒ exit 2。
+//!
+//! ⚠ JSON 断言**按字段解析后比**，不比字节：`serde_json` 的 `preserve_order` 会被
+//! workspace 其它链打开，键序在不同构建形态下会变（B1 实测踩到过）。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn fixture(name: &str) -> String {
+    format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn rgx(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(args)
+        .output()
+        .expect("spawn rgx");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rgx_vc_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("tmp dir");
+    d
+}
+
+fn json_of(stdout: &str) -> serde_json::Value {
+    serde_json::from_str(stdout.trim()).expect("stdout must be one JSON object")
+}
+
+/// program_synth.ls 的 P[1]/P[2] 关节角（`rgx check --json` 的 reach details 里取过），
+/// 它们在 `rig_synth_clear.json` 下是「本体无干涉」的已知干净构型。
+const CLEAN_FRAME_A: &str = "-49.6,109.6,114.4,63.9,60.5,51.8";
+const CLEAN_FRAME_B: &str = "-16.3,118.9,53.9,57.3,30.9,62.9";
+
+#[test]
+fn clean_chunk_passes_with_all_inputs() {
+    let joint_spec = format!("{CLEAN_FRAME_A};{CLEAN_FRAME_B}");
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        &joint_spec,
+        "--limits-file",
+        &fixture("limits_synth6.json"),
+        "--robot-mesh",
+        &fixture("rig_synth_clear.json"),
+        "--obstacle",
+        &fixture("obstacle_box_far_synth.json"),
+        "--max-jump-deg",
+        "200",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let v = json_of(&stdout);
+    assert_eq!(v["verdict"], "PASS", "{v}");
+    assert_eq!(v["frames"], 2, "{v}");
+    for sec in ["limits", "self_collision", "tool_collision", "smoothness"] {
+        assert_eq!(v["sections"][sec]["status"], "PASS", "{sec}: {v}");
+    }
+    assert_eq!(v["first_failure"], serde_json::Value::Null, "{v}");
+}
+
+#[test]
+fn out_of_limits_fails_with_first_frame() {
+    // 第 0 帧在限位内，第 1 帧 J1=200° 越界 ⇒ 首个失败帧必须是 1。
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        "0,0,0,0,0,0;200,0,0,0,0,0",
+        "--limits-file",
+        &fixture("limits_synth6.json"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let v = json_of(&stdout);
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["sections"]["limits"]["status"], "FAIL", "{v}");
+    assert_eq!(v["first_failure"]["frame"], 1, "{v}");
+    assert_eq!(v["first_failure"]["kind"], "limits", "{v}");
+    assert!(
+        v["first_failure"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("J1"),
+        "{v}"
+    );
+}
+
+#[test]
+fn missing_limits_is_incomplete_not_pass() {
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        "0,0,0,0,0,0",
+        "--json",
+    ]);
+    assert_eq!(code, 3, "缺输入应是 INCOMPLETE/3：{stdout}\n{stderr}");
+    let v = json_of(&stdout);
+    assert_eq!(v["verdict"], "INCOMPLETE", "{v}");
+    assert_eq!(v["sections"]["limits"]["status"], "SKIPPED", "{v}");
+    let skipped = v["skipped_sections"].as_array().expect("skipped");
+    assert!(skipped.iter().any(|n| n == "limits"), "{v}");
+}
+
+#[test]
+fn jump_threshold_detects_frame() {
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        "0,0,0,0,0,0;30,0,0,0,0,0",
+        "--max-jump-deg",
+        "5",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let v = json_of(&stdout);
+    assert_eq!(v["sections"]["smoothness"]["status"], "FAIL", "{v}");
+    assert_eq!(v["first_failure"]["kind"], "smoothness", "{v}");
+    assert_eq!(v["first_failure"]["frame"], 1, "{v}");
+}
+
+#[test]
+fn usage_error_without_joints() {
+    let (code, _stdout, stderr) = rgx(&["validate-chunk", "--model", &fixture("synth6-3d.def")]);
+    assert_eq!(code, 2, "stderr={stderr}");
+    assert!(stderr.contains("关节序列"), "{stderr}");
+    assert!(stderr.contains("validate-chunk"), "{stderr}");
+}
+
+#[test]
+fn both_joints_and_file_is_rejected() {
+    let dir = tmp_dir("both");
+    let f = dir.join("frames.json");
+    std::fs::write(&f, "{\"frames\": [[0,0,0,0,0,0]]}").expect("write");
+    let (code, _stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        "0,0,0,0,0,0",
+        "--joints-file",
+        f.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "stderr={stderr}");
+    assert!(stderr.contains("只能给一个"), "{stderr}");
+}
+
+#[test]
+fn joints_file_and_inline_agree_field_by_field() {
+    let dir = tmp_dir("agree");
+    let f = dir.join("frames.json");
+    std::fs::write(
+        &f,
+        "{\"frames\": [[0.0,0.0,0.0,0.0,0.0,0.0],[10.0,0.0,0.0,0.0,0.0,0.0]]}",
+    )
+    .expect("write");
+    let limits = fixture("limits_synth6.json");
+    let model = fixture("synth6-3d.def");
+
+    let (code_a, out_a, err_a) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &model,
+        "--joints-file",
+        f.to_str().expect("utf8"),
+        "--limits-file",
+        &limits,
+        "--max-jump-deg",
+        "50",
+        "--json",
+    ]);
+    let (code_b, out_b, err_b) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &model,
+        "--joints",
+        "0,0,0,0,0,0;10,0,0,0,0,0",
+        "--limits-file",
+        &limits,
+        "--max-jump-deg",
+        "50",
+        "--json",
+    ]);
+    assert_eq!(code_a, code_b, "{err_a} vs {err_b}");
+    let a = json_of(&out_a);
+    let b = json_of(&out_b);
+    // 按字段比（不比字节，更不比键序）。
+    assert_eq!(a["verdict"], b["verdict"], "{a} vs {b}");
+    assert_eq!(a["frames"], b["frames"], "{a} vs {b}");
+    assert_eq!(a["first_failure"], b["first_failure"], "{a} vs {b}");
+    assert_eq!(
+        a["sections"]["smoothness"], b["sections"]["smoothness"],
+        "{a} vs {b}"
+    );
+}
