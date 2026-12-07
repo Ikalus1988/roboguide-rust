@@ -16,6 +16,7 @@ use std::process::ExitCode;
 
 use rgx_geom::{LinkMesh, RobotMesh, SelfCollisionOptions};
 use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points};
+use serde_json::{Value, json};
 
 const USAGE: &str = "usage: rgx check <program.ls|moves.json> --model <label|def> \
     [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] \
@@ -447,9 +448,7 @@ fn print_report(report: &CheckReport, json_out: bool) {
     let model = &report.model;
     let dt_ms = report.dt_ms;
     let verdict = report.verdict;
-    let exit = report.exit_code;
     let notes = &report.notes;
-    let unresolved = &report.unresolved;
     let reach = &report.reach;
     let self_sec = &report.self_collision;
     let tool_sec = &report.tool_collision;
@@ -457,150 +456,239 @@ fn print_report(report: &CheckReport, json_out: bool) {
     let skipped = &report.skipped_sections;
 
     if json_out {
-        let out = serde_json::json!({
-            "program": program,
-            "model": model,
-            "dt_ms": dt_ms,
-            "verdict": verdict,
-            "exit_code": exit,
-            "calibrated": false,
-            "notes": notes,
-            // 取值在控制器（PR/偏移）而被跳过的运动语句：结论只覆盖剩下那些条。
-            "unresolved": unresolved.iter().map(|u| serde_json::json!({
-                "line": u.line_no, "raw": u.raw, "reason": u.reason,
-            })).collect::<Vec<_>>(),
-            "sections": {
-                "reach": {
-                    "status": reach.status.as_str(),
-                    "points": reach.total,
-                    "ok": reach.ok,
-                    "limit": reach.limit,
-                    "fail": reach.fail,
-                    "limits_applied": reach.limits_applied,
-                    "limits_source": &reach.limits_source,
-                    "skip_reason": &reach.skip_reason,
-                    "details": &reach.details,
-                },
-                "self_collision": {
-                    "status": self_sec.status.as_str(),
-                    "samples": self_sec.samples,
-                    "pairs_checked": self_sec.pairs_checked,
-                    "links_with_mesh": self_sec.links_with_mesh,
-                    "missing_links": self_sec.missing_links,
-                    "ik_filled_samples": self_sec.ik_filled,
-                    "skip_reason": &self_sec.skip_reason,
-                    "hits": self_sec.hits.iter().map(|(a, b, n, kind)| serde_json::json!({
-                        "a_link": a, "b_link": b, "samples": n, "first_kind": kind
-                    })).collect::<Vec<_>>(),
-                },
-                "tool_collision": {
-                    "status": tool_sec.status.as_str(),
-                    "samples": tool_sec.samples,
-                    "violation_count": tool_sec.violations.len(),
-                    "skip_reason": &tool_sec.skip_reason,
-                    "violations": tool_sec.violations.iter().map(|(i, p, kind)| serde_json::json!({
-                        "sample": i, "tcp": p, "kind": kind
-                    })).collect::<Vec<_>>(),
-                },
-            },
-            "failed_sections": failed,
-            "skipped_sections": skipped,
-        });
-        println!("{out}");
-    } else {
-        println!(
-            "check: program={} model={} dt={:.0}ms",
-            program, model, dt_ms
-        );
-        println!("──────── 程序体检 ─────────────────────────");
-        // 可达性
-        match reach.status {
-            Status::Skipped => println!(
-                "可达性    SKIPPED  {}",
-                reach.skip_reason.as_deref().unwrap_or("未跑")
-            ),
-            _ => {
-                let ratio = if reach.total == 0 {
-                    0.0
-                } else {
-                    reach.ok as f64 * 100.0 / reach.total as f64
-                };
-                println!(
-                    "可达性    {}  {}/{} 点可达（{:.1}%）；超限 {} 点；不可达 {} 点",
-                    reach.status.as_str(),
-                    reach.ok,
-                    reach.total,
-                    ratio,
-                    reach.limit,
-                    reach.fail
-                );
-                if let Some(src) = &reach.limits_source {
-                    println!("          限位表：{src}");
-                }
-                for d in reach.details.iter().take(8) {
-                    println!("          {d}");
-                }
-            }
-        }
-        // 本体碰撞
-        match self_sec.status {
-            Status::Skipped => println!(
-                "本体碰撞  SKIPPED  {}",
-                self_sec.skip_reason.as_deref().unwrap_or("未跑")
-            ),
-            Status::Pass => println!(
-                "本体碰撞  PASS  {} 个采样、{} 对连杆组合检查：本体无干涉",
-                self_sec.samples, self_sec.pairs_checked
-            ),
-            Status::Fail => {
-                println!(
-                    "本体碰撞  FAIL  {} 个采样里 {} 对连杆干涉：",
-                    self_sec.samples,
-                    self_sec.hits.len()
-                );
-                for (a, b, n, kind) in self_sec.hits.iter().take(5) {
-                    println!("          link {a} ↔ {b}：{n} 个采样撞过（{kind}）");
-                }
-            }
-        }
-        // 刀尖碰撞
-        match tool_sec.status {
-            Status::Skipped => println!(
-                "刀尖碰撞  SKIPPED  {}",
-                tool_sec.skip_reason.as_deref().unwrap_or("未跑")
-            ),
-            Status::Pass => println!(
-                "刀尖碰撞  PASS  {}/{} 个采样撞障碍物：清空",
-                0, tool_sec.samples
-            ),
-            Status::Fail => {
-                println!(
-                    "刀尖碰撞  FAIL  {}/{} 个采样撞障碍物：",
-                    tool_sec.violations.len(),
-                    tool_sec.samples
-                );
-                for (i, p, kind) in tool_sec.violations.iter().take(5) {
-                    println!(
-                        "          sample {i} tcp=({:.1}, {:.1}, {:.1}) [{kind}]",
-                        p[0], p[1], p[2]
-                    );
-                }
-            }
-        }
-        println!("──────── 结论 ─────────────────────────────");
-        match verdict {
-            "FAIL" => println!("结论      FAIL（{} 未通过）", failed.join("、")),
-            "INCOMPLETE" => println!(
-                "结论      INCOMPLETE（{} 没跑：缺输入=没查，不是查过了没事）",
-                skipped.join("、")
-            ),
-            _ => println!("结论      PASS（三项检查都跑过且通过）"),
-        }
-        for n in notes {
-            println!("note: {n}");
-        }
-        println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 结论只在这套运动学下成立");
+        println!("{}", report_json(report));
+        return;
     }
+    println!(
+        "check: program={} model={} dt={:.0}ms",
+        program, model, dt_ms
+    );
+    println!("──────── 程序体检 ─────────────────────────");
+    // 可达性
+    match reach.status {
+        Status::Skipped => println!(
+            "可达性    SKIPPED  {}",
+            reach.skip_reason.as_deref().unwrap_or("未跑")
+        ),
+        _ => {
+            let ratio = if reach.total == 0 {
+                0.0
+            } else {
+                reach.ok as f64 * 100.0 / reach.total as f64
+            };
+            println!(
+                "可达性    {}  {}/{} 点可达（{:.1}%）；超限 {} 点；不可达 {} 点",
+                reach.status.as_str(),
+                reach.ok,
+                reach.total,
+                ratio,
+                reach.limit,
+                reach.fail
+            );
+            if let Some(src) = &reach.limits_source {
+                println!("          限位表：{src}");
+            }
+            for d in reach.details.iter().take(8) {
+                println!("          {d}");
+            }
+        }
+    }
+    // 本体碰撞
+    match self_sec.status {
+        Status::Skipped => println!(
+            "本体碰撞  SKIPPED  {}",
+            self_sec.skip_reason.as_deref().unwrap_or("未跑")
+        ),
+        Status::Pass => println!(
+            "本体碰撞  PASS  {} 个采样、{} 对连杆组合检查：本体无干涉",
+            self_sec.samples, self_sec.pairs_checked
+        ),
+        Status::Fail => {
+            println!(
+                "本体碰撞  FAIL  {} 个采样里 {} 对连杆干涉：",
+                self_sec.samples,
+                self_sec.hits.len()
+            );
+            for (a, b, n, kind) in self_sec.hits.iter().take(5) {
+                println!("          link {a} ↔ {b}：{n} 个采样撞过（{kind}）");
+            }
+        }
+    }
+    // 刀尖碰撞
+    match tool_sec.status {
+        Status::Skipped => println!(
+            "刀尖碰撞  SKIPPED  {}",
+            tool_sec.skip_reason.as_deref().unwrap_or("未跑")
+        ),
+        Status::Pass => println!(
+            "刀尖碰撞  PASS  {}/{} 个采样撞障碍物：清空",
+            0, tool_sec.samples
+        ),
+        Status::Fail => {
+            println!(
+                "刀尖碰撞  FAIL  {}/{} 个采样撞障碍物：",
+                tool_sec.violations.len(),
+                tool_sec.samples
+            );
+            for (i, p, kind) in tool_sec.violations.iter().take(5) {
+                println!(
+                    "          sample {i} tcp=({:.1}, {:.1}, {:.1}) [{kind}]",
+                    p[0], p[1], p[2]
+                );
+            }
+        }
+    }
+    println!("──────── 结论 ─────────────────────────────");
+    match verdict {
+        "FAIL" => println!("结论      FAIL（{} 未通过）", failed.join("、")),
+        "INCOMPLETE" => println!(
+            "结论      INCOMPLETE（{} 没跑：缺输入=没查，不是查过了没事）",
+            skipped.join("、")
+        ),
+        _ => println!("结论      PASS（三项检查都跑过且通过）"),
+    }
+    for n in notes {
+        println!("note: {n}");
+    }
+    println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 结论只在这套运动学下成立");
+}
+
+/// 运动学对拍的当前顶部（**不许谎报 `true`**）。
+///
+/// 已被独立点对拍过的机型写在这里；其余一律「未对拍」。节拍与 CNT 混合**均未校准**。
+pub const CALIBRATION_NOTE: &str = "仅已完成独立点对拍的机型（如 M-900iB/330L 的厂商 def 链，\
+    G3.1① 1226/1226，位置最差 0.032mm / 姿态最差 0.0012°）过门；其余机型的关节轴与平行连杆未对拍；\
+    节拍（cycle time）与 CNT 转角混合均未校准（issue #2 S4）——结论只在这套运动学下成立";
+
+/// JSON 形态（MCP 的 `check_program` 与 CLI `--json` **同一份**）。
+///
+/// 使用方按字段比，不比字节/键序（`serde_json` 的 `preserve_order` 会随构建形态变化）。
+pub fn report_json(r: &CheckReport) -> Value {
+    json!({
+        "program": r.program,
+        "model": r.model,
+        "dt_ms": r.dt_ms,
+        "verdict": r.verdict,
+        "exit_code": r.exit_code,
+        "calibrated": false,
+        "calibration_note": CALIBRATION_NOTE,
+        "notes": &r.notes,
+        // 取值在控制器（PR/偏移）而被跳过的运动语句：结论只覆盖剩下那些条。
+        "unresolved": r.unresolved.iter().map(|u| json!({
+            "line": u.line_no, "raw": u.raw, "reason": u.reason,
+        })).collect::<Vec<_>>(),
+        "sections": {
+            "reach": {
+                "status": r.reach.status.as_str(),
+                "points": r.reach.total,
+                "ok": r.reach.ok,
+                "limit": r.reach.limit,
+                "fail": r.reach.fail,
+                "limits_applied": r.reach.limits_applied,
+                "limits_source": &r.reach.limits_source,
+                "skip_reason": &r.reach.skip_reason,
+                "details": &r.reach.details,
+            },
+            "self_collision": {
+                "status": r.self_collision.status.as_str(),
+                "samples": r.self_collision.samples,
+                "pairs_checked": r.self_collision.pairs_checked,
+                "links_with_mesh": r.self_collision.links_with_mesh,
+                "missing_links": r.self_collision.missing_links,
+                "ik_filled_samples": r.self_collision.ik_filled,
+                "skip_reason": &r.self_collision.skip_reason,
+                "hits": r.self_collision.hits.iter().map(|(a, b, n, kind)| json!({
+                    "a_link": a, "b_link": b, "samples": n, "first_kind": kind
+                })).collect::<Vec<_>>(),
+            },
+            "tool_collision": {
+                "status": r.tool_collision.status.as_str(),
+                "samples": r.tool_collision.samples,
+                "violation_count": r.tool_collision.violations.len(),
+                "skip_reason": &r.tool_collision.skip_reason,
+                "violations": r.tool_collision.violations.iter().map(|(i, p, kind)| json!({
+                    "sample": i, "tcp": p, "kind": kind
+                })).collect::<Vec<_>>(),
+            },
+        },
+        "failed_sections": &r.failed_sections,
+        "skipped_sections": &r.skipped_sections,
+    })
+}
+
+/// MCP 工具 `check_program` 的 schema（单点在本文件；B3 只引用）。
+pub fn mcp_tool_spec() -> Value {
+    json!({
+        "name": "check_program",
+        "description": "程序一页体检：可达（可带限位表）+ 本体自碰撞 + 刀尖碰撞，给出 PASS/FAIL/INCOMPLETE 与各分项 SKIPPED 原因。\
+                        缺输入项一律 SKIPPED（没查≠没事），只有三项都跑过且通过才 PASS。\
+                        离线只算不执行；要真机跑程序/读控制器状态请用 roboguide-mcp。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": ".ls 或 moves.json"},
+            "model": {"type": "string", "description": "机型标签或 .def 路径"},
+            "robot_mesh": {"type": "string", "description": "可选：连杆网格 ↔ 关节绑定（rig.json）；不给则本体碰撞 SKIPPED"},
+            "obstacle": {"type": "string", "description": "可选：障碍物网格（json/stl/obj）；不给则刀尖碰撞 SKIPPED"},
+            "limits_file": {"type": "string", "description": "可选：机型关节限位表 JSON；不给则可达性不套限位"},
+            "tcp_radius_mm": {"type": "number", "default": 20},
+            "gap_mm": {"type": "number", "default": 0},
+            "dt_ms": {"type": "number", "default": 50},
+            "assume_seconds": {"type": "number", "description": "% 速度无法换算时长时，按每段固定秒数采样（输出会标注是假设）"},
+            "check_adjacent": {"type": "boolean", "default": false},
+            "pr_table": {"type": "string", "description": "可选：控制器回读的 PR 表（.va 文本或 JSON），有它 J PR[n] 才能算"},
+            "frames": {"type": "string", "description": "可选：$MNUFRAME/$MNUTOOL 帧表（.va 或 JSON）"}
+        }, "required": ["path", "model"]}
+    })
+}
+
+/// MCP 工具 `check_program` 的实现（与 CLI **同一个** [`run_check`]）。
+#[allow(dead_code)] // B3 接进 mcp.rs 的 tools/call 后就会被用到
+pub fn tool_check_program(args: &Value) -> Result<Value, String> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or("missing 'path' (.ls or moves.json)")?;
+    let model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .ok_or("missing 'model' (label or .def path)")?;
+    let mut opts = CheckOpts {
+        model: Some(model.to_string()),
+        json: true,
+        ..CheckOpts::default()
+    };
+    if let Some(v) = args.get("robot_mesh").and_then(|v| v.as_str()) {
+        opts.robot_mesh = Some(v.to_string());
+    }
+    if let Some(v) = args.get("obstacle").and_then(|v| v.as_str()) {
+        opts.obstacle = Some(v.to_string());
+    }
+    if let Some(v) = args.get("limits_file").and_then(|v| v.as_str()) {
+        opts.limits_file = Some(v.to_string());
+    }
+    if let Some(v) = args.get("pr_table").and_then(|v| v.as_str()) {
+        opts.pr_table = Some(v.to_string());
+    }
+    if let Some(v) = args.get("frames").and_then(|v| v.as_str()) {
+        opts.frames = Some(v.to_string());
+    }
+    if let Some(v) = args.get("tcp_radius_mm").and_then(|v| v.as_f64()) {
+        opts.tcp_radius = v;
+    }
+    if let Some(v) = args.get("gap_mm").and_then(|v| v.as_f64()) {
+        opts.gap = v;
+    }
+    if let Some(v) = args.get("dt_ms").and_then(|v| v.as_f64()) {
+        opts.dt_ms = v;
+    }
+    if let Some(v) = args.get("assume_seconds").and_then(|v| v.as_f64()) {
+        opts.assume_seconds = Some(v);
+    }
+    opts.check_adjacent = args
+        .get("check_adjacent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let report = run_check(Path::new(path), &opts)?;
+    Ok(report_json(&report))
 }
 
 /// `.ls` 输入？（moves.json 输入走运动指令取点）

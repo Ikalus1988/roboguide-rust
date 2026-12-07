@@ -598,6 +598,27 @@ fn parse_frames_file(path: &str) -> Result<Vec<[f64; 6]>, String> {
     Ok(out)
 }
 
+/// MCP 工具 `validate_chunk` 的 schema（单点在本文件；B3 只引用）。
+pub fn mcp_tool_spec() -> Value {
+    json!({
+        "name": "validate_chunk",
+        "description": "动作块确定性安全裁判：给机型与关节角序列，逐帧判关节限位 / 本体自碰撞 / 刀尖碰撞 / 相邻帧跳变，\
+                        给出 PASS/FAIL/INCOMPLETE + 首个失败帧号（帧号从 0 起）。缺哪项输入该项就 SKIPPED、总判最高 INCOMPLETE。\
+                        离线只算不执行；要让机器人真动/上控制器请用 roboguide-mcp。",
+        "inputSchema": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "机型标签或 .def 路径"},
+            "joints": {"type": "array", "description": "关节角序列 [[j1..j6], ...]（度）",
+                        "items": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6}},
+            "limits_file": {"type": "string", "description": "可选：机型关节限位表 JSON；不给则限位 SKIPPED"},
+            "robot_mesh": {"type": "string", "description": "可选：连杆网格（rig.json）；不给则本体碰撞 SKIPPED"},
+            "obstacle": {"type": "string", "description": "可选：障碍物网格；不给则刀尖碰撞 SKIPPED"},
+            "max_jump_deg": {"type": "number", "description": "可选：相邻帧允许的最大单轴跳变（度）；不给则平滑度 SKIPPED"},
+            "gap": {"type": "number", "default": 0},
+            "tcp_radius_mm": {"type": "number", "default": 20}
+        }, "required": ["model", "joints"]}
+    })
+}
+
 /// MCP 工具 `validate_chunk`（B3 只加一个 match 臂；判据仍在本文件）。
 #[allow(dead_code)] // B3 接进 mcp.rs 的 tools/call 后就会被用到
 pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {

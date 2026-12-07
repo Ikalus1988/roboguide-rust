@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 const SERVER_NAME: &str = "rgx";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// 运动学对拍的当前顶部（与 `rgx check` 共用一句，**不许谎报 `true`**）。
+const CALIBRATION_NOTE: &str = crate::check::CALIBRATION_NOTE;
+
 /// 处理一行请求：返回 `Some(response_json)`，通知（无 id）返回 `None`。
 pub fn handle(line: &str) -> Option<String> {
     let req: Value = match serde_json::from_str(line) {
@@ -48,7 +51,10 @@ pub fn handle(line: &str) -> Option<String> {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "rgx = 离线确定性内核（解析/运动学/碰撞/差分）。需要真机或虚拟控制器执行时走 roboguide-mcp。"
+            "instructions": "rgx = 离线确定性内核（格式解析/运动学/碰撞/差分/生成/裁判）。\
+                ① 单位：长度一律 mm、角度一律 deg（关节角与姿态角都是度）。\
+                ② 离线边界：本服务不碰网络/COM/控制器；需要真机或虚拟控制器执行（建工位、灌程序、起停、读状态、TP、DI、录屏）请走 roboguide-mcp。\
+                ③ 三端同源：人类主实体是原生桌面窗口，CLI 与 MCP 是 Agent 侧门，三者共用同一个 Rust 内核（同一口径只有一份实现）。"
         })),
         "notifications/initialized" | "notifications/cancelled" => return None,
         "ping" => Ok(json!({})),
@@ -139,7 +145,10 @@ fn tool_specs() -> Value {
                 "cycle_tol_pct": {"type": "number", "default": 7.0},
                 "model": {"type": "string", "description": "可选：给机型则追加 TCP 级对比（G3.2 口径）"}
             }, "required": ["a", "b"]}
-        }
+        },
+        crate::check::mcp_tool_spec(),
+        crate::emit::mcp_tool_spec(),
+        crate::validate_chunk::mcp_tool_spec()
     ])
 }
 
@@ -160,6 +169,9 @@ fn call_tool(req: &Value) -> Result<Value, (i64, String)> {
         "sample_program" => tool_sample_program(args),
         "check_collision" => tool_check_collision(args),
         "diff_golden" => tool_diff_golden(args),
+        "check_program" => crate::check::tool_check_program(args),
+        "emit_ls" => crate::emit::tool_emit_ls(args),
+        "validate_chunk" => crate::validate_chunk::tool_validate_chunk(args),
         other => Err(format!("unknown tool: {other}")),
     };
 
@@ -261,7 +273,7 @@ fn tool_fk(args: &Value) -> Result<Value, String> {
         "tcp": {"x": tcp.x, "y": tcp.y, "z": tcp.z, "w": tcp.w, "p": tcp.p, "r": tcp.r},
         "unmodeled": chain.unmodeled,
         "calibrated": false,
-        "calibration_note": "joint axis and parallel link not validated against ROBOGUIDE yet (issue #2 S4)",
+        "calibration_note": CALIBRATION_NOTE,
     }))
 }
 
@@ -324,6 +336,7 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
             "convention_synthetic": conv.synthetic,
             "convention_source_kind": conv.source.as_str(),
             "calibrated": false,
+            "calibration_note": CALIBRATION_NOTE,
             "config_mapping": "branch only (F/N U/D T/B); turn labels are not compared",
         }));
     }
@@ -344,6 +357,7 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
                 "solutions": [{"joints": sol.joints, "pos_err_mm": sol.pos_err_mm,
                                "ori_err_deg": sol.ori_err_deg, "iterations": sol.iterations}],
                 "calibrated": false,
+                "calibration_note": CALIBRATION_NOTE,
             })),
             Ok(None) => Ok(json!({
                 "model": model.name,
@@ -363,6 +377,7 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
                 "ori_err_deg": s.ori_err_deg, "iterations": s.iterations,
             })).collect::<Vec<_>>(),
             "calibrated": false,
+            "calibration_note": CALIBRATION_NOTE,
             "config_mapping": "not implemented (needs ROBOGUIDE calibration)",
         })),
         Err(e) => Ok(json!({
@@ -502,6 +517,7 @@ fn tool_sample_program(args: &Value) -> Result<Value, String> {
             "line": u.line_no, "raw": u.raw, "reason": u.reason,
         })).collect::<Vec<_>>(),
         "fk_calibrated": false,
+        "fk_calibration_note": CALIBRATION_NOTE,
     }))
 }
 
@@ -570,6 +586,7 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
                         "max_ori_deg": d.max_ori_deg,
                         "worst_index": d.worst_index,
                         "calibrated": false,
+                        "calibration_note": CALIBRATION_NOTE,
                     })),
                     Err(e) => Some(json!({"error": e.to_string()})),
                 }
@@ -643,6 +660,17 @@ mod tests {
         assert!(names.contains(&"check_collision"), "{names:?}");
         assert!(names.contains(&"diff_golden"), "{names:?}");
         assert!(names.contains(&"ik"), "{names:?}");
+        // B3：三件套必须在同一份 tools/list 里（打包指纹也靠这三名字）。
+        assert!(names.contains(&"check_program"), "{names:?}");
+        assert!(names.contains(&"emit_ls"), "{names:?}");
+        assert!(names.contains(&"validate_chunk"), "{names:?}");
+        assert_eq!(tools.len(), 10, "工具面应为 10 个：{names:?}");
+        // instructions 三句：单位 / 离线边界 / 三端同源。
+        let init = call(9, "initialize", json!({}));
+        let ins = init["result"]["instructions"].as_str().unwrap_or("");
+        assert!(ins.contains("mm") && ins.contains("deg"), "{ins}");
+        assert!(ins.contains("roboguide-mcp"), "{ins}");
+        assert!(ins.contains("三端同源"), "{ins}");
         for t in tools {
             assert!(t["inputSchema"]["type"] == "object", "{t}");
         }

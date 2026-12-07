@@ -354,10 +354,37 @@ fn pose_zero_note_is_visible_in_json_and_text() {
     assert!(!stdout.contains("姿态角"), "note 不能混进程序正文");
 }
 
-/// B3 接上 mcp.rs 后才会出现 emit_ls 工具；先 ignore，别让红测试卡 CI。
+/// B3 接线后：`tools/list` 里必须真有 `emit_ls`（不只看 `mcp_tool_spec()` 存在）。
 #[test]
-#[ignore = "等 B3 把 emit_ls 注册进 mcp.rs 的 tools/list"]
-fn mcp_tool_spec_exposes_emit_ls() {
-    let (code, stdout, stderr) = rgx(&["mcp"]);
-    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+fn mcp_stdio_lists_emit_ls_and_the_other_two() {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn rgx mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n\
+                  {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+            )
+            .expect("write");
+    }
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout.lines().last().expect("至少一行响应");
+    let v: serde_json::Value = serde_json::from_str(last).expect("last line must be JSON");
+    let names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 10, "{names:?}");
+    for want in ["emit_ls", "check_program", "validate_chunk"] {
+        assert!(names.contains(&want), "缺 {want}: {names:?}");
+    }
 }
