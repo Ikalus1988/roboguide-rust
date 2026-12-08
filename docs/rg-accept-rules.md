@@ -41,8 +41,31 @@ SHOW PROG RGXOK01
 | 2 | **`/PROG` 名 == 文件名（去掉扩展名）** | `Error occurred during load` | 同一份字节内容，文件名 `RGXREF01.LS` ⇒ 注册；改名 `RGXM11.LS` ⇒ 拒收 |
 | 3 | **`/ATTR` 头字段齐全**（见 §2） | `ASBN-009 on line N, column M` + `ASBN-092 Undefined instruction` + `ASBN-002` | 头字段只写 3 个 ⇒ 报在第 10 行；补全后错误行号后移到 `/MN` 里 |
 | 4 | **关节位置块里每个 J 独占一行**（不许一行塞多个 J） | `ASBN-092 Undefined instruction` | 一行 `J1 = …, J2 = …` 被读成未定义指令 |
-| 5 | **关节位置块不许带 `CONFIG`** | `ASBN-082 Syntax error in position data` | 工位真实程序 `REFTEST.LS`（关节块带 CONFIG）⇒ 拒收 |
+| 5 | **关节位置块不许带 `CONFIG`** | `ASBN-082 Syntax error in position data`（**注意：082 不专属本条**，笛卡尔块缺 `CONFIG` 也报它，见规则 7） | 工位真实程序 `REFTEST.LS`（关节块带 CONFIG）⇒ 拒收 |
 | 6 | **圆弧 `C` 指令一律被拒** | `ASBN-009` + `ASBN-092` + `ASBN-002` | 在**实测能编译**的骨架 `T3A.LS` 上加圆弧 ⇒ 仍拒收（两种写法都试过） |
+| 7 | **笛卡尔位置块必须带 `CONFIG`**（缺 ⇒ 拒收） | `ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data` + `ASBN-002` | **2026-12-08 第二轮实测**：把已注册程序 `RGXOK01` 的 `P[3]/P[4]` 里 `CONFIG : 'N U T, 0, 0, 0',` 删掉（其余字节不动，`R2NOCFG1.LS`）⇒ 拒收 |
+| 8 | **位置块里必须有坐标**（空块 `P[n]{ GP1: };` ⇒ 拒） | `ASBN-009 on line 41, column 2` + `ASBN-082 Syntax error in position data`（报两遍） | **第三轮实测**：把已注册程序的 `P[2]` 挖空（`R3EMPTY1.LS`）⇒ 拒收 |
+| 9 | **`END` 不许带参数**（只能写 `END ;`） | `ASBN-009 on line 27, column 12` + `ASBN-092 Undefined instruction` | **第三轮实测**：`END(0) ;`（`R3ENDA01.LS`）⇒ 拒收 |
+| 10 | **`/POS` 段里不许出现 `!` 注释行** | `ASBN-009 on line 28, column 2` + `ASBN-082 Syntax error in position data` | **第三轮实测**：`/POS` 里放 `!comment`（`R3CMT01.LS`）⇒ 拒收；注：**空 `/POS` 段**（只有段头）实测**可以**装载（`R3NOPOS1.LS` 注册成功） |
+
+> **`UT : 0`（`ASBN-022`）：历史记录，本轮未实测。** 2026-12-03 探针矩阵记录过 `UT : 0`
+> 触发 `ASBN-022 Out of range`，但 **2026-12-08 第二轮没有复测**（本轮只测了 `Lines` 口径、
+> 笛卡尔缺 `CONFIG`、三份标尺文件）。⇒ 代码里按它硬拒，但**文案不许写成「实测」**；
+> 要做成 §1 的正式规则前，先在 `M4_R558_TEST` 投一份 `UT : 0` 的样本拿回执。
+
+## 1.5 第三轮实测：拿**真实备份目录**逐份对拍（99 份，2026-12-08）
+
+手段：把工位 `M4_R558_TEST/Robot_1/UD1` 里**全部 99 份 `.ls`** 逐份 `COPY` + `SHOW PROG`，
+与 `rgx compat scan` 的离线判定逐份比对（脚本 `roboguide-mcp/private/scratch/r2_validate.py`）。
+
+| 结果 | 份数 |
+|---|---|
+| 两边都说「可装载」（tp） | **50** |
+| 两边都说「装不进」（tn） | **49** |
+| **假接受**（rgx 说可装载、RG 拒收） | **0** |
+| **假拒收**（rgx 说装不进、RG 接受） | **0** |
+
+⇒ **99/99 一致**。其中第一轮跑出 3 处**假接受**，逐项做受控实验后定位成下面三条新规则（规则 8/9/10）。
 
 ## 2. `/ATTR` 头字段清单（实测被接受的形态）
 
@@ -105,11 +128,15 @@ P[1]{
 
 ## 5. 三个标尺文件（工位里的真实程序）
 
-| 文件 | 内容 | 实测 |
+| 文件（`M4_R558_TEST/Robot_1/UD1/`，`FEW_M7` 工位里有同名副本） | 内容 | 实测（2026-12-08 第二轮，R558） |
 |------|------|------|
-| `FEW_M7/Robot_1/UD1/T3A.LS` | 笛卡尔 `P[1]` + `J P[1]` + `END ;`，无 `/APPL` | ✅ 注册成功 |
-| `FEW_M7/Robot_1/UD1/REFTEST.LS` | **关节块带 `CONFIG`** | ❌ 拒收（ASBN-082） |
-| `FEW_M7/Robot_1/UD1/T2MOT.LS` | 含 `GP2` 外部轴块 | ❌ 拒收 |
+| `T3A.LS` | 笛卡尔 `P[1]` + `J P[1]` + `END ;`，无 `/APPL` | ✅ `Copied` + `Lines: 2`（`END ;` 计入行数） |
+| `REFTEST.LS` | **关节块带 `CONFIG`** | ❌ 拒收：`ASBN-009 on line 38, column 10` / `ASBN-082 Syntax error in position data` / `ASBN-008 file 'REFTEST'` / `ASBN-002` |
+| `T2MOT.LS` | 含 `GP2` 外部轴块 | ❌ 拒收：`ASBN-009 on line 30, column 8` / **`ASBN-038 Invalid group number`**（先前记的 `ASBN-092` 不对）/ `ASBN-008` / `ASBN-002` |
+
+> **`SHOW PROG` 的 `Lines: N` 口径（2026-12-08 第二轮实测）**：N = `/MN` 里的**语句行数**，
+> **`END ;` 也算一行**。实测：2 条运动 + `END ;` ⇒ `Lines: 3`；3 条运动 ⇒ `Lines: 3`。
+> ⇒ 与 rgx 侧 `/MN` 语句数可直接对拍（`rgx diff-rg` 的 `registered_lines` 字段）。
 
 ## 6. 已知边界（**不许夸大**）
 
@@ -117,3 +144,6 @@ P[1]{
   ASCII 装载器注册的程序 **RUN 即 ABORTED**（F90③，3 次复现）⇒ 真要跑运动得走原生 `.TP`。
 - 圆弧被拒是**装载器层面**的事实；`.TP` 能否承载圆弧**尚未验证**（本阶段没有 `.TP` 写入路径）。
 - 上表是 **V9.40179 + R558 工位**的实测结论；换控制器版本需要重测。
+- **`UT : 0` 尚未实测**（见 §1 前注）：代码按历史记录硬拒，但真拒收回执还没拿到。
+- **`Lines: N` 口径 = `/MN` 语句数（含 `END ;`）**：2026-12-08 第二轮实测（2 运动+`END ;` ⇒ 3）。
+- 三份标尺文件的原始 ASBN 见 §5；`T2MOT` 是 **`ASBN-038 Invalid group number`**，不是 `ASBN-092`。

@@ -88,7 +88,11 @@ fn 两侧都有的字段一致时判一致但退出码为三() {
     let rep = dir.join("rep.json");
     let raw = std::fs::read_to_string(fixture("rg_reference/RGXOK01.rg.json")).expect("fixture");
     let actual = std::fs::metadata(&ls).expect("stat").len();
-    let patched = raw.replace("\"bytes\": 1327", &format!("\"bytes\": {actual}"));
+    // 造出来的 `.ls` 只有 1 条 `/MN` 语句，而样本记录的是当时那份的 2 条 ⇒ 一起改成实际值
+    // （`Lines` 口径 2026-12-08 实测 = `/MN` 语句数，含 `END ;`）。
+    let patched = raw
+        .replace("\"bytes\": 1327", &format!("\"bytes\": {actual}"))
+        .replace("\"registered_lines\": 2", "\"registered_lines\": 1");
     std::fs::write(&rep, patched).expect("write rep");
 
     let (code, stdout, stderr) = run(&["diff-rg", &rep.to_string_lossy(), "--ls", &ls, "--json"]);

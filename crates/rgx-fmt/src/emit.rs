@@ -23,7 +23,9 @@
 //!   `Error occurred during load`）。
 //! - **关节形 `/POS` 不写 `CONFIG`**：`docs/status.md` F102 / `knowledge-map.md` CA
 //!   （`ASBN-082 Syntax error in position data`）；`CONFIG` 是 XYZWPR 形的字段。
+//!   ⚠ `ASBN-082` **不是这一条的专属码**：笛卡尔块**缺** `CONFIG` 也报 082（2026-12-08 实测）。
 //! - **`UT` 从 1 起**：同上 CA（`UT : 0` ⇒ `ASBN-022 Out of range`）。
+//!   ⚠ `ASBN-022` 是**历史记录，待实测验证**（2026-12-08 真机那轮没测这条）。
 //! - **`DEFAULT_GROUP = 1,*,*,*,*`**：F99（`1,1,*,*,*` 会被拒）。
 //! - **不出现 `GP2:`**：F99/BP（龙门/变位机的组块必须剥掉）。
 //! - **`/PROG` 名 = 文件名**：`docs/issues/issue-30.md`（实测）。
@@ -39,7 +41,8 @@ use crate::ls::{MotionStmt, MotionType, PosRef, Speed, Termination};
 /// 默认用户坐标系号（`UF : 0`）。
 pub const DEFAULT_UF: u32 = 0;
 /// 默认工具坐标系号。**必须是 1**：`UT : 0` 会被控制器判 `ASBN-022 Out of range`
-/// （`roboguide-mcp/docs/knowledge-map.md` CA，2026-12-03 探针矩阵）。
+/// （`roboguide-mcp/docs/knowledge-map.md` CA，2026-12-03 探针矩阵；⚠ 该码是历史记录，
+/// **待实测验证**——2026-12-08 真机那轮没测这条）。
 pub const DEFAULT_UT: u32 = 1;
 /// FANUC 程序名上限。**不许下划线**：`ktrans` 报 `Id expected.`
 /// （本仓 `rgx-kin/src/posegen.rs` 的单测 `program_names_have_no_underscore_and_carry_an_index`）。
@@ -58,7 +61,7 @@ pub enum EmitError {
     /// `--out` 的文件名（去 `.ls`）与 `/PROG` 名不一致 ⇒ 控制器拒收
     /// （`docs/issues/issue-30.md`：`/PROG` 名须与文件名一致）。
     NameFileMismatch { name: String, file: String },
-    /// `UT == 0`（`ASBN-022 Out of range`）。
+    /// `UT == 0`（历史记录：`ASBN-022 Out of range`，**待实测验证**）。
     BadUt(u32),
     /// 既没有点也没有运动语句。
     EmptyProgram,
@@ -113,7 +116,8 @@ impl std::fmt::Display for EmitError {
             ),
             EmitError::BadUt(ut) => write!(
                 f,
-                "UT 从 1 起，收到 {ut}；UT:0 会触发 ASBN-022 Out of range"
+                "UT 从 1 起，收到 {ut}；UT:0 会触发 ASBN-022 Out of range\
+                 （历史记录，待实测验证）"
             ),
             EmitError::EmptyProgram => write!(f, "既没有位置点也没有运动语句，拒绝生成空程序"),
             EmitError::MissingPositions => {
@@ -735,7 +739,13 @@ pub fn render_position_block(p: &EmitPoint) -> String {
 /// - **圆弧 `C` 指令**：在实测能编译的骨架（T3A）上加圆弧仍被拒
 ///   ⇒ `ASBN-009 on line N, column M` + `ASBN-092 Undefined instruction`
 ///   + `ASBN-002 Error occurred during load`。⇒ 含弧的 `.ls` **装不进控制器**。
-/// - **关节位置块带 `CONFIG`**：`ASBN-082`。
+/// - **关节位置块带 `CONFIG`**：`ASBN-082`（Syntax error in position data）。
+///   ⚠ **082 不是这条的专属码**：笛卡尔块**缺** `CONFIG` 也报 082
+///   （2026-12-08 实测，见下条）⇒ 不能拿「有 082」反推是哪一条。
+/// - **笛卡尔位置块缺 `CONFIG`**：实测拒收（2026-12-08：删掉
+///   `CONFIG : 'N U T, 0, 0, 0',` 后报 `ASBN-009 on line 53, column 9` + `ASBN-082`）。
+/// - **`GP2:`（外部轴）块**：实测拒收，控制器报 `ASBN-038 Invalid group number`
+///   （2026-12-08 `T2MOT.LS`；可能伴随 `ASBN-009`/`092` 行）。
 ///
 /// 已知**不构成**问题的（实测别踩坑）：
 /// - `/APPL` 段可有可无；`/POS` 块后要不要空行都行；行号后的空格数无关。
@@ -928,16 +938,22 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
                 );
             }
             // `DEFAULT_GROUP` 的**值**也有硬要求：写 `1,1,*,*,*` 被拒（F99），必须是 `1,*,*,*,*`。
+            //
+            // ⚠ 两个实查过的陷阱：
+            // - 不能用 `l.contains("DEFAULT_GROUP")`：/ATTR 里 `COMMENT` 在前面，
+            //   `COMMENT = "DEFAULT_GROUP ok";` 会被误命中 ⇒ 误拒一个 RG 收得下的文件。
+            // - 空白归一必须连 `\t` 一起去掉（`replace(' ',"")` 漏 tab）。
+            // - **不许**给空值留豁免：`DEFAULT_GROUP = ;` 现在也必须判错。
             if let Some(line) = lines[start..end]
                 .iter()
-                .find(|l| l.contains("DEFAULT_GROUP"))
+                .find(|l| l.trim_start().starts_with("DEFAULT_GROUP"))
             {
                 let value = line
                     .split_once('=')
                     .map(|(_, r)| r.trim().trim_end_matches(';').trim().to_string())
                     .unwrap_or_default();
-                let norm = value.replace(' ', "");
-                if !norm.is_empty() && norm != "1,*,*,*,*" {
+                let norm: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                if norm != "1,*,*,*,*" {
                     fail!(
                         "attr_incomplete",
                         format!(
@@ -970,6 +986,23 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             continue;
         };
         let mnemonic = rest.split_whitespace().next().unwrap_or("");
+        // 规则 9（2026-12-08 第三轮实测）：`END` **不带参数**。写成 `END(0)` 会被装载器
+        //   读成未定义指令（ASBN-009 on line 27, column 12 + ASBN-092）。
+        let end_with_args = rest
+            .trim_start()
+            .strip_prefix("END")
+            .map(|r| r.trim_start().starts_with('('))
+            .unwrap_or(false);
+        if end_with_args {
+            fail!(
+                "end_with_args",
+                format!(
+                    "第 {} 行的 END 带了参数（`{}`）：装载器读成未定义指令                     （实测 ASBN-092 Undefined instruction）⇒ 结尾只能写 `END ;`",
+                    n + 1,
+                    rest.trim()
+                )
+            );
+        }
         if mnemonic == "C" {
             fail!(
                 "arc_c",
@@ -985,9 +1018,13 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
     }
 
     // ④–⑥ /POS 块形态（逐块 + **逐行**）：
-    //    规则 5 关节块带 CONFIG ⇒ ASBN-082；关节块每个 J 必须独占一行（规则 4，一行多 J
-    //    ⇒ ASBN-092 未定义指令）；`GP2:` 外部轴写法非标准形（规则 5/§4）⇒ 拒；
-    //    `UT : 0` ⇒ ASBN-022 坑（规则 6）。笛卡尔块缺 CONFIG 保留保守判定（见下）。
+    //    规则 4 关节块每个 J 必须独占一行（一行多 J ⇒ ASBN-092 未定义指令）；
+    //    规则 5 关节块带 CONFIG ⇒ ASBN-082；`GP2:` 外部轴写法非标准形（§4）⇒ 拒，
+    //           实测控制器报 `ASBN-038 Invalid group number`（2026-12-08 T2MOT.LS）；
+    //    规则 6 `UT : 0` ⇒ 不许写（历史记录 ASBN-022，**待实测验证**）；
+    //    笛卡尔块缺 CONFIG ⇒ 实测拒收（ASBN-009 + ASBN-082）⇒ 硬拒。
+    //    ⚠ ASBN-082 不专属任何一条：关节块带 CONFIG 与笛卡尔块缺 CONFIG 都报它。
+    let mut in_pos = false;
     let mut in_block = false;
     let mut label = String::from("?");
     let mut buf = String::new();
@@ -995,12 +1032,36 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
     let mut ut_zero_blocks: Vec<String> = Vec::new();
     for (n, line) in lines.iter().enumerate() {
         let t = line.trim();
+        // 段头：位置块**只在 `/POS` 段里**认（否则 /MN 或别处的 `P[...]` 会被当成位置块）。
+        // 段头也必然结束任何未结算的块（文件坏了也不许把块内容跨段累加）。
+        if t.starts_with('/') {
+            in_pos = t.starts_with("/POS");
+            in_block = false;
+            continue;
+        }
+        if !in_pos {
+            continue;
+        }
+        // 规则 10（2026-12-08 第三轮实测）：`/POS` 段里出现 `!` 注释行 ⇒ 拒收
+        //   （`!comment` 放进去，装载器报 ASBN-009 line 28 col 2 + ASBN-082）。
+        if t.starts_with('!') {
+            fail!(
+                "pos_section_comment",
+                format!(
+                    "/POS 段第 {} 行是注释 `{}`：实测装载器拒收（ASBN-082 Syntax error in \
+                     position data）⇒ /POS 里只许放位置块",
+                    n + 1,
+                    t
+                )
+            );
+        }
+        // 块首行 `P[1]{` / `P[1:"OUT:0"]{`：**只用来定块，不做内容检查**。
+        // 注释里的 `OUT:0` 不是 UT、`GP2_PICK` 不是外部轴（实查踩过：两者都会被误判）。
         if let Some(rest) = t.strip_prefix("P[") {
-            // 编号截取：`P[1]{` 与带注释的 `P[1:"HOME"]{` 都要认。
-            // 旧实现直接 `parse::<u32>()`，遇注释得 None ⇒ **整块跳过检查**（漏报）。
             in_block = true;
             label = pos_label(rest);
             buf.clear();
+            continue;
         }
         if !in_block {
             continue;
@@ -1021,32 +1082,58 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             );
         }
         // 规则 5（§4）：`GP2:` 是外部轴写法，不是 RG 的 ASCII 标准形，实测拒收。
+        // 控制器报的码是 `ASBN-038 Invalid group number`（2026-12-08 T2MOT.LS 实测），
+        // **不是** 092——092 最多是伴随行，别当主码。
         if t.contains("GP2") {
             gp2_blocks.push(label.clone());
         }
-        // 规则 6：`UT : 0` 是 ASBN-022 坑；UT 必须 ≥ 1。
+        // 规则 6：`UT : 0` 不许写（历史记录：`ASBN-022 Out of range`，**待实测验证**）。
         if ut_value(t) == Some(0) {
             ut_zero_blocks.push(label.clone());
         }
 
-        if t == "};" {
-            let has_j = buf.contains("J1 =");
-            let has_xyz = buf.contains("X =");
-            let has_cfg = buf.contains("CONFIG");
+        // 块尾：`};` 与 `} ;` 都算（旧实现只认 `};` ⇒ 带空格的块永不结算、整块漏查）。
+        if is_block_end(t) {
+            // ⚠ 关节赋值必须空白不敏感（真实语料里有 `J1= 140.000 mm`）：
+            // 旧实现 `buf.contains("J1 =")` 在 `J1=` / `J1\t=` 时会得 false ⇒ 带 CONFIG 的
+            // 关节块**漏报**。这里直接复用“一行几个 J”的那个计数器。
+            let has_j = count_joint_assignments(&buf) > 0;
+            let has_xyz = has_assignment(&buf, "X");
+            // 规则 8（2026-12-08 第三轮实测）：位置块里**必须有坐标**。
+            //   `P[2]{ GP1: };` 这种空块被装载器拒收（ASBN-082 Syntax error in position data，
+            //   实测报两遍：line 41 column 2 / column 3）。
+            if !has_j && !has_xyz {
+                fail!(
+                    "empty_position_block",
+                    format!(
+                        "P[{label}] 里没有任何坐标（既无 J 也无 X/Y/Z）：实测装载器报 \
+                         ASBN-082 Syntax error in position data ⇒ 空位置块会被拒"
+                    )
+                );
+            }
+            // ⚠ 只认 **字段形式** 的 `CONFIG`（`UF : 3, UT : 3,\t\tCONFIG : 'N U T, 0, 0, 0',`）：
+            // 旧实现用 `buf.contains("CONFIG")`，块内注释里写一个 CONFIG 就会被当成
+            // 「关节块带 CONFIG」⇒ 又一条误拒路径（planner 实查）。
+            let has_cfg = has_config_field(&buf);
             if has_j && has_cfg {
                 fail!(
                     "joint_config",
-                    format!("P[{label}] 是关节位置块却带 CONFIG：RG 装载器回 ASBN-082（语法错）")
+                    format!(
+                        "P[{label}] 是关节位置块却带 CONFIG：RG 装载器回 ASBN-082（Syntax error in \
+                         position data；注意 082 不专属本条，笛卡尔块缺 CONFIG 也报它）"
+                    )
                 );
             }
             if has_xyz && !has_cfg {
-                // ⚠ 保守判定：planner 认为可能是假拒，但**尚无 RG 实测** ⇒ 按 R9
-                //   「不出产装不进去的文件」先保留硬拒，等采集机实测后再改。
+                // **已实测**（2026-12-08 第二轮，M4_R558_TEST / V9.40179）：删掉
+                // `CONFIG : 'N U T, 0, 0, 0',` 后控制器报
+                // `ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data`
+                // ⇒ 硬拒有据（docs/rg-accept-rules.md 规则 7），**不许改成 warning**。
                 fail!(
                     "cartesian_no_config",
                     format!(
-                        "P[{label}] 是笛卡尔位置块但没有 CONFIG：RG 会按默认位姿装载，\
-                         与预期可能不一致"
+                        "P[{label}] 是笛卡尔位置块却没有 CONFIG：实测会被拒收\
+                         （ASBN-009 + ASBN-082 on position data）⇒ 笛卡尔块必须写 CONFIG"
                     )
                 );
             }
@@ -1058,7 +1145,8 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         fail!(
             "gp2_unsupported",
             format!(
-                "{} 里出现 GP2（外部轴）：那不是 RG 的 ASCII 标准形，实测拒收（ASBN-092/009）",
+                "{} 里出现 GP2（外部轴）：那不是 RG 的 ASCII 标准形；实测拒收，控制器报 \
+                 `ASBN-038 Invalid group number`（2026-12-08 T2MOT.LS；可能伴随 ASBN-009/092）",
                 index_list(&gp2_blocks)
             )
         );
@@ -1067,7 +1155,8 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         fail!(
             "ut_zero",
             format!(
-                "{} 的位置块写了 `UT : 0`：这是 ASBN-022 坑，UT 必须 ≥ 1",
+                "{} 的位置块写了 `UT : 0`：UT 必须 ≥ 1（历史记录：控制器报 `ASBN-022 Out of \
+                 range`，**待实测验证**——2026-12-08 真机那轮没测这条）",
                 index_list(&ut_zero_blocks)
             )
         );
@@ -1131,23 +1220,90 @@ fn count_joint_assignments(line: &str) -> usize {
 }
 
 /// 一行里的 `UT` 值（`UT : 3,` / `UT: 0`）；找不到就 `None`。
+///
+/// ⚠ 必须带**词边界**：`OUT:0` / `CUT:0` 里的 `UT` 不是字段（实查踩过：点位注释
+/// 含 `OUT:0` 被误读成 `UT : 0` ⇒ 误报 `ut_zero`）。
 fn ut_value(line: &str) -> Option<i64> {
+    let b = line.as_bytes();
     let mut from = 0usize;
     while let Some(pos) = line[from..].find("UT") {
         let abs = from + pos;
-        if let Some(rest) = line[abs + 2..].trim_start().strip_prefix(':') {
-            let digits: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !digits.is_empty() {
-                return digits.parse::<i64>().ok();
-            }
-        }
         from = abs + 2;
+        if abs > 0 && (b[abs - 1].is_ascii_alphanumeric() || b[abs - 1] == b'_') {
+            continue;
+        }
+        let Some(rest) = line[abs + 2..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return digits.parse::<i64>().ok();
+        }
     }
     None
+}
+
+/// 块尾是否形如 `};`（容忍 `} ;` / `}  ;` / `}\t;`）。
+///
+/// 旧实现只认 `t == "};"` ⇒ 块尾写 `} ;` 时块**永不结算**，该块的 CONFIG 检查全被吐掉。
+fn is_block_end(t: &str) -> bool {
+    t.starts_with('}') && t.chars().filter(|c| !c.is_whitespace()).eq("};".chars())
+}
+
+/// 块里是否真有 `CONFIG` **字段**（`UF : 3, UT : 3,\t\tCONFIG : 'N U T, 0, 0, 0',`）。
+///
+/// 不用 `text.contains("CONFIG")`：块内注释（如 `; CONFIG removed on purpose`）或
+/// `CONFIG_NOTE` 这类标识符会被当成字段 ⇒ 误判「关节块带 CONFIG」= 误拒。
+/// 判据：`CONFIG` 后面接可选空白 + `:`（字段赋值形式），且前面不是标识符字符。
+fn has_config_field(text: &str) -> bool {
+    for line in text.lines() {
+        let b = line.as_bytes();
+        let mut from = 0usize;
+        while let Some(pos) = line[from..].find("CONFIG") {
+            let abs = from + pos;
+            from = abs + "CONFIG".len();
+            // 标识符边界：`CONFIG_NOTE` / `CONFIGS` 都不是字段。
+            let starts_word =
+                abs == 0 || !(b[abs - 1].is_ascii_alphanumeric() || b[abs - 1] == b'_');
+            let ends_word = !matches!(b.get(abs + "CONFIG".len()), Some(c) if c.is_ascii_alphanumeric() || *c == b'_');
+            if !(starts_word && ends_word) {
+                continue;
+            }
+            let mut k = abs + "CONFIG".len();
+            while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b':' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 文本里是否有 `<name> =` 形式的赋值（`X =`、`X=`、`X\t=` 都算；不算 `MAX =`）。
+fn has_assignment(text: &str, name: &str) -> bool {
+    let b = text.as_bytes();
+    let target = name.as_bytes();
+    let mut i = 0usize;
+    while i + target.len() <= b.len() {
+        if &b[i..i + target.len()] == target {
+            let starts_word = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            let mut k = i + target.len();
+            while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+                k += 1;
+            }
+            if starts_word && k < b.len() && b[k] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// 把重复的块编号去重后写成 `P[1]、P[2]`（超过 5 个折叠成「等 N 个」）。

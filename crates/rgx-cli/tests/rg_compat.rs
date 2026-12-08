@@ -384,6 +384,12 @@ fn gp2外部轴块被拒() {
         "原因要点名是哪个位置块：{:?}",
         c.reasons
     );
+    // 2026-12-08 真机实测：GP2 的主码是 ASBN-038 Invalid group number（不是 092）。
+    let r = c.reasons.join(" ");
+    assert!(
+        r.contains("ASBN-038") && r.contains("Invalid group number"),
+        "要写实测得到的码：{r}"
+    );
 }
 
 /// 规则 6：`UT : 0` 是 ASBN-022 坑，UT 必须 ≥ 1。
@@ -394,6 +400,12 @@ fn ut为零被拒() {
     assert!(!c.loadable);
     assert_eq!(c.codes, vec!["ut_zero"], "{:?}", c.reasons);
     assert!(c.reasons.join(" ").contains("UT : 0"), "{:?}", c.reasons);
+    // ASBN-022 是历史记录而非本轮实测 ⇒ 理由里必须自己标「待实测验证」，不许冒充实测。
+    assert!(
+        c.reasons.join(" ").contains("待实测验证"),
+        "ASBN-022 未实测，理由要标清：{:?}",
+        c.reasons
+    );
 }
 
 /// 规则 1：裸 LF 判不可装载。
@@ -443,13 +455,19 @@ fn 带注释的编号块也照查_config() {
     );
 }
 
-/// 笛卡尔块缺 `CONFIG`：**保留保守硬拒**（planner 认为可能是假拒，但尚无 RG 实测；
-/// 按 R9「不出产装不进去的文件」先硬拒）——这条测试防有人改成 warning。
+/// 笛卡尔块缺 `CONFIG`：**保留硬拒**（2026-12-08 真机实测：删掉
+/// `CONFIG : 'N U T, 0, 0, 0',` 后控制器报 `ASBN-009` + `ASBN-082` ⇒ 确有依据）。
+/// 这条测试同时钉死「不许改回 warning」。
 #[test]
 fn 笛卡尔块缺config仍是硬拒不是warning() {
     let c = compat(&cartesian_variant(false), Some("RGXOK01"));
-    assert!(!c.loadable, "没实测推翻之前不许放宽成 warning");
+    assert!(!c.loadable, "实测拒收 ⇒ 不许放宽成 warning");
     assert_eq!(c.codes, vec!["cartesian_no_config"], "{:?}", c.reasons);
+    assert!(
+        c.reasons.join(" ").contains("ASBN-082"),
+        "理由要引实测的码：{:?}",
+        c.reasons
+    );
     // 带 CONFIG 的笛卡尔块则是正样本（说明这条看的确实是 CONFIG 的有无）。
     let ok = compat(&cartesian_variant(true), Some("RGXOK01"));
     assert!(
@@ -517,4 +535,171 @@ fn 末尾孤立_cr_也算异常() {
     let c = compat(&text, Some("RGXOK01"));
     assert_eq!(c.codes, vec!["lone_cr"], "{:?}", c.reasons);
     assert!(!c.loadable);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 误拒回归（planner 逐行审出的 4 处「会把 RG 收得下的文件判成装不进」）：
+// 每一条都是「本文件合法，判据只看见了文本巧合」⇒ 必须仍然判可装载。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `/ATTR` 里 `COMMENT` 排在 `DEFAULT_GROUP` 前面：`COMMENT = "DEFAULT_GROUP ok";`
+/// 不许被当成 `DEFAULT_GROUP` 字段（旧实现用 `contains` 就会误拒）。
+#[test]
+fn 注释里提到_default_group_不许误拒() {
+    let ls = ok_ls("RGXOK01").replace(
+        "COMMENT\t\t= \"rgx synthetic fixture\";",
+        "COMMENT\t\t= \"DEFAULT_GROUP ok\";",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(
+        c.loadable,
+        "COMMENT 提到 DEFAULT_GROUP 不是字段错：{:?}",
+        c.reasons
+    );
+}
+
+/// `DEFAULT_GROUP = ;`（值空）必须拒：旧实现有 `!norm.is_empty()` 豁免，反而放行。
+#[test]
+fn default_group_值为空必须拒() {
+    let ls = ok_ls("RGXOK01").replace("DEFAULT_GROUP\t= 1,*,*,*,*;", "DEFAULT_GROUP\t= ;");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable, "空 DEFAULT_GROUP 必须判错");
+    assert_eq!(c.codes, vec!["attr_incomplete"], "{:?}", c.reasons);
+}
+
+/// `DEFAULT_GROUP` 的空白归一要连 `\t` 一起去掉（只去空格会把合法写法判错）。
+#[test]
+fn default_group_带空白仍可装载() {
+    let ls = ok_ls("RGXOK01").replace(
+        "DEFAULT_GROUP\t= 1,*,*,*,*;",
+        "DEFAULT_GROUP\t=\t1, * , * , * , * ;",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "空白归一应吞掉空格与 tab：{:?}", c.reasons);
+}
+
+/// 点位注释 `P[1:"OUT:0"]{`：注释里的 `OUT:0` 不是 `UT : 0`（旧实现无词边界 ⇒ 误报 ut_zero）。
+#[test]
+fn 注释含_out_0_不许误报_ut_zero() {
+    let ls = ok_ls("RGXOK01").replace("P[1]{", "P[1:\"OUT:0\"]{");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "注释里的 OUT:0 不是 UT 字段：{:?}", c.reasons);
+}
+
+/// 点位注释 `P[1:"GP2_PICK"]{`：注释里的 `GP2` 不是外部轴块（旧实现整行 `contains` ⇒ 误报）。
+#[test]
+fn 注释含_gp2_不许误报外部轴() {
+    let ls = ok_ls("RGXOK01").replace("P[1]{", "P[1:\"GP2_PICK\"]{");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "注释里的 GP2 不是外部轴：{:?}", c.reasons);
+}
+
+/// `J1=`（无空格，真实语料里就有 `J1= 140.000 mm`）+ 关节块带 `CONFIG` ⇒ 必须抓到。
+/// 旧实现用 `buf.contains("J1 =")` ⇒ `has_j=false` ⇒ **漏报**（这是「该拒的放行」）。
+#[test]
+fn 无空格的_j1_加_config_仍要被抓到() {
+    let ls = ok_ls("RGXOK01")
+        .replace("\tJ1 =     -3.151 deg,", "\tJ1=-3.151 deg,")
+        .replace(
+            "\tUF : 0, UT : 1,",
+            "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+        );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable, "关节块带 CONFIG 必须判错：{:?}", c.reasons);
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+}
+
+/// 块尾写 `} ;` 时该块也必须结算：正样本仍可装载，带 CONFIG 的必须被抓到。
+#[test]
+fn 块尾带空格的写法不许把块吞掉() {
+    let ok = ok_ls("RGXOK01").replace("};", "} ;");
+    let c = compat(&ok, Some("RGXOK01"));
+    assert!(c.loadable, "`}} ;` 只是行尾空格，不该判错：{:?}", c.reasons);
+
+    let bad = ok.replace(
+        "\tUF : 0, UT : 1,",
+        "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+    );
+    let c = compat(&bad, Some("RGXOK01"));
+    assert!(
+        !c.loadable,
+        "块尾是 `}} ;` 也必须结算并查出 CONFIG：{:?}",
+        c.reasons
+    );
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+}
+
+/// `has_cfg` 只认**字段形式**的 `CONFIG`：块内注释/标识符里出现 `CONFIG` 不算
+/// 「关节块带 CONFIG」（旧实现 `buf.contains("CONFIG")` 会直接误拒）。
+#[test]
+fn 块内注释提到_config_不算关节块带_config() {
+    for comment in ["\t; CONFIG removed on purpose", "\tCONFIG_NOTE : none"] {
+        let ls = ok_ls("RGXOK01").replace(
+            "\tJ6 =     -1.753 deg",
+            &format!("{comment}\r\n\tJ6 =     -1.753 deg"),
+        );
+        let c = compat(&ls, Some("RGXOK01"));
+        assert!(
+            c.loadable,
+            "注释 {comment:?} 不是 CONFIG 字段，不许判关节块带 CONFIG：{:?}",
+            c.reasons
+        );
+        assert!(!c.codes.contains(&"joint_config"), "{:?}", c.codes);
+    }
+
+    // 反向：真字段（`CONFIG : '...'`）仍必须抓到，且理由要指出 082 不专属本条。
+    let bad = ok_ls("RGXOK01").replace(
+        "\tUF : 0, UT : 1,",
+        "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+    );
+    let c = compat(&bad, Some("RGXOK01"));
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+    assert!(c.reasons[0].contains("ASBN-082"), "{:?}", c.reasons);
+}
+
+/// 2026-12-08 第三轮实测（102 份真备份矩阵里 3 处「假接受」逐项做受控实验）新增的三条规则。
+mod third_round_rules {
+    use super::*;
+
+    #[test]
+    fn 空位置块被拒() {
+        // 实测：`P[2]{ GP1: };` ⇒ ASBN-082 Syntax error in position data（R3EMPTY1）
+        let mut ls = ok_ls("R3EMPTY1");
+        let start = ls.find("P[1]{").expect("有 P[1]");
+        let end = ls[start..].find("};").expect("有块尾") + start + 2;
+        ls.replace_range(start..end, "P[1]{\r\n   GP1:\r\n};");
+        let c = compat(&ls, Some("R3EMPTY1"));
+        assert!(!c.loadable, "空位置块必须判装不进：{:?}", c.reasons);
+        assert!(c.codes.contains(&"empty_position_block"), "{:?}", c.codes);
+    }
+
+    #[test]
+    fn end_带参数被拒() {
+        // 实测：`END(0) ;` ⇒ ASBN-009 line 27 col 12 + ASBN-092 Undefined instruction（R3ENDA01）
+        let mut ls = ok_ls("R3ENDA01");
+        ls = ls.replace(
+            "   1:  J P[1] 100% FINE    ;",
+            "   1:  J P[1] 100% FINE    ;\r\n   2:  END(0) ;",
+        );
+        let c = compat(&ls, Some("R3ENDA01"));
+        assert!(!c.loadable, "END 带参数必须判装不进：{:?}", c.reasons);
+        assert!(c.codes.contains(&"end_with_args"), "{:?}", c.codes);
+    }
+
+    #[test]
+    fn pos_段里的注释行被拒() {
+        // 实测：/POS 里放 `!comment` ⇒ ASBN-009 line 28 col 2 + ASBN-082（R3CMT01）
+        let mut ls = ok_ls("R3CMT01");
+        ls = ls.replace("/POS\r\n", "/POS\r\n!comment\r\n");
+        let c = compat(&ls, Some("R3CMT01"));
+        assert!(!c.loadable, "/POS 里的注释行必须判装不进：{:?}", c.reasons);
+        assert!(c.codes.contains(&"pos_section_comment"), "{:?}", c.codes);
+    }
+
+    #[test]
+    fn 基线程序仍然可装载_不被新规则误伤() {
+        let c = compat(&ok_ls("RGXOK01"), Some("RGXOK01"));
+        assert!(c.loadable, "基线不该被新规则误伤：{:?}", c.reasons);
+        assert!(c.codes.is_empty(), "{:?}", c.codes);
+    }
 }
