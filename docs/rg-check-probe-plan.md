@@ -975,3 +975,37 @@ CHECK_EPOS(pose   : XYZWPR | JOINTPOS,   -- 笛卡尔或关节点位都收
   碰撞两项仍待解。
 - **环境副作用已复原**：探测后 `$KAREL_ENB` 置回 `0`、`$RMT_MASTER` 置回 `2`（两者原值），
   `MD:` 侧留下的 `RGPCHK*.PC` / `RGPTP0*.LS` 是探针产物，不影响装载器判定。
+
+#### 4. 手册原文（RAG 知识库命中，非推断）
+
+来源：**KAREL Reference Manual Ver.6.31（MARAIKLRF06031E REV A）§A.3.7，第 A-50 页**
+
+```
+CHECK_EPOS Built-In Procedure
+Purpose: Checks that the specified position is valid and that no motion errors
+         will be generated when moving to this position.
+Syntax : CHECK_EPOS (eposn, uframe, utool, status <, group_no>)
+[in]  eposn   : XYZWPREXT
+[in]  uframe  : POSITION
+[in]  utool   : POSITION
+[out] status  : INTEGER
+[in]  group_no: INTEGER
+%ENVIRONMENT Group :PBCORE
+Details: ... status explains the status of the check.
+         If the position is reachable, the status will be 0.
+```
+
+⇒ **`status == 0` = 可达（且移动到该位置不会产生运动错误）**，非零 = 不可达/会报错。手册原文就是这么写的。
+
+> 实现注记：手册写 `uframe/utool : POSITION`，但 `POSITION` 在 KAREL 里的字段是
+> `.normal/.orient/.approach/.location/.config_data`（不是 `x/y/z/w/p/r`），
+> 直接用 `XYZWPR` 声明帧变换才能赋 `x/y/z/w/p/r` 并编译通过（已实测）。
+> `eposn` 用 `XYZWPR` 或 `XYZWPREXT` 都能编过。
+
+#### 5. 环境开关的现状（**注意：与之前不同**）
+
+- `$KAREL_ENB` **已置为 `1` 并保留**（原值 0）——这是后续 C2 逐点对拍的工作前提，
+  每次探针都要它开着；若要把工位交还给别人，记得置回 0。
+- `$RMT_MASTER` 探针期间为 `1`（原值 2），跑完已置回 `2`。
+- 实测非零状态码：`15017`（+1800 mm y / R+180°）、`15018`（+1500 mm z）；
+  两者都属于「不可达/会报错」，具体码名待查控制器错误码表（**不影响二值结论**）。
