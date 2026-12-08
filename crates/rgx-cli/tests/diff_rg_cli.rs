@@ -353,3 +353,40 @@ fn 两边都拒收时理由必须同因() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn 上下文指纹不同必须判不一致() {
+    let dir = tmpdir("ctx");
+    let ls = write_ls(&dir, "RGXCTX01");
+    let rep = dir.join("rep.json");
+    std::fs::write(
+        &rep,
+        r#"{"program":"RGXCTX01",
+            "context":{"model":"R558","pr_table":{"fnv64":"aaaaaaaaaaaaaaaa"},"frames":null}}"#,
+    )
+    .expect("write rep");
+    let chk = dir.join("check.json");
+    std::fs::write(
+        &chk,
+        r#"{"program":"RGXCTX01","verdict":"PASS","skipped_sections":[],"sections":[],
+            "context":{"model":"R558","pr_table":{"fnv64":"bbbbbbbbbbbbbbbb"},"frames":null}}"#,
+    )
+    .expect("write check");
+
+    let (code, stdout, stderr) = run(&[
+        "diff-rg",
+        &rep.to_string_lossy(),
+        "--ls",
+        &ls,
+        "--check",
+        &chk.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "上下文不同 ⇒ 不一致：{stdout}{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(field_verdict(&v, "pr_table_fnv64"), "differ");
+    // 机型两边都是 R558 ⇒ 一致
+    assert_eq!(field_verdict(&v, "context_model"), "same");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

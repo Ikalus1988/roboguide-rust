@@ -56,6 +56,19 @@ pub struct RgReport {
     pub compile: Option<Compile>,
     /// 装载器回执里的 ASBN 码（被拒时的证据）。
     pub asbn: Vec<String>,
+    /// RG 侧「吃的是哪份上下文」的指纹（新采集报告才有；缺 = 未提供）。
+    pub context: Option<RgContext>,
+}
+
+/// RG 侧上下文指纹（与 `rgx check --json` 的 `context` 块同口径）。
+#[derive(Debug, Clone, Default)]
+pub struct RgContext {
+    /// PR 表指纹（FNV-1a 64 的 16 位十六进制）。
+    pub pr_table_fnv64: Option<String>,
+    /// 帧表（UF/UT）指纹。
+    pub frames_fnv64: Option<String>,
+    /// 机型标签（双方应一致）。
+    pub model: Option<String>,
 }
 
 /// 装载器编译结果。
@@ -97,6 +110,11 @@ pub fn parse_report(value: &serde_json::Value) -> RgReport {
                 .collect()
         })
         .unwrap_or_default();
+    let context = value.get("context").map(|c| RgContext {
+        pr_table_fnv64: c.get("pr_table").and_then(|p| s_of(p, "fnv64")),
+        frames_fnv64: c.get("frames").and_then(|f| s_of(f, "fnv64")),
+        model: s_of(c, "model"),
+    });
     RgReport {
         rg_version: s_of(value, "rg_version"),
         workcell: s_of(value, "workcell"),
@@ -108,6 +126,7 @@ pub fn parse_report(value: &serde_json::Value) -> RgReport {
         crlf_only: b_of(value, "crlf_only"),
         compile,
         asbn,
+        context,
     }
 }
 
@@ -237,6 +256,12 @@ pub struct CheckFacts {
     pub sections: Vec<CheckSection>,
     /// 体检那份 JSON 自己声明的程序名（用来防「拿 A 的体检对 B 的报告」）。
     pub program: Option<String>,
+    /// 体检用的机型标签。
+    pub model: Option<String>,
+    /// PR 表指纹（体检那侧吃的上下文）。
+    pub pr_table_fnv64: Option<String>,
+    /// 帧表指纹。
+    pub frames_fnv64: Option<String>,
 }
 
 /// 比对用到的 rgx 侧事实（由调用方从 `.ls` 与体检里取，**本模块不重新诊断**）。
@@ -262,6 +287,12 @@ pub struct RgxFacts {
     pub check_skipped: Vec<String>,
     /// rgx 侧体检的逐段明细（`sections[]` 的原样搬入）。
     pub check_sections: Vec<CheckSection>,
+    /// rgx 侧体检用的机型标签。
+    pub check_model: Option<String>,
+    /// rgx 侧 PR 表指纹。
+    pub check_pr_fnv64: Option<String>,
+    /// rgx 侧帧表指纹。
+    pub check_frames_fnv64: Option<String>,
 }
 
 /// rgx 错因码 ↔ RG 现场日志里应有的凭据片段，以及**该凭据是否排他**。
@@ -587,12 +618,71 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
         );
     }
 
+    // ④d 上下文（PR 表 / 帧表指纹）：两边吃的是不是**同一份前提**。
+    //
+    //   结论一致但前提不同，等于两个人在算不同的题。指纹来自 `rgx check --json` 的 `context`
+    //   与 RG 报告的 `context`（新 schema）；**只比指纹，不比路径**（跨机器路径必然不同）。
+    if let Some(rgctx) = &report.context {
+        for (field, label, rg, rgx) in [
+            (
+                "pr_table_fnv64",
+                "PR 表指纹",
+                rgctx.pr_table_fnv64.clone(),
+                facts.check_pr_fnv64.clone(),
+            ),
+            (
+                "frames_fnv64",
+                "帧表指纹",
+                rgctx.frames_fnv64.clone(),
+                facts.check_frames_fnv64.clone(),
+            ),
+            (
+                "context_model",
+                "体检用机型",
+                rgctx.model.clone(),
+                facts.check_model.clone(),
+            ),
+        ] {
+            let verdict = match (rg, rgx) {
+                (None, None) => continue,
+                (None, Some(_)) => FieldVerdict::Pending {
+                    missing: format!("RG 报告没给 {label}"),
+                },
+                (Some(_), None) => FieldVerdict::Pending {
+                    missing: format!("rgx 侧没给 {label}（`--check` 的 context 缺这一项）"),
+                },
+                (Some(a), Some(b)) => {
+                    if a == b {
+                        FieldVerdict::Same
+                    } else {
+                        FieldVerdict::Differ {
+                            rg: format!("RG 侧 {a}"),
+                            rgx: format!("rgx 侧 {b}"),
+                        }
+                    }
+                }
+            };
+            fields.push(FieldDiff {
+                field: field.into(),
+                label: label.into(),
+                verdict,
+            });
+        }
+    }
+
     // ⑤ 未比对项：**rgx 有、RG 报告没有** ⇒ 不当作一致，也不当作不一致，而是单列成缺口。
     //
     //    RG 现在的现场报告只回答「装载器收不收」，不回答「运动学体检结论」。
     //    把它默认为一致 = 用覆盖面冒充一致；把它算成不一致 = 冤枉 RG。
     //    唯一诚实的做法：列出来，并让 `fully_compared` 为 false。
     let mut gaps: Vec<String> = Vec::new();
+    if report.context.is_none()
+        && (facts.check_pr_fnv64.is_some() || facts.check_frames_fnv64.is_some())
+    {
+        gaps.push(
+            "rgx 侧的上下文指纹（PR 表 / 帧表）RG 报告没有 ⇒ 无法确认两边吃的是同一份前提".into(),
+        );
+    }
     match &facts.check_verdict {
         Some(v) => {
             // 逐段点名：只说「跳过了 2 段」等于没说是哪两段。
@@ -708,6 +798,9 @@ pub fn facts_from_ls(bytes: &[u8], file_stem: Option<&str>) -> RgxFacts {
         check_verdict: None,
         check_skipped: Vec::new(),
         check_sections: Vec::new(),
+        check_model: None,
+        check_pr_fnv64: None,
+        check_frames_fnv64: None,
     }
 }
 
@@ -765,7 +858,15 @@ pub fn facts_from_check_json(value: &serde_json::Value) -> Result<CheckFacts, St
                 .collect()
         })
         .unwrap_or_default();
+    let ctx = value.get("context");
     Ok(CheckFacts {
+        model: ctx.and_then(|c| s_of(c, "model")),
+        pr_table_fnv64: ctx
+            .and_then(|c| c.get("pr_table"))
+            .and_then(|p| s_of(p, "fnv64")),
+        frames_fnv64: ctx
+            .and_then(|c| c.get("frames"))
+            .and_then(|f| s_of(f, "fnv64")),
         verdict: verdict.to_string(),
         skipped: names("skipped_sections"),
         sections,
@@ -914,6 +1015,9 @@ pub fn run(args: &[&str]) -> ExitCode {
                 facts.check_verdict = Some(chk.verdict);
                 facts.check_skipped = chk.skipped;
                 facts.check_sections = chk.sections;
+                facts.check_model = chk.model;
+                facts.check_pr_fnv64 = chk.pr_table_fnv64;
+                facts.check_frames_fnv64 = chk.frames_fnv64;
             }
             Err(e) => {
                 eprintln!("{e}");
@@ -1077,6 +1181,9 @@ mod tests {
             check_verdict: None,
             check_skipped: Vec::new(),
             check_sections: Vec::new(),
+            check_model: None,
+            check_pr_fnv64: None,
+            check_frames_fnv64: None,
         }
     }
 
@@ -1091,6 +1198,7 @@ mod tests {
                 registered_lines: Some(0),
             }),
             asbn: asbn.iter().map(|a| a.to_string()).collect(),
+            context: None,
             ..Default::default()
         }
     }
