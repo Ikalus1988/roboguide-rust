@@ -236,12 +236,43 @@ pub struct RgxFacts {
     pub rg_loadable: bool,
     /// rgx 侧装载器兼容性判定的原因。
     pub rg_loadable_reasons: Vec<String>,
+    /// rgx 侧装载器兼容性判定的**结构化错因码**（与 `reasons` 同序同长）。
+    pub rg_loadable_codes: Vec<String>,
     /// rgx 侧体检结论（`PASS` / `FAIL` / `INCOMPLETE`）。
     pub check_verdict: Option<String>,
     /// rgx 侧体检跳过的段（与 RG 报告里若有对应字段比对）。
     pub check_skipped: Vec<String>,
     /// rgx 侧体检的逐段明细（`sections[]` 的原样搬入）。
     pub check_sections: Vec<CheckSection>,
+}
+
+/// rgx 错因码 ↔ RG 现场日志里应有的凭据片段。
+///
+/// 为什么要这个：两边都判「不接受」不等于同因（planner 审 #5 的「双假一致」）。
+/// RG 因关节块带 `CONFIG` 拒收，而我因笛卡尔缺 `CONFIG` 判不可装载 ⇒ 两个 `false`
+/// 理由风牛马不相及，不能因为布尔值相等就算一致。
+pub fn expected_rg_evidence(code: &str) -> &'static [&'static str] {
+    match code {
+        // 圆弧：实测 ASBN-009 + ASBN-092 + ASBN-002
+        "arc_c" => &["ASBN-092", "ASBN-009"],
+        // 关节块带 CONFIG：实测 ASBN-082
+        "joint_config" => &["ASBN-082"],
+        // 头字段残缺：实测报在 `/MN` 里、ASBN-009 + ASBN-092
+        "attr_incomplete" => &["ASBN-009", "ASBN-092"],
+        // 文件名与 `/PROG` 不一致：实测 ASBN-008 file '…'
+        "prog_file_mismatch" => &["ASBN-008"],
+        // 外部轴 GP2 写法：实测 ASBN-092
+        "gp2_unsupported" => &["ASBN-092"],
+        // `UT : 0`：实测 ASBN-022
+        "ut_zero" => &["ASBN-022"],
+        // 一行多个 J：实测 ASBN-092
+        "joint_multi_per_line" => &["ASBN-092"],
+        // 裸 LF：COPY 直接报 load 失败（不一定带 ASBN）
+        "bare_lf" => &["Error occurred during load"],
+        // 笛卡尔块缺 CONFIG：尚未实测（按 R9 先硬拒），因此没有凭据可断言
+        "cartesian_no_config" => &[],
+        _ => &[],
+    }
 }
 
 /// 用 rgx 侧的事实与 RG 报告逐字段比对。
@@ -381,6 +412,46 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
         }
     });
 
+    // ④b 两边都判「不接受」时，**理由还得是同因**。
+    //
+    //   两个 `false` 相等 ≠ 一致：RG 因关节块带 CONFIG 拒收、而我因笛卡尔缺 CONFIG 判不可装载，
+    //   布尔值碰巧一样但背因完全不同（planner 审 #5 的「双假一致」）。拿 `asbn[]` 当凭据核。
+    if rg_registered == Some(false) && !facts.rg_loadable {
+        let evidence = report.asbn.join(" ");
+        let matched: Vec<&str> = facts
+            .rg_loadable_codes
+            .iter()
+            .filter(|c| {
+                expected_rg_evidence(c)
+                    .iter()
+                    .any(|tok| evidence.contains(tok))
+            })
+            .map(|c| c.as_str())
+            .collect();
+        let rgx_desc = if facts.rg_loadable_codes.is_empty() {
+            facts.rg_loadable_reasons.join("；")
+        } else {
+            facts.rg_loadable_codes.join("、")
+        };
+        let verdict = if report.asbn.is_empty() {
+            FieldVerdict::Pending {
+                missing: "RG 报告没有 asbn[] ⇒ 无法核对拒收理由是否同因".into(),
+            }
+        } else if matched.is_empty() {
+            FieldVerdict::Differ {
+                rg: format!("RG 拒收凭据：{evidence}"),
+                rgx: format!("rgx 错因码：{rgx_desc}（找不到对应凭据 ⇒ 不是同因）"),
+            }
+        } else {
+            FieldVerdict::Same
+        };
+        fields.push(FieldDiff {
+            field: "rg_reject_reason".into(),
+            label: "拒收理由是否同因".into(),
+            verdict,
+        });
+    }
+
     // ⑤ 未比对项：**rgx 有、RG 报告没有** ⇒ 不当作一致，也不当作不一致，而是单列成缺口。
     //
     //    RG 现在的现场报告只回答「装载器收不收」，不回答「运动学体检结论」。
@@ -448,7 +519,7 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
 }
 
 /// 从 `.ls` 字节里取 rgx 侧的事实（程序名、字节数、行尾、装载器兼容性）。
-pub fn facts_from_ls(bytes: &[u8]) -> RgxFacts {
+pub fn facts_from_ls(bytes: &[u8], file_stem: Option<&str>) -> RgxFacts {
     let text = String::from_utf8_lossy(bytes);
     let program = text
         .lines()
@@ -457,13 +528,15 @@ pub fn facts_from_ls(bytes: &[u8]) -> RgxFacts {
         .unwrap_or_default();
     let bare_lf = bytes.iter().filter(|b| **b == b'\n').count();
     let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
-    let compat = rgx_fmt::emit::rg_compat_bytes(bytes);
+    // 带上文件名：`/PROG` 名 == 文件名是实测硬规则（ASBN-008），只靠字节查不出来。
+    let compat = rgx_fmt::emit::rg_compat_bytes_named(bytes, file_stem);
     RgxFacts {
         program,
         bytes: bytes.len() as u64,
         crlf_only: bare_lf == crlf && bare_lf > 0,
         rg_loadable: compat.loadable,
         rg_loadable_reasons: compat.reasons,
+        rg_loadable_codes: compat.codes.iter().map(|c| c.to_string()).collect(),
         check_verdict: None,
         check_skipped: Vec::new(),
         check_sections: Vec::new(),
@@ -622,7 +695,14 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     };
 
-    let mut facts = facts_from_ls(&bytes);
+    let mut facts = facts_from_ls(
+        &bytes,
+        ls_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .as_deref(),
+    );
     if let Some(path) = &check_path {
         let raw = match std::fs::read(path) {
             Ok(b) => b,
@@ -729,6 +809,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "crlf_only": facts.crlf_only,
                 "rg_loadable": facts.rg_loadable,
                 "rg_loadable_reasons": facts.rg_loadable_reasons,
+                "rg_loadable_codes": facts.rg_loadable_codes,
                 // 体检结论要能被机器按字段读，而不是只拼在一句中文 gaps 里。
                 "check_verdict": facts.check_verdict,
                 "check_skipped": facts.check_skipped,

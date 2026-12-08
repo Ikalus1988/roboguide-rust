@@ -279,3 +279,73 @@ fn 体检逐段明细与程序名不符时拒绝混比() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 把一份可装载的 `.ls` 改坏成「含圆弧」的形态（`/MN` 里多一条 `C P[1]`）。
+fn write_ls_with_arc(dir: &Path, name: &str) -> String {
+    let path = write_ls(dir, name);
+    let raw = std::fs::read_to_string(&path).expect("read ls");
+    let broken = raw.replace(
+        "  1:  J P[1] 100% FINE    ;\r\n",
+        "  1:  J P[1] 100% FINE    ;\r\n  2:  C P[1]\r\n",
+    );
+    assert!(broken.contains("C P[1]"), "造夹具失败：没插进圆弧行");
+    std::fs::write(&path, broken.as_bytes()).expect("write ls");
+    path
+}
+
+fn field_verdict<'a>(v: &'a serde_json::Value, field: &str) -> &'a str {
+    v["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .find(|f| f["field"] == serde_json::json!(field))
+        .and_then(|f| f["verdict"].as_str())
+        .expect("字段不存在")
+}
+
+#[test]
+fn 两边都拒收时理由必须同因() {
+    // ① 我判 arc_c，RG 日志里确实是 ASBN-092/009 ⇒ 同因
+    let dir = tmpdir("same-cause");
+    let ls = write_ls_with_arc(&dir, "RGXARC01");
+    let rep = dir.join("rep.json");
+    std::fs::write(
+        &rep,
+        r#"{"program":"RGXARC01","bytes":1,
+            "compile":{"copy_message":"Error occurred during load","registered":false,"registered_lines":0},
+            "asbn":["ASBN-009 on line 28, column 5","ASBN-092 Undefined instruction"]}"#,
+    )
+    .expect("write rep");
+    let (code, stdout, stderr) = run(&["diff-rg", &rep.to_string_lossy(), "--ls", &ls, "--json"]);
+    assert_eq!(code, 1, "bytes 对不上 ⇒ 有不一致：{stdout}{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(
+        field_verdict(&v, "rg_loadable"),
+        "same",
+        "两边都判不接受 ⇒ 该字段一致"
+    );
+    assert_eq!(
+        field_verdict(&v, "rg_reject_reason"),
+        "same",
+        "错因码 arc_c 与 ASBN-092 对得上 ⇒ 同因"
+    );
+
+    // ② 我判 arc_c，RG 却因关节块带 CONFIG（ASBN-082）拒收 ⇒ 布尔一样但**不同因**，不许算一致
+    std::fs::write(
+        &rep,
+        r#"{"program":"RGXARC01","bytes":1,
+            "compile":{"copy_message":"Error occurred during load","registered":false,"registered_lines":0},
+            "asbn":["ASBN-082 Syntax error in position data"]}"#,
+    )
+    .expect("write rep");
+    let (code, stdout, stderr) = run(&["diff-rg", &rep.to_string_lossy(), "--ls", &ls, "--json"]);
+    assert_eq!(code, 1, "理由对不上就得不一致：{stdout}{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(
+        field_verdict(&v, "rg_reject_reason"),
+        "differ",
+        "两者都拒收但背因不同 ⇒ 必须判不一致（双假一致）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
