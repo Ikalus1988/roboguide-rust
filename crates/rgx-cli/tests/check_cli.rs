@@ -13,6 +13,12 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// 夹具路径（测试的工作目录是 crate 目录，路径必须绝对）。
+///
+/// ⚠ 仓内夹具的**行尾随检出状态变**（早于 `.gitattributes` 的老检出是 CRLF；
+/// `core.autocrlf=true` 下 git 不会重画）。所以本文件只断言**结论/计数**，
+/// 不断言行尾——实测同一份 `program_synth.ls` 在 LF 与 CRLF 两种形态下
+/// `verdict` / `exit_code` / `reach.ok` / `tool_collision.violation_count` 全同。
+/// 需要确控行尾的用例请自己往临时目录写字节（见 `compat_cli.rs`）。
 fn fx(name: &str) -> String {
     fixture(name).to_string_lossy().replace('\\', "/")
 }
