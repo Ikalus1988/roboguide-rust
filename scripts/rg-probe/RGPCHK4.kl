@@ -1,0 +1,47 @@
+PROGRAM RGPCHK4
+%NOLOCKGROUP
+%NOABORT=ERROR+COMMAND
+%NOPAUSE=ERROR+COMMAND+TPENABLE
+VAR
+  ep : XYZWPR
+  uf : XYZWPR
+  ut : XYZWPR
+  s : ARRAY[6] OF INTEGER
+  i : INTEGER
+  ff : FILE
+BEGIN
+  uf.x = 0.0
+  uf.y = 0.0
+  uf.z = 0.0
+  uf.w = 0.0
+  uf.p = 0.0
+  uf.r = 0.0
+  ut.x = 0.0
+  ut.y = 0.0
+  ut.z = 0.0
+  ut.w = 0.0
+  ut.p = 0.0
+  ut.r = 0.0
+  ep = CURPOS(0, 1)
+  CHECK_EPOS(ep, uf, ut, s[1], 1)
+  ep.x = ep.x + 50.0
+  CHECK_EPOS(ep, uf, ut, s[2], 1)
+  ep = CURPOS(0, 1)
+  ep.x = ep.x + 300.0
+  CHECK_EPOS(ep, uf, ut, s[3], 1)
+  ep = CURPOS(0, 1)
+  ep.z = ep.z + 1500.0
+  CHECK_EPOS(ep, uf, ut, s[4], 1)
+  ep = CURPOS(0, 1)
+  ep.y = ep.y + 1800.0
+  CHECK_EPOS(ep, uf, ut, s[5], 1)
+  ep = CURPOS(0, 1)
+  ep.r = ep.r + 180.0
+  CHECK_EPOS(ep, uf, ut, s[6], 1)
+  OPEN FILE ff ('AP', 'FR:RGPCHK4.TXT')
+  WRITE ff ('base=', s[1])
+  FOR i = 2 TO 6 DO
+    WRITE ff (' p', i, '=', s[i])
+  ENDFOR
+  CLOSE FILE ff
+END RGPCHK4
