@@ -46,3 +46,27 @@
 ## Kill / 降级判据
 
 见 [plan.md](plan.md) 末节：任一触发退回 B1 形态。
+
+---
+
+## 机型冒烟门（`scripts/model_smoke.sh`，2026-12-08 加）
+
+**用户拍板**（2026-12-08）：「165F 不适配可以接受；但 **210F、280、270、360、400L** 这些常见机型
+要保证能用、能仿真、能运动。」
+
+⇒ 把它做成可复跑的 PASS/FAIL 表，而不是某次会话里手敲一遍就算数：
+
+```bash
+RGX_ROBOT_LIB="C:/ProgramData/FANUC/ROBOGUIDE/Robot Library" bash scripts/model_smoke.sh
+bash scripts/model_smoke.sh --all      # 扫全部可解析机型
+```
+
+每机型四条判据（任一失败即 FAIL）：**FK** 出 tcp / **IK** 至少 1 解 / **可达** `reachable` /
+**运动** `kin traj` 出采样。默认机型表就是用户点名的那批（加 `M-900iB_330L` 对照）。
+
+**实测（2026-12-08，本机 Robot Library 157 个模型）**：默认 7 个机型 **7/7 PASS**
+（`R2000iC_210F`、`R2000iC_270F`、`R2000iC_270R`、`M-900iB_280`、`M-900iB_360`、
+`M-900iB_400L`、`M-900iB_330L`）。
+
+⚠ 边界：这条门证的是**运动学层**（FK/IK/可达/轨迹采样）齐全，不等于 3D 窗口渲染过验证
+（窗口层在 WSL 上受 ALSA/Bevy 限制，见 `docs/error-bands.md`）；也不代表节拍/碰撞已与 RG 对拍。
