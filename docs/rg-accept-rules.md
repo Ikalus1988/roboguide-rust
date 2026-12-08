@@ -41,7 +41,7 @@ SHOW PROG RGXOK01
 | 2 | **`/PROG` 名 == 文件名（去掉扩展名）** | `Error occurred during load` | 同一份字节内容，文件名 `RGXREF01.LS` ⇒ 注册；改名 `RGXM11.LS` ⇒ 拒收 |
 | 3 | **`/ATTR` 头字段齐全**（见 §2） | `ASBN-009 on line N, column M` + `ASBN-092 Undefined instruction` + `ASBN-002` | 头字段只写 3 个 ⇒ 报在第 10 行；补全后错误行号后移到 `/MN` 里 |
 | 4 | **关节位置块里每个 J 独占一行**（不许一行塞多个 J） | `ASBN-092 Undefined instruction` | 一行 `J1 = …, J2 = …` 被读成未定义指令 |
-| 5 | **关节位置块不许带 `CONFIG`** | `ASBN-082 Syntax error in position data` | 工位真实程序 `REFTEST.LS`（关节块带 CONFIG）⇒ 拒收 |
+| 5 | **关节位置块不许带 `CONFIG`** | `ASBN-082 Syntax error in position data`（**注意：082 不专属本条**，笛卡尔块缺 `CONFIG` 也报它，见规则 7） | 工位真实程序 `REFTEST.LS`（关节块带 CONFIG）⇒ 拒收 |
 | 6 | **圆弧 `C` 指令一律被拒** | `ASBN-009` + `ASBN-092` + `ASBN-002` | 在**实测能编译**的骨架 `T3A.LS` 上加圆弧 ⇒ 仍拒收（两种写法都试过） |
 | 7 | **笛卡尔位置块必须带 `CONFIG`**（缺 ⇒ 拒收） | `ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data` + `ASBN-002` | **2026-12-08 第二轮实测**：把已注册程序 `RGXOK01` 的 `P[3]/P[4]` 里 `CONFIG : 'N U T, 0, 0, 0',` 删掉（其余字节不动，`R2NOCFG1.LS`）⇒ 拒收 |
 

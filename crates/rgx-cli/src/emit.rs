@@ -614,7 +614,7 @@ pub fn mcp_tool_spec() -> Value {
             "name": {"type": "string", "description": "FANUC 程序名：字母数字、≤12、不许下划线、必带序号"},
             "out": {"type": "string", "description": "可选：写入 .ls 的路径；文件名（去 .ls）必须等于 name"},
             "uf": {"type": "integer", "minimum": 0, "default": 0},
-            "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022"},
+            "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022（历史记录，2026-12-08 未复测）"},
             "comment": {"type": "string", "description": "/ATTR 的 COMMENT（ASCII only）"},
             "joint_speed": {"type": "string", "description": "J 段速度：100% / 200mm/sec / 0.5sec 三选一；不给则沿用输入秒数（未在控制器验证）"},
             "config": {"type": "string", "description": "笛卡尔点的 CONFIG（解支语义），如 'N U T, 0, 0, 0'；笛卡尔点缺它会报错"},
