@@ -1062,13 +1062,15 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
                 );
             }
             if has_xyz && !has_cfg {
-                // ⚠ 保守判定：planner 认为可能是假拒，但**尚无 RG 实测** ⇒ 按 R9
-                //   「不出产装不进去的文件」先保留硬拒，等采集机实测后再改。
+                // **实测依据（2026-12-08 第二轮，M4_R558_TEST / V9.40179）**：
+                //   把已注册程序的笛卡尔块 CONFIG 删掉（其余字节不动）⇒ 装载器拒收，
+                //   报 `ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data`。
+                //   ⇒ 这条不是「保守猜测」，是实测硬规则（docs/rg-accept-rules.md 规则 7）。
                 fail!(
                     "cartesian_no_config",
                     format!(
-                        "P[{label}] 是笛卡尔位置块但没有 CONFIG：RG 会按默认位姿装载，\
-                         与预期可能不一致"
+                        "P[{label}] 是笛卡尔位置块但没有 CONFIG：2026-12-08 实测 RG 装载器拒收\
+                         （ASBN-082 Syntax error in position data）"
                     )
                 );
             }

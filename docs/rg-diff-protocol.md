@@ -226,34 +226,36 @@
 
 ## 5. 审 `crates/rgx-cli/src/diff_rg.rs` 的口径（可疑点与不足清单）
 
-> 状态追踪口径（同步至 HEAD `1b9a036`）：标注已实施 commit、已派给 developer 优先修项、剩余待办或 `[待实测]`。
+> 状态追踪口径（同步至 HEAD `20288c3` / PR #27 `a0cb40a`）：标注已实施 commit、已派给 developer 优先修项、剩余待办或 `[待实测]`。
 
-1. **`[待办 · 双 CR 修正已派 developer]` `crlf_only` 不是 RG 侧真实回报的字段，存在「拿本地自检跟本地自检对拍」的假一致性风险**
-   - **当前进展**：双 CR（`\r\r\n`）与孤立 `\r` 检出已派给 developer 优先修；将 `crlf_only` 从跨引擎对拍 `fields` 降级为输入预检尚未实施（待办，交 Lead / `rg-ds-dev`）。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:53-54,108,371-398,593-600`；`docs/rg-accept-rules.md:11-12,40`；`docs/handoff-2026-12-07.md:507`。
-   - **问题**：RG 的 FTP `STOR` + KCL `COPY FILE` + `SHOW PROG` 链路并不输出 `crlf_only` 布尔值（遇裸 LF 仅在 `COPY` 报 `Error occurred during load`）。现有样本里的 `crlf_only: true` 是采集脚本对上传文件的本地检查结果，`diff-rg` 再算一遍本地 `.ls` 的行尾去跟它比，属于同源复算而非跨引擎对拍；且 `bare_lf == crlf && bare_lf > 0` 漏检 `\r\r\n` 与孤立 `\r`。
+1. **`[部分实施 4d69b02 · crlf_only 降级待办]` `crlf_only` 不是 RG 侧真实回报的字段，存在「拿本地自检跟本地自检对拍」的假一致性风险**
+   - **已落地（`4d69b02` / `9db7fd7`）**：双 CR（`double_cr`）与孤立 CR（`lone_cr`）检出已落入 `rg_compat_bytes_named()`（`crates/rgx-fmt/src/emit.rs:813-865`）并接入 `diff_rg.rs:304-305` 的 `evidence_spec`。
+   - **仍待办**：将 `crlf_only` 从 `diff_rg.rs` 跨引擎对拍 `fields` 降级为输入预检（`diff_rg.rs:383-410,690-697` 仍用旧的 `bare_lf == crlf && bare_lf > 0` 且留在 `fields` 里决定 `verdict`），交 Lead / `rg-ds-dev`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:53-54,108,304-305,383-410,690-697`；`crates/rgx-fmt/src/emit.rs:813-865`；`docs/rg-accept-rules.md:11-12,40`。
 
-2. **`[已实施 2026-12-08]` `bytes` 被放在主对拍 `fields` 里决定 `verdict`，而 RG 真正回执的 `compile.registered_lines` 却未参与比对**
-   - **已落地**：`Lines` 口径实测完成（= `/MN` 语句数，含 `END ;`，`R2LNS01/R2LNS02`），`registered_lines` 已升格进 `fields`（`diff_rg.rs` 的 `facts.mn_statements` + ④c）。
-   - **仍待办**：把 `bytes` 降级为「输入指纹预检」（拿错文件时直接提示，而不是进 `verdict`）。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:51-52,68-69,342-369,871,933-935`；`crates/rgx-cli/tests/diff_rg_cli.rs:87-91`。
+2. **`[部分实施 a0cb40a · bytes 降级待办]` `bytes` 仍留在主对拍 `fields` 里决定 `verdict`，`compile.registered_lines` 已接入对拍**
+   - **已落地（`a0cb40a`）**：第二轮真机实测确认 `SHOW PROG` 的 `Lines` = `/MN` 语句数且**含 `END ;`**（`R2LNS01/R2LNS02`，`docs/handoff-2026-12-08.md:125`），`registered_lines` 已升格进 `fields`（`diff_rg.rs:251-252,537-582,662-689`）。
+   - **仍待办**：把 `bytes` 从 `fields`（`diff_rg.rs:354-381`）降级为「输入指纹预检」（拿错 `.ls` 文件时直接提示，而不参与 `verdict`），并顺带将 `facts.mn_statements` 透出至 JSON `rgx_side`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:51-52,68-69,251-252,354-381,537-582,662-689,969`；`docs/handoff-2026-12-08.md:125,137,145`。
 
 3. **`[已实施 d4d367d / 37e84fc / 1b9a036]` 「待对拍」「粗粒度吻合」与「未闭合（`gaps` 非空）」的退出码纪律**
    - **当前进展**：已全部落地。`d4d367d` 落地四态退出码 `0/1/2/3`（对齐 `rgx check`），`37e84fc` 补齐 `DiffReport.exit_code` 字段注释，`1b9a036` 将 `coarse > 0` 一并压入 `verdict == "待对拍"` 与退出码 `3`。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:11-15,182-184,559-574,957`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:11-15,182-184,628-643`。
 
-4. **`[主体已实施 ff4e02a · 四条误判修正已派 developer]` `rg_compat_bytes()` 规则补齐与复核检出的四条误判/漏判**
-   - **已落地（`ff4e02a`）**：新增 `rg_compat_bytes_named(bytes, file_stem)`、`/ATTR` 13 字段 + `DEFAULT_GROUP`、关节块每 J 独占一行（`count_joint_assignments` 正确排除 `J P[1]`）、`GP2:`、`UT : 0`、`P[n:"..."]` 编号截取、`split('\n')` 拆行、结构化错因码 `codes[]` 与 `reasons[]` 同序同长（全函数单一出口 + `fail!` 宏，不变量成立，见 `crates/rgx-fmt/src/emit.rs:780-1017`）。
-   - **已派 developer 优先修的四条复核缺陷**：
-     1. `/ATTR` 的 `DEFAULT_GROUP` 查找用 `l.contains("DEFAULT_GROUP")`（`emit.rs:869`），会误命中排在前面的 `COMMENT` 行，且 `.replace(' ', "")` 不清 `\t`、`!norm.is_empty()` 放行空值；
-     2. `ut_value()` 无词边界检查且 `P[1:"..."]{` 首行未跳过（`emit.rs:934-966,1070-1087`），点位注释含 `OUT:0` / `GP2` 会误报 `ut_zero` / `gp2_unsupported`，且扫描未限定在 `/POS` 段内；
-     3. `has_j` / `has_xyz` 硬编码 `"J1 ="` / `"X ="`（`emit.rs:969-970`）对无空格 `J1=` 漏判，块尾只认 `t == "};"` 对 `} ;` 吞块；
-     4. CRLF 规则补查双 CR（`\r\r\n`）与孤立 `\r`（`emit.rs:791-802`）。
-   - **`[待实测]` 子项**：笛卡尔块缺 `CONFIG`（`cartesian_no_config`，`emit.rs:978-988`）尚未做 RG 装载实测，现按 R9 保守硬拒，`diff-rg` 侧已于 `1b9a036` 归为 `Pending`（不再误判 `Differ`）。
+4. **`[部分实施 ff4e02a / 4d69b02 / a0cb40a · 3 条误判修正已派 developer]` `rg_compat_bytes()` 规则补齐、第二轮实测确认与剩余 3 条误判/漏判**
+   - **已落地**：
+     - `ff4e02a`：新增 `rg_compat_bytes_named(bytes, file_stem)`、`/ATTR` 13 字段 + `DEFAULT_GROUP`、关节块每 J 独占一行（`count_joint_assignments` 排除 `J P[1]`）、`GP2:`、`UT : 0`、`P[n:"..."]` 编号截取、结构化错因码 `codes[]` 与 `reasons[]` 同序同长（全函数单一出口 + `fail!` 宏，`crates/rgx-fmt/src/emit.rs:794-1081`）；
+     - `4d69b02`：补齐双 CR（`double_cr`）与孤立 CR（`lone_cr`）检出及 `\r\n`/`\r` 归一拆行（`emit.rs:813-874`）；
+     - `a0cb40a`（第二轮实测）：笛卡尔块缺 `CONFIG` **已实测确认被 RG 拒收**（`R2NOCFG1.LS`，`ASBN-082`，`docs/handoff-2026-12-08.md:126`），不再是假拒风险——`emit.rs:1042-1052` 硬拒成立（注：`emit.rs:1043-1044` 注释「尚无 RG 实测」与 `emit.rs:1061` 的 `GP2` 报错文案 `ASBN-092/009` 待顺手更新为第二轮实测的 `ASBN-082` / `ASBN-038`）。
+   - **已派 developer 优先修（经核实 HEAD `20288c3` 尚未合入）的 3 条复核缺陷**：
+     1. `/ATTR` 的 `DEFAULT_GROUP` 查找用 `l.contains("DEFAULT_GROUP")`（`emit.rs:933`），会误命中排在前面的 `COMMENT` 行，且 `.replace(' ', "")` 不清 `\t`、`!norm.is_empty()` 放行空值；
+     2. `ut_value()` 无词边界检查且 `P[1:"..."]{` 首行未跳过（`emit.rs:998-1030,1134-1151`），点位注释含 `OUT:0` / `GP2` 会误报 `ut_zero` / `gp2_unsupported`，且扫描未限定在 `/POS` 段内；
+     3. `has_j` / `has_xyz` 硬编码 `"J1 ="` / `"X ="`（`emit.rs:1033-1034`）对无空格 `J1=` 漏判，块尾只认 `t == "};"`（`emit.rs:1032`）对 `} ;` 吞块。
 
-5. **`[已实施 7e431c0 / 1b9a036]` 双方均判拒收时核验错因码与 RG 凭据，并按凭据排他性区分 `Same` / `Coarse` / `Pending` / `Differ`**
-   - **当前进展**：`7e431c0` 接入 `rg_loadable_codes` 与 `rg_reject_reason` 字段；`1b9a036` 彻底修掉「共享 ASBN 假同因」漏洞——改为**逐码核验**、凭据合并 `asbn[]` 与 `compile.copy_message`、仅排他凭据（`ASBN-082`/`ASBN-022`）判 `Same`、共享凭据（`ASBN-092`/`009`/`002`/`008` 与通用尾行）判 `Coarse`（压退出码 `3`）、未建映射码（`cartesian_no_config`）判 `Pending`、`--json` 顶层新增 `coarse` 计数。详见 §2.4。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:123-154,265-299,438-513,555-574,857`。
+5. **`[已实施 7e431c0 / 1b9a036 / a0cb40a · UT:0 待实测]` 双方均判拒收时核验错因码与 RG 凭据，并按凭据排他性区分 `Same` / `Coarse` / `Pending` / `Differ`**
+   - **已落地**：`7e431c0` 接入 `rg_loadable_codes` 与 `rg_reject_reason`；`1b9a036` 改为逐码核验、引入 `Coarse` 态与 `--json` `coarse` 计数、合并 `compile.copy_message`；`a0cb40a` 按第二轮实测刷新 `evidence_spec`（`gp2_unsupported` 加 `ASBN-038`、`cartesian_no_config` 接 `ASBN-082`、`joint_config`/`ut_zero` 降为不排他、展示去重 `unique_codes`），确认当前排他凭据为空集。
+   - **仍 `[待实测]`**：`UT : 0` → `ASBN-022` 本轮未在 `M4_R558_TEST` 做真机拒收验证（`docs/handoff-2026-12-08.md:146`）。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:123-154,267-311,450-535,624-643,955`。
 
 6. **`[待办 · 交 rg-ds-dev]` 样本 `RGXDEMO04.rg.json` 内嵌的 `"verdict": "不一致"` 与 `diff-rg` 口径相悖，协议须隔离 RG 报告与对拍结论**
    - **当前进展**：协议 §1.1 已定隔离边界（新采集报告严禁写 `rgx_side` 与 `verdict`）；在 `diff-rg` 检测到输入报告内含历史 `verdict` 时输出非阻塞提示仍待办（交 Lead / `rg-ds-dev` 择机补齐）。
@@ -261,22 +263,22 @@
 
 7. **`[待办 · 交 rg-ds-dev]` JSON 输出 `fields[]` 语义混用且缺失 `Coarse.why`**
    - **当前进展**：尚未实施，交 `rg-ds-dev` 统一。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:333-339,823-850,920-926`。
-   - **问题**：① `Pending { missing }` 仍将缺失说明（含 rgx 侧缺失说明）塞进 `fields[].rg`；② `Same` 态下 `rg`/`rgx` 均为 `null`，丢失留痕值；③ `1b9a036` 新增的 `Coarse { rg, rgx, why }` 在人读输出（L924）打印了 `why`，但在 JSON `fields[]`（L837-848）中被丢弃。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:345-351,921-948,1018-1024`。
+   - **问题**：① `Pending { missing }` 仍将缺失说明（含 rgx 侧缺失说明）塞进 `fields[].rg`；② `Same` 态下 `rg`/`rgx` 均为 `null`，丢失留痕值；③ `1b9a036` 新增的 `Coarse { rg, rgx, why }` 在人读输出（L1022）打印了 `why`，但在 JSON `fields[]`（L935-946）中被丢弃。
    - **修订方向**：将 `fields[]` 统一为 `{"field", "label", "verdict", "rg", "rgx", "missing", "why"}`（或将 `missing`/`why` 合并为结构化 `"note"` 字段），确保机器消费方无信息损失。
 
-8. **`[已实施 d4d367d / e8b9f1b / 1b9a036]` `fully_compared` 与顶层 `verdict` 配套语义，以及 JSON `rgx_side` 结构化暴露体检与错因字段**
-   - **当前进展**：已全部落地。`rgx_side` 已暴露 `rg_loadable_codes`、`check_verdict`、`check_skipped`、`check_sections[]`；顶层暴露 `coarse` 计数；`fully_compared` 在 C1 未闭合前恒为 `false` 并与退出码 `3` 配套。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:206-212,568-574,857-896`。
+8. **`[已实施 d4d367d / e8b9f1b / 1b9a036 / a0cb40a]` `fully_compared` 与顶层 `verdict` 配套语义，以及 JSON `rgx_side` 结构化暴露体检与错因字段**
+   - **当前进展**：已落地。`rgx_side` 已暴露 `rg_loadable_codes`、`check_verdict`、`check_skipped`、`check_sections[]`；顶层暴露 `coarse` 计数；`fully_compared` 在 C1 未闭合前恒为 `false` 并与退出码 `3` 配套。（注：可顺手将 `a0cb40a` 新增的 `mn_statements` 补进 `rgx_side`。）
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:206-212,637-643,955-995`。
 
 9. **`[已实施 e8b9f1b]` `--check` 程序名一致性校验与 `sections[]` 数组段级解析**
-   - **当前进展**：已于 `e8b9f1b` 落地：`diff_rg.rs:619-673` 按 §6 契约解析 `sections[]`（兼容无 `sections[]` 老 JSON）；`diff_rg.rs:788-809` 校验 `check.json` 程序名与 RG 报告一致，不匹配返回退出码 `2` 拒绝混比；`diff_rg.rs:524-542,886-895` 逐段点名输出到 `gaps` 与 `rgx_side.check_sections`。余下仅等 RG 侧补齐体检三段数据（§3 第 3–5 项）后升入 `fields`。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:215-240,520-545,619-673,785-813,886-895`。
+   - **当前进展**：已于 `e8b9f1b` 落地：`diff_rg.rs:717-772` 按 §6 契约解析 `sections[]`（兼容无 `sections[]` 老 JSON）；`diff_rg.rs:886-907` 校验 `check.json` 程序名与 RG 报告一致，不匹配返回退出码 `2` 拒绝混比；`diff_rg.rs:593-611,984-993` 逐段点名输出到 `gaps` 与 `rgx_side.check_sections`。余下仅等 RG 侧补齐体检三段数据（§3 第 3–5 项）后升入 `fields`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:215-240,584-614,717-772,883-916,984-993`。
 
-10. **`[部分实施 · 10.1 待办交 rg-ds-dev]` 程序名提取、`--ls` 文件名校验与 CLI 用法帮助**
-    - **10.1** `[待办 · 交 rg-ds-dev]`（小写 `/PROG` 行为 `[待实测]`）：`facts_from_ls()`（`diff_rg.rs:588-592`）仍手工 `strip_prefix("/PROG")` 拿程序名，未复用 `rgx_fmt::ls::LsFile::parse_bytes()`；控制器对小写 `/PROG` 是否自动大写化尚**待实测确认**。
-    - **10.2** `[已实施 ff4e02a / 7e431c0]`：`diff_rg.rs:762-769` 已取 `ls_path.file_stem()` 传入 `rg_compat_bytes_named()`，核验 `--ls` 文件名与 `/PROG` 名一致。
-    - **10.3** `[已实施 d4d367d]`：`crates/rgx-cli/src/main.rs:103` 的总帮助行与 `crates/rgx-cli/src/diff_rg.rs:675` 的 `run()` 文档注释均已补齐 `[--check <rgx-check.json>]`。
+10. **`[部分实施 ff4e02a / d4d367d / 7e431c0 · 10.1 待办交 rg-ds-dev]` 程序名提取、`--ls` 文件名校验与 CLI 用法帮助**
+    - **10.1** `[待办 · 交 rg-ds-dev]`（小写 `/PROG` 行为 `[待实测]`）：`facts_from_ls()`（`diff_rg.rs:657-661`）仍手工 `strip_prefix("/PROG")` 拿程序名，未复用 `rgx_fmt::ls::LsFile::parse_bytes()`；控制器对小写 `/PROG` 是否自动大写化尚**待实测确认**。
+    - **10.2** `[已实施 ff4e02a / 7e431c0]`：`diff_rg.rs:860-867` 已取 `ls_path.file_stem()` 传入 `rg_compat_bytes_named()`，核验 `--ls` 文件名与 `/PROG` 名一致。
+    - **10.3** `[已实施 d4d367d]`：`crates/rgx-cli/src/main.rs:103` 的总帮助行与 `crates/rgx-cli/src/diff_rg.rs:773` 的 `run()` 文档注释均已补齐 `[--check <rgx-check.json>]`。
 
 ---
 
