@@ -9,11 +9,20 @@
 #   bash scripts/package-release.sh                 # 跑完整门禁（含 release 构建）再打包
 #   bash scripts/package-release.sh --skip-gate     # 跳过门禁（本机已构建过、只想打包）
 #   bash scripts/package-release.sh --with-gui      # 额外构建并打进 rgx-gui（需 Bevy/ALSA）
+#   bash scripts/package-release.sh --with-compiler <path>   # 随包带编译组件（如 ktrans.exe）
 #
 # 产物（都在 `dist/`，已被 .gitignore 忽略）：
 #   rgx                         固定名交付（内部日常用）
 #   rgx-v<ver>-<os>-<arch>.tar.gz  rgx + README + LICENSE（可对外分发）
 #   SHA256SUMS                  上面两件的哈希（LF 行尾）
+#
+# ## 随包组件（--with-compiler）
+# 用户 2026-12-08 定：「**发版能带依赖**」「**不需要 RG 本身，组件即可**」
+# ⇒ 允许把**组件**（如 WinOLPC 的 `ktrans.exe`，把 `.KL` 编成控制器可跑的程序）打进包里，
+#   让**没装 ROBOGUIDE 的机器**也能离线编 `.pc`。
+# ⇒ 带进来时必写 `BUNDLED.txt`：来源路径、字节数、sha256、以及一句许可提醒
+#   （组件是厂商专有二进制，**再分发前请确认你的许可范围**）——这是提醒，不是拦路。
+# ⇒ **组件不在本仓、不入 git**（只随构建产物分发）；组件缺失 ⇒ 直接失败，不许悄悄少带。
 #
 # 退出码：0 = 可发；非 0 = 不许发（门禁红 / 产物缺失 / 能力指纹缺项）。
 #
@@ -29,16 +38,29 @@ cd "$REPO" || exit 2
 
 SKIP_GATE=0
 WITH_GUI=0
-for arg in "$@"; do
+COMPILER=""
+# ⚠ 用 `while` 而不是 `for "$@"`：`--with-compiler <path>` 需要吃掉下一个参数，
+# 而 `for` 的参数列表在循环开始时就已展开，`shift` 对它无效（会把它当未知 flag）。
+while [ $# -gt 0 ]; do
+    arg="$1"
+    shift
     case "$arg" in
         --skip-gate) SKIP_GATE=1 ;;
         --with-gui) WITH_GUI=1 ;;
+        --with-compiler)
+            COMPILER="${1:-}"
+            [ $# -gt 0 ] && shift
+            [ -n "$COMPILER" ] || {
+                echo "package: --with-compiler 需要一个路径（组件文件或含它的目录）" >&2
+                exit 2
+            }
+            ;;
         -h | --help)
-            sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            echo "package: unknown flag $arg（只支持 --skip-gate / --with-gui）" >&2
+            echo "package: unknown flag $arg（只支持 --skip-gate / --with-gui / --with-compiler <path>）" >&2
             exit 2
             ;;
     esac
@@ -105,6 +127,27 @@ if [ "$WITH_GUI" -eq 1 ]; then
     say "    gui: $gui_bin（无参冒烟 OK）"
 fi
 
+# ---- 3b. 随包组件（用户 2026-12-08：「发版能带依赖」「不需要 RG 本身，组件即可」）----
+comp_name=""
+comp_sha=""
+if [ -n "$COMPILER" ]; then
+    src="$COMPILER"
+    if [ -d "$src" ]; then
+        # 目录：只取常见的编译器组件名（ktrans 优先），找不到就报错，不猜
+        found=""
+        for cand in ktrans.exe ktrans; do
+            [ -f "$src/$cand" ] && found="$src/$cand" && break
+        done
+        [ -n "$found" ] || die "--with-compiler 目录里没有 ktrans(.exe)：$src"
+        src="$found"
+    fi
+    [ -f "$src" ] || die "--with-compiler 指定的组件不存在：$src"
+    comp_name="$(basename "$src")"
+    comp_size="$(wc -c <"$src" | tr -d ' ')"
+    comp_sha="$(sha256sum "$src" | cut -d' ' -f1)"
+    say "== component: $comp_name（$comp_size B，sha256 ${comp_sha:0:16}…）"
+fi
+
 # ---- 4. 打包 ----
 os="$(uname -s | tr 'A-Z' 'a-z')"
 arch="$(uname -m)"
@@ -129,6 +172,17 @@ cp LICENSE-MIT dist/stage/
 members=(rgx README.md LICENSE-APACHE LICENSE-MIT)
 if [ -n "$gui_bin" ]; then
     members+=(rgx-gui)
+fi
+if [ -n "$comp_name" ]; then
+    mkdir -p dist/stage/tools
+    cp "$COMPILER" "dist/stage/tools/$comp_name"
+    members+=(tools BUNDLED.txt)
+    {
+        printf '本包随带的外部组件（来源：本机构建机上的 %s）\n' "$COMPILER"
+        printf '  %s  %s bytes  sha256=%s\n' "$comp_name" "$comp_size" "$comp_sha"
+        printf '\n用途：把 .KL 编成控制器可加载的程序（.pc），使没装 ROBOGUIDE 的机器也能离线编译。\n'
+        printf '许可提醒：这是厂商专有二进制，随包再分发前请确认你的许可范围。\n'
+    } >dist/stage/BUNDLED.txt
 fi
 tar -czf "dist/$tarball" -C dist/stage "${members[@]}"
 rm -rf dist/stage
