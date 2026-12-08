@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v12，2026-12-08）
+## 一、产品定义（v13，2026-12-08）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -139,8 +139,8 @@
 
 | # | 「与 RG 一致」的具体化 | 现有工具 | 备注 |
 |---|---|---|---|
-| C1 | **同一 `.ls`，rgx 与 RG 的体检结论逐字段一致**（`verdict` + 各分项） | `rgx diff-rg`（`rgx check --json` ↔ RG 现场报告；协议真源 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md)） | 这是「软件替代 RG」最硬的判据；2026-12-08 已打通前半段（装载器接受/拒收，见 §1.15）并落地后半段对拍工具 `rgx diff-rg`；因 RG 报告尚未含体检分项，`fully_compared` 恒为 `false`（退出码 `3`）⇒ **仍属未闭合，不得写成已验** |
-| C2 | **可达性对拍**：rgx 判可到的点，RG 也判可到 | G2.2（≥98% 一致率） | 已有判据；RG 侧数据入口草案见 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md) §4.1 |
+| C1 | **同一 `.ls`，rgx 与 RG 的体检结论逐字段一致**（`verdict` + 各分项） | `rgx diff-rg`（`rgx check --json` ↔ RG 现场报告；协议真源 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md)） | 这是「软件替代 RG」最硬的判据；2026-12-08 已打通前半段（装载器接受/拒收 99/99，见 §1.15）并落地对拍工具 `rgx diff-rg`；体检三项中**可达性**已有非 GUI 通道（见 C2），但**本体碰撞/刀尖碰撞**位于 PC 侧 CHUIWorld、当前无非 GUI 取数路径（[`docs/rg-check-probe-plan.md`](rg-check-probe-plan.md) §P1-B 结论）⇒ `fully_compared` 仍恒为 `false`（退出码 `3`），**未闭合，不得写成已验** |
+| C2 | **可达性对拍**：rgx 判可到的点，RG 也判可到 | `rgx reach` ↔ RG KAREL `CHECK_EPOS`（G2.2 ≥100 随机点 / ≥98% 一致率；协议真源 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md)） | RG 侧非 GUI 零运动通道已实测打通（KAREL `CHECK_EPOS`，手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达，`b3401f3`）；可执行协议已落卷；**当前尚未完成 ≥100 点正式批采，仍属「待与 RG 对拍」状态，不许写成已验** |
 | C3 | **轨迹/位姿差分**：rgx 轨迹 ↔ RG Profiler/真机采样 | `rgx golden diff`（G1.5/G3.2） | 已有判据；RG 侧数据入口草案见 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md) §4.2 |
 | C4 | **FK 精度**：厂商 `def` 链 vs RG/控制器真值 | G3.1①（330L 独立点 1226/1226） | 已有判据 |
 | C5 | **碰撞/干涉判对**：rgx 判碰的，RG 也判碰 | G2.1（20/20 边界用例） | 已有判据 |
@@ -212,6 +212,8 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 - **`rgx compat ls` 是离线预检，不是与 RG 对拍**：`rgx compat ls` / `rgx compat scan` 仅按已知规则（[`docs/rg-accept-rules.md`](rg-accept-rules.md)）离线预测「装载器是否可能接受」，其 `loadable=true`（退出码 `0`）**只代表未命中已知拒收规则，绝不等于「已与 RG 对拍通过」**；宣称与 RG 一致必须拿 RG 现场报告走 `rgx diff-rg`（且只有退出码 `0`、`fully_compared=true` 才算 C1 闭合）。
 
 - **规模矩阵证据是有界快照，不是永久保证**：2026-12-08 第三轮 99/99（`tp=50 / tn=49 / 0 假接受 / 0 假拒收`，`168897c`）仅证明当前 10 条离线规则在**固定三元组（ROBOGUIDE V9.40179 × 工位 `M4_R558_TEST` × 该目录 99 份真实 `.ls`）**的**装载器层面**零误判——它可作为回归基线与 R8/R9 的强实证，但**不得外推为跨控制器版本、跨应用软件选项（如 SpotTool+ vs HandlingTool）或跨未知语料的永久保证，更不代表 C1 体检对拍已闭合**；任一条件变化（升级 RG 版本、换工位选项或引入新失败样本）必须重跑 `rgx compat scan` ↔ RG 装载器矩阵并更新快照日期与分母。
+
+- **C2 可达性对拍是单项对拍，不是 C1 闭合，同样受快照纪律约束**：[`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 定义的 `rgx reach` ↔ RG KAREL `CHECK_EPOS` 对拍只覆盖**可达性与限位**单项（不含本体自碰撞与障碍物碰撞，也不改变 F90③「ASCII 装载程序不可 `RUN`」的边界）；即便 C2 达到 ≥98% 过门，C1 仍因碰撞分项缺非 GUI 参照而未闭合（`fully_compared=false`）。每次 C2 结论仅对固定四元组（**RG 版本 × 工位/机型与限位帧快照 × `rgx` 提交 × 冻结点集 `points_sha256`**）有效，任一条件变化必须重跑，不得外推为跨版本/跨机型永久保证。
 
 ### 1.13 待用户拍板区（Q1–Q2 已答；Q3 待签许可边界；Q4 仍待答）
 
@@ -289,6 +291,7 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v10** | 2026-12-08 | **C1 后半段对拍工具、协议真源与 `check --json` 段级契约落地（C1 仍未闭合）**：① 落地 `rgx diff-rg`（commits `9f5ce13`/`d4d367d`/`e8b9f1b`）：两层口径（`fields` 决定 `verdict`，`gaps` 单列未比对项）+ 四态退出码对齐 `rgx check`（`0` 全一致且 `fully_compared`；`1` 不一致；`2` 用法错；`3` 待对拍或有缺口即未闭合）；`--check` 读逐段明细并在程序名对不上时拒混比（退 2）；`fully_compared` 在 RG 报告补齐体检分项前恒为 `false`。② 新增对拍协议真源 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md)（commits `c0300ee`/`37e84fc`）：RG 报告最小 schema、三态覆盖矩阵与退出码、C1 闭合清单、C2/C3 入口草案、`diff_rg.rs` 口径审计、`check --json` 段级契约。③ **破坏性 JSON 契约变更**：`rgx check --json`（及同源 MCP `check_program`）的 `sections` 由对象改为有序数组 `[{key,name,status,reason,detail}]`，`failed_sections`/`skipped_sections` 改由 `sections[]` 单源派生（commit `e0b2f40`）；旧路径 `sections.reach.status` 失效——经复核**仓内无破坏性消费面**。④ `rg_compat_bytes()` 补齐已实测装载器硬规则（`/PROG`名=文件名、`/ATTR` 字段齐、关节块每 J 一行、`GP2:`、`UT:0`）+ 结构化错因码 `codes[]` | 把 C1 后半段从口头目标落成**机器可判工具与单一协议真源**，并用退出码 `3` + `fully_compared=false` 封死「用局部覆盖冒充 C1 闭合」的漏洞；同时统一段级对拍的 JSON 契约 | 本轮提交 `9f5ce13`/`d4d367d`/`c0300ee`/`37e84fc`/`e0b2f40`/`e8b9f1b` + Lead 消费面复核 |
 | **v11** | 2026-12-08 | **C1 第二轮真机实测落卷、规则 7 实证化与 `rg_compat` 三处误拒修复（PR #27，C1 仍未闭合）**：① **实测 `Lines` 口径**（`/MN` 语句数，**`END ;` 也计入**：2 运动+`END ;` ⇒ `3`；3 运动 ⇒ `3`），`registered_lines` 升格进 `diff-rg` 的 `fields`（`a0cb40a`）；② **规则 7（笛卡尔块必须带 `CONFIG`）实测确认**（`R2NOCFG1.LS` 拒收：`ASBN-009 on line 53, column 9` + `ASBN-082`），不再是保守猜测；未实测的 `UT : 0` 标「历史记录」不写「实测」；③ **标尺订正**：`T3A` 注册（`Lines: 2`）、`REFTEST` 报 `ASBN-082`、**`T2MOT` 报 `ASBN-038 Invalid group number`**（订正误记的 `ASBN-092`）；④ **新增能力边界（§1.12）**：`ASBN-082` 被两类错共享 ⇒ 排他凭据为空集 ⇒ 拒收理由最多 `coarse`（退出码 `3`），不许读成「同因已确认」；⑤ **修复 `rg_compat_bytes()` 三处会误拒合法文件的判据**（`COMMENT` 含 `DEFAULT_GROUP` / `ut_value` 无词边界与点位注释首行 / `has_j` 空白敏感与 `} ;` 块尾，`a423a64`/`5259d6a`），并新增 `rgx compat ls` 与 `rgx compat scan <dir>` | 用第二轮真机回执把「猜测 / 待实测」逐条钉成实证或诚实降级，并消除离线判据对合法 `.ls` 的误拒 | 第二轮真机实测（`docs/handoff-2026-12-08.md` §4.2）+ PR #27 提交 `1b9a036`/`4d69b02`/`a0cb40a`/`a423a64`/`5259d6a` |
 | **v12** | 2026-12-08 | **第三轮真机实测：99 份真实备份全量矩阵 0 误判 + 规则 8/9/10（装载器层面规模实证，C1 仍未闭合）**：① 在 `M4_R558_TEST/Robot_1/UD1` 全量 99 份真实 `.ls` 上逐份对拍 `rgx compat scan` ↔ RG 装载器，初轮抓出 3 处假接受 / 0 假拒收；② 经单变量受控实验定位并落地三条新硬规则（[`docs/rg-accept-rules.md`](rg-accept-rules.md) §1 规则 8–10，commit `168897c`）：**空位置块**（`ASBN-082`）、**`END` 带参数**（`ASBN-092`）、**`/POS` 段 `!` 注释行**（`ASBN-082`），并证实反例**空 `/POS` 段头可装载**（`R3NOPOS1.LS`）；同步收紧 `has_cfg` 防块内注释误判（`b86048b`）；③ 修完复测达成 **`tp=50 / tn=49 / 0 假接受 / 0 假拒收`（99/99 一致）**，写入 §1.15 并同步 R9 规则数为 10 条；④ §1.12 新增**快照硬规则**：明确 99/99 是固定版本/工位/语料的有界快照，可作回归基线但不得外推为永久保证或 C1 闭合 | 把 R8/R9 离线判据从零散标尺样本推进到真实备份全量目录级实证，同时在需求真源里钉死「规模快照 ≠ 永久保证 / ≠ C1 闭合」的纪律边界 | 第三轮 99 份真备份矩阵与受控实验（`docs/handoff-2026-12-08.md` §五、`docs/rg-accept-rules.md` §1.5）+ commits `b86048b`/`a6c0a61`/`168897c`/`9616ab7` |
+| **v13** | 2026-12-08 | **固化 C2 可达性对拍可执行协议（`docs/c2-reach-protocol.md`）并同步 C1/C2 边界**：① 新增 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 为 C2 协议真源，定死 4 桶点集（`random ≥100` + `grid ≥20` + `boundary ≥20` + `extreme ≥10`，含可复现 `seed` 与 `points_sha256`）、两侧判定口径（`rgx reach` 显式 `verdict` 四态与 `limits_applied` 前提 ↔ RG KAREL `CHECK_EPOS` 手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达 + `config_data` 模式）、G2.2 一致率分母与 4 类不一致归因桶，以及机器可读报告 schema（`rgx-c2-reach-report/v0.1`）；② 更新 §1.11 C1/C2 行：登记 RG 侧 `CHECK_EPOS` 非 GUI 通道已打通（`b3401f3`，尚未跑 ≥100 点正式批采）与碰撞两项仍无非 GUI 路径（C1 未闭合）；③ §1.12 新增 C2 单项边界与四元组快照纪律；④ 修 `rgx reach --json` 两个机器可读坑（人读 `limits:` 行曾污染 stdout、缺显式 `verdict` 导致「超限位」与「FK 失败」都是 null） | 把 P1-B 打通的 RG 侧 `CHECK_EPOS` 能力沉淀为跨会话可复跑的 C2 协议真源，同时堵死「用 C2 可达性冒充 C1 闭合」与「删不一致点凑 98%」两类口径漏洞 | Lead 实测 `b3401f3` + Planner 起草 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md) |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 

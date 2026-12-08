@@ -162,7 +162,13 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
     };
     match apply_limits(&mut options, &model, limits_path) {
         Ok(Some(src)) => {
-            println!("limits: 机型 {} 用表内限位（{src}）", model.name);
+            // `--json` 时这条只能走 stderr：往 stdout 打一行人读文本会让 JSON 解析直接失败
+            // （2026-12-08 planner 实查；自动对拍脚本就是这么被坑的）。
+            if json {
+                eprintln!("limits: 机型 {} 用表内限位（{src}）", model.name);
+            } else {
+                println!("limits: 机型 {} 用表内限位（{src}）", model.name);
+            }
         }
         Ok(None) => {}
         Err(e) => {
@@ -177,22 +183,34 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
         let out = serde_json::json!({
             "model": model.name,
             "points": report.points.iter().map(|p| {
-                let (reachable, joints, best_pos, best_ori) = match &p.verdict {
+                // `verdict` 必须是**显式字符串**：只给 `reachable` 布尔的话，
+                // 「够得着但所有解都超限位」与「FK 本身失败」在 JSON 里长得一样
+                // （前者曾是 NaN、后者是 INFINITY，序列化后都是 null）⇒ 机器分不出原因。
+                let (verdict, reachable, joints, best_pos, best_ori) = match &p.verdict {
                     ReachVerdict::Reachable { solutions } => (
+                        "reachable",
                         true,
                         solutions.first().map(|s| s.joints).map(|j| j.to_vec()),
-                        0.0,
-                        0.0,
+                        Some(0.0),
+                        Some(0.0),
                     ),
                     ReachVerdict::Unreachable { best_pos_mm, best_ori_deg } => {
-                        (false, None, *best_pos_mm, *best_ori_deg)
+                        // 无穷大 = FK 本身失败（模型侧问题），与「差得远」分开
+                        if best_pos_mm.is_finite() {
+                            ("unreachable", false, None, Some(*best_pos_mm), Some(*best_ori_deg))
+                        } else {
+                            ("fk_error", false, None, None, None)
+                        }
                     }
-                    ReachVerdict::OutsideLimits { .. } => (false, None, f64::NAN, f64::NAN),
+                    ReachVerdict::OutsideLimits { .. } => {
+                        ("outside_limits", false, None, None, None)
+                    }
                 };
                 serde_json::json!({
                     "label": p.label,
                     "target": {"x": p.target.x, "y": p.target.y, "z": p.target.z,
                                "w": p.target.w, "p": p.target.p, "r": p.target.r},
+                    "verdict": verdict,
                     "reachable": reachable,
                     "joints": joints,
                     "best_pos_mm": best_pos,
