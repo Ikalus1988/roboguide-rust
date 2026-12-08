@@ -4,9 +4,9 @@
 >
 > **上游真源**：
 > - 验收口径 C1–C6：`docs/requirements.md:126-153`（§1.11）、`docs/requirements.md:155-180`（§1.15 R8/R9）
-> - RG `.LS` 装载器实测规则：`docs/rg-accept-rules.md:1-119`（2026-12-08 本机 V9.40179 + `M4_R558_TEST` 实测）
-> - 装载器兼容判定唯一实现：`crates/rgx-fmt/src/emit.rs:746-1108`（`rg_compat_bytes` / `rg_compat_bytes_named` + 结构化错因码 `codes[]`，commit `ff4e02a`）
-> - 对拍 CLI 实现：`crates/rgx-cli/src/diff_rg.rs:1-1055`（含 `d4d367d` 四态退出码、`e8b9f1b` 体检段解析、`7e431c0` 错因码对接、`1b9a036` 五态与 `Coarse` 排他性判据）
+> - RG `.LS` 装载器实测规则：`docs/rg-accept-rules.md:1-149`（2026-12-08 本机 V9.40179 + `M4_R558_TEST` 三轮实测：10 条硬规则 + 99 份真实备份矩阵 0 误判）
+> - 装载器兼容判定唯一实现：`crates/rgx-fmt/src/emit.rs`（`rg_compat_bytes` / `rg_compat_bytes_named` + 结构化错因码 `codes[]`，commits `ff4e02a` / `4d69b02` / `a423a64` / `5259d6a` / `b86048b` / `168897c`）
+> - 对拍 CLI 实现：`crates/rgx-cli/src/diff_rg.rs:1-1171`（含 `d4d367d` 四态退出码、`e8b9f1b` 体检段解析、`7e431c0` 错因码对接、`1b9a036` 五态与 `Coarse` 排他性判据、`a0cb40a` `registered_lines`、`168897c` 三条新规则凭据）
 > - 离线体检实现：`crates/rgx-cli/src/check.rs:1-894`（含 `e0b2f40` `sections[]` 数组契约）
 > - 现存现场报告样本：`tests/fixtures/rg_reference/RGXOK01.rg.json`、`tests/fixtures/rg_reference/RGXDEMO04.rg.json`
 >
@@ -111,29 +111,31 @@
 
 ### 2.4 凭据排他性（`evidence_spec` 真源表）
 
-当 `compile.registered == false` 且 `rg_loadable == false` 时，`diff-rg` 将 `report.asbn[]` 与 `report.compile.copy_message` 拼合为 RG 凭据文本（`crates/rgx-cli/src/diff_rg.rs:446-450`），对 `facts.rg_loadable_codes` **逐码核验**（不采用「命中一个即全体放行」，`diff_rg.rs:455-507`）。每个错因码的凭据排他性定死如下（代码真源：`crates/rgx-cli/src/diff_rg.rs:277-299`）：
+当 `compile.registered == false` 且 `rg_loadable == false` 时，`diff-rg` 将 `report.asbn[]` 与 `report.compile.copy_message` 拼合为 RG 凭据文本（`crates/rgx-cli/src/diff_rg.rs:464-468`），对 `facts.rg_loadable_codes` **逐码核验**（不采用「命中一个即全体放行」，`diff_rg.rs:473-535`）。每个错因码的凭据排他性定死如下（代码真源：`crates/rgx-cli/src/diff_rg.rs:284-317`）：
 
 | `rgx` 错因码（`codes[]`） | RG 凭据片段（`tokens`） | 排他性（`exclusive`） | 全部命中时的落态 | 实测依据与反例 |
 |---|---|---|---|---|
-| `joint_config` | `ASBN-082` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`）** | **2026-12-08 第二轮实测推翻「排他」**：`ASBN-082` 同时出现在「关节块带 `CONFIG`」（`REFTEST.LS`）与「笛卡尔块缺 `CONFIG`」（`R2NOCFG1.LS`）两种拒收里 |
-| `ut_zero` | `ASBN-022` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`）** | 记录里是 `ASBN-022`，但**本轮没实测过 `UT : 0` 的真机拒收**（`crates/rgx-fmt/src/emit.rs:41-42` 只是历史探针）⇒ 先按不排他处理 |
+| `joint_config` | `ASBN-082` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **第二轮实测推翻「排他」**：`ASBN-082` 已被四类错共享（`REFTEST.LS` 关节带 `CONFIG`、`R2NOCFG1.LS` 笛卡尔缺 `CONFIG`、`R3EMPTY1.LS` 空位置块、`R3CMT01.LS` `/POS` 注释） |
+| `ut_zero` | `ASBN-022` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 记录里是 `ASBN-022`，但**本轮没实测过 `UT : 0` 的真机拒收**（`crates/rgx-fmt/src/emit.rs:41-42` 只是历史探针）⇒ 先按不排他处理 |
 | `arc_c` | `ASBN-092` / `ASBN-009` / `ASBN-002` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 三码均为多因共享（`RGXDEMO04.rg.json:18-21`、`docs/rg-accept-rules.md:45`） |
-| `attr_incomplete` | `ASBN-009` / `ASBN-092` / `ASBN-002` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 与圆弧共用 `ASBN-009` + `ASBN-092`（`docs/rg-accept-rules.md:42`） |
-| `gp2_unsupported` | `ASBN-038` / `ASBN-092` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`）** | **2026-12-08 第二轮实测**：`T2MOT.LS` 拒收时控制器报的是 `ASBN-038 Invalid group number`（不是原先猜的 `ASBN-092`）⇒ 两个 token 都留 |
-| `joint_multi_per_line` | `ASBN-092` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 与圆弧/头残缺/GP2 共享 `ASBN-092`（`docs/rg-accept-rules.md:43`） |
+| `attr_incomplete` | `ASBN-009` / `ASBN-092` / `ASBN-002` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 与圆弧等共用 `ASBN-009` + `ASBN-092`（`docs/rg-accept-rules.md:42`） |
+| `gp2_unsupported` | `ASBN-038` / `ASBN-092` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **第二轮实测**：`T2MOT.LS` 拒收时控制器报 `ASBN-038 Invalid group number`（非先前误记的 `ASBN-092`）⇒ 两个 token 都留 |
+| `joint_multi_per_line` | `ASBN-092` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 与圆弧/头残缺/`END` 带参等共享 `ASBN-092`（`docs/rg-accept-rules.md:43`） |
 | `prog_file_mismatch` | `ASBN-008` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **真机反例**：`tests/fixtures/rg_reference/RGXDEMO04.rg.json:8-9,20` 中 `program="RGXDEMO04"` 与 `file="RGXDEMO04.LS"` 完全匹配、实际因圆弧被拒，其 `asbn[]` 第 3 行仍带 `"ASBN-008 file 'RGXDEMO04'"` ⇒ `ASBN-008` 只是报错堆栈的文件上下文行，绝不排他 |
-| `bare_lf` | `ASBN-002` / `Error occurred during load` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **真机反例**：`tests/fixtures/rg_reference/RGXDEMO04.rg.json:13,21` 的 `copy_message` 与 `asbn[]` 均含 `"Error occurred during load"`（通用失败尾行）；裸 LF 可能只出 `copy_message` 无 ASBN，故凭据合并了 `compile.copy_message`（`diff_rg.rs:446-450`） |
-| `double_cr` / `lone_cr` | `ASBN-002` / `Error occurred during load` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 2026-12-08 探针实踩双 CR / 孤立 CR；同样只有通用尾行可循 |
-| `cartesian_no_config` | `ASBN-082` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`）** | **2026-12-08 第二轮实测：确实拒收**（`R2NOCFG1.LS`，`ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data`）⇒ 「硬拒」是对的；与 `joint_config` 共享 `082`，故只能到粗粒度 |
+| `bare_lf` | `ASBN-002` / `Error occurred during load` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **真机反例**：`tests/fixtures/rg_reference/RGXDEMO04.rg.json:13,21` 的 `copy_message` 与 `asbn[]` 均含 `"Error occurred during load"`（通用失败尾行）；裸 LF 可能只出 `copy_message` 无 ASBN，故凭据合并了 `compile.copy_message`（`diff_rg.rs:464-468`） |
+| `double_cr` / `lone_cr` | `ASBN-002` / `Error occurred during load` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | 2026-12-08 探针实踩双 CR / 孤立 CR（`diff_rg.rs:305`）；同样只有通用尾行可循 |
+| `cartesian_no_config` | `ASBN-082` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **第二轮实测确认拒收**（`R2NOCFG1.LS`，`ASBN-009 on line 53, column 9` + `ASBN-082`，`docs/rg-accept-rules.md:46`）；与其他三类错共享 `ASBN-082` |
+| `empty_position_block` | `ASBN-082` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **第三轮受控实验确认拒收**（`R3EMPTY1.LS`，`ASBN-009 on line 41, column 2` + `ASBN-082` 报两遍，`docs/rg-accept-rules.md:47`）；共享 `ASBN-082` |
+| `end_with_args` | `ASBN-092` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **第三轮受控实验确认拒收**（`R3ENDA01.LS`，`END(0) ;` ⇒ `ASBN-009 on line 27, column 12` + `ASBN-092`，`docs/rg-accept-rules.md:48`）；共享 `ASBN-092` |
+| `pos_section_comment` | `ASBN-082` | **不排他（`false`）** | **`粗粒度吻合`（`coarse`，退出码 `3`）** | **第三轮受控实验确认拒收**（`R3CMT01.LS`，`/POS` 内 `!` 注释 ⇒ `ASBN-009 on line 28, column 2` + `ASBN-082`，`docs/rg-accept-rules.md:49`）；注：空 `/POS` 段头（`R3NOPOS1.LS`）实测可装载 |
 
-> **⚠ 2026-12-08 第二轮实测结论：在当前「单凭 ASBN 码子串匹配」的判据形态下，「排他凭据」为空集。** `ASBN-082` 被两类错共享，
-> `ASBN-092/009/002/008` 本来就是多因共享码，`ASBN-022`（UT）与 `ASBN-038`（组号）尚未做反向验证。
+> **⚠ 2026-12-08 第二/三轮实测结论：在当前「单凭 ASBN 码子串匹配」的判据形态下，「排他凭据」为空集。** `ASBN-082` 现已被四类错共享（`joint_config` / `cartesian_no_config` / `empty_position_block` / `pos_section_comment`），`ASBN-092` 已被五类错共享（含第三轮 `end_with_args`），`ASBN-009/002/008` 本身即多因共享码，`ASBN-022`（UT）与 `ASBN-038`（组号）尚未做反向排他验证。
 > ⇒ 拒收理由的实测上限就是「粗粒度吻合」（`coarse`），**绝不许**被读成「同因已确认」。
 > **突破该上限的两条路径**（满足其一再把 `exclusive` 打开，不用重写框架）：
 > ① 实测确认某个 ASBN 码只由单一错因触发；
 > ② 升级为**联合凭据判据**——解析日志里已有的 `ASBN-009 on line N, column M`，把报错行号
-> 落回 `.ls` 的段落与位置块类型（`ASBN-082` + 关节块/笛卡尔块；`ASBN-092` + `/MN` 圆弧行/`/ATTR` 段）再定同因。
-> 第二轮实测恰好已经吐出这种行号（`R2NOCFG1` line 53、`REFTEST` line 38、`T2MOT` line 30）。
+> 落回 `.ls` 的段落与位置块类型（`ASBN-082` + 关节块/笛卡尔块/空块/`/POS` 注释行；`ASBN-092` + `/MN` 圆弧行/`END` 带参行/`/ATTR` 段）再定同因。
+> 第二/三轮实测恰好均已吐出这种行号（`R2NOCFG1` line 53、`REFTEST` line 38、`T2MOT` line 30、`R3EMPTY1` line 41、`R3ENDA01` line 27、`R3CMT01` line 28）。
 
 **逐码核验裁决优先级**（`crates/rgx-cli/src/diff_rg.rs` 的 `compare()` ④b 段）：
 1. rgx 侧无错因码，或 RG 侧既无 `asbn[]` 又无 `compile` ⇒ `Pending`；
@@ -150,7 +152,7 @@
 
 | # | 缺失项（C1 缺口） | rgx 侧现成字段（真源：`check.rs` + §6 `sections[]` / `emit.rs`） | RG 侧需补齐的报告字段（草案键名） | 归属（谁采 / 谁接） | RG 侧采集方式与可行性状态 | 闭合过门条件（采到什么算过） |
 |---|---|---|---|---|---|---|
-| 1 | **装载器三标尺 + 正负样本回归** | `rg_loadable` + `rg_loadable_codes` + `rg_loadable_reasons`（`ff4e02a` 已补全规则，4 条误判修正已派 developer） | 现有 §1 schema（`compile.*` + `asbn[]`） | **采集机**（补采 `T3A.LS` / `REFTEST.LS` / `T2MOT.LS` 的 `.rg.json` 及 `logfile.txt` 原文）+ **developer**（修完 §5.4 四条误判） | **已实测可行**：FTP/UD1 + KCL `COPY FILE` + `SHOW PROG` + `logfile.txt`（`docs/rg-accept-rules.md:11-12,106-112`） | 至少 5 份 `.ls`（`RGXOK01`、`RGXDEMO04`、`T3A`、`REFTEST`、`T2MOT`）跑 `rgx diff-rg`，`rg_loadable` 5/5 `一致`、`REFTEST` / `T2MOT` / `R2NOCFG1` 的 `rg_reject_reason` 命中对应 ASBN 判 `粗粒度吻合`（`coarse`，**无 `Differ`**），且 `RGXOK01` / `T3A` 的 `registered_lines` 对齐 |
+| 1 | **装载器真实语料矩阵 + 三标尺回归（✅ 装载器层面已闭合 2026-12-08；⚠ 非 C1 闭合）** | `rg_loadable` + `rg_loadable_codes` + `rg_loadable_reasons`（10 条实测规则 + 3 处误拒修复 + `has_cfg` 收紧 + `compat scan` 全落地：`ff4e02a`/`a423a64`/`5259d6a`/`b86048b`/`a6c0a61`/`168897c`） | 现有 §1 schema（`compile.*` + `asbn[]`）；真实矩阵产物见 `docs/rg-accept-rules.md:56-68` 与 `docs/handoff-2026-12-08.md:150-188` | **Lead**（已跑完 99 份真实备份矩阵 + 三标尺）+ **可选后续**（将 `T3A`/`REFTEST`/`T2MOT` 固化入 `tests/fixtures/rg_reference/*.rg.json`） | **已实测完成（快照边界：V9.40179 / `M4_R558_TEST` / `UD1` 全量 99 份真备份）**：`COPY FILE` + `SHOW PROG` + `logfile.txt` 逐份对拍 `rgx compat scan` | **装载器层面已达标**：**99 份真备份矩阵 `tp=50 / tn=49 / 假接受 0 / 假拒收 0`（99/99 一致，`168897c`）**，含三条受控实验新规则（空位置块/`END` 带参/`/POS` `!` 注释）及反例（`R3NOPOS1` 空 `/POS` 可装载）；**⚠ 此项仅证明装载器接受/拒收一致（R8/R9），不代表 C1 体检对拍已闭合（仍缺第 3–5 项）** |
 | 2 | **装载器行数对齐（✅ 已闭合 2026-12-08）** | `/MN` 语句数（`facts.mn_statements`，含 `END ;`）；拒收错因码与排他性核验见 §2.4 | `compile.registered_lines`（`Lines: N`） | **Lead**（已实测 + 已接入 `diff_rg.rs`） | **已实测**：`R2LNS01`（2 运动 + `END ;`）⇒ `Lines: 3`；`R2LNS02`（3 运动）⇒ `Lines: 3` ⇒ **`END ;` 计入** | `registered_lines` 已进 `fields`；`R2LNS01` 实测两侧 3 ↔ 3 一致 |
 | 3 | **体检分项 ①：可达性与限位（`sections[key="reach"]`）** | `sections[]` 中 `key="reach"` 元素的 `status`、`reason`、`detail.{points, ok, limit, fail, limits_applied, details[]}`（`e0b2f40` / `e8b9f1b` 已就位，见 §6） | `check.reach.{status, points, ok, limit, fail, point_results[]}`（逐点 `P[n]` 的可达/超限/不可达状态及报警码如 `MOTN-017`/`MOTN-018`） | **采集机 / `roboguide-mcp`** 采出 RG 侧逐点可达与限位结果 + **`rg-ds-dev`** 接入 `diff_rg.rs` 段级比对 | **部分已实测、纯静态检验待实测确认**：运动探针法（KAREL `MOVE TO` + `read_alarms` 抓 `MOTN-017`）已在 G13X/330L 实测（`docs/runbook-bulk-capture.md:35-38`、`docs/collab-roboguide-mcp.md:62`）；ROBOGUIDE 内置静态 Reach Check 是否存在无 GUI 导出接口**待实测确认**（见 §4.1 验证办法） | 同一 `.ls`（含可达点、超限点、不可达点）且提供同一机型限位表（`--limits-file`）与帧表（`--frames`）后，`key="reach"` 的 `status` 与逐点 `OK/LIMIT/FAIL` 结论对拍一致 |
 | 4 | **体检分项 ②：本体自碰撞（`sections[key="self_collision"]`）** | `sections[]` 中 `key="self_collision"` 元素的 `status`、`reason`、`detail.{samples, pairs_checked, hits[], missing_links}`（`e0b2f40` / `e8b9f1b` 已就位，见 §6） | `check.self_collision.{status, hits[]}`（是否自干涉 + 干涉连杆对/时刻） | **采集机 / 资产侧**（从合法本地 RG 导出目标机型真实连杆 STL 建 `rig.json`，见 `docs/self-collision.md:67`、`docs/program-check.md:82-84`）+ **采集机** 采 RG 碰撞检测结论 + **`rg-ds-dev`** 接入 `diff_rg.rs` | **待实测确认**：ROBOGUIDE 的 Collision Detection（CAD 碰撞检测）能否通过非 GUI 方式或日志导出「哪两节在何时碰撞」**待实测确认**（验证办法：在 `M4_R558_TEST` 启用 Collision Detection 跑一组已知自撞/安全程序，检查工位目录与 `logfile.txt` 是否落盘碰撞日志，或需 `roboguide-mcp` GUI 读结果） | 真实连杆 `rig.json` 就位后，至少 1 组无自撞 + 1 组有自撞程序，`key="self_collision"` 的 `status`（`PASS`/`FAIL`）与 RG 侧一致且 `missing_links` 为空 |
@@ -231,36 +233,33 @@
 
 ## 5. 审 `crates/rgx-cli/src/diff_rg.rs` 的口径（可疑点与不足清单）
 
-> 状态追踪口径（同步至 HEAD `20288c3` / PR #27 `a0cb40a`）：标注已实施 commit、已派给 developer 优先修项、剩余待办或 `[待实测]`。
+> 状态追踪口径（同步至 HEAD `9616ab7` / 第三轮 99 份矩阵 `168897c`）：标注已实施 commit、剩余待办或 `[待实测]`。
 
 1. **`[部分实施 4d69b02 · crlf_only 降级待办]` `crlf_only` 不是 RG 侧真实回报的字段，存在「拿本地自检跟本地自检对拍」的假一致性风险**
    - **已落地（`4d69b02` / `9db7fd7`）**：双 CR（`double_cr`）与孤立 CR（`lone_cr`）检出已落入 `rg_compat_bytes_named()`（`crates/rgx-fmt/src/emit.rs:813-865`）并接入 `diff_rg.rs:304-305` 的 `evidence_spec`。
-   - **仍待办**：将 `crlf_only` 从 `diff_rg.rs` 跨引擎对拍 `fields` 降级为输入预检（`diff_rg.rs:383-410,690-697` 仍用旧的 `bare_lf == crlf && bare_lf > 0` 且留在 `fields` 里决定 `verdict`），交 Lead / `rg-ds-dev`。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:53-54,108,304-305,383-410,690-697`；`crates/rgx-fmt/src/emit.rs:813-865`；`docs/rg-accept-rules.md:11-12,40`。
+   - **仍待办**：将 `crlf_only` 从 `diff_rg.rs` 跨引擎对拍 `fields` 降级为输入预检（`diff_rg.rs:389-416,696-703` 仍用旧的 `bare_lf == crlf && bare_lf > 0` 且留在 `fields` 里决定 `verdict`），交 Lead / `rg-ds-dev`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:53-54,108,304-305,389-416,696-703`；`crates/rgx-fmt/src/emit.rs:813-865`；`docs/rg-accept-rules.md:11-12,40`。
 
 2. **`[部分实施 a0cb40a · bytes 降级待办]` `bytes` 仍留在主对拍 `fields` 里决定 `verdict`，`compile.registered_lines` 已接入对拍**
-   - **已落地（`a0cb40a`）**：第二轮真机实测确认 `SHOW PROG` 的 `Lines` = `/MN` 语句数且**含 `END ;`**（`R2LNS01/R2LNS02`，`docs/handoff-2026-12-08.md:125`），`registered_lines` 已升格进 `fields`（`diff_rg.rs:251-252,537-582,662-689`）。
-   - **仍待办**：把 `bytes` 从 `fields`（`diff_rg.rs:354-381`）降级为「输入指纹预检」（拿错 `.ls` 文件时直接提示，而不参与 `verdict`），并顺带将 `facts.mn_statements` 透出至 JSON `rgx_side`。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:51-52,68-69,251-252,354-381,537-582,662-689,969`；`docs/handoff-2026-12-08.md:125,137,145`。
+   - **已落地（`a0cb40a`）**：第二轮真机实测确认 `SHOW PROG` 的 `Lines` = `/MN` 语句数且**含 `END ;`**（`R2LNS01/R2LNS02`，`docs/handoff-2026-12-08.md:125`），`registered_lines` 已升格进 `fields`（`diff_rg.rs:251-252,543-588,668-695`）。
+   - **仍待办**：把 `bytes` 从 `fields`（`diff_rg.rs:360-387`）降级为「输入指纹预检」（拿错 `.ls` 文件时直接提示，而不参与 `verdict`），并顺带将 `facts.mn_statements` 透出至 JSON `rgx_side`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:51-52,68-69,251-252,360-387,543-588,668-695,975`；`docs/handoff-2026-12-08.md:125,137,145`。
 
 3. **`[已实施 d4d367d / 37e84fc / 1b9a036]` 「待对拍」「粗粒度吻合」与「未闭合（`gaps` 非空）」的退出码纪律**
    - **当前进展**：已全部落地。`d4d367d` 落地四态退出码 `0/1/2/3`（对齐 `rgx check`），`37e84fc` 补齐 `DiffReport.exit_code` 字段注释，`1b9a036` 将 `coarse > 0` 一并压入 `verdict == "待对拍"` 与退出码 `3`。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:11-15,182-184,628-643`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:11-15,182-184,634-649`。
 
-4. **`[已实施 ff4e02a / 4d69b02 / a0cb40a / 5259d6a / 9bca041]` `rg_compat_bytes()` 规则补齐、第二轮实测确认与剩余 3 条误判/漏判**
+4. **`[已实施 ff4e02a / 4d69b02 / a0cb40a / a423a64 / 5259d6a / 9bca041 / b86048b / 168897c]` `rg_compat_bytes()` 10 条实测硬规则、误拒修复与 99 份真备份矩阵 0 误判**
    - **已落地**：
-     - `ff4e02a`：新增 `rg_compat_bytes_named(bytes, file_stem)`、`/ATTR` 13 字段 + `DEFAULT_GROUP`、关节块每 J 独占一行（`count_joint_assignments` 排除 `J P[1]`）、`GP2:`、`UT : 0`、`P[n:"..."]` 编号截取、结构化错因码 `codes[]` 与 `reasons[]` 同序同长（全函数单一出口 + `fail!` 宏，`crates/rgx-fmt/src/emit.rs:794-1081`）；
-     - `4d69b02`：补齐双 CR（`double_cr`）与孤立 CR（`lone_cr`）检出及 `\r\n`/`\r` 归一拆行（`emit.rs:813-874`）；
-     - `a0cb40a`（第二轮实测）：笛卡尔块缺 `CONFIG` **已实测确认被 RG 拒收**（`R2NOCFG1.LS`，`ASBN-082`，`docs/handoff-2026-12-08.md:126`），不再是假拒风险——`emit.rs:1042-1052` 硬拒成立（注：`emit.rs:1043-1044` 注释「尚无 RG 实测」与 `emit.rs:1061` 的 `GP2` 报错文案 `ASBN-092/009` 待顺手更新为第二轮实测的 `ASBN-082` / `ASBN-038`）。
-   - **已派 developer 优先修（经核实 HEAD `20288c3` 尚未合入）的 3 条复核缺陷**：
-     1. `/ATTR` 的 `DEFAULT_GROUP` 查找用 `l.contains("DEFAULT_GROUP")`（`emit.rs:933`），会误命中排在前面的 `COMMENT` 行，且 `.replace(' ', "")` 不清 `\t`、`!norm.is_empty()` 放行空值；
-     2. `ut_value()` 无词边界检查且 `P[1:"..."]{` 首行未跳过（`emit.rs:998-1030,1134-1151`），点位注释含 `OUT:0` / `GP2` 会误报 `ut_zero` / `gp2_unsupported`，且扫描未限定在 `/POS` 段内；
-     3. `has_j` / `has_xyz` 硬编码 `"J1 ="` / `"X ="`（`emit.rs:1033-1034`）对无空格 `J1=` 漏判，块尾只认 `t == "};"`（`emit.rs:1032`）对 `} ;` 吞块。
+     - `ff4e02a` / `4d69b02`：补齐 `rg_compat_bytes_named(bytes, file_stem)`、`/ATTR` 13 字段 + `DEFAULT_GROUP`、每 J 独占一行、`GP2:`、`UT : 0`、`P[n:"..."]` 编号截取、双 CR/孤立 CR 与结构化错因码 `codes[]`（同序同长）；
+     - `a0cb40a` / `a423a64` / `5259d6a` / `9bca041` / `b86048b`：第二轮实测确认规则 7（笛卡尔块必须带 `CONFIG`）、校正 ASBN 归属、修完全部 3 条复核误拒缺陷（`COMMENT` 含 `DEFAULT_GROUP` / `ut_value` 词边界与注释首行 / `has_j` 空白敏感与 `} ;` 块尾）并收紧 `has_cfg` 不被块内注释误触；
+     - `a6c0a61` / `168897c`：新增 `rgx compat scan <dir>` 批扫，并在第三轮 99 份真实备份矩阵中定位补齐规则 8/9/10（空位置块 / `END` 带参数 / `/POS` `!` 注释），复测 **99/99（`tp=50 / tn=49 / 0 假接受 / 0 假拒收`）**（`docs/rg-accept-rules.md:47-68`、`docs/handoff-2026-12-08.md:150-188`）。
+   - **剩余边界**：仅装载器层面（R8/R9）在 V9.40179 + `M4_R558_TEST` 快照下过门，不等于 C1 闭合；`UT : 0`（`ASBN-022`）保留历史记录口径、仍 `[待实测]`。
 
-5. **`[已实施 7e431c0 / 1b9a036 / a0cb40a · UT:0 待实测]` 双方均判拒收时核验错因码与 RG 凭据，并按凭据排他性区分 `Same` / `Coarse` / `Pending` / `Differ`**
-   - **已落地**：`7e431c0` 接入 `rg_loadable_codes` 与 `rg_reject_reason`；`1b9a036` 改为逐码核验、引入 `Coarse` 态与 `--json` `coarse` 计数、合并 `compile.copy_message`；`a0cb40a` 按第二轮实测刷新 `evidence_spec`（`gp2_unsupported` 加 `ASBN-038`、`cartesian_no_config` 接 `ASBN-082`、`joint_config`/`ut_zero` 降为不排他、展示去重 `unique_codes`），确认当前排他凭据为空集。
-   - **仍 `[待实测]`**：`UT : 0` → `ASBN-022` 本轮未在 `M4_R558_TEST` 做真机拒收验证（`docs/handoff-2026-12-08.md:146`）。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:123-154,267-311,450-535,624-643,955`。
+5. **`[已实施 7e431c0 / 1b9a036 / a0cb40a / 168897c · UT:0 待实测]` 双方均判拒收时核验错因码与 RG 凭据，并按凭据排他性区分 `Same` / `Coarse` / `Pending` / `Differ`**
+   - **已落地**：`7e431c0` 接入 `rg_loadable_codes` 与 `rg_reject_reason`；`1b9a036` 改为逐码核验、引入 `Coarse` 态与 `--json` `coarse` 计数、合并 `compile.copy_message`；`a0cb40a` 与 `168897c` 按第二/三轮实测补全 `evidence_spec` 全部 14 个错因码映射（含 `empty_position_block` / `end_with_args` / `pos_section_comment`），均标不排他（排他凭据为空集）。
+   - **仍 `[待实测]`**：`UT : 0` → `ASBN-022` 尚未在 `M4_R558_TEST` 做真机拒收验证（`docs/rg-accept-rules.md:51-54`）。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:123-154,267-317,456-541,630-649,961`。
 
 6. **`[待办 · 交 rg-ds-dev]` 样本 `RGXDEMO04.rg.json` 内嵌的 `"verdict": "不一致"` 与 `diff-rg` 口径相悖，协议须隔离 RG 报告与对拍结论**
    - **当前进展**：协议 §1.1 已定隔离边界（新采集报告严禁写 `rgx_side` 与 `verdict`）；在 `diff-rg` 检测到输入报告内含历史 `verdict` 时输出非阻塞提示仍待办（交 Lead / `rg-ds-dev` 择机补齐）。
@@ -268,22 +267,22 @@
 
 7. **`[待办 · 交 rg-ds-dev]` JSON 输出 `fields[]` 语义混用且缺失 `Coarse.why`**
    - **当前进展**：尚未实施，交 `rg-ds-dev` 统一。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:345-351,921-948,1018-1024`。
-   - **问题**：① `Pending { missing }` 仍将缺失说明（含 rgx 侧缺失说明）塞进 `fields[].rg`；② `Same` 态下 `rg`/`rgx` 均为 `null`，丢失留痕值；③ `1b9a036` 新增的 `Coarse { rg, rgx, why }` 在人读输出（L1022）打印了 `why`，但在 JSON `fields[]`（L935-946）中被丢弃。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:351-357,927-954,1024-1030`。
+   - **问题**：① `Pending { missing }` 仍将缺失说明（含 rgx 侧缺失说明）塞进 `fields[].rg`；② `Same` 态下 `rg`/`rgx` 均为 `null`，丢失留痕值；③ `1b9a036` 新增的 `Coarse { rg, rgx, why }` 在人读输出（L1028）打印了 `why`，但在 JSON `fields[]`（L941-952）中被丢弃。
    - **修订方向**：将 `fields[]` 统一为 `{"field", "label", "verdict", "rg", "rgx", "missing", "why"}`（或将 `missing`/`why` 合并为结构化 `"note"` 字段），确保机器消费方无信息损失。
 
 8. **`[已实施 d4d367d / e8b9f1b / 1b9a036 / a0cb40a]` `fully_compared` 与顶层 `verdict` 配套语义，以及 JSON `rgx_side` 结构化暴露体检与错因字段**
    - **当前进展**：已落地。`rgx_side` 已暴露 `rg_loadable_codes`、`check_verdict`、`check_skipped`、`check_sections[]`；顶层暴露 `coarse` 计数；`fully_compared` 在 C1 未闭合前恒为 `false` 并与退出码 `3` 配套。（注：可顺手将 `a0cb40a` 新增的 `mn_statements` 补进 `rgx_side`。）
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:206-212,637-643,955-995`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:206-212,643-649,961-1001`。
 
 9. **`[已实施 e8b9f1b]` `--check` 程序名一致性校验与 `sections[]` 数组段级解析**
-   - **当前进展**：已于 `e8b9f1b` 落地：`diff_rg.rs:717-772` 按 §6 契约解析 `sections[]`（兼容无 `sections[]` 老 JSON）；`diff_rg.rs:886-907` 校验 `check.json` 程序名与 RG 报告一致，不匹配返回退出码 `2` 拒绝混比；`diff_rg.rs:593-611,984-993` 逐段点名输出到 `gaps` 与 `rgx_side.check_sections`。余下仅等 RG 侧补齐体检三段数据（§3 第 3–5 项）后升入 `fields`。
-   - **证据**：`crates/rgx-cli/src/diff_rg.rs:215-240,584-614,717-772,883-916,984-993`。
+   - **当前进展**：已于 `e8b9f1b` 落地：`diff_rg.rs:723-778` 按 §6 契约解析 `sections[]`（兼容无 `sections[]` 老 JSON）；`diff_rg.rs:892-913` 校验 `check.json` 程序名与 RG 报告一致，不匹配返回退出码 `2` 拒绝混比；`diff_rg.rs:599-617,990-999` 逐段点名输出到 `gaps` 与 `rgx_side.check_sections`。余下仅等 RG 侧补齐体检三段数据（§3 第 3–5 项）后升入 `fields`。
+   - **证据**：`crates/rgx-cli/src/diff_rg.rs:215-240,590-620,723-778,889-922,990-999`。
 
 10. **`[部分实施 ff4e02a / d4d367d / 7e431c0 · 10.1 待办交 rg-ds-dev]` 程序名提取、`--ls` 文件名校验与 CLI 用法帮助**
-    - **10.1** `[待办 · 交 rg-ds-dev]`（小写 `/PROG` 行为 `[待实测]`）：`facts_from_ls()`（`diff_rg.rs:657-661`）仍手工 `strip_prefix("/PROG")` 拿程序名，未复用 `rgx_fmt::ls::LsFile::parse_bytes()`；控制器对小写 `/PROG` 是否自动大写化尚**待实测确认**。
-    - **10.2** `[已实施 ff4e02a / 7e431c0]`：`diff_rg.rs:860-867` 已取 `ls_path.file_stem()` 传入 `rg_compat_bytes_named()`，核验 `--ls` 文件名与 `/PROG` 名一致。
-    - **10.3** `[已实施 d4d367d]`：`crates/rgx-cli/src/main.rs:103` 的总帮助行与 `crates/rgx-cli/src/diff_rg.rs:773` 的 `run()` 文档注释均已补齐 `[--check <rgx-check.json>]`。
+    - **10.1** `[待办 · 交 rg-ds-dev]`（小写 `/PROG` 行为 `[待实测]`）：`facts_from_ls()`（`diff_rg.rs:663-667`）仍手工 `strip_prefix("/PROG")` 拿程序名，未复用 `rgx_fmt::ls::LsFile::parse_bytes()`；控制器对小写 `/PROG` 是否自动大写化尚**待实测确认**。
+    - **10.2** `[已实施 ff4e02a / 7e431c0]`：`diff_rg.rs:866-873` 已取 `ls_path.file_stem()` 传入 `rg_compat_bytes_named()`，核验 `--ls` 文件名与 `/PROG` 名一致。
+    - **10.3** `[已实施 d4d367d]`：`crates/rgx-cli/src/main.rs:103` 的总帮助行与 `crates/rgx-cli/src/diff_rg.rs:779` 的 `run()` 文档注释均已补齐 `[--check <rgx-check.json>]`。
 
 ---
 

@@ -190,6 +190,57 @@ pub struct Section {
     pub reason: Option<String>,
 }
 
+/// 一侧输入文件的**指纹**（PR 表 / 帧表）。
+///
+/// 为什么要有：C1 要对拍的不只是结论，还有**输入前提**。两边拿不同 PR 表 / 帧表跑出来的
+/// 结论长得一样但不可比——带上路径、字节数与指纹，才能先问「是不是同一份上下文」。
+///
+/// ⚠ `fnv64` 是 **FNV-1a 64 位指纹，不是加密哈希**：只用来区分「同一份 / 不同份」，
+/// 不防篡改、不能当签名、不能拿来鉴权。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub path: String,
+    pub bytes: u64,
+    /// 16 位小写十六进制（`format!("{:016x}", fnv1a64(..))`）。
+    pub fnv64: String,
+}
+
+/// 一次体检的**输入前提**（`--json` 的 `context` 块）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckContext {
+    pub model: String,
+    pub dt_ms: f64,
+    /// 没给 `--pr-table` ⇒ `None`（`null`），不是空指纹。
+    pub pr_table: Option<FileFingerprint>,
+    /// 没给 `--frames` ⇒ `None`。
+    pub frames: Option<FileFingerprint>,
+    /// 限位表来源（与 `sections[reach].detail.limits_source` 同一个字段，不另算）。
+    pub limits_source: Option<String>,
+    /// 是否已与 ROBOGUIDE 校准（目前恒为 `false`，见 [`CALIBRATION_NOTE`]）。
+    pub calibrated: bool,
+}
+
+/// FNV-1a 64 位（**指纹，不是加密哈希**：只用来区分「同一份 / 不同份」字节，
+/// 不防篡改、不能当签名，也不引第三方依赖）。
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 读一个输入文件并算指纹（`bytes` 与 `fnv64` 都来自**原始字节**）。
+fn fingerprint_file(path: &str) -> Result<FileFingerprint, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    Ok(FileFingerprint {
+        path: path.to_string(),
+        bytes: data.len() as u64,
+        fnv64: format!("{:016x}", fnv1a64(&data)),
+    })
+}
+
 /// 一次程序体检的**纯数据**结果（无 stdout、无退出码）。
 ///
 /// 为什么要这个类型：CLI（`rgx check`）与 MCP（`check_program`）必须对同一份输入给出**同一个结论**
@@ -212,6 +263,8 @@ pub struct CheckReport {
     /// 逐段明细（顺序固定：可达性 → 本体碰撞 → 刀尖碰撞）。
     /// `failed_sections` / `skipped_sections` 由它派生，不另存第二份判据。
     pub sections: Vec<Section>,
+    /// 输入前提（模型 / 采样步长 / PR 表 / 帧表 / 限位表 / 校准状态）。
+    pub context: CheckContext,
     pub failed_sections: Vec<&'static str>,
     pub skipped_sections: Vec<&'static str>,
 }
@@ -257,6 +310,16 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
     // 帧表：非零 UF/UT 的位姿要换算到基座系（语义来自控制器 A/B 实测）。
     let frames = match &opts.frames {
         Some(path) => Some(crate::load_frames(std::path::Path::new(path))?),
+        None => None,
+    };
+    // 输入前提的指纹：先把字节读一遍（PR/帧表都已成功解析过，这里重读是为了拿**原始字节**
+    // 算指纹；文件在两步之间被改掉也是输入错，宁可报错也不产生半份结论）。
+    let pr_table_fp = match &opts.pr_table {
+        Some(path) => Some(fingerprint_file(path)?),
+        None => None,
+    };
+    let frames_fp = match &opts.frames {
+        Some(path) => Some(fingerprint_file(path)?),
         None => None,
     };
     let (moves, notes, unresolved) = crate::load_moves_full(
@@ -524,6 +587,16 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
         _ => 0,
     };
 
+    let context = CheckContext {
+        model: model.name.clone(),
+        dt_ms: opts.dt_ms,
+        pr_table: pr_table_fp,
+        frames: frames_fp,
+        limits_source: limits_source.clone(),
+        // 未校准是当前的事实（issue #2 S4），与顶层 `calibrated` 一致。
+        calibrated: false,
+    };
+
     Ok(CheckReport {
         program: spec.display().to_string(),
         model: model.name,
@@ -536,6 +609,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
         self_collision: self_sec,
         tool_collision: tool_sec,
         sections,
+        context,
         failed_sections: failed,
         skipped_sections: skipped,
     })
@@ -561,6 +635,14 @@ fn print_report(report: &CheckReport, json_out: bool) {
     println!(
         "check: program={} model={} dt={:.0}ms",
         program, model, dt_ms
+    );
+    // 输入前提一行：两边「吃的是不是同一份上下文」（指纹前 8 位够人看，全量在 --json）。
+    let context = &report.context;
+    println!(
+        "上下文    PR表={}  帧表={}  限位表={}",
+        short_fingerprint(context.pr_table.as_ref()),
+        short_fingerprint(context.frames.as_ref()),
+        short_source(context.limits_source.as_deref())
     );
     println!("──────── 程序体检 ─────────────────────────");
     // 可达性
@@ -659,6 +741,37 @@ pub const CALIBRATION_NOTE: &str = "仅已完成独立点对拍的机型（如 M
     G3.1① 1226/1226，位置最差 0.032mm / 姿态最差 0.0012°）过门；其余机型的关节轴与平行连杆未对拍；\
     节拍（cycle time）与 CNT 转角混合均未校准（issue #2 S4）——结论只在这套运动学下成立";
 
+/// 指纹前 8 位（人读用）；没给文件就写「无」。
+fn short_fingerprint(fp: Option<&FileFingerprint>) -> String {
+    match fp {
+        Some(f) => f.fnv64.get(..8).unwrap_or(&f.fnv64).to_string(),
+        None => "无".to_string(),
+    }
+}
+
+/// 限位表来源的短形式（人读一行放得下；完整字符串在 `--json` 的 `context.limits_source`）。
+fn short_source(src: Option<&str>) -> String {
+    match src {
+        None => "无".to_string(),
+        Some(s) => {
+            let head: String = s.chars().take(20).collect();
+            if head.chars().count() < s.chars().count() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        }
+    }
+}
+
+/// `context` 里一个文件指纹的 JSON 形态（没给就 `null`）。
+fn fingerprint_json(fp: &Option<FileFingerprint>) -> Value {
+    match fp {
+        Some(f) => json!({"path": f.path, "bytes": f.bytes, "fnv64": f.fnv64}),
+        None => Value::Null,
+    }
+}
+
 /// JSON 形态（MCP 的 `check_program` 与 CLI `--json` **同一份**）。
 ///
 /// 使用方按字段比，不比字节/键序（`serde_json` 的 `preserve_order` 会随构建形态变化）。
@@ -672,14 +785,23 @@ pub fn report_json(r: &CheckReport) -> Value {
         "calibrated": false,
         "calibration_note": CALIBRATION_NOTE,
         "notes": &r.notes,
+        // 输入前提（C1：先确认两侧「吃的是不是同一份上下文」再比结论）。
+        // `fnv64` 是 FNV-1a 64 位**指纹**（不是加密哈希）；没给文件就是 `null`。
+        "context": {
+            "model": &r.context.model,
+            "dt_ms": r.context.dt_ms,
+            "pr_table": fingerprint_json(&r.context.pr_table),
+            "frames": fingerprint_json(&r.context.frames),
+            "limits_source": &r.context.limits_source,
+            "calibrated": r.context.calibrated,
+        },
         // 取值在控制器（PR/偏移）而被跳过的运动语句：结论只覆盖剩下那些条。
         "unresolved": r.unresolved.iter().map(|u| json!({
             "line": u.line_no, "raw": u.raw, "reason": u.reason,
         })).collect::<Vec<_>>(),
         // 逐段明细：`key` 段定位 / `name` 沿用中文口径 / `status` 三态 / `reason` 人话 / `detail` 各段原有字段。
         // 与 RG 对拍时按段取这五项比，别比字节（键序不保证稳定）。
-        "sections": r.sections.iter().map(|s| json!({
-            "key": s.key,
+        "sections": r.sections.iter().map(|s| json!({            "key": s.key,
             "name": s.name,
             "status": s.status.as_str(),
             "reason": &s.reason,

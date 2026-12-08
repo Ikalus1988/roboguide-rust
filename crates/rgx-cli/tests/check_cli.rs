@@ -319,3 +319,139 @@ fn fixtures_exist_in_repo() {
         assert!(p.exists(), "夹具缺失：{}", p.display());
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `context` 块：C1 对拍前先确认「两侧吃的是不是同一份上下文」。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 一份能被 `--pr-table` 读进来的最小 PR 表（JSON 形态）。
+const PR_TABLE_JSON: &str =
+    r#"{"prs":[{"index":1,"group":1,"xyzwpr":[100.0,0.0,100.0,0.0,0.0,0.0]}]}"#;
+
+fn temp_dir(case: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("rgx-check-context").join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    dir
+}
+
+#[test]
+fn context_pr_table_fingerprint_is_stable() {
+    let dir = temp_dir("stable");
+    let pr = dir.join("prs.json");
+    std::fs::write(&pr, PR_TABLE_JSON).expect("write pr table");
+    let pr_s = pr.to_string_lossy().replace('\\', "/");
+
+    let args = [
+        "check",
+        &fx("program_synth.ls"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--pr-table",
+        &pr_s,
+        "--json",
+    ];
+    let (_, first) = rgx_json(&args);
+    let (_, second) = rgx_json(&args);
+
+    let fp = &first["context"]["pr_table"];
+    assert_eq!(fp["path"], serde_json::json!(pr_s), "{first}");
+    assert_eq!(
+        fp["bytes"],
+        serde_json::json!(PR_TABLE_JSON.len() as u64),
+        "bytes 必须是原始字节数：{first}"
+    );
+    let hash = fp["fnv64"].as_str().expect("fnv64 必须是字符串");
+    assert_eq!(hash.len(), 16, "FNV-1a 64 位应是 16 位十六进制：{hash}");
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+
+    // 同一文件两次：指纹必须一样（否则对拍时「同一份上下文」判不出来）
+    assert_eq!(
+        first["context"]["pr_table"], second["context"]["pr_table"],
+        "同一份文件两次指纹必须相同"
+    );
+    // context 其余字段：模型/步长与顶层一致；没给的为 null；校准恒 false
+    assert_eq!(first["context"]["model"], first["model"], "{first}");
+    assert_eq!(
+        first["context"]["dt_ms"],
+        serde_json::json!(50.0),
+        "{first}"
+    );
+    assert_eq!(
+        first["context"]["frames"],
+        serde_json::Value::Null,
+        "没给 --frames 就是 null：{first}"
+    );
+    assert_eq!(
+        first["context"]["limits_source"],
+        serde_json::Value::Null,
+        "没给 --limits-file 就是 null：{first}"
+    );
+    assert_eq!(first["context"]["calibrated"], serde_json::json!(false));
+}
+
+#[test]
+fn context_fingerprint_changes_with_one_byte() {
+    let dir = temp_dir("one_byte");
+    let a = dir.join("prs_a.json");
+    let b = dir.join("prs_b.json");
+    std::fs::write(&a, PR_TABLE_JSON).expect("write a");
+    // 只多一个换行：JSON 仍然合法（能解析），但字节与指纹必须变。
+    std::fs::write(&b, format!("{PR_TABLE_JSON}\n")).expect("write b");
+
+    let run = |path: &std::path::Path| {
+        let p = path.to_string_lossy().replace('\\', "/");
+        let (_, v) = rgx_json(&[
+            "check",
+            &fx("program_synth.ls"),
+            "--model",
+            &fx("synth6-3d.def"),
+            "--pr-table",
+            &p,
+            "--json",
+        ]);
+        v["context"]["pr_table"].clone()
+    };
+    let fa = run(&a);
+    let fb = run(&b);
+    assert_ne!(
+        fa["fnv64"], fb["fnv64"],
+        "差一个字节指纹必须不同：{fa} vs {fb}"
+    );
+    assert_eq!(
+        fb["bytes"].as_u64().unwrap(),
+        fa["bytes"].as_u64().unwrap() + 1,
+        "字节数要跟着变：{fa} vs {fb}"
+    );
+}
+
+#[test]
+fn context_is_null_without_input_files_and_text_shows_it() {
+    let (code, v) = rgx_json(&[
+        "check",
+        &fx("program_synth.ls"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 3, "缺输入仍应是 INCOMPLETE：\n{v}");
+    assert_eq!(v["context"]["pr_table"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["context"]["frames"], serde_json::Value::Null, "{v}");
+    assert_eq!(
+        v["context"]["limits_source"],
+        serde_json::Value::Null,
+        "{v}"
+    );
+    assert_eq!(v["context"]["calibrated"], serde_json::json!(false), "{v}");
+
+    // 人读输出要有「上下文」一行，没给的写「无」
+    let (_, human) = rgx(&[
+        "check",
+        &fx("program_synth.ls"),
+        "--model",
+        &fx("synth6-3d.def"),
+    ]);
+    assert!(human.contains("上下文"), "文本输出要有上下文行：{human}");
+    assert!(human.contains("PR表=无"), "{human}");
+    assert!(human.contains("帧表=无"), "{human}");
+}
