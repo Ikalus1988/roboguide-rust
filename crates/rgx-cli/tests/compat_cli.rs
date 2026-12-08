@@ -222,3 +222,159 @@ fn 对仓内现有夹具给出结论而不是崩() {
     );
     assert_eq!(v["crlf_only"], serde_json::json!(false), "{v}");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `rgx compat scan <dir|file>`：批扫一个控制器备份目录。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 建一个独立的扫描用目录（每次一个 case，测试并行跑也不踩）。
+fn scan_dir(case: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("rgx-compat-scan").join(case);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    dir
+}
+
+fn write_at(path: &std::path::Path, body: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, body.as_bytes()).expect("write");
+}
+
+#[test]
+fn 批扫全可装载目录退出_0() {
+    let dir = scan_dir("all_ok");
+    write_at(&dir.join("AAA001.LS"), &valid_ls("AAA001"));
+    write_at(&dir.join("BBB002.ls"), &valid_ls("BBB002"));
+
+    let (code, v) = compat_json(&["compat", "scan", &dir.to_string_lossy(), "--json"]);
+    assert_eq!(code, 0, "全部可装载必须 exit 0：{v}");
+    assert_eq!(v["scanned"], serde_json::json!(2), "{v}");
+    assert_eq!(v["loadable"], serde_json::json!(2), "{v}");
+    assert_eq!(v["not_loadable"], serde_json::json!(0), "{v}");
+    let items = v["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{v}");
+    assert!(
+        items
+            .iter()
+            .all(|i| i["loadable"] == serde_json::json!(true)),
+        "{v}"
+    );
+}
+
+#[test]
+fn 批扫混一份含弧退出_1_且能定位到那一份() {
+    let dir = scan_dir("mixed");
+    write_at(&dir.join("OK0001.LS"), &valid_ls("OK0001"));
+    let arc = valid_ls("ARC0001").replace(
+        "   1:  J P[1] 100% FINE    ;",
+        "   1:  J P[1] 100% FINE    ;\r\n   2:  C P[1] 100mm/sec FINE    ;",
+    );
+    write_at(&dir.join("ARC0001.LS"), &arc);
+
+    let (code, v) = compat_json(&["compat", "scan", &dir.to_string_lossy(), "--json"]);
+    assert_eq!(code, 1, "有不可装载必须 exit 1：{v}");
+    assert_eq!(v["scanned"], serde_json::json!(2), "{v}");
+    assert_eq!(v["loadable"], serde_json::json!(1), "{v}");
+    assert_eq!(v["not_loadable"], serde_json::json!(1), "{v}");
+    let bad: Vec<&serde_json::Value> = v["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|i| i["loadable"] == serde_json::json!(false))
+        .collect();
+    assert_eq!(bad.len(), 1, "{v}");
+    assert!(
+        bad[0]["path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("ARC0001.LS"),
+        "要能定位到具体一份：{}",
+        bad[0]
+    );
+    assert_eq!(bad[0]["codes"], serde_json::json!(["arc_c"]), "{}", bad[0]);
+    assert_eq!(
+        bad[0]["program"],
+        serde_json::json!("ARC0001"),
+        "{}",
+        bad[0]
+    );
+
+    // 人读：一行汇总 + 逐份点名 + 错因码合并计数
+    let (code, stdout, _) = rgx(&["compat", "scan", &dir.to_string_lossy()]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("共 2 份：可装载 1 / 不可装载 1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ARC0001.LS") && stdout.contains("arc_c"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("错因码汇总：arc_c × 1"), "{stdout}");
+}
+
+#[test]
+fn 批扫递归子目录() {
+    let dir = scan_dir("recursive");
+    write_at(&dir.join("TOP001.LS"), &valid_ls("TOP001"));
+    write_at(&dir.join("sub/deeper/DEEP02.LS"), &valid_ls("DEEP02"));
+    write_at(&dir.join("sub/note.txt"), "not a program");
+
+    let (code, v) = compat_json(&["compat", "scan", &dir.to_string_lossy(), "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["scanned"],
+        serde_json::json!(2),
+        "子目录里的 .ls 也要扫到：{v}"
+    );
+    let paths: Vec<String> = v["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["path"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.ends_with("sub/deeper/DEEP02.LS") || p.ends_with("sub\\deeper\\DEEP02.LS")),
+        "递归没覆盖到子目录：{paths:?}"
+    );
+}
+
+#[test]
+fn 批扫空目录或不存在目录退出_2() {
+    // 空目录：扫不到东西 ≠ 全部可装载（不许报 0）
+    let empty = scan_dir("empty");
+    let (code, _, err) = rgx(&["compat", "scan", &empty.to_string_lossy()]);
+    assert_eq!(code, 2, "空目录必须 exit 2：{err}");
+    assert!(err.contains("没有扫到"), "{err}");
+
+    // 不存在
+    let missing = std::env::temp_dir().join("rgx-compat-scan/definitely-missing");
+    let (code, _, err) = rgx(&["compat", "scan", &missing.to_string_lossy()]);
+    assert_eq!(code, 2, "不存在必须 exit 2：{err}");
+    assert!(err.contains("cannot read"), "{err}");
+
+    // 未知参数
+    let dir = scan_dir("badflag");
+    write_at(&dir.join("X001.LS"), &valid_ls("X001"));
+    let (code, _, err) = rgx(&["compat", "scan", &dir.to_string_lossy(), "--nope"]);
+    assert_eq!(code, 2, "未知参数必须 exit 2：{err}");
+    assert!(err.contains("unknown flag"), "{err}");
+}
+
+#[test]
+fn 批扫单文件与_ls_结论一致() {
+    let dir = scan_dir("single");
+    let path = dir.join("ONE001.LS");
+    write_at(&path, &valid_ls("ONE001"));
+
+    let (code, v) = compat_json(&["compat", "scan", &path.to_string_lossy(), "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["scanned"], serde_json::json!(1), "{v}");
+    let (code_ls, v_ls) = compat_json(&["compat", "ls", &path.to_string_lossy(), "--json"]);
+    assert_eq!(code, code_ls, "单文件输入下 scan 与 ls 的结论必须一致");
+    // 顶层 `loadable` 是**份数**，单份的布尔值在 `items[i].loadable`。
+    assert_eq!(v["items"][0]["loadable"], v_ls["loadable"], "{v} vs {v_ls}");
+    assert_eq!(v["items"][0]["codes"], v_ls["codes"], "{v} vs {v_ls}");
+}
