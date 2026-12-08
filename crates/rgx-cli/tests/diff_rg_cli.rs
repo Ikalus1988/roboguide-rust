@@ -211,3 +211,71 @@ fn 给了体检结论就进缺口而不是当成一致() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn 体检逐段明细与程序名不符时拒绝混比() {
+    let dir = tmpdir("sections");
+    let ls = write_ls(&dir, "RGXSEC01");
+    let rep = dir.join("rep.json");
+    std::fs::write(&rep, r#"{"program":"RGXSEC01"}"#).expect("write rep");
+
+    let chk = dir.join("check.json");
+    // 1) 体检 JSON 属于**另一个程序** ⇒ 退 2，不许拼成缺口蒙过去
+    std::fs::write(
+        &chk,
+        r#"{"program":"OTHERPROG","verdict":"INCOMPLETE","skipped_sections":[],
+            "sections":[{"key":"reach","name":"可达性","status":"PASS","reason":null}]}"#,
+    )
+    .expect("write check");
+    let (code, _o, err) = run(&[
+        "diff-rg",
+        &rep.to_string_lossy(),
+        "--ls",
+        &ls,
+        "--check",
+        &chk.to_string_lossy(),
+    ]);
+    assert_eq!(code, 2, "程序名对不上 ⇒ 输入错：{err}");
+
+    // 2) 同一程序：逐段明细要进 JSON，且缺口点名到段 + 原因
+    std::fs::write(
+        &chk,
+        r#"{"program":"RGXSEC01","verdict":"INCOMPLETE",
+            "skipped_sections":["本体碰撞","刀尖碰撞"],
+            "sections":[
+              {"key":"reach","name":"可达性","status":"PASS","reason":null},
+              {"key":"self_collision","name":"本体碰撞","status":"SKIPPED","reason":"缺 --robot-mesh（连杆网格 ↔ 关节绑定）"},
+              {"key":"tool_collision","name":"刀尖碰撞","status":"SKIPPED","reason":"缺 --obstacle（工位障碍物网格）"}]}"#,
+    )
+    .expect("write check");
+    let (code, stdout, stderr) = run(&[
+        "diff-rg",
+        &rep.to_string_lossy(),
+        "--ls",
+        &ls,
+        "--check",
+        &chk.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code, 3, "有缺口 ⇒ 未闭合，退出码 3：{stdout}{stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let secs = v["rgx_side"]["check_sections"]
+        .as_array()
+        .expect("check_sections 数组");
+    assert_eq!(secs.len(), 3, "三段都要保留：{secs:?}");
+    assert_eq!(secs[1]["key"], serde_json::json!("self_collision"));
+    assert_eq!(secs[1]["status"], serde_json::json!("SKIPPED"));
+    let gaps = v["gaps"].as_array().expect("gaps");
+    let text = gaps
+        .iter()
+        .filter_map(|g| g.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(text.contains("本体碰撞"), "缺口要点名到段：{text}");
+    assert!(
+        text.contains("robot-mesh"),
+        "缺口要带段级原因（不许只说「跳过了 2 段」）：{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -196,6 +196,33 @@ impl DiffReport {
     }
 }
 
+/// rgx 侧体检的一段（来自 `rgx check --json` 的 `sections[]`，契约见
+/// `docs/rg-diff-protocol.md` §6）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckSection {
+    /// 稳定段键：`reach` / `self_collision` / `tool_collision`。
+    pub key: String,
+    /// 人读段名：可达性 / 本体碰撞 / 刀尖碰撞。
+    pub name: String,
+    /// `PASS` / `FAIL` / `SKIPPED`（沿用 check 的大写词表，不另起一套）。
+    pub status: String,
+    /// 跳过或失败的人话原因；通过时为 `None`。
+    pub reason: Option<String>,
+}
+
+/// `rgx check --json` 里我们用到的那几个字段。
+#[derive(Debug, Clone, Default)]
+pub struct CheckFacts {
+    /// 体检总结论（`PASS` / `FAIL` / `INCOMPLETE`）。
+    pub verdict: String,
+    /// 跳过的段名（顶层字段，由 `sections[]` 派生）。
+    pub skipped: Vec<String>,
+    /// 逐段明细（顺序由 check 侧固定）。
+    pub sections: Vec<CheckSection>,
+    /// 体检那份 JSON 自己声明的程序名（用来防「拿 A 的体检对 B 的报告」）。
+    pub program: Option<String>,
+}
+
 /// 比对用到的 rgx 侧事实（由调用方从 `.ls` 与体检里取，**本模块不重新诊断**）。
 #[derive(Debug, Clone, Default)]
 pub struct RgxFacts {
@@ -213,6 +240,8 @@ pub struct RgxFacts {
     pub check_verdict: Option<String>,
     /// rgx 侧体检跳过的段（与 RG 报告里若有对应字段比对）。
     pub check_skipped: Vec<String>,
+    /// rgx 侧体检的逐段明细（`sections[]` 的原样搬入）。
+    pub check_sections: Vec<CheckSection>,
 }
 
 /// 用 rgx 侧的事实与 RG 报告逐字段比对。
@@ -360,17 +389,25 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
     let mut gaps: Vec<String> = Vec::new();
     match &facts.check_verdict {
         Some(v) => {
-            let skipped = if facts.check_skipped.is_empty() {
-                "未跳过任何段".to_string()
-            } else {
-                format!(
-                    "跳过 {} 段（{}）",
-                    facts.check_skipped.len(),
-                    facts.check_skipped.join("、")
-                )
-            };
+            // 逐段点名：只说「跳过了 2 段」等于没说是哪两段。
+            let mut per_section: Vec<String> = facts
+                .check_sections
+                .iter()
+                .filter(|s| s.status == "SKIPPED" || s.status == "FAIL")
+                .map(|s| match &s.reason {
+                    Some(r) => format!("{}（{}：{r}）", s.name, s.status),
+                    None => format!("{}（{}）", s.name, s.status),
+                })
+                .collect();
+            if per_section.is_empty() && !facts.check_skipped.is_empty() {
+                per_section.push(format!("跳过 {}", facts.check_skipped.join("、")));
+            }
+            if per_section.is_empty() {
+                per_section.push("三段都跑过".to_string());
+            }
             gaps.push(format!(
-                "rgx 体检结论 = {v}，{skipped} ⇒ RG 现场报告没有对应字段，未比对"
+                "rgx 体检结论 = {v}，{} ⇒ RG 现场报告没有对应字段，未比对",
+                per_section.join("；")
             ));
         }
         None => gaps.push("rgx 侧未提供体检结论（没给 --check）⇒ 未比对".to_string()),
@@ -429,32 +466,73 @@ pub fn facts_from_ls(bytes: &[u8]) -> RgxFacts {
         rg_loadable_reasons: compat.reasons,
         check_verdict: None,
         check_skipped: Vec::new(),
+        check_sections: Vec::new(),
     }
 }
 
 const USAGE: &str =
     "usage: rgx diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]";
 
-/// 从 `rgx check --json` 的输出里取 rgx 侧体检结论与跳过的段。
+/// 从 `rgx check --json` 的输出里取体检结论、逐段明细与程序名。
 ///
 /// **只读它、不重新诊断**：体检口径的唯一实现在 `crate::check`，这里拿的只是它的 JSON。
-pub fn facts_from_check_json(value: &serde_json::Value) -> Result<(String, Vec<String>), String> {
+///
+/// `sections[]` 的契约见 `docs/rg-diff-protocol.md` §6；旧的对象形态
+/// （`sections.reach.*`）已废弃，但老 JSON 仍然能读（只是没有逐段明细）。
+pub fn facts_from_check_json(value: &serde_json::Value) -> Result<CheckFacts, String> {
     let verdict = value
         .get("verdict")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
             "rgx 体检 JSON 里没有 verdict 字段（不是 `rgx check --json` 的输出？）".to_string()
         })?;
-    let skipped = value
-        .get("skipped_sections")
+    let names = |key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let sections = value
+        .get("sections")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .filter_map(|s| {
+                    let key = s.get("key")?.as_str()?.to_string();
+                    let name = s
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or(key.as_str())
+                        .to_string();
+                    let status = s.get("status")?.as_str()?.to_string();
+                    let reason = s
+                        .get("reason")
+                        .and_then(|r| r.as_str())
+                        .map(|r| r.to_string());
+                    Some(CheckSection {
+                        key,
+                        name,
+                        status,
+                        reason,
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
-    Ok((verdict.to_string(), skipped))
+    Ok(CheckFacts {
+        verdict: verdict.to_string(),
+        skipped: names("skipped_sections"),
+        sections,
+        program: value
+            .get("program")
+            .and_then(|p| p.as_str())
+            .map(|p| p.to_string()),
+    })
 }
 
 /// `rgx diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]`
@@ -561,9 +639,33 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
         };
         match facts_from_check_json(&value) {
-            Ok((v, skipped)) => {
-                facts.check_verdict = Some(v);
-                facts.check_skipped = skipped;
+            Ok(chk) => {
+                // 防「拿 A 程序的体检对 B 程序的报告」：对不上就是输入错，直接 2（不许拼接成缺口蒙过去）。
+                if let Some(p) = &chk.program {
+                    let want = report
+                        .program
+                        .clone()
+                        .or_else(|| report.file.clone())
+                        .unwrap_or_default();
+                    let stem = |s: &str| {
+                        s.rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(s)
+                            .trim_end_matches(".LS")
+                            .trim_end_matches(".ls")
+                            .to_string()
+                    };
+                    if !want.is_empty() && stem(p) != stem(&want) {
+                        eprintln!(
+                            "体检 JSON 说的程序是 {}（{}），而这份 RG 报告/`.ls` 是 {} ⇒ 不是同一份程序，拒绝混比",
+                            p, chk.verdict, want
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                facts.check_verdict = Some(chk.verdict);
+                facts.check_skipped = chk.skipped;
+                facts.check_sections = chk.sections;
             }
             Err(e) => {
                 eprintln!("{e}");
@@ -630,6 +732,17 @@ pub fn run(args: &[&str]) -> ExitCode {
                 // 体检结论要能被机器按字段读，而不是只拼在一句中文 gaps 里。
                 "check_verdict": facts.check_verdict,
                 "check_skipped": facts.check_skipped,
+                // 逐段明细（`sections[]` 原样搬入）：段级对拍的入口。
+                "check_sections": facts
+                    .check_sections
+                    .iter()
+                    .map(|s| serde_json::json!({
+                        "key": s.key,
+                        "name": s.name,
+                        "status": s.status,
+                        "reason": s.reason,
+                    }))
+                    .collect::<Vec<_>>(),
             },
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
