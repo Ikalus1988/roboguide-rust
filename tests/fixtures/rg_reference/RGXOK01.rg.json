@@ -1,0 +1,25 @@
+{
+  "_comment": "ROBOGUIDE 侧的**现场报告**样本（2026-12-08 实测采集）。rgx diff-rg 的参照数据长这样；本文件是 rgx 产出 → RG 装载器接受 的正向样本。",
+  "rg_version": "V9.40179",
+  "workcell": "M4_R558_TEST",
+  "robot_model": "R558",
+  "captured_at": "2026-12-08",
+  "capture_method": "FTP STOR UD1:<prog>.LS -> KCL COPY FILE UD1:<prog>.LS TO MD:<prog>.LS OVERWRITE -> SHOW PROG <prog>",
+  "program": "RGXOK01",
+  "file": "RGXOK01.LS",
+  "bytes": 1327,
+  "crlf_only": true,
+  "compile": {
+    "copy_message": "Copied UD1:\\RGXOK01.LS to MD:\\RGXOK01.LS",
+    "registered": true,
+    "registered_lines": 2
+  },
+  "rgx_side": {
+    "program": "RGXOK01",
+    "bytes": 1327,
+    "positions": 4,
+    "rg_loadable": true,
+    "warn": []
+  },
+  "verdict": "一致"
+}

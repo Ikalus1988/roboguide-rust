@@ -532,14 +532,38 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
 
     let mut out = String::with_capacity(1024);
     out.push_str(&format!("/PROG  {}\r\n", req.name));
+    // ⚠ **头字段形态来自 2026-12-08 的真机对拍（C1）**：本机 ROBOGUIDE V9.40179 的
+    // ASCII 装载器**拒收**只有 OWNER/FILE_NAME/DEFAULT_GROUP 的简化头 ⇒ 回
+    // `ASBN-009 on line 10, column 5` + `ASBN-092 Undefined instruction` + `ASBN-002`。
+    // ⇒ 头字段按**实测被接受**的形态写全。
+    // ⚠ 仓内 `tests/fixtures/program_synth.ls` **只是格式像 .ls 的合成件**，
+    // **从未被 RG 装载器验证过** ⇒ 不可当「RG 接受形态」的依据。
     out.push_str("/ATTR\r\n");
     out.push_str("OWNER\t\t= MNEDITOR;\r\n");
-    if let Some(c) = &req.comment {
-        out.push_str(&format!("COMMENT\t\t= \"{c}\";\r\n"));
-    }
-    out.push_str(&format!("FILE_NAME\t= {};\r\n", req.name));
+    let comment = req.comment.as_deref().unwrap_or(req.name.as_str());
+    out.push_str(&format!("COMMENT\t\t= \"{comment}\";\r\n"));
+    out.push_str("PROG_SIZE\t= 0;\r\n");
+    out.push_str("CREATE\t\t= DATE 26-12-08  TIME 00:00:00;\r\n");
+    out.push_str("MODIFIED\t= DATE 26-12-08  TIME 00:00:00;\r\n");
+    // 实测被接受的形态里 `FILE_NAME` 是**空的**（由装载器自己填）。
+    out.push_str("FILE_NAME\t= ;\r\n");
+    out.push_str("VERSION\t\t= 0;\r\n");
+    out.push_str(&format!("LINE_COUNT\t= {};\r\n", req.motions.len()));
+    out.push_str("MEMORY_SIZE\t= 0;\r\n");
+    out.push_str("PROTECT\t\t= READ_WRITE;\r\n");
+    out.push_str("TCD:  STACK_SIZE\t= 0,\r\n");
+    out.push_str("      TASK_PRIORITY\t= 50,\r\n");
+    out.push_str("      TIME_SLICE\t= 0,\r\n");
+    out.push_str("      BUSY_LAMP_OFF\t= 0,\r\n");
+    out.push_str("      ABORT_REQUEST\t= 0,\r\n");
+    out.push_str("      PAUSE_REQUEST\t= 0;\r\n");
     // F99：`DEFAULT_GROUP` 不能写 `1,1,*,*,*`；`1,*,*,*,*` 实测可过。
     out.push_str("DEFAULT_GROUP\t= 1,*,*,*,*;\r\n");
+    out.push_str("CONTROL_CODE\t= 00000000 00000000;\r\n");
+    // `/APPL` 段：实测被接受的形态里有（缺它装载器也拒）。
+    out.push_str("/APPL\r\n");
+    out.push_str("  SPOT : TRUE ; \r\n");
+    out.push_str("  SPOT Welding Equipment Number : 1 ; \r\n");
     out.push_str("/MN\r\n");
 
     for (mi, m) in req.motions.iter().enumerate() {
@@ -552,7 +576,10 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     if !req.positions_to_pr {
         for p in &req.points {
             out.push_str(&render_position_block(p));
-            out.push_str("\r\n");
+            // 每个 `/POS` 块后面跟一个空行（与实测能被装载器接受的参照文件同形）。
+            // ⚠ **空行本身不是要求**（2026-12-08 实测：有空行/没空行都收，工位真实程序
+            // `T3A.LS` 也没有空行）——这里跟参照同形只是为了少一次意外。
+            out.push_str("\r\n\r\n");
         }
     }
     out.push_str("/END\r\n");
@@ -664,16 +691,11 @@ pub fn render_position_block(p: &EmitPoint) -> String {
     match p.kind {
         PointKind::Joint(j) => {
             s.push_str(&format!("\tUF : {}, UT : {},\r\n", p.uf, p.ut));
-            for row in 0..3 {
-                let a = row * 2;
-                s.push_str(&format!(
-                    "\tJ{} = {:>9.3} deg,\tJ{} = {:>9.3} deg",
-                    a + 1,
-                    j[a],
-                    a + 2,
-                    j[a + 1]
-                ));
-                if row < 2 {
+            // ⚠ **每个 J 独占一行**（2026-12-08 真机对拍实测形态）：RG 装载器不收
+            // 「一行塞多个 J」的写法 ⇒ 那会被读成未定义指令（ASBN-092）。
+            for (i, v) in j.iter().enumerate() {
+                s.push_str(&format!("\tJ{} = {:>9.3} deg", i + 1, v));
+                if i + 1 < j.len() {
                     s.push_str(",\r\n");
                 } else {
                     s.push_str("\r\n");
@@ -702,6 +724,451 @@ pub fn render_position_block(p: &EmitPoint) -> String {
     s.push('}');
     s.push(';');
     s
+}
+
+/// ROBOGUIDE ASCII `.LS` 装载器的**兼容判定**（2026-12-08 真机实测规则）。
+///
+/// 规则来源：本机 ROBOGUIDE V9.40179 + 工位 `M4_R558_TEST`，用「已知能被装载器
+/// 接受的文件」做对照，逐项替换后定位。完整证据见 `docs/rg-accept-rules.md`。
+///
+/// 已知会**被拒**的形态：
+/// - **圆弧 `C` 指令**：在实测能编译的骨架（T3A）上加圆弧仍被拒
+///   ⇒ `ASBN-009 on line N, column M` + `ASBN-092 Undefined instruction`
+///   + `ASBN-002 Error occurred during load`。⇒ 含弧的 `.ls` **装不进控制器**。
+/// - **关节位置块带 `CONFIG`**：`ASBN-082`。
+///
+/// 已知**不构成**问题的（实测别踩坑）：
+/// - `/APPL` 段可有可无；`/POS` 块后要不要空行都行；行号后的空格数无关。
+///
+/// 这份判定是**唯一的兼容判据来源**：CLI 的 `rg_loadable` 字段、
+/// `--require-rg-loadable` 开关、MCP 工具都调它，别处不许另写一套。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RgCompat {
+    /// 能否被 RG 的 ASCII `.LS` 装载器接受。
+    pub loadable: bool,
+    /// 不满足的原因（中文，人看）。
+    pub reasons: Vec<String>,
+    /// 与 [`RgCompat::reasons`] **一一对应**（同序同长）的稳定错因码，给脚本/对拍用。
+    ///
+    /// 为什么要有码：原因是人话，会改措辞；码是判据的身份。对拍与门禁只认码：
+    /// `arc_c`（圆弧）/ `bare_lf`（裸 LF）/ `lone_cr`（孤立 CR）/ `double_cr`（双 CR
+    /// `\r\r\n`）/ `joint_config`（关节块带 CONFIG）/
+    /// `attr_incomplete`（`/ATTR` 缺字段或 `DEFAULT_GROUP` 写错）/ `prog_file_mismatch`
+    /// （`/PROG` 名 ≠ 文件名）/ `gp2_unsupported`（外部轴 `GP2`）/ `ut_zero`（`UT : 0`）/
+    /// `joint_multi_per_line`（一行多个 J）/ `cartesian_no_config`（笛卡尔块缺 CONFIG）。
+    pub codes: Vec<&'static str>,
+}
+
+/// 行尾异常的错因码（[`RgCompat::crlf_only`] 认这三个）。
+pub const LINE_ENDING_CODES: [&str; 3] = ["bare_lf", "lone_cr", "double_cr"];
+
+impl RgCompat {
+    /// 行尾是否**只有单 CRLF**（没有裸 LF / 孤立 CR / 双 CR）。
+    ///
+    /// 只回答「行尾」这一维：`crlf_only() == true` **不代表**可装载（可能还有圆弧
+    /// 或块形态问题）；反过来 `loadable == false` 也不一定是行尾问题。
+    pub fn crlf_only(&self) -> bool {
+        !self.codes.iter().any(|c| LINE_ENDING_CODES.contains(c))
+    }
+}
+
+/// 判定一份 **`.ls` 字节** 是否满足 RG 装载器的接受条件。
+///
+/// 这是兼容判定的**唯一实现**：CLI 的 `--require-rg-loadable`、`rg_loadable` 字段、
+/// 后续的 `rgx check` / MCP 工具都调它，别处不许另写一套。
+///
+/// 判据来自 2026-12-08 的真机实测（本机 ROBOGUIDE V9.40179 + 工位 `M4_R558_TEST`）：
+/// 用「已知能被装载器接受的文件」做对照，逐项替换后定位。证据见
+/// `docs/rg-accept-rules.md`。
+pub fn rg_compat_bytes(bytes: &[u8]) -> RgCompat {
+    // 旧入口：不知道文件名 ⇒ 「/PROG 名 == 文件名」这条不查（其余判据完全一致）。
+    rg_compat_bytes_named(bytes, None)
+}
+
+/// 同上，但**带上文件名（去扩展名）**，才能查「`/PROG` 名 == 文件名」。
+///
+/// 为什么需要这个名字：实测同一份字节内容，文件名叫 `RGXREF01.LS` 就注册、改名
+/// `RGXM11.LS` 就拒收（`Error occurred during load`）⇒ 这一条判据缺文件名就根本判不了。
+/// 调用方（`rgx diff-rg` 等）从实际写盘/待装载的文件名里取 stem 传进来；
+/// `None` ⇒ 这条不查（旧入口 [`rg_compat_bytes`] 的语义，向后兼容）。
+pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut codes: Vec<&'static str> = Vec::new();
+    // 原因与码必须同序同长地成对入账，否则「码→原因」映射会错位。
+    macro_rules! fail {
+        ($code:expr, $reason:expr) => {{
+            codes.push($code);
+            reasons.push($reason);
+        }};
+    }
+
+    // ① 行尾必须全是**单 CRLF**（规则 1）：LF 版控制器直接回 `Error occurred during load`。
+    //
+    // 三种异常要分得开（旧实现只数「`\n` 数 == `\r\n` 数」，对 `\r\r\n` 判不出来；
+    // 2026-12-08 探针实测过行尾双 CR：能解析、但装载行为异常）：
+    // - 裸 LF（`\n` 前面不是 `\r`）；
+    // - 孤立 CR（`\r` 后面不是 `\n`，典型是旧 Mac 行尾）；
+    // - 双 CR（`\r\r\n`，一行尾巴多一个 CR）。
+    // 三者互斥地数：`\r\n` 校成一双就被吞掉，不会被重复计账。
+    let mut crlf = 0usize;
+    let mut bare_lf = 0usize;
+    let mut lone_cr = 0usize;
+    let mut double_cr = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                crlf += 1;
+                i += 2;
+            }
+            b'\r' if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') => {
+                double_cr += 1;
+                i += 3;
+            }
+            b'\r' => {
+                lone_cr += 1;
+                i += 1;
+            }
+            b'\n' => {
+                bare_lf += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if bare_lf > 0 {
+        fail!(
+            "bare_lf",
+            format!(
+                "行尾混了裸 LF（{bare_lf} 处裸 LF、{crlf} 处 CRLF）：RG 装载器只收 CRLF，\
+                 LF 版直接回 Error occurred during load"
+            )
+        );
+    }
+    if lone_cr > 0 {
+        fail!(
+            "lone_cr",
+            format!(
+                "行尾有 {lone_cr} 处孤立 CR（`\\r` 后面不是 `\\n`）：装载器只认 `\\r\\n`，\
+                 孤立 CR 不是行尾 ⇒ 整文件会被当成一行读"
+            )
+        );
+    }
+    if double_cr > 0 {
+        fail!(
+            "double_cr",
+            format!(
+                "行尾有 {double_cr} 处双 CR（`\\r\\r\\n`）：能解析但装载行为异常\
+                 （2026-12-08 探针实测形态）⇒ 行尾只允许单个 `\\r\\n`"
+            )
+        );
+    }
+
+    let text = String::from_utf8_lossy(bytes);
+    // 行拆分：**CRLF / LF / 孤立 CR 都当行尾**。旧实现直接 `split("\r\n")`，遇裸 LF 会把
+    // 两行黏成一个 `&str` ⇒ `/MN`、`/POS` 与块尾 `};` 的逐行检测全漏报。
+    // 行尾**异常本身**由规则 ① 单独报（bare_lf / lone_cr / double_cr）；这里的逐行结构
+    // 检查必须照样切得开——否则行尾一坏，就会把「/ATTR 明明在」误报成「缺 /ATTR 段」
+    // （归因错，对拍时比漏报更误导）。行号仍按真实行算（先归一再切）。
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+
+    // ② `/PROG` 名 == 文件名去扩展名（规则 2）：同一份字节，改名即拒收。
+    if let Some(stem) = file_stem {
+        let prog = lines
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("/PROG"))
+            .map(|r| r.split_whitespace().next().unwrap_or(""));
+        match prog {
+            Some(name) if name.eq_ignore_ascii_case(stem) => {}
+            Some(name) if !name.is_empty() => fail!(
+                "prog_file_mismatch",
+                format!(
+                    "/PROG 名是 `{name}`、文件名是 `{stem}`：装载器要求两者相等\
+                     （实测同一份字节改文件名即拒收，Error occurred during load）"
+                )
+            ),
+            _ => fail!(
+                "prog_file_mismatch",
+                format!(
+                    "缺 /PROG 行（或名字为空），无法与文件名 `{stem}` 对齐：装载器要 \
+                     /PROG 名 == 文件名去扩展名"
+                )
+            ),
+        }
+    }
+
+    // ③ `/ATTR` 头字段必须齐（规则 3）：实测只写 3 个字段 ⇒ ASBN-009 + ASBN-092
+    //    （错误行号还落在 `/MN` 里，容易当成运动行的问题）。
+    match lines.iter().position(|l| l.trim() == "/ATTR") {
+        None => fail!(
+            "attr_incomplete",
+            "缺 /ATTR 头段：装载器回 ASBN-009 / ASBN-092（实测头字段不齐即拒收）".to_string()
+        ),
+        Some(start) => {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|l| l.trim().starts_with('/'))
+                .map(|o| start + 1 + o)
+                .unwrap_or(lines.len());
+            let attr = lines[start..end].join("\n");
+            let mut missing: Vec<&str> = Vec::new();
+            for field in ATTR_REQUIRED_FIELDS {
+                if !attr.contains(field) {
+                    missing.push(field);
+                }
+            }
+            if !missing.is_empty() {
+                fail!(
+                    "attr_incomplete",
+                    format!(
+                        "/ATTR 头缺字段：{}（实测头字段不齐 ⇒ ASBN-009 + ASBN-092）",
+                        missing.join("、")
+                    )
+                );
+            }
+            // `DEFAULT_GROUP` 的**值**也有硬要求：写 `1,1,*,*,*` 被拒（F99），必须是 `1,*,*,*,*`。
+            if let Some(line) = lines[start..end]
+                .iter()
+                .find(|l| l.contains("DEFAULT_GROUP"))
+            {
+                let value = line
+                    .split_once('=')
+                    .map(|(_, r)| r.trim().trim_end_matches(';').trim().to_string())
+                    .unwrap_or_default();
+                let norm = value.replace(' ', "");
+                if !norm.is_empty() && norm != "1,*,*,*,*" {
+                    fail!(
+                        "attr_incomplete",
+                        format!(
+                            "DEFAULT_GROUP 写成了 `{value}`：必须是 `1,*,*,*,*`\
+                             （实测写 1,1,*,*,* 被拒，F99）"
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    // ② /MN 里的运动行：圆弧（C）实测一律被拒。
+    let mut in_mn = false;
+    for (n, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with("/MN") {
+            in_mn = true;
+            continue;
+        }
+        if t.starts_with('/') {
+            in_mn = false;
+            continue;
+        }
+        if !in_mn {
+            continue;
+        }
+        // 形态： `   1:  J P[1] 100% FINE ;`
+        let Some(rest) = t.split_once(':').map(|(_, r)| r.trim()) else {
+            continue;
+        };
+        let mnemonic = rest.split_whitespace().next().unwrap_or("");
+        if mnemonic == "C" {
+            fail!(
+                "arc_c",
+                format!(
+                    "第 {} 行是圆弧（C）指令：ROBOGUIDE 的 ASCII .LS 装载器实测拒收 \
+                     （2026-12-08 实测：ASBN-009/ASBN-092/ASBN-002，连「已知能编译」的骨架加弧也挂）\
+                     ⇒ 这份 .ls 装不进控制器；圆弧必须走原生 .TP 或展开为 L 序列。",
+                    n + 1
+                )
+            );
+            break;
+        }
+    }
+
+    // ④–⑥ /POS 块形态（逐块 + **逐行**）：
+    //    规则 5 关节块带 CONFIG ⇒ ASBN-082；关节块每个 J 必须独占一行（规则 4，一行多 J
+    //    ⇒ ASBN-092 未定义指令）；`GP2:` 外部轴写法非标准形（规则 5/§4）⇒ 拒；
+    //    `UT : 0` ⇒ ASBN-022 坑（规则 6）。笛卡尔块缺 CONFIG 保留保守判定（见下）。
+    let mut in_block = false;
+    let mut label = String::from("?");
+    let mut buf = String::new();
+    let mut gp2_blocks: Vec<String> = Vec::new();
+    let mut ut_zero_blocks: Vec<String> = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("P[") {
+            // 编号截取：`P[1]{` 与带注释的 `P[1:"HOME"]{` 都要认。
+            // 旧实现直接 `parse::<u32>()`，遇注释得 None ⇒ **整块跳过检查**（漏报）。
+            in_block = true;
+            label = pos_label(rest);
+            buf.clear();
+        }
+        if !in_block {
+            continue;
+        }
+        buf.push_str(line);
+        buf.push('\n');
+
+        // 规则 4：一行多个 J ⇒ 装载器把它读成未定义指令（ASBN-092）。
+        let j_count = count_joint_assignments(t);
+        if j_count > 1 {
+            fail!(
+                "joint_multi_per_line",
+                format!(
+                    "P[{label}] 第 {} 行一行写了 {j_count} 个 J：装载器读成未定义指令（ASBN-092）\
+                     ⇒ 每个 J 必须独占一行",
+                    n + 1
+                )
+            );
+        }
+        // 规则 5（§4）：`GP2:` 是外部轴写法，不是 RG 的 ASCII 标准形，实测拒收。
+        if t.contains("GP2") {
+            gp2_blocks.push(label.clone());
+        }
+        // 规则 6：`UT : 0` 是 ASBN-022 坑；UT 必须 ≥ 1。
+        if ut_value(t) == Some(0) {
+            ut_zero_blocks.push(label.clone());
+        }
+
+        if t == "};" {
+            let has_j = buf.contains("J1 =");
+            let has_xyz = buf.contains("X =");
+            let has_cfg = buf.contains("CONFIG");
+            if has_j && has_cfg {
+                fail!(
+                    "joint_config",
+                    format!("P[{label}] 是关节位置块却带 CONFIG：RG 装载器回 ASBN-082（语法错）")
+                );
+            }
+            if has_xyz && !has_cfg {
+                // ⚠ 保守判定：planner 认为可能是假拒，但**尚无 RG 实测** ⇒ 按 R9
+                //   「不出产装不进去的文件」先保留硬拒，等采集机实测后再改。
+                fail!(
+                    "cartesian_no_config",
+                    format!(
+                        "P[{label}] 是笛卡尔位置块但没有 CONFIG：RG 会按默认位姿装载，\
+                         与预期可能不一致"
+                    )
+                );
+            }
+            in_block = false;
+        }
+    }
+    // 外部轴 / UT=0 聚合到一条原因里（否则一份程序会被同一现象刷屏）。
+    if !gp2_blocks.is_empty() {
+        fail!(
+            "gp2_unsupported",
+            format!(
+                "{} 里出现 GP2（外部轴）：那不是 RG 的 ASCII 标准形，实测拒收（ASBN-092/009）",
+                index_list(&gp2_blocks)
+            )
+        );
+    }
+    if !ut_zero_blocks.is_empty() {
+        fail!(
+            "ut_zero",
+            format!(
+                "{} 的位置块写了 `UT : 0`：这是 ASBN-022 坑，UT 必须 ≥ 1",
+                index_list(&ut_zero_blocks)
+            )
+        );
+    }
+
+    RgCompat {
+        loadable: reasons.is_empty(),
+        reasons,
+        codes,
+    }
+}
+
+/// `/ATTR` 头的必需字段（`docs/rg-accept-rules.md` §2 的实测形态）。
+const ATTR_REQUIRED_FIELDS: [&str; 13] = [
+    "OWNER",
+    "COMMENT",
+    "PROG_SIZE",
+    "CREATE",
+    "MODIFIED",
+    "FILE_NAME",
+    "VERSION",
+    "LINE_COUNT",
+    "MEMORY_SIZE",
+    "PROTECT",
+    "TCD:",
+    "DEFAULT_GROUP",
+    "CONTROL_CODE",
+];
+
+/// 从 `P[` 之后的文本取块编号：`1]{` / `1:\"HOME\"]{` ⇒ `1`；取不出来给 `?`（不静默跳过）。
+fn pos_label(rest: &str) -> String {
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if num.is_empty() { "?".to_string() } else { num }
+}
+
+/// 一行里有几个 `J<n> =` 形式的关节赋值（缩进/空白不敏感；不算 `J P[1]` 这种指令）。
+fn count_joint_assignments(line: &str) -> usize {
+    let b = line.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let starts_word = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        if b[i] == b'J' && starts_word {
+            let digits_from = i + 1;
+            let mut j = digits_from;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+                k += 1;
+            }
+            if j > digits_from && k < b.len() && b[k] == b'=' {
+                count += 1;
+                i = k;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+/// 一行里的 `UT` 值（`UT : 3,` / `UT: 0`）；找不到就 `None`。
+fn ut_value(line: &str) -> Option<i64> {
+    let mut from = 0usize;
+    while let Some(pos) = line[from..].find("UT") {
+        let abs = from + pos;
+        if let Some(rest) = line[abs + 2..].trim_start().strip_prefix(':') {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                return digits.parse::<i64>().ok();
+            }
+        }
+        from = abs + 2;
+    }
+    None
+}
+
+/// 把重复的块编号去重后写成 `P[1]、P[2]`（超过 5 个折叠成「等 N 个」）。
+fn index_list(labels: &[String]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for l in labels {
+        if !seen.contains(&l.as_str()) {
+            seen.push(l.as_str());
+        }
+    }
+    let shown = seen
+        .iter()
+        .take(5)
+        .map(|l| format!("P[{l}]"))
+        .collect::<Vec<_>>()
+        .join("、");
+    if seen.len() > 5 {
+        format!("{shown} 等 {} 个位置块", seen.len())
+    } else {
+        shown
+    }
 }
 
 /// PR 灌入表（`.va` 文本）。**判据：产物必须能被 [`crate::va::parse_table_text`] 读回**。

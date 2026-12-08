@@ -17,6 +17,33 @@ fn fx(name: &str) -> String {
     fixture(name).to_string_lossy().replace('\\', "/")
 }
 
+/// 跑一次 `--json` 并**按字段解析**后返回（不比字节：键序不保证稳定）。
+fn rgx_json(args: &[&str]) -> (i32, serde_json::Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(args)
+        .output()
+        .expect("rgx binary must run");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    match serde_json::from_str(&stdout) {
+        Ok(v) => (code, v),
+        Err(e) => panic!(
+            "--json 必须输出单个 JSON 文档：{e}\nstdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+/// 从 `sections` 数组里按 `key` 取一段（缺段直接失败，不静默当空）。
+fn section<'a>(v: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    let arr = v["sections"]
+        .as_array()
+        .unwrap_or_else(|| panic!("sections 必须是数组：{v}"));
+    arr.iter()
+        .find(|s| s["key"] == key)
+        .unwrap_or_else(|| panic!("sections 里缺 {key}：{v}"))
+}
+
 fn rgx(args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
         .args(args)
@@ -168,6 +195,113 @@ fn tool_collision_count_matches_plan_same_criteria() {
         "plan 与 check 的碰撞数不一致：\nplan={plan}\ncheck={check}"
     );
     assert!(plan_n > 0, "近箱应报碰撞");
+}
+
+/// 逐段可比的体检输出（验收口径 C1 的前置）：缺输入的段必须是 `SKIPPED` + 非空 `reason`，
+/// 且段名要能对上既有口径——否则 RG 现场报告只能整体对，没法逐段对。
+#[test]
+fn json_sections_give_per_section_status_and_reason() {
+    let (code, v) = rgx_json(&[
+        "check",
+        &fx("program_synth.ls"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 3, "缺输入必须 exit 3（INCOMPLETE）：\n{v}");
+
+    // 段集合/顺序固定：段名沿用既有中文口径，`key` 沿用既有 JSON 键
+    let keys: Vec<&str> = v["sections"]
+        .as_array()
+        .expect("sections 必须是数组")
+        .iter()
+        .map(|s| s["key"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(keys, ["reach", "self_collision", "tool_collision"], "{v}");
+    let names: Vec<&str> = v["sections"]
+        .as_array()
+        .expect("sections 必须是数组")
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(names, ["可达性", "本体碰撞", "刀尖碰撞"], "{v}");
+
+    // 缺 mesh/障碍物 ⇒ 这两段只能是 SKIPPED，且 reason 必须说清缺什么（不许空、不许写 PASS）
+    for (key, needle) in [
+        ("self_collision", "robot-mesh"),
+        ("tool_collision", "obstacle"),
+    ] {
+        let s = section(&v, key);
+        assert_eq!(s["status"], "SKIPPED", "{key} 缺输入必须 SKIPPED：{v}");
+        let reason = s["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(needle),
+            "{key} 的 reason 必须点明缺什么（期望含 {needle}）：{reason}"
+        );
+    }
+
+    // 真正跑过且通过的段：status=PASS、reason 留空（正常通过不必解释）
+    let reach = section(&v, "reach");
+    assert_eq!(reach["status"], "PASS", "{v}");
+    assert!(reach["reason"].is_null(), "通过段不该带原因：{v}");
+
+    // 原有明细字段只换位置（进 `detail`），不许丢
+    assert!(
+        reach["detail"]["ok"].as_u64().is_some(),
+        "reach.detail 必须保留 ok：{v}"
+    );
+
+    // 名字表与 sections 不许互相矛盾（同一判据只有一份实现）
+    let skipped: Vec<&str> = v["skipped_sections"]
+        .as_array()
+        .expect("skipped_sections")
+        .iter()
+        .map(|n| n.as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(skipped, ["本体碰撞", "刀尖碰撞"], "{v}");
+}
+
+/// 失败段同样要能逐段对：`status=FAIL` + `reason` 带量化原因，且**不许**被写成 skipped。
+#[test]
+fn json_sections_report_failure_with_reason() {
+    let (code, v) = rgx_json(&[
+        "check",
+        &fx("program_synth.ls"),
+        "--model",
+        &fx("synth6-3d.def"),
+        "--obstacle",
+        &fx("obstacle_box_synth.json"),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "近箱必须 exit 1（FAIL）：\n{v}");
+
+    let tool = section(&v, "tool_collision");
+    assert_eq!(tool["status"], "FAIL", "{v}");
+    let n = tool["detail"]["violation_count"]
+        .as_u64()
+        .expect("violation_count");
+    let reason = tool["reason"].as_str().unwrap_or("");
+    assert!(n > 0, "近箱应有碰撞：{v}");
+    assert!(
+        reason.contains("撞到障碍物") && reason.contains(&n.to_string()),
+        "reason 必须带量化原因（碰撞数 {n}）：{reason}"
+    );
+
+    // 没给 mesh 的本体碰撞依然是 SKIPPED + 非空原因（没查 ≠ 查过了没事）
+    let self_sec = section(&v, "self_collision");
+    assert_eq!(self_sec["status"], "SKIPPED", "{v}");
+    assert!(
+        !self_sec["reason"].as_str().unwrap_or("").is_empty(),
+        "SKIPPED 段不许留空原因：{v}"
+    );
+
+    let failed: Vec<&str> = v["failed_sections"]
+        .as_array()
+        .expect("failed_sections")
+        .iter()
+        .map(|n| n.as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(failed, ["刀尖碰撞"], "{v}");
 }
 
 /// 夹具必须在库里（SOP §11.5：夹具不入库 = 门禁在别人机器上跑不起来）。
