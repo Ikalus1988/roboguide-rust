@@ -27,7 +27,9 @@ MOVES="$REPO/tests/fixtures/moves_synth.json"
 DEFAULT_MODELS="R2000iC_210F R2000iC_270F R2000iC_270R M-900iB_280 M-900iB_360 M-900iB_400L M-900iB_330L"
 
 if [[ "${1:-}" == "--all" ]]; then
-  MODELS="$($BIN kin models | awk '{print $1}' | sed 's/-3d$//')"
+  # `kin models` 末尾还有一行 "<n>/<n> defs shown (library: …)"，不是机型：
+  # 只认首列以 -3d 结尾的行，否则会把摘要行当成机型名去跑（2026-12-08 实测踩到）。
+  MODELS="$($BIN kin models | awk '$1 ~ /-3d$/ {print $1}' | sed 's/-3d$//')"
 else
   MODELS="${MODELS:-$DEFAULT_MODELS}"
 fi
@@ -35,6 +37,20 @@ fi
 pass=0; fail=0; skip=0
 printf '%-18s %-4s %-4s %-6s %-6s %s\n' MODEL FK IK REACH TRAJ VERDICT
 for m in $MODELS; do
+  # 判据只对 6 轴机型成立：先问 def 自报的 joints=N（`kin models <m>` 首行）。
+  # 非 6 轴（4 轴码垛 / 7 轴 / SCARA / 变位机）⇒ SKIP 并写明原因，不算 PASS 也不算 FAIL；
+  # def 解析不出来（例如 DH 参数化的 def 没有 <UnitLink>）⇒ 真 FAIL(def)。
+  info="$($BIN kin models "$m" 2>&1 | head -1)"
+  joints="$(sed -n 's/.*joints=\([0-9][0-9]*\).*/\1/p' <<<"$info")"
+  if [[ -z "$joints" ]]; then
+    printf '%-18s %-4s %-4s %-6s %-6s %s\n' "$m" "-" "-" "-" "-" "FAIL(def:不可解析)"
+    fail=$((fail+1)); continue
+  fi
+  if [[ "$joints" != "6" ]]; then
+    printf '%-18s %-4s %-4s %-6s %-6s %s\n' "$m" "-" "-" "-" "-" "SKIP(non-6axis:$joints)"
+    skip=$((skip+1)); continue
+  fi
+
   fk="$($BIN kin fk "$m" --j 10,20,30,40,50,60 2>&1)"
   if ! grep -q '^tcp' <<<"$fk"; then
     printf '%-18s %-4s %-4s %-6s %-6s %s\n' "$m" "-" "-" "-" "-" "FAIL(fk)"
@@ -77,5 +93,6 @@ done
 
 echo
 echo "MODEL SMOKE: pass=$pass fail=$fail skip=$skip"
+[[ "$skip" -gt 0 ]] && echo "（SKIP = 非 6 轴机型 / 判据不适用，既不算 PASS 也不算 FAIL）"
 [[ "$fail" -eq 0 ]] || { echo "FAILED - 有常见机型连基本功能都不齐" >&2; exit 1; }
 echo "OK - 常见机型 FK/IK/可达/运动 四项齐全"
