@@ -206,21 +206,74 @@ fn 用法或读文件错退出_2() {
     assert!(stdout.is_empty(), "读不到文件不许打半份结论：{stdout}");
 }
 
+/// 旧版导出形态（头字段不全 + 含弧 + 程序名与文件名不一致）：判装不进，不搜具体条数。
+///
+/// ⚠ **不读仓内夹具**：`tests/fixtures/program_synth.ls` 的行尾取决**检出状态**
+/// （早于 `.gitattributes` 的老检出是 CRLF，`core.autocrlf=true` 下 git 不会重写），
+/// 拿它当「这是 LF 形态」的证据会在另一些 worktree 假红。行尾变体由本测试自己写。
 #[test]
-fn 对仓内现有夹具给出结论而不是崩() {
-    // tests/fixtures/program_synth.ls 是 LF + 头字段不全 + 含弧的真实形态：
-    // 这条只要求「能给出结论且判为装不进」，不锁具体条数（夹具改了就跟着变）。
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/program_synth.ls");
+fn 旧版导出形态_lf_判为装不进() {
+    // 显式 `\n`：不依赖任何外部文件的行尾。
+    let body = valid_ls("RGX_SYNTH")
+        .replace("\r\n", "\n")
+        .replace(
+            "   1:  J P[1] 100% FINE    ;\n",
+            "   1:  J P[1] 100% FINE    ;\n   2:  C P[1] 100mm/sec FINE    ;\n",
+        )
+        .replace("PROG_SIZE\t= 0;\n", "");
+    let path = write_ls("legacy_lf", "program_synth.LS", &body);
     let (code, v) = compat_json(&["compat", "ls", &path.to_string_lossy(), "--json"]);
-    assert_eq!(code, 1, "夹具含圆弧+裸 LF，必须判装不进：{v}");
-    assert_eq!(v["loadable"], serde_json::json!(false), "{v}");
+    assert_eq!(code, 1, "含弧 + 裸 LF + 头字段不全：必须装不进：{v}");
+    let codes = v["codes"].as_array().expect("codes");
+    for want in ["arc_c", "bare_lf", "attr_incomplete", "prog_file_mismatch"] {
+        assert!(codes.iter().any(|c| c == want), "应点名 {want}：{codes:?}");
+    }
+    assert_eq!(v["crlf_only"], serde_json::json!(false), "{v}");
+}
+
+/// 同一份内容换成 CRLF 后，行尾规则不应再报（其余问题照旧）：
+/// 这条钉死「行尾判定看字节，不看检出状态」。
+#[test]
+fn 同一份内容换成_crlf_就不报行尾异常() {
+    let lf = valid_ls("RGXLF002").replace("\r\n", "\n").replace(
+        "   1:  J P[1] 100% FINE    ;\n",
+        "   1:  J P[1] 100% FINE    ;\n   2:  C P[1] 100mm/sec FINE    ;\n",
+    );
+    let lf_path = write_ls("eol_switch", "RGXLF002.LS", &lf);
+    let crlf_path = write_ls("eol_switch_crlf", "RGXLF002.LS", &lf.replace('\n', "\r\n"));
+    let (_, lf_v) = compat_json(&["compat", "ls", &lf_path.to_string_lossy(), "--json"]);
+    let (code, crlf_v) = compat_json(&["compat", "ls", &crlf_path.to_string_lossy(), "--json"]);
+    assert_eq!(code, 1, "还有圆弧，仍然装不进：{crlf_v}");
+    assert_eq!(crlf_v["crlf_only"], serde_json::json!(true), "{crlf_v}");
+    let codes = crlf_v["codes"].as_array().expect("codes");
+    assert!(
+        !codes.iter().any(|c| c == "bare_lf"),
+        "CRLF 版不该报裸 LF：{codes:?}"
+    );
+    // 两者唯一的差别就该是行尾那一类
+    assert_eq!(lf_v["loadable"], crlf_v["loadable"], "{crlf_v}");
+    assert!(codes.iter().any(|c| c == "arc_c"), "{codes:?}");
+}
+
+/// 仓内那份真夹具也要能用 —— 但**先归一化再抄到临时目录**，不拿检出状态当判据。
+///
+/// 为什么要抄：同一份文件在不同 worktree 里可能是 LF 或 CRLF（检出时代不同、
+/// `core.autocrlf` 不同），直接读仓内路径会让「该不该报 bare_lf」变成碰运气。
+#[test]
+fn 仓内夹具归一化后仍能给出结论() {
+    let repo =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/program_synth.ls");
+    let raw = std::fs::read(&repo).expect("读仓内夹具");
+    // 归一：CRLF → LF（无论检出是什么形态，我这里都得到同一份字节）。
+    let normalized = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+    let path = write_ls("repo_normalized", "RGX_SYNTH.LS", &normalized);
+    let (code, v) = compat_json(&["compat", "ls", &path.to_string_lossy(), "--json"]);
+    assert_eq!(code, 1, "归一化后仍是「头字段不全 + 含弧」：{v}");
     let codes = v["codes"].as_array().expect("codes");
     assert!(
         codes.iter().any(|c| c == "arc_c") && codes.iter().any(|c| c == "bare_lf"),
-        "至少要点名圆弧与裸 LF：{v}"
+        "归一化成 LF 后应点名圆弧与裸 LF：{codes:?}"
     );
-    assert_eq!(v["crlf_only"], serde_json::json!(false), "{v}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
