@@ -869,3 +869,27 @@ print('new_errall:', out['new_errall'])
 2. `p1b_check_epos.json` 或 `p1c_motion_probe.json`（6 点标尺实测结果与错误码/报警原文，含止损原因若失败）；
 3. `p2b_com_scan.json` + `p2a_after.csv` / `p2a_logfile_delta.txt`（碰撞 COM 扫描与磁盘差分证据，含 GUI 设置截图/原文）；
 4. **最终裁决一行**：明确归入 §3 的 **情形 A / B / C / D**，作为更新 `docs/rg-diff-protocol.md` §3 与 `docs/requirements.md` v13 的唯一依据。
+
+---
+
+## 附：P1-B 实测进展（2026-12-08，Lead 亲跑）
+
+工具链：`ktrans.exe` 在 `D:\program\fanuc roboguide\WinOLPC\bin\ktrans.exe`（V9.40-1，默认版本），
+`KTRANS <file.kl>` 可直接编译出 p-code（实录：`*** Translation successful, 180 bytes of p-code generated ***`）。
+每次编译都有明确行号与错误类型，试错成本约 1–2 秒。
+
+**已确认可用的内置过程/函数**（逐条由编译器实校，不是从文档抄的）：
+
+| KAREL 写法 | 结论 |
+|---|---|
+| `jp : JOINTPOS` | 类型存在（`JOINT_POSITION` 不是合法类型名——首轮踩过） |
+| `jp = CURJPOS(0, 0, 1)` | ✅ 编译通过：`CURJPOS(axs_lim_mask, ovr_trv_mask, group_no)` **返回 JOINTPOS** |
+| `CNV_REL_JPOS(arr, jp, status)` | ✅ 编译通过：**过程**，`arr : ARRAY[6] OF REAL` → `jp`，`status` 出参 |
+| `ib = J_IN_RANGE(jp, 1)` | ✅ 编译通过：**返回 BOOLEAN**，`(jpos, group_no)` ⇒ 可直接用控制器自己的限位判定交叉校验 P1-A 的限位表 |
+| `CHECK_EPOS(ep, uframe, utool, ?, group_no)` | ⚠ **存在**（编译器确认它是过程，不是函数），但 5 个参数里还有 1 个类型未对上（`ep : XYZWPR` 的首参通过，第 4 参报 `argument data type does not match`） |
+
+**结论（诚实版）**：
+- 「零运动 + 控制器自己判」这条路**是真的**，不是幻想——`J_IN_RANGE` 已经能直接用来验证限位表；
+- **`CHECK_EPOS` 是拿到 RG 侧笛卡尔可达性判定的正确入口**，现在只差一个参数类型签名；
+  下一步要么查 FANUC KAREL 手册（`CHECK_EPOS` 的参数表），要么继续二分试错（编译器报错已经收敛到 1 个参数）。
+- 当前**尚未**产出「RG 侧可达性判定」数据，C1 不能据此宣称任何东西。
