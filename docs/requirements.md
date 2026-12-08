@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v10，2026-12-08）
+## 一、产品定义（v11，2026-12-08）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -170,7 +170,7 @@
 1. **R8：生成的 `.ls` 必须能被 RG 装载器接受** —— 不是「像 `.ls`」，是**实测能 COPY 进 MD: 并注册**。
    判据真源：**[`docs/rg-accept-rules.md`](rg-accept-rules.md)**（每条规则带实测证据）；
    代码真源：`rgx_fmt::emit::rg_compat_bytes()`（唯一实现）；回归测试：`crates/rgx-cli/tests/rg_compat.rs`。
-2. **R9：不能产出 RG 装不进去的文件** —— 装载器拒收的形态（当前已知：**圆弧 `C`**）
+2. **R9：不能产出 RG 装不进去的文件** —— 装载器拒收的形态（实测硬规则见 [`docs/rg-accept-rules.md`](rg-accept-rules.md) §1，含 **圆弧 `C`** 与 **缺 `CONFIG` 的笛卡尔块**等 7 条）
    必须在产物里**机器可判**：`rgx emit ls --json` 的 `rg_loadable` 字段 + `warn[]`；
    加 `--require-rg-loadable` 则**落盘前直接拒绝**（退出码非 0、不留文件）。
 
@@ -181,8 +181,15 @@
 
 - **对拍工具（`rgx diff-rg`）**：`crates/rgx-cli/src/diff_rg.rs`（commits `9f5ce13`、`d4d367d`、`e8b9f1b`）。两层口径：`fields` 比对两侧共有的字段并决定 `verdict`；`gaps` 单列「rgx 有、RG 报告无」的未比对项。只要 `gaps` 非空，`fully_compared` 恒为 `false`（＝C1 未闭合）。
 - **四态退出码（对齐 `rgx check`）**：`0` ＝`fields` 全一致**且** `fully_compared == true`（C1 真闭合）/ `1` 有不一致 / `2` 用法或输入错 / `3` 无不一致但有待对拍或 `gaps` 非空（C1 未闭合）。**只看退出码的 CI 不得把 `3` 当成功**。
-- **协议真源**：[`docs/rg-diff-protocol.md`](rg-diff-protocol.md)（commits `c0300ee`、`37e84fc`）冻结 RG 报告最小 schema（§1）、三态覆盖矩阵与退出码（§2）、C1 闭合清单（§3）、C2/C3 入口草案（§4）、`diff_rg.rs` 口径审计（§5）与 `check --json` 段级契约（§6）。
+- **协议真源**：[`docs/rg-diff-protocol.md`](rg-diff-protocol.md)（commits `c0300ee`、`37e84fc`、`a0cb40a`、`5259d6a`）冻结 RG 报告最小 schema（§1）、**五态**覆盖矩阵与**凭据排他性**（§2）、C1 闭合清单（§3）、C2/C3 入口草案（§4）、`diff_rg.rs` 口径审计（§5）与 `check --json` 段级契约（§6）。
 - **`rgx check --json` 破坏性契约变更**：`sections` 由「按段命名的对象」改为有序数组 `[{"key","name","status","reason","detail"}]`，`failed_sections` / `skipped_sections` 改由 `sections[]` 单源派生（commit `e0b2f40`）；旧路径 `sections.reach.status` 失效——经复核**仓内无破坏性消费面**（`mcp.rs` / `scripts/**` 不读它；`validate_chunk.rs` 的 `sections` 是独立结构）。
+
+**⇒ 第二轮真机实测与误拒修复（PR #27，2026-12-08 v11，见 `docs/handoff-2026-12-08.md` §4.2）**：
+
+- **`Lines` 口径实测闭合**：`SHOW PROG` 的 `Lines: N` = `/MN` 语句数且**含 `END ;`**（2 运动+`END ;` ⇒ `3`；3 运动 ⇒ `3`）；`rgx diff-rg` 已将 `registered_lines` 纳入 `fields`（commit `a0cb40a`）。
+- **规则 7 实证化 + 标尺订正**：`R2NOCFG1.LS`（删去笛卡尔 `CONFIG`）实测被拒（`ASBN-009 on line 53, column 9` + `ASBN-082`）⇒ 写入 [`docs/rg-accept-rules.md`](rg-accept-rules.md) §1 规则 7；`T2MOT.LS`（`GP2`）实测报 **`ASBN-038 Invalid group number`**（订正此前误记的 `ASBN-092`）；未实测的 `UT : 0`（`ASBN-022`）仅留 §1 前注与 §6，**不写「实测」**。
+- **凭据排他性上限**：`ASBN-082` 被两类错共享 ⇒ 排他凭据为空集，拒收理由最多到 `coarse`（退出码 `3`，边界见 §1.12）。
+- **误拒修复与独立入口**：修复 `rg_compat_bytes()` 三处会误拒合法 `.ls` 的判据（`COMMENT` 含 `DEFAULT_GROUP` / `ut_value` 词边界与注释首行 / `has_j` 空白与 `} ;` 块尾，commits `a423a64`/`5259d6a`），补齐双 CR/孤立 CR 判定（`4d69b02`），并新增独立入口 `rgx compat ls`（单份）与 `rgx compat scan <dir>`（批扫）。
 
 **⚠ 边界（不许夸大）**：上面证的是**装载器接受**，**不是「程序能跑」**。
 ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍需原生 `.TP`（本阶段尚无 `.TP` 写入路径）。
@@ -193,6 +200,8 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 - **ASCII 注册的程序 `RUN` 即 ABORTED** ⇒ 生成的 `.ls` 顶格是「可编译 + 可注册 + 可离线校验」，**不是「机器人能直接跑」**。
 - 「与 RG 一致」指**结论一致**，不等于**渲染一致**：软光栅出图 ≠ 真窗口渲染（无材质/阴影/抗锯齿）。
   ⇒ **一致性判据走数字（C1–C6），不走出图截图的比对**。
+
+- **拒收理由对拍当前上限为「粗粒度吻合（`coarse`）」**：2026-12-08 第二轮实测证实 `ASBN-082` 被「关节块带 `CONFIG`」与「笛卡尔缺 `CONFIG`」共享、`ASBN-092/009/002/008` 本身即多因共享、`UT : 0`（`ASBN-022`）本轮未测 ⇒ **在单凭 ASBN 子串匹配的当前形态下，排他凭据为空集**（[`docs/rg-diff-protocol.md`](rg-diff-protocol.md) §2.4）。⇒ 双方都判拒收时，`rgx diff-rg` 的拒收理由最多只能到 `coarse`（退出码 `3`），**不许宣称「已确认同因」**；突破该上限须依赖排他 ASBN 实测，或结合 `ASBN-009 on line N` 行号落区的联合凭据判据。
 
 ### 1.13 待用户拍板区（Q1–Q2 已答；Q3 待签许可边界；Q4 仍待答）
 
@@ -268,6 +277,7 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v8** | 2026-12-08 | **Mac 发版暂缓**（用户原话：「Mac 发版暂缓，后期再考虑」）：§1.9 明确 Mac 独立发版**不再是本阶段主线**（issue #18 的 Mac 发版面整体后移）；Mac 线只保留**跨平台编译不坏**（`macos-portability` job 继续跑），不做 UI 适配/不打 Mac 包；「Mac 是否随包带编译组件」随 Mac 发版一并暂缓 ⇒ **本阶段只剩一条线：Windows 主力版 + 与 RG 对拍**（§1.11 的 C1/C2/C3） | 用户把 Mac 独立发版整体后移，本轮资源集中到 Windows 与「与 RG 一致」的验证上 | 用户原话 |
 | **v9** | 2026-12-08 | **C1 打通「rgx 产出 → RG 装载器接受」前半段**（真机实测，非推断）：本机 ROBOGUIDE V9.40179 + 工位 `M4_R558_TEST` 上，`rgx emit ls` 产出的 J/L 程序 **COPY 成功、`SHOW PROG` 回 registered（Lines: 2）**；同时实测**圆弧 `C` 被装载器拒收**（ASBN-092）。⇒ 新增 **§1.15** 与两条要求：**R8**（生成的 `.ls` 必须实测能被 RG 装载器接受）、**R9**（不能产出 RG 装不进去的文件 ⇒ `rg_loadable` 字段 + `--require-rg-loadable` 落盘前拒绝）；**新增** [`docs/rg-accept-rules.md`](rg-accept-rules.md) 作为接受规则真源（含每条规则的实测证据）；**订正** `emit ls` notes 里「可编译+可注册」的说法（J/L 成立、圆弧不成立） | 用户定的验收口径「与 RG 一致」第一次落到**真机实测**上：不是写代码自称合规，而是把产物投给 RG 看它收不收 | 真机实测记录（COPY/SHOW PROG 回执 + logfile ASBN 码） |
 | **v10** | 2026-12-08 | **C1 后半段对拍工具、协议真源与 `check --json` 段级契约落地（C1 仍未闭合）**：① 落地 `rgx diff-rg`（commits `9f5ce13`/`d4d367d`/`e8b9f1b`）：两层口径（`fields` 决定 `verdict`，`gaps` 单列未比对项）+ 四态退出码对齐 `rgx check`（`0` 全一致且 `fully_compared`；`1` 不一致；`2` 用法错；`3` 待对拍或有缺口即未闭合）；`--check` 读逐段明细并在程序名对不上时拒混比（退 2）；`fully_compared` 在 RG 报告补齐体检分项前恒为 `false`。② 新增对拍协议真源 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md)（commits `c0300ee`/`37e84fc`）：RG 报告最小 schema、三态覆盖矩阵与退出码、C1 闭合清单、C2/C3 入口草案、`diff_rg.rs` 口径审计、`check --json` 段级契约。③ **破坏性 JSON 契约变更**：`rgx check --json`（及同源 MCP `check_program`）的 `sections` 由对象改为有序数组 `[{key,name,status,reason,detail}]`，`failed_sections`/`skipped_sections` 改由 `sections[]` 单源派生（commit `e0b2f40`）；旧路径 `sections.reach.status` 失效——经复核**仓内无破坏性消费面**。④ `rg_compat_bytes()` 补齐已实测装载器硬规则（`/PROG`名=文件名、`/ATTR` 字段齐、关节块每 J 一行、`GP2:`、`UT:0`）+ 结构化错因码 `codes[]` | 把 C1 后半段从口头目标落成**机器可判工具与单一协议真源**，并用退出码 `3` + `fully_compared=false` 封死「用局部覆盖冒充 C1 闭合」的漏洞；同时统一段级对拍的 JSON 契约 | 本轮提交 `9f5ce13`/`d4d367d`/`c0300ee`/`37e84fc`/`e0b2f40`/`e8b9f1b` + Lead 消费面复核 |
+| **v11** | 2026-12-08 | **C1 第二轮真机实测落卷、规则 7 实证化与 `rg_compat` 三处误拒修复（PR #27，C1 仍未闭合）**：① **实测 `Lines` 口径**（`/MN` 语句数，**`END ;` 也计入**：2 运动+`END ;` ⇒ `3`；3 运动 ⇒ `3`），`registered_lines` 升格进 `diff-rg` 的 `fields`（`a0cb40a`）；② **规则 7（笛卡尔块必须带 `CONFIG`）实测确认**（`R2NOCFG1.LS` 拒收：`ASBN-009 on line 53, column 9` + `ASBN-082`），不再是保守猜测；未实测的 `UT : 0` 标「历史记录」不写「实测」；③ **标尺订正**：`T3A` 注册（`Lines: 2`）、`REFTEST` 报 `ASBN-082`、**`T2MOT` 报 `ASBN-038 Invalid group number`**（订正误记的 `ASBN-092`）；④ **新增能力边界（§1.12）**：`ASBN-082` 被两类错共享 ⇒ 排他凭据为空集 ⇒ 拒收理由最多 `coarse`（退出码 `3`），不许读成「同因已确认」；⑤ **修复 `rg_compat_bytes()` 三处会误拒合法文件的判据**（`COMMENT` 含 `DEFAULT_GROUP` / `ut_value` 无词边界与点位注释首行 / `has_j` 空白敏感与 `} ;` 块尾，`a423a64`/`5259d6a`），并新增 `rgx compat ls` 与 `rgx compat scan <dir>` | 用第二轮真机回执把「猜测 / 待实测」逐条钉成实证或诚实降级，并消除离线判据对合法 `.ls` 的误拒 | 第二轮真机实测（`docs/handoff-2026-12-08.md` §4.2）+ PR #27 提交 `1b9a036`/`4d69b02`/`a0cb40a`/`a423a64`/`5259d6a` |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 
