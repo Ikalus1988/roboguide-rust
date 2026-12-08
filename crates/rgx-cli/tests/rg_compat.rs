@@ -384,6 +384,12 @@ fn gp2外部轴块被拒() {
         "原因要点名是哪个位置块：{:?}",
         c.reasons
     );
+    // 2026-12-08 真机实测：GP2 的主码是 ASBN-038 Invalid group number（不是 092）。
+    let r = c.reasons.join(" ");
+    assert!(
+        r.contains("ASBN-038") && r.contains("Invalid group number"),
+        "要写实测得到的码：{r}"
+    );
 }
 
 /// 规则 6：`UT : 0` 是 ASBN-022 坑，UT 必须 ≥ 1。
@@ -394,6 +400,12 @@ fn ut为零被拒() {
     assert!(!c.loadable);
     assert_eq!(c.codes, vec!["ut_zero"], "{:?}", c.reasons);
     assert!(c.reasons.join(" ").contains("UT : 0"), "{:?}", c.reasons);
+    // ASBN-022 是历史记录而非本轮实测 ⇒ 理由里必须自己标「待实测验证」，不许冒充实测。
+    assert!(
+        c.reasons.join(" ").contains("待实测验证"),
+        "ASBN-022 未实测，理由要标清：{:?}",
+        c.reasons
+    );
 }
 
 /// 规则 1：裸 LF 判不可装载。
@@ -443,13 +455,19 @@ fn 带注释的编号块也照查_config() {
     );
 }
 
-/// 笛卡尔块缺 `CONFIG`：**保留保守硬拒**（planner 认为可能是假拒，但尚无 RG 实测；
-/// 按 R9「不出产装不进去的文件」先硬拒）——这条测试防有人改成 warning。
+/// 笛卡尔块缺 `CONFIG`：**保留硬拒**（2026-12-08 真机实测：删掉
+/// `CONFIG : 'N U T, 0, 0, 0',` 后控制器报 `ASBN-009` + `ASBN-082` ⇒ 确有依据）。
+/// 这条测试同时钉死「不许改回 warning」。
 #[test]
 fn 笛卡尔块缺config仍是硬拒不是warning() {
     let c = compat(&cartesian_variant(false), Some("RGXOK01"));
-    assert!(!c.loadable, "没实测推翻之前不许放宽成 warning");
+    assert!(!c.loadable, "实测拒收 ⇒ 不许放宽成 warning");
     assert_eq!(c.codes, vec!["cartesian_no_config"], "{:?}", c.reasons);
+    assert!(
+        c.reasons.join(" ").contains("ASBN-082"),
+        "理由要引实测的码：{:?}",
+        c.reasons
+    );
     // 带 CONFIG 的笛卡尔块则是正样本（说明这条看的确实是 CONFIG 的有无）。
     let ok = compat(&cartesian_variant(true), Some("RGXOK01"));
     assert!(

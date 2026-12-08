@@ -23,7 +23,9 @@
 //!   `Error occurred during load`）。
 //! - **关节形 `/POS` 不写 `CONFIG`**：`docs/status.md` F102 / `knowledge-map.md` CA
 //!   （`ASBN-082 Syntax error in position data`）；`CONFIG` 是 XYZWPR 形的字段。
+//!   ⚠ `ASBN-082` **不是这一条的专属码**：笛卡尔块**缺** `CONFIG` 也报 082（2026-12-08 实测）。
 //! - **`UT` 从 1 起**：同上 CA（`UT : 0` ⇒ `ASBN-022 Out of range`）。
+//!   ⚠ `ASBN-022` 是**历史记录，待实测验证**（2026-12-08 真机那轮没测这条）。
 //! - **`DEFAULT_GROUP = 1,*,*,*,*`**：F99（`1,1,*,*,*` 会被拒）。
 //! - **不出现 `GP2:`**：F99/BP（龙门/变位机的组块必须剥掉）。
 //! - **`/PROG` 名 = 文件名**：`docs/issues/issue-30.md`（实测）。
@@ -39,7 +41,8 @@ use crate::ls::{MotionStmt, MotionType, PosRef, Speed, Termination};
 /// 默认用户坐标系号（`UF : 0`）。
 pub const DEFAULT_UF: u32 = 0;
 /// 默认工具坐标系号。**必须是 1**：`UT : 0` 会被控制器判 `ASBN-022 Out of range`
-/// （`roboguide-mcp/docs/knowledge-map.md` CA，2026-12-03 探针矩阵）。
+/// （`roboguide-mcp/docs/knowledge-map.md` CA，2026-12-03 探针矩阵；⚠ 该码是历史记录，
+/// **待实测验证**——2026-12-08 真机那轮没测这条）。
 pub const DEFAULT_UT: u32 = 1;
 /// FANUC 程序名上限。**不许下划线**：`ktrans` 报 `Id expected.`
 /// （本仓 `rgx-kin/src/posegen.rs` 的单测 `program_names_have_no_underscore_and_carry_an_index`）。
@@ -58,7 +61,7 @@ pub enum EmitError {
     /// `--out` 的文件名（去 `.ls`）与 `/PROG` 名不一致 ⇒ 控制器拒收
     /// （`docs/issues/issue-30.md`：`/PROG` 名须与文件名一致）。
     NameFileMismatch { name: String, file: String },
-    /// `UT == 0`（`ASBN-022 Out of range`）。
+    /// `UT == 0`（历史记录：`ASBN-022 Out of range`，**待实测验证**）。
     BadUt(u32),
     /// 既没有点也没有运动语句。
     EmptyProgram,
@@ -113,7 +116,8 @@ impl std::fmt::Display for EmitError {
             ),
             EmitError::BadUt(ut) => write!(
                 f,
-                "UT 从 1 起，收到 {ut}；UT:0 会触发 ASBN-022 Out of range"
+                "UT 从 1 起，收到 {ut}；UT:0 会触发 ASBN-022 Out of range\
+                 （历史记录，待实测验证）"
             ),
             EmitError::EmptyProgram => write!(f, "既没有位置点也没有运动语句，拒绝生成空程序"),
             EmitError::MissingPositions => {
@@ -735,7 +739,13 @@ pub fn render_position_block(p: &EmitPoint) -> String {
 /// - **圆弧 `C` 指令**：在实测能编译的骨架（T3A）上加圆弧仍被拒
 ///   ⇒ `ASBN-009 on line N, column M` + `ASBN-092 Undefined instruction`
 ///   + `ASBN-002 Error occurred during load`。⇒ 含弧的 `.ls` **装不进控制器**。
-/// - **关节位置块带 `CONFIG`**：`ASBN-082`。
+/// - **关节位置块带 `CONFIG`**：`ASBN-082`（Syntax error in position data）。
+///   ⚠ **082 不是这条的专属码**：笛卡尔块**缺** `CONFIG` 也报 082
+///   （2026-12-08 实测，见下条）⇒ 不能拿「有 082」反推是哪一条。
+/// - **笛卡尔位置块缺 `CONFIG`**：实测拒收（2026-12-08：删掉
+///   `CONFIG : 'N U T, 0, 0, 0',` 后报 `ASBN-009 on line 53, column 9` + `ASBN-082`）。
+/// - **`GP2:`（外部轴）块**：实测拒收，控制器报 `ASBN-038 Invalid group number`
+///   （2026-12-08 `T2MOT.LS`；可能伴随 `ASBN-009`/`092` 行）。
 ///
 /// 已知**不构成**问题的（实测别踩坑）：
 /// - `/APPL` 段可有可无；`/POS` 块后要不要空行都行；行号后的空格数无关。
@@ -991,9 +1001,12 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
     }
 
     // ④–⑥ /POS 块形态（逐块 + **逐行**）：
-    //    规则 5 关节块带 CONFIG ⇒ ASBN-082；关节块每个 J 必须独占一行（规则 4，一行多 J
-    //    ⇒ ASBN-092 未定义指令）；`GP2:` 外部轴写法非标准形（规则 5/§4）⇒ 拒；
-    //    `UT : 0` ⇒ ASBN-022 坑（规则 6）。笛卡尔块缺 CONFIG 保留保守判定（见下）。
+    //    规则 4 关节块每个 J 必须独占一行（一行多 J ⇒ ASBN-092 未定义指令）；
+    //    规则 5 关节块带 CONFIG ⇒ ASBN-082；`GP2:` 外部轴写法非标准形（§4）⇒ 拒，
+    //           实测控制器报 `ASBN-038 Invalid group number`（2026-12-08 T2MOT.LS）；
+    //    规则 6 `UT : 0` ⇒ 不许写（历史记录 ASBN-022，**待实测验证**）；
+    //    笛卡尔块缺 CONFIG ⇒ 实测拒收（ASBN-009 + ASBN-082）⇒ 硬拒。
+    //    ⚠ ASBN-082 不专属任何一条：关节块带 CONFIG 与笛卡尔块缺 CONFIG 都报它。
     let mut in_pos = false;
     let mut in_block = false;
     let mut label = String::from("?");
@@ -1039,10 +1052,12 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             );
         }
         // 规则 5（§4）：`GP2:` 是外部轴写法，不是 RG 的 ASCII 标准形，实测拒收。
+        // 控制器报的码是 `ASBN-038 Invalid group number`（2026-12-08 T2MOT.LS 实测），
+        // **不是** 092——092 最多是伴随行，别当主码。
         if t.contains("GP2") {
             gp2_blocks.push(label.clone());
         }
-        // 规则 6：`UT : 0` 是 ASBN-022 坑；UT 必须 ≥ 1。
+        // 规则 6：`UT : 0` 不许写（历史记录：`ASBN-022 Out of range`，**待实测验证**）。
         if ut_value(t) == Some(0) {
             ut_zero_blocks.push(label.clone());
         }
@@ -1058,19 +1073,22 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             if has_j && has_cfg {
                 fail!(
                     "joint_config",
-                    format!("P[{label}] 是关节位置块却带 CONFIG：RG 装载器回 ASBN-082（语法错）")
+                    format!(
+                        "P[{label}] 是关节位置块却带 CONFIG：RG 装载器回 ASBN-082（Syntax error in \
+                         position data；注意 082 不专属本条，笛卡尔块缺 CONFIG 也报它）"
+                    )
                 );
             }
             if has_xyz && !has_cfg {
-                // **实测依据（2026-12-08 第二轮，M4_R558_TEST / V9.40179）**：
-                //   把已注册程序的笛卡尔块 CONFIG 删掉（其余字节不动）⇒ 装载器拒收，
-                //   报 `ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data`。
-                //   ⇒ 这条不是「保守猜测」，是实测硬规则（docs/rg-accept-rules.md 规则 7）。
+                // **已实测**（2026-12-08 第二轮，M4_R558_TEST / V9.40179）：删掉
+                // `CONFIG : 'N U T, 0, 0, 0',` 后控制器报
+                // `ASBN-009 on line 53, column 9` + `ASBN-082 Syntax error in position data`
+                // ⇒ 硬拒有据（docs/rg-accept-rules.md 规则 7），**不许改成 warning**。
                 fail!(
                     "cartesian_no_config",
                     format!(
-                        "P[{label}] 是笛卡尔位置块但没有 CONFIG：2026-12-08 实测 RG 装载器拒收\
-                         （ASBN-082 Syntax error in position data）"
+                        "P[{label}] 是笛卡尔位置块却没有 CONFIG：实测会被拒收\
+                         （ASBN-009 + ASBN-082 on position data）⇒ 笛卡尔块必须写 CONFIG"
                     )
                 );
             }
@@ -1082,7 +1100,8 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         fail!(
             "gp2_unsupported",
             format!(
-                "{} 里出现 GP2（外部轴）：那不是 RG 的 ASCII 标准形，实测拒收（ASBN-092/009）",
+                "{} 里出现 GP2（外部轴）：那不是 RG 的 ASCII 标准形；实测拒收，控制器报 \
+                 `ASBN-038 Invalid group number`（2026-12-08 T2MOT.LS；可能伴随 ASBN-009/092）",
                 index_list(&gp2_blocks)
             )
         );
@@ -1091,7 +1110,8 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         fail!(
             "ut_zero",
             format!(
-                "{} 的位置块写了 `UT : 0`：这是 ASBN-022 坑，UT 必须 ≥ 1",
+                "{} 的位置块写了 `UT : 0`：UT 必须 ≥ 1（历史记录：控制器报 `ASBN-022 Out of \
+                 range`，**待实测验证**——2026-12-08 真机那轮没测这条）",
                 index_list(&ut_zero_blocks)
             )
         );
