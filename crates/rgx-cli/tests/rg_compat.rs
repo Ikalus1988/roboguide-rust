@@ -197,3 +197,264 @@ fn json_摘要带_rg_loadable_字段() {
         stdout
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 以下逐条覆盖 `docs/rg-accept-rules.md` §1/§2/§3 的硬规则（规则 2/3/4/5/6 + 错因码）。
+//
+// 做法：所有负样本都由**同一份实测形态的正样本**（[`ok_ls`]）逐项改坏得到 ——
+// 这样「判据没失效」和「判据真能抓」用的是同一份基线，改坏一样就能看出抓不抓得到。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 一份**实测形态**的可装载 `.ls`（`docs/rg-accept-rules.md` §2/§3 的骨架，全 CRLF）。
+fn ok_ls(prog: &str) -> String {
+    let body = format!(
+        "/PROG  {prog}
+/ATTR
+OWNER\t\t= MNEDITOR;
+COMMENT\t\t= \"rgx synthetic fixture\";
+PROG_SIZE\t= 0;
+CREATE\t\t= DATE 26-12-08  TIME 00:00:00;
+MODIFIED\t= DATE 26-12-08  TIME 00:00:00;
+FILE_NAME\t= ;
+VERSION\t\t= 0;
+LINE_COUNT\t= 1;
+MEMORY_SIZE\t= 0;
+PROTECT\t\t= READ_WRITE;
+TCD:  STACK_SIZE\t= 0,
+      TASK_PRIORITY\t= 50,
+      TIME_SLICE\t= 0,
+      BUSY_LAMP_OFF\t= 0,
+      ABORT_REQUEST\t= 0,
+      PAUSE_REQUEST\t= 0;
+DEFAULT_GROUP\t= 1,*,*,*,*;
+CONTROL_CODE\t= 00000000 00000000;
+/MN
+   1:  J P[1] 100% FINE    ;
+/POS
+P[1]{{
+   GP1:
+\tUF : 0, UT : 1,
+\tJ1 =     -3.151 deg,
+\tJ2 =     -3.369 deg,
+\tJ3 =      0.000 deg,
+\tJ4 =      0.000 deg,
+\tJ5 =      0.000 deg,
+\tJ6 =     -1.753 deg
+}};
+/END
+"
+    );
+    body.replace('\n', "\r\n")
+}
+
+fn compat(text: &str, stem: Option<&str>) -> rgx_fmt::emit::RgCompat {
+    rgx_fmt::emit::rg_compat_bytes_named(text.as_bytes(), stem)
+}
+
+/// 把正样本的关节块换成笛卡尔块（`with_config=false` 就是「缺 CONFIG」的那份）。
+fn cartesian_variant(with_config: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in ok_ls("RGXOK01").split("\r\n") {
+        let t = line.trim();
+        if t.starts_with('J') && t.contains('=') {
+            continue;
+        }
+        if t == "};" {
+            if with_config {
+                out.push("\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',".to_string());
+            }
+            out.push("\tX =  1273.189  mm,\tY =   226.210  mm,\tZ =   817.309  mm,".to_string());
+            out.push("\tW =   121.512 deg,\tP =   -53.435 deg,\tR =   156.188 deg".to_string());
+        }
+        out.push(line.to_string());
+    }
+    out.join("\r\n")
+}
+
+#[test]
+fn 正样本仍判可装载且无原因无错因码() {
+    let ls = ok_ls("RGXOK01");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "正样本必须可装载：{:?}", c.reasons);
+    assert!(
+        c.reasons.is_empty(),
+        "可装载时 warn 必须为空：{:?}",
+        c.reasons
+    );
+    assert!(c.codes.is_empty(), "可装载时不该有错因码：{:?}", c.codes);
+    // 文件名大小写不敏感（FAT/Windows 语义）：别把 `rgxok01.LS` 误拒。
+    assert!(compat(&ls, Some("rgxok01")).loadable);
+    // 不给文件名 ⇒ 这一条不查（旧入口 `rg_compat_bytes` 的语义必须保持）。
+    assert!(compat(&ls, None).loadable);
+    // 码与原因必须同序同长（否则「码→原因」映射会错位）。
+    assert_eq!(c.codes.len(), c.reasons.len());
+}
+
+/// 参照数据：`tests/fixtures/rg_reference/RGXOK01.rg.json` 记录的是「注册成功、warn 为空」。
+#[test]
+fn 参照样本_rgxok01_与我们的判定一致() {
+    let raw = std::fs::read_to_string(fixture("rg_reference/RGXOK01.rg.json")).expect("读参照样本");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    assert_eq!(v["compile"]["registered"], serde_json::json!(true));
+    assert_eq!(v["rgx_side"]["rg_loadable"], serde_json::json!(true));
+    assert_eq!(v["rgx_side"]["warn"], serde_json::json!([]));
+
+    let program = v["program"].as_str().expect("program");
+    let c = compat(&ok_ls(program), Some(program));
+    assert!(
+        c.loadable && c.reasons.is_empty(),
+        "同一形态必须判可装载：{:?}",
+        c.reasons
+    );
+}
+
+/// 规则 2：`/PROG` 名必须等于文件名（去扩展名）——同一份字节改名即拒收。
+#[test]
+fn prog名与文件名不一致判为不可装载() {
+    let c = compat(&ok_ls("RGXOK01"), Some("RGXM11"));
+    assert!(!c.loadable, "文件名不一致必须判装不进");
+    assert_eq!(c.codes, vec!["prog_file_mismatch"], "{:?}", c.reasons);
+    let r = c.reasons.join(" ");
+    assert!(
+        r.contains("RGXOK01") && r.contains("RGXM11"),
+        "原因要点名两边：{r}"
+    );
+}
+
+/// 规则 3：`/ATTR` 头字段必须齐，缺哪些就点名哪些。
+#[test]
+fn attr缺字段要点名缺了哪些() {
+    let ls = ok_ls("RGXOK01")
+        .replace("DEFAULT_GROUP\t= 1,*,*,*,*;\r\n", "")
+        .replace("PROTECT\t\t= READ_WRITE;\r\n", "");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert_eq!(c.codes, vec!["attr_incomplete"]);
+    let r = c.reasons.join(" ");
+    assert!(
+        r.contains("DEFAULT_GROUP") && r.contains("PROTECT"),
+        "缺的字段要点名：{r}"
+    );
+    assert!(!r.contains("OWNER"), "齐全的字段不许被点名：{r}");
+}
+
+/// 规则 3（`DEFAULT_GROUP` 的值）：写 `1,1,*,*,*` 被拒（F99），必须 `1,*,*,*,*`。
+#[test]
+fn attr的_default_group写成_1_1_被拒() {
+    let ls = ok_ls("RGXOK01").replace("1,*,*,*,*;", "1,1,*,*,*;");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert_eq!(c.codes, vec!["attr_incomplete"]);
+    assert!(
+        c.reasons.join(" ").contains("1,1,*,*,*"),
+        "原因要点名写错的值：{:?}",
+        c.reasons
+    );
+}
+
+/// 规则 4：关节块每个 J 独占一行（一行多 J ⇒ ASBN-092 未定义指令）。
+#[test]
+fn 关节块一行多个_j_被拒() {
+    let ls = ok_ls("RGXOK01").replace(
+        "\tJ1 =     -3.151 deg,\r\n\tJ2 =     -3.369 deg,",
+        "\tJ1 =     -3.151 deg,  J2 =     -3.369 deg,",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert_eq!(c.codes, vec!["joint_multi_per_line"], "{:?}", c.reasons);
+    assert!(
+        c.reasons.join(" ").contains("2 个 J"),
+        "原因要数给人数目：{:?}",
+        c.reasons
+    );
+}
+
+/// 规则 5（§4）：外部轴 `GP2:` 不是标准形，实测拒收。
+#[test]
+fn gp2外部轴块被拒() {
+    let ls = ok_ls("RGXOK01").replace(
+        "   GP1:\r\n\tUF : 0, UT : 1,",
+        "   GP1:\r\n\tUF : 0, UT : 1,\r\n   GP2:\r\n\tUF : 9, UT : 1,",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert_eq!(c.codes, vec!["gp2_unsupported"], "{:?}", c.reasons);
+    assert!(
+        c.reasons.join(" ").contains("P[1]"),
+        "原因要点名是哪个位置块：{:?}",
+        c.reasons
+    );
+}
+
+/// 规则 6：`UT : 0` 是 ASBN-022 坑，UT 必须 ≥ 1。
+#[test]
+fn ut为零被拒() {
+    let ls = ok_ls("RGXOK01").replace("\tUF : 0, UT : 1,", "\tUF : 0, UT : 0,");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert_eq!(c.codes, vec!["ut_zero"], "{:?}", c.reasons);
+    assert!(c.reasons.join(" ").contains("UT : 0"), "{:?}", c.reasons);
+}
+
+/// 规则 1：裸 LF 判不可装载。
+#[test]
+fn 裸_lf_判为不可装载() {
+    let lf = ok_ls("RGXOK01").replace("\r\n", "\n");
+    let c = compat(&lf, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert!(c.codes.contains(&"bare_lf"), "{:?}", c.codes);
+}
+
+/// 规则 1 + 拆行 bug 的回归：旧实现按 `\r\n` 拆行，块尾 `};` 前是裸 LF 时两行会黏成
+/// 一行 ⇒ 块尾检测不到 ⇒ **关节块带 CONFIG 漏报**。现在必须先剥 `\r` 再逐行判。
+#[test]
+fn 裸_lf_不许把块尾检测吞掉() {
+    let ls = ok_ls("RGXOK01")
+        .replace(
+            "\tUF : 0, UT : 1,",
+            "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+        )
+        .replace("\tJ6 =     -1.753 deg\r\n};", "\tJ6 =     -1.753 deg\n};");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable);
+    assert!(
+        c.codes.contains(&"joint_config"),
+        "裸 LF 不许把块尾 `}};` 检测吞掉：codes={:?} reasons={:?}",
+        c.codes,
+        c.reasons
+    );
+    assert!(c.codes.contains(&"bare_lf"), "{:?}", c.codes);
+}
+
+/// 带注释的编号块 `P[1:"HOME"]{` 也必须照查（旧实现 `parse::<u32>()` 得 None ⇒ 整块跳过）。
+#[test]
+fn 带注释的编号块也照查_config() {
+    let ls = ok_ls("RGXOK01").replace("P[1]{", "P[1:\"HOME\"]{").replace(
+        "\tUF : 0, UT : 1,",
+        "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable, "注释编号块不许被跳过：{:?}", c.reasons);
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+    assert!(
+        c.reasons[0].contains("P[1]"),
+        "编号要能读出来：{:?}",
+        c.reasons
+    );
+}
+
+/// 笛卡尔块缺 `CONFIG`：**保留保守硬拒**（planner 认为可能是假拒，但尚无 RG 实测；
+/// 按 R9「不出产装不进去的文件」先硬拒）——这条测试防有人改成 warning。
+#[test]
+fn 笛卡尔块缺config仍是硬拒不是warning() {
+    let c = compat(&cartesian_variant(false), Some("RGXOK01"));
+    assert!(!c.loadable, "没实测推翻之前不许放宽成 warning");
+    assert_eq!(c.codes, vec!["cartesian_no_config"], "{:?}", c.reasons);
+    // 带 CONFIG 的笛卡尔块则是正样本（说明这条看的确实是 CONFIG 的有无）。
+    let ok = compat(&cartesian_variant(true), Some("RGXOK01"));
+    assert!(
+        ok.loadable,
+        "带 CONFIG 的笛卡尔块应可装载：{:?}",
+        ok.reasons
+    );
+}

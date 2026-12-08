@@ -241,6 +241,19 @@ fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {
         ),
         Err(_) => (0, 0),
     };
+    // 兼容判定带文件名：`/PROG` 名必须等于写盘的文件名（去扩展名）。不落盘时不知道
+    // 文件名，只能拿程序名代替——两者一致本来就是 `check_out_name` 的硬要求，
+    // 所以这里不会掺入假结论。
+    let compat = match (&opts.out, &opts.name) {
+        (Some(path), _) => {
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned());
+            rgx_fmt::emit::rg_compat_bytes_named(&out.ls, stem.as_deref())
+        }
+        (None, Some(name)) => rgx_fmt::emit::rg_compat_bytes_named(&out.ls, Some(name)),
+        (None, None) => rgx_fmt::emit::rg_compat_bytes(&out.ls),
+    };
     json!({
         "program": opts.name.clone().unwrap_or_default(),
         "bytes": out.ls.len(),
@@ -251,7 +264,9 @@ fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {
         "positions_lost": lost,
         "positions_to_pr": opts.positions_to_pr,
         "pr_table": out.pr_table.is_some(),
-        "rg_loadable": rgx_fmt::emit::rg_compat_bytes(&out.ls).loadable,
+        "rg_loadable": compat.loadable,
+        // 稳定错因码（与 warn 里的兼容原因同序成对）；判据身份不靠人话措辞。
+        "codes": compat.codes,
         "warn": out.warnings,
         "notes": NOTES,
         "ls": if opts.out.is_none() { Some(String::from_utf8_lossy(&out.ls).to_string()) } else { None },
@@ -278,11 +293,21 @@ fn execute(opts: &Opts, from_mcp: bool) -> Result<EmitOutput, String> {
     let mut out = rgx_fmt::emit::render(&req).map_err(|e| e.to_string())?;
     // RG 装载器兼容判定（唯一判据来源在 rgx-fmt::emit::rg_compat_bytes）：
     // **落盘前**判，不合格且开了严格开关 ⇒ 拒绝出文件。
-    let compat = rgx_fmt::emit::rg_compat_bytes(&out.ls);
+    // 兼容判定带文件名：`/PROG` 名必须等于写盘的文件名（去扩展名）；没落盘就用程序名
+    // （`check_out_name` 已强制两者同名，不会因此说谎）。
+    let out_stem = opts
+        .out
+        .as_ref()
+        .and_then(|p| std::path::Path::new(p).file_stem())
+        .map(|s| s.to_string_lossy().into_owned());
+    let compat =
+        rgx_fmt::emit::rg_compat_bytes_named(&out.ls, Some(out_stem.as_deref().unwrap_or(name)));
     if opts.require_rg_loadable && !compat.loadable {
         return Err(format!(
-            "这份程序**装不进 ROBOGUIDE**（--require-rg-loadable）：\n  - {}\n             ⇒ 要么去掉圆弧，要么把弧展开为 L 序列，要么走原生 .TP。",
-            compat.reasons.join("\n  - ")
+            "这份程序**装不进 ROBOGUIDE**（--require-rg-loadable）：\n  - {}\n             ⇒ 要么去掉圆弧，要么把弧展开为 L 序列，要么走原生 .TP。\n\
+             错因码：{}",
+            compat.reasons.join("\n  - "),
+            compat.codes.join(", ")
         ));
     }
     if !compat.loadable {
