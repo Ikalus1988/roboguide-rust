@@ -518,3 +518,95 @@ fn 末尾孤立_cr_也算异常() {
     assert_eq!(c.codes, vec!["lone_cr"], "{:?}", c.reasons);
     assert!(!c.loadable);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 误拒回归（planner 逐行审出的 4 处「会把 RG 收得下的文件判成装不进」）：
+// 每一条都是「本文件合法，判据只看见了文本巧合」⇒ 必须仍然判可装载。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `/ATTR` 里 `COMMENT` 排在 `DEFAULT_GROUP` 前面：`COMMENT = "DEFAULT_GROUP ok";`
+/// 不许被当成 `DEFAULT_GROUP` 字段（旧实现用 `contains` 就会误拒）。
+#[test]
+fn 注释里提到_default_group_不许误拒() {
+    let ls = ok_ls("RGXOK01").replace(
+        "COMMENT\t\t= \"rgx synthetic fixture\";",
+        "COMMENT\t\t= \"DEFAULT_GROUP ok\";",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(
+        c.loadable,
+        "COMMENT 提到 DEFAULT_GROUP 不是字段错：{:?}",
+        c.reasons
+    );
+}
+
+/// `DEFAULT_GROUP = ;`（值空）必须拒：旧实现有 `!norm.is_empty()` 豁免，反而放行。
+#[test]
+fn default_group_值为空必须拒() {
+    let ls = ok_ls("RGXOK01").replace("DEFAULT_GROUP\t= 1,*,*,*,*;", "DEFAULT_GROUP\t= ;");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable, "空 DEFAULT_GROUP 必须判错");
+    assert_eq!(c.codes, vec!["attr_incomplete"], "{:?}", c.reasons);
+}
+
+/// `DEFAULT_GROUP` 的空白归一要连 `\t` 一起去掉（只去空格会把合法写法判错）。
+#[test]
+fn default_group_带空白仍可装载() {
+    let ls = ok_ls("RGXOK01").replace(
+        "DEFAULT_GROUP\t= 1,*,*,*,*;",
+        "DEFAULT_GROUP\t=\t1, * , * , * , * ;",
+    );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "空白归一应吞掉空格与 tab：{:?}", c.reasons);
+}
+
+/// 点位注释 `P[1:"OUT:0"]{`：注释里的 `OUT:0` 不是 `UT : 0`（旧实现无词边界 ⇒ 误报 ut_zero）。
+#[test]
+fn 注释含_out_0_不许误报_ut_zero() {
+    let ls = ok_ls("RGXOK01").replace("P[1]{", "P[1:\"OUT:0\"]{");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "注释里的 OUT:0 不是 UT 字段：{:?}", c.reasons);
+}
+
+/// 点位注释 `P[1:"GP2_PICK"]{`：注释里的 `GP2` 不是外部轴块（旧实现整行 `contains` ⇒ 误报）。
+#[test]
+fn 注释含_gp2_不许误报外部轴() {
+    let ls = ok_ls("RGXOK01").replace("P[1]{", "P[1:\"GP2_PICK\"]{");
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(c.loadable, "注释里的 GP2 不是外部轴：{:?}", c.reasons);
+}
+
+/// `J1=`（无空格，真实语料里就有 `J1= 140.000 mm`）+ 关节块带 `CONFIG` ⇒ 必须抓到。
+/// 旧实现用 `buf.contains("J1 =")` ⇒ `has_j=false` ⇒ **漏报**（这是「该拒的放行」）。
+#[test]
+fn 无空格的_j1_加_config_仍要被抓到() {
+    let ls = ok_ls("RGXOK01")
+        .replace("\tJ1 =     -3.151 deg,", "\tJ1=-3.151 deg,")
+        .replace(
+            "\tUF : 0, UT : 1,",
+            "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+        );
+    let c = compat(&ls, Some("RGXOK01"));
+    assert!(!c.loadable, "关节块带 CONFIG 必须判错：{:?}", c.reasons);
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+}
+
+/// 块尾写 `} ;` 时该块也必须结算：正样本仍可装载，带 CONFIG 的必须被抓到。
+#[test]
+fn 块尾带空格的写法不许把块吞掉() {
+    let ok = ok_ls("RGXOK01").replace("};", "} ;");
+    let c = compat(&ok, Some("RGXOK01"));
+    assert!(c.loadable, "`}} ;` 只是行尾空格，不该判错：{:?}", c.reasons);
+
+    let bad = ok.replace(
+        "\tUF : 0, UT : 1,",
+        "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+    );
+    let c = compat(&bad, Some("RGXOK01"));
+    assert!(
+        !c.loadable,
+        "块尾是 `}} ;` 也必须结算并查出 CONFIG：{:?}",
+        c.reasons
+    );
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+}
