@@ -5,22 +5,31 @@
 
 ## 当前任务
 
-- **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构；**本阶段只剩一条线：Windows 主力版 + 与 RG 对拍**
-  （requirements v10 §1.9/§1.11，Mac 发版暂缓 v8）
-- **进度**: G3.1 两半均闭合；泛化门 117/156；ADR-004 落地 2/4；ADR-005 减债按行数预算管理；
-  **C1 前半段已真机实测通过**（rgx 产出的 `.ls` 被本机 ROBOGUIDE V9.40179 装载器接受，圆弧被拒）；
-  **C1 后半段工具已落地**：`rgx diff-rg`（两层口径 + 四态退出码）+ 协议真源 `docs/rg-diff-protocol.md`
-  + `rgx check --json` 的 `sections[]` 段级契约
-- **C1 现状**: **未闭合**——RG 现场报告尚不含体检分项，`fully_compared` 恒 `false`、退出码 `3`；
-  **不得写成已验**
-- **下一步**: ①`rg_compat_bytes()` 判据补齐合入（`/PROG`名=文件名、`/ATTR`、关节块每 J 一行、`GP2:`、`UT:0`、
-  两个解析 bug、结构化错因码）②`rgx diff-rg` 接 `codes` 与 `_named`（两边都判不可装载时比对错因码）
-  ③RG 实测第二轮（要占 ROBOGUIDE，单线程）：`SHOW PROG` 的 `Lines` 是否含 `END ;`、三份标尺报告、
-  缺 `CONFIG` 的笛卡尔块收不收 ④C1 真闭合 / C2 / C3 的 RG 侧数据采集
-- **卡点**: GitHub Actions 因账户账单 **job 未启动**（非代码失败）⇒ 本阶段验收只能以本地门禁为准；
-  PR #26 合并时机待用户拍板
-- **上次更新**: 2026-12-08（下午场，续崩溃会话）
-- **交接文档**: `docs/handoff-2026-12-08.md`（本日，含崩溃点同步与 CI 账单事实）+ `docs/handoff-2026-12-07.md`
+- **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构；本阶段 **Windows 主力版 + 与 RG 对拍**
+  （requirements **v14**；Mac 发版暂缓 v8）
+- **进度（2026-12-08 夜场收口）**：
+  - **装载器规则 1–10**：工位 UD1 全量 **99 份真实 `.ls` 逐份对拍 ⇒ tp=50 / tn=49 / 假接受 0 / 假拒收 0**
+    （一次性快照，纪律见 requirements v12）；
+  - **C1 后半场工具**：`rgx diff-rg`（`fields`/`gaps` 两层、五态含 `coarse`、退出码 0/1/2/3）
+    + `docs/rg-diff-protocol.md` + `check --json` 的 `context` 指纹；
+  - **C2 RG 真值已采**：165F 160 点（`status==0` 28 点）存档 `D:\roboguide-rust-data\rg-probes\2026-12-08\c2\`；
+    **用户拍板 165F 不适配可接受** ⇒ 对拍暂停，待换常见机型；
+  - **机型冒烟门** `scripts/model_smoke.sh`：全库 156 def ⇒ **pass=116 / fail=2 / skip=38**；
+    点名四款 210F/280/360/400L 四判据 + 3D 无头自检均 9/9。
+- **C1 现状**: **未闭合**（碰撞两项无非 GUI 取数路径），`fully_compared` 恒 `false`、退出码 `3`；**不得写成已验**
+- **下一步（`docs/next-round-plan.md`）**：
+  - **P0（≤1h，无阻塞，第一刀）** 修 `P350iA_45` 假不可达：`crates/rgx-kin/src/ik.rs` 单边前向差分雅可比
+    （`h=0.01°` + 固定阻尼）把 0.44 µm 卡在 1e-4 mm 容差外 ⇒ 误判不可达。**不许放宽容差**；
+    过门 = 330L/280L 零退化 + 全库变 `117/1/38`；
+  - **P1（2–4h）** 「能仿真」无头半场：`model_smoke.sh --sim` 接 `studio-selftest`、Bevy 关 `audio`、
+    `rgx-replay` 接 FK 出真实 TCP；
+  - **P2/P3** 换常见机型重启 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）；
+  - **P4 延后** `P-700iA-15P` 的 DH-only def、C3/C6（需 Profiler）。
+- **卡点**: GitHub Actions 因账户账单 **job 未启动**（非代码失败）⇒ 验收以本地门禁为准；
+  真屏窗口与常见机型 C2 需外部条件。
+- **工位状态**: `M4_R558_TEST` 的 `$RMT_MASTER=2`（已复原）、`$KAREL_ENB=1`（按用户指示保留）。
+- **上次更新**: 2026-12-08 夜场（续崩溃会话的收口）
+- **交接文档**: `docs/handoff-2026-12-08.md`（含「夜场收口」节）+ `docs/next-round-plan.md`
 
 ## 里程碑
 
