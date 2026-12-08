@@ -248,6 +248,8 @@ pub struct RgxFacts {
     pub bytes: u64,
     /// 行尾是否纯 CRLF。
     pub crlf_only: bool,
+    /// `/MN` 里的语句行数（`SHOW PROG` 的 `Lines` 口径，2026-12-08 实测：**含 `END ;`**）。
+    pub mn_statements: Option<u64>,
     /// rgx 侧判定的「RG 装载器能否接受」。
     pub rg_loadable: bool,
     /// rgx 侧装载器兼容性判定的原因。
@@ -272,30 +274,38 @@ pub struct RgxFacts {
 /// ⇒ 撞上这些只能算「粗粒度吻合」，不许判成同因（否则就是高置信度假象）。
 /// 只有真正只指向一类错的凭据（当前：`ASBN-082` 关节块语法、`ASBN-022` UT 错）才算排他。
 ///
-/// 返回 `(tokens, exclusive)`；`tokens` 为空 = **尚未建立凭据映射**（如笛卡尔缺 CONFIG
-/// 还没做过 RG 实测）⇒ 调用方必须归 `Pending`，不许当成「对不上」而去冤枉 RG。
+/// 返回 `(tokens, exclusive)`；`tokens` 为空 = **尚未建立凭据映射** ⇒ 调用方必须归 `Pending`，
+/// 不许当成「对不上」而去冤枉 RG。
+///
+/// **2026-12-08 第二轮实测结论：目前一条排他凭据都没有。** `ASBN-082` 同时出现在
+/// 「关节块带 CONFIG」（REFTEST）与「笛卡尔块缺 CONFIG」（R2NOCFG1）两种拒收里
+/// ⇒ 谁都不能独占 ⇒ 拒收理由当前最多只能到「粗粒度吻合」。机制留着，等以后真有
+/// 只指向一类错的凭据再打开。
 pub fn evidence_spec(code: &str) -> (&'static [&'static str], bool) {
     match code {
-        // 关节块带 CONFIG：ASBN-082 Syntax error in position data（只对这一类见过）
-        "joint_config" => (&["ASBN-082"], true),
-        // `UT : 0`：ASBN-022（只对这一类见过）
-        "ut_zero" => (&["ASBN-022"], true),
+        // 关节块带 CONFIG：ASBN-082 Syntax error in position data
+        // （2026-12-08 第二轮实测：REFTEST 拒收，ASBN-082；但笛卡尔缺 CONFIG 也是 ASBN-082 ⇒ 不排他）
+        "joint_config" => (&["ASBN-082"], false),
+        // `UT : 0`：记录里是 ASBN-022，但**本轮没实测过** ⇒ 先按不排他处理
+        "ut_zero" => (&["ASBN-022"], false),
         // 圆弧：ASBN-009/092/002 —— 三者都是共享码
         "arc_c" => (&["ASBN-092", "ASBN-009", "ASBN-002"], false),
         // 头字段残缺：同样落 ASBN-009/092
         "attr_incomplete" => (&["ASBN-009", "ASBN-092", "ASBN-002"], false),
         // 文件名与 `/PROG` 不一致：ASBN-008 是上下文行，不排他（真机反例见 RGXDEMO04）
         "prog_file_mismatch" => (&["ASBN-008"], false),
-        // 外部轴 GP2：ASBN-092
-        "gp2_unsupported" => (&["ASBN-092"], false),
+        // 外部轴 GP2：2026-12-08 第二轮实测 T2MOT 拒收，报的是 ASBN-038 Invalid group number
+        // （我们原先猜的 ASBN-092 不对）⇒ 两个都留着
+        "gp2_unsupported" => (&["ASBN-038", "ASBN-092"], false),
         // 一行多个 J：ASBN-092
         "joint_multi_per_line" => (&["ASBN-092"], false),
         // 裸 LF：COPY 报通用尾行（不排他）
         "bare_lf" => (&["ASBN-002", "Error occurred during load"], false),
         // 双 CR / 孤立 CR（2026-12-08 探针实踩过的行尾形态）：同样只有通用尾行可循
         "double_cr" | "lone_cr" => (&["ASBN-002", "Error occurred during load"], false),
-        // 笛卡尔块缺 CONFIG：**尚未实测**，没有凭据可断言
-        "cartesian_no_config" => (&[], false),
+        // 笛卡尔块缺 CONFIG：2026-12-08 第二轮实测**确实拒收**（ASBN-082 Syntax error in position data,
+        // line 53 column 9）⇒ 硬拒是对的；与 `joint_config` 共享 ASBN-082，故不排他。
+        "cartesian_no_config" => (&["ASBN-082"], false),
         _ => (&[], false),
     }
 }
@@ -467,10 +477,20 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
                 (false, _) => unmatched.push(code.as_str()),
             }
         }
-        let rgx_desc = if facts.rg_loadable_codes.is_empty() {
+        // 同一错因可能在多个位置块上各报一次 ⇒ 展示时去重（判定仍逐块逐一核）。
+        let unique_codes: Vec<String> = {
+            let mut seen: Vec<String> = Vec::new();
+            for c in &facts.rg_loadable_codes {
+                if !seen.contains(c) {
+                    seen.push(c.clone());
+                }
+            }
+            seen
+        };
+        let rgx_desc = if unique_codes.is_empty() {
             facts.rg_loadable_reasons.join("；")
         } else {
-            facts.rg_loadable_codes.join("、")
+            unique_codes.join("、")
         };
         let verdict = if facts.rg_loadable_codes.is_empty() {
             FieldVerdict::Pending {
@@ -512,6 +532,53 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
             label: "拒收理由是否同因".into(),
             verdict,
         });
+    }
+
+    // ④c 已注册行数：RG 侧 `SHOW PROG` 的 `Lines: N` ↔ rgx 侧 `/MN` 语句数。
+    //
+    //   2026-12-08 第二轮实测：`Lines` 统计的是 `/MN` 语句行数，**`END ;` 也计入**
+    //   （2 条运动 + `END ;` ⇒ `Lines: 3`；3 条运动 ⇒ `Lines: 3`）。
+    //   这条能抓到「注册成功但静默漏编了一行」——只比布尔值抓不到。
+    if report.compile.as_ref().and_then(|c| c.registered) == Some(true) {
+        fields.push(
+            match (
+                report.compile.as_ref().and_then(|c| c.registered_lines),
+                facts.mn_statements,
+            ) {
+                (Some(rg), Some(rgx)) => {
+                    if rg == rgx {
+                        FieldDiff {
+                            field: "registered_lines".into(),
+                            label: "已注册行数".into(),
+                            verdict: FieldVerdict::Same,
+                        }
+                    } else {
+                        FieldDiff {
+                            field: "registered_lines".into(),
+                            label: "已注册行数".into(),
+                            verdict: FieldVerdict::Differ {
+                                rg: format!("RG 侧 Lines={rg}"),
+                                rgx: format!("rgx 侧 /MN 语句数={rgx}（口径：含 `END ;`）"),
+                            },
+                        }
+                    }
+                }
+                (Some(rg), None) => FieldDiff {
+                    field: "registered_lines".into(),
+                    label: "已注册行数".into(),
+                    verdict: FieldVerdict::Pending {
+                        missing: format!("rgx 侧没数出 `/MN` 语句数（RG 侧 Lines={rg}）"),
+                    },
+                },
+                (None, _) => FieldDiff {
+                    field: "registered_lines".into(),
+                    label: "已注册行数".into(),
+                    verdict: FieldVerdict::Pending {
+                        missing: "RG 报告没有 compile.registered_lines".into(),
+                    },
+                },
+            },
+        );
     }
 
     // ⑤ 未比对项：**rgx 有、RG 报告没有** ⇒ 不当作一致，也不当作不一致，而是单列成缺口。
@@ -592,6 +659,34 @@ pub fn facts_from_ls(bytes: &[u8], file_stem: Option<&str>) -> RgxFacts {
         .find_map(|l| l.trim().strip_prefix("/PROG"))
         .map(|rest| rest.trim().to_string())
         .unwrap_or_default();
+    // `/MN` 段落里的语句行数：`SHOW PROG` 的 `Lines` 口径（实测含 `END ;`）。
+    // 行尾可能是 CRLF / LF / 孤立 CR（后者由 compat 单独报），这里只按行首 `序号:` 数。
+    let mut mn_statements = 0u64;
+    let mut in_mn = false;
+    for raw in text.split(['\n', '\r']) {
+        let t = raw.trim();
+        if t.starts_with("/MN") {
+            in_mn = true;
+            continue;
+        }
+        if !in_mn {
+            continue;
+        }
+        if t.starts_with('/') {
+            in_mn = false;
+            continue;
+        }
+        let counted = t
+            .split_once(':')
+            .map(|(no, _)| {
+                let no = no.trim();
+                !no.is_empty() && no.chars().all(|c| c.is_ascii_digit())
+            })
+            .unwrap_or(false);
+        if counted {
+            mn_statements += 1;
+        }
+    }
     let bare_lf = bytes.iter().filter(|b| **b == b'\n').count();
     let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
     // 带上文件名：`/PROG` 名 == 文件名是实测硬规则（ASBN-008），只靠字节查不出来。
@@ -600,6 +695,7 @@ pub fn facts_from_ls(bytes: &[u8], file_stem: Option<&str>) -> RgxFacts {
         program,
         bytes: bytes.len() as u64,
         crlf_only: bare_lf == crlf && bare_lf > 0,
+        mn_statements: Some(mn_statements),
         rg_loadable: compat.loadable,
         rg_loadable_reasons: compat.reasons,
         rg_loadable_codes: compat.codes.iter().map(|c| c.to_string()).collect(),
@@ -968,6 +1064,7 @@ mod tests {
             program: "P1".into(),
             bytes: 10,
             crlf_only: true,
+            mn_statements: Some(1),
             rg_loadable: false,
             rg_loadable_reasons: codes.iter().map(|c| format!("reason:{c}")).collect(),
             rg_loadable_codes: codes.iter().map(|c| c.to_string()).collect(),
@@ -1002,13 +1099,14 @@ mod tests {
     }
 
     #[test]
-    fn 排他凭据才算同因() {
-        // ASBN-082 只对关节块语法这一类见过 ⇒ 排他，可以判同因
+    fn 排他凭据目前是空集_共享凭据只给粗粒度() {
+        // 2026-12-08 第二轮实测：ASBN-082 同时是「关节块带 CONFIG」与「笛卡尔缺 CONFIG」
+        // 的拒收理由 ⇒ 不排他 ⇒ 最多判粗粒度吻合（不许判同因）。
         let v = reject_verdict(
             &report(&["ASBN-082 Syntax error"]),
             &facts(&["joint_config"]),
         );
-        assert_eq!(v, FieldVerdict::Same);
+        assert!(matches!(v, FieldVerdict::Coarse { .. }), "{v:?}");
     }
 
     #[test]
@@ -1028,11 +1126,21 @@ mod tests {
     }
 
     #[test]
-    fn 未建立凭据映射的错因归待对拍() {
-        // 笛卡尔缺 CONFIG 还没做过 RG 实测 ⇒ 没有凭据可断言，不许判「同因」也不许判「异因」
+    fn 笛卡尔缺_config_有实测凭据_只到粗粒度() {
+        // 第二轮实测确实拒收（ASBN-082）⇒ 不再是无凭据；但 082 被两类共享 ⇒ 粗粒度
         let v = reject_verdict(
             &report(&["ASBN-082 Syntax error"]),
             &facts(&["cartesian_no_config"]),
+        );
+        assert!(matches!(v, FieldVerdict::Coarse { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn 完全没建立凭据映射的错因归待对拍() {
+        // 编一个还没建档的错因码：没有凭据可断言 ⇒ 待对拍（不许判同因也不许判异因）
+        let v = reject_verdict(
+            &report(&["ASBN-082 Syntax error"]),
+            &facts(&["no_such_code"]),
         );
         assert!(matches!(v, FieldVerdict::Pending { .. }), "{v:?}");
     }
