@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v13，2026-12-08）
+## 一、产品定义（v14，2026-12-08）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -140,11 +140,13 @@
 | # | 「与 RG 一致」的具体化 | 现有工具 | 备注 |
 |---|---|---|---|
 | C1 | **同一 `.ls`，rgx 与 RG 的体检结论逐字段一致**（`verdict` + 各分项） | `rgx diff-rg`（`rgx check --json` ↔ RG 现场报告；协议真源 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md)） | 这是「软件替代 RG」最硬的判据；2026-12-08 已打通前半段（装载器接受/拒收 99/99，见 §1.15）并落地对拍工具 `rgx diff-rg`；体检三项中**可达性**已有非 GUI 通道（见 C2），但**本体碰撞/刀尖碰撞**位于 PC 侧 CHUIWorld、当前无非 GUI 取数路径（[`docs/rg-check-probe-plan.md`](rg-check-probe-plan.md) §P1-B 结论）⇒ `fully_compared` 仍恒为 `false`（退出码 `3`），**未闭合，不得写成已验** |
-| C2 | **可达性对拍**：rgx 判可到的点，RG 也判可到 | `rgx reach` ↔ RG KAREL `CHECK_EPOS`（G2.2 ≥100 随机点 / ≥98% 一致率；协议真源 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md)） | RG 侧非 GUI 零运动通道已实测打通（KAREL `CHECK_EPOS`，手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达，`b3401f3`）；可执行协议已落卷；**当前尚未完成 ≥100 点正式批采，仍属「待与 RG 对拍」状态，不许写成已验** |
+| C2 | **可达性对拍**：rgx 判可到的点，RG 也判可到 | `rgx reach` ↔ RG KAREL `CHECK_EPOS`（G2.2 ≥100 随机点 / ≥98% 一致率；协议真源 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md)） | RG 侧非 GUI 零运动通道已实测打通（KAREL `CHECK_EPOS`，手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达）；165F 的 160 点 RG 真值已归档（`D:\roboguide-rust-data\rg-probes\2026-12-08\c2\`，`status==0` 共 28 点）；因**用户拍板「165F 不适配可接受」**，165F 对拍暂停，待换一台常见机型重启 ≥100 点正式对拍 ⇒ **仍属未过门，不许写成已验** |
 | C3 | **轨迹/位姿差分**：rgx 轨迹 ↔ RG Profiler/真机采样 | `rgx golden diff`（G1.5/G3.2） | 已有判据；RG 侧数据入口草案见 [`docs/rg-diff-protocol.md`](rg-diff-protocol.md) §4.2 |
 | C4 | **FK 精度**：厂商 `def` 链 vs RG/控制器真值 | G3.1①（330L 独立点 1226/1226） | 已有判据 |
 | C5 | **碰撞/干涉判对**：rgx 判碰的，RG 也判碰 | G2.1（20/20 边界用例） | 已有判据 |
 | C6 | **节拍**：rgx 估算带误差带 vs Profiler 权威 | G3.3（≤7%） | 已有判据（**不争权威**） |
+
+**常见机型基本功能基线门（2026-12-08 用户定）**：用户原话「165F 不适配可以接受，但 210F/280/270/360/400L 这些常见机型要保证能用、能仿真、能运动」。已落地可复跑冒烟脚本 [`scripts/model_smoke.sh`](../scripts/model_smoke.sh)（全库 156 def 实测 **`pass=116 / fail=2 / skip=38`**；点名四款 210F/280/360/400L 的四条判据 + `rgx-studio-selftest` 无头 3D 自检均 **9/9**）。「能仿真」的完整机器可验判据与真显示器边界见 [`docs/next-round-plan.md`](next-round-plan.md) §2。
 
 ⚠ **需要分清两类前提**：
 - **不需要**：真机器人（physical robot）、真实工位备份。
@@ -214,6 +216,10 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 - **规模矩阵证据是有界快照，不是永久保证**：2026-12-08 第三轮 99/99（`tp=50 / tn=49 / 0 假接受 / 0 假拒收`，`168897c`）仅证明当前 10 条离线规则在**固定三元组（ROBOGUIDE V9.40179 × 工位 `M4_R558_TEST` × 该目录 99 份真实 `.ls`）**的**装载器层面**零误判——它可作为回归基线与 R8/R9 的强实证，但**不得外推为跨控制器版本、跨应用软件选项（如 SpotTool+ vs HandlingTool）或跨未知语料的永久保证，更不代表 C1 体检对拍已闭合**；任一条件变化（升级 RG 版本、换工位选项或引入新失败样本）必须重跑 `rgx compat scan` ↔ RG 装载器矩阵并更新快照日期与分母。
 
 - **C2 可达性对拍是单项对拍，不是 C1 闭合，同样受快照纪律约束**：[`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 定义的 `rgx reach` ↔ RG KAREL `CHECK_EPOS` 对拍只覆盖**可达性与限位**单项（不含本体自碰撞与障碍物碰撞，也不改变 F90③「ASCII 装载程序不可 `RUN`」的边界）；即便 C2 达到 ≥98% 过门，C1 仍因碰撞分项缺非 GUI 参照而未闭合（`fully_compared=false`）。每次 C2 结论仅对固定四元组（**RG 版本 × 工位/机型与限位帧快照 × `rgx` 提交 × 冻结点集 `points_sha256`**）有效，任一条件变化必须重跑，不得外推为跨版本/跨机型永久保证。
+
+- **「无头能仿真（9/9）」≠「真显示器窗口已验」且 ≠「厂商真实 CAD 网格」**：`rgx-studio-selftest` 用的是**程序生成的占位棱柱连杆**与 480×360 软光栅出图，只证明 FK/轨迹/逐帧连杆世界变换/时间轴/导出链路闭环；Bevy 窗口层（`rgx-gui`）在 WSL 侧仍受 ALSA 限制（`crates/rgx-viz/Cargo.toml` 的 `bevy` 尚未关 default features），也**没在 Windows 真显示器验过**；`rgx-replay` 导出的 `.rrd` 当前仍是关节空间轨迹（`crates/rgx-viz/src/replay.rs` 的 `joint_space`），待接 FK 升格为真实 TCP；且一套夹具不能通吃所有机型。
+- **全库 156 def 冒烟门的 2 处失败在账不隐瞒**：`P350iA_45` 是 **IK 假不可达**（残差 `4.4e-4 mm` 卡在 `1e-4 mm` 容差外，根因在 `crates/rgx-kin/src/ik.rs` 的单边差分雅可比，下轮 P0 修）；`P-700iA-15P` 的 def 只有 `<DhParameter>` 无 `<UnitLink>`（解析器拒建空链，属未支持形态）。`skip=38` 是非 6 轴机型，既不算 PASS 也不算 FAIL。
+- **C3 / C6（轨迹差分与节拍）仍未闭环**：离线轨迹采样缺速度包络与 CNT 混合模型，RG 侧仍需 Profiler 采样链对拍，不争节拍权威。
 
 ### 1.13 待用户拍板区（Q1–Q2 已答；Q3 待签许可边界；Q4 仍待答）
 
@@ -292,6 +298,7 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v11** | 2026-12-08 | **C1 第二轮真机实测落卷、规则 7 实证化与 `rg_compat` 三处误拒修复（PR #27，C1 仍未闭合）**：① **实测 `Lines` 口径**（`/MN` 语句数，**`END ;` 也计入**：2 运动+`END ;` ⇒ `3`；3 运动 ⇒ `3`），`registered_lines` 升格进 `diff-rg` 的 `fields`（`a0cb40a`）；② **规则 7（笛卡尔块必须带 `CONFIG`）实测确认**（`R2NOCFG1.LS` 拒收：`ASBN-009 on line 53, column 9` + `ASBN-082`），不再是保守猜测；未实测的 `UT : 0` 标「历史记录」不写「实测」；③ **标尺订正**：`T3A` 注册（`Lines: 2`）、`REFTEST` 报 `ASBN-082`、**`T2MOT` 报 `ASBN-038 Invalid group number`**（订正误记的 `ASBN-092`）；④ **新增能力边界（§1.12）**：`ASBN-082` 被两类错共享 ⇒ 排他凭据为空集 ⇒ 拒收理由最多 `coarse`（退出码 `3`），不许读成「同因已确认」；⑤ **修复 `rg_compat_bytes()` 三处会误拒合法文件的判据**（`COMMENT` 含 `DEFAULT_GROUP` / `ut_value` 无词边界与点位注释首行 / `has_j` 空白敏感与 `} ;` 块尾，`a423a64`/`5259d6a`），并新增 `rgx compat ls` 与 `rgx compat scan <dir>` | 用第二轮真机回执把「猜测 / 待实测」逐条钉成实证或诚实降级，并消除离线判据对合法 `.ls` 的误拒 | 第二轮真机实测（`docs/handoff-2026-12-08.md` §4.2）+ PR #27 提交 `1b9a036`/`4d69b02`/`a0cb40a`/`a423a64`/`5259d6a` |
 | **v12** | 2026-12-08 | **第三轮真机实测：99 份真实备份全量矩阵 0 误判 + 规则 8/9/10（装载器层面规模实证，C1 仍未闭合）**：① 在 `M4_R558_TEST/Robot_1/UD1` 全量 99 份真实 `.ls` 上逐份对拍 `rgx compat scan` ↔ RG 装载器，初轮抓出 3 处假接受 / 0 假拒收；② 经单变量受控实验定位并落地三条新硬规则（[`docs/rg-accept-rules.md`](rg-accept-rules.md) §1 规则 8–10，commit `168897c`）：**空位置块**（`ASBN-082`）、**`END` 带参数**（`ASBN-092`）、**`/POS` 段 `!` 注释行**（`ASBN-082`），并证实反例**空 `/POS` 段头可装载**（`R3NOPOS1.LS`）；同步收紧 `has_cfg` 防块内注释误判（`b86048b`）；③ 修完复测达成 **`tp=50 / tn=49 / 0 假接受 / 0 假拒收`（99/99 一致）**，写入 §1.15 并同步 R9 规则数为 10 条；④ §1.12 新增**快照硬规则**：明确 99/99 是固定版本/工位/语料的有界快照，可作回归基线但不得外推为永久保证或 C1 闭合 | 把 R8/R9 离线判据从零散标尺样本推进到真实备份全量目录级实证，同时在需求真源里钉死「规模快照 ≠ 永久保证 / ≠ C1 闭合」的纪律边界 | 第三轮 99 份真备份矩阵与受控实验（`docs/handoff-2026-12-08.md` §五、`docs/rg-accept-rules.md` §1.5）+ commits `b86048b`/`a6c0a61`/`168897c`/`9616ab7` |
 | **v13** | 2026-12-08 | **固化 C2 可达性对拍可执行协议（`docs/c2-reach-protocol.md`）并同步 C1/C2 边界**：① 新增 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 为 C2 协议真源，定死 4 桶点集（`random ≥100` + `grid ≥20` + `boundary ≥20` + `extreme ≥10`，含可复现 `seed` 与 `points_sha256`）、两侧判定口径（`rgx reach` 显式 `verdict` 四态与 `limits_applied` 前提 ↔ RG KAREL `CHECK_EPOS` 手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达 + `config_data` 模式）、G2.2 一致率分母与 4 类不一致归因桶，以及机器可读报告 schema（`rgx-c2-reach-report/v0.1`）；② 更新 §1.11 C1/C2 行：登记 RG 侧 `CHECK_EPOS` 非 GUI 通道已打通（`b3401f3`，尚未跑 ≥100 点正式批采）与碰撞两项仍无非 GUI 路径（C1 未闭合）；③ §1.12 新增 C2 单项边界与四元组快照纪律；④ 修 `rgx reach --json` 两个机器可读坑（人读 `limits:` 行曾污染 stdout、缺显式 `verdict` 导致「超限位」与「FK 失败」都是 null） | 把 P1-B 打通的 RG 侧 `CHECK_EPOS` 能力沉淀为跨会话可复跑的 C2 协议真源，同时堵死「用 C2 可达性冒充 C1 闭合」与「删不一致点凑 98%」两类口径漏洞 | Lead 实测 `b3401f3` + Planner 起草 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md) |
+| **v14** | 2026-12-08 | **记录用户范围拍板（放弃 165F、保常见机型能用/能仿真/能运动）与全库 156 def 冒烟基线及仿真边界**：① §1.11 更新 C2 行（165F 160 点 RG 真值归档 `D:\roboguide-rust-data\rg-probes\2026-12-08\c2\`，`status==0` 共 28 点；因用户拍板 165F 不适配可接受，对拍暂停，待换常见机型重启）并增补**常见机型基线门**（`scripts/model_smoke.sh` 全库 `pass=116 / fail=2 / skip=38`，点名四款 210F/280/360/400L 四判据 + 3D 无头自检均 9/9）；② §1.12 写清三条现存边界：无头 9/9 仅是占位棱柱 + 软光栅（Bevy 窗口未真屏验、`rgx-replay` 仍关节空间）、全库 2 处失败公开在账（`P350iA_45` 0.44 µm 假不可达 + `P-700iA-15P` DH-only def）、C3/C6 仍待 Profiler；③ 关联 [`docs/next-round-plan.md`](next-round-plan.md) 固化下一轮优先级与 14+5 条「能仿真」分级判据 | 用户拍板属正式范围与验收口径变更，必须进真源；同时把无头仿真与真屏窗口、占位棱柱与真实 CAD、以及 2 处已知 def 失败明账化，防止夸大「已可仿真」 | 用户原话拍板 + Lead 实跑 `scripts/model_smoke.sh` / `rgx-studio-selftest` + Planner 梳理 [`docs/next-round-plan.md`](next-round-plan.md) |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 
