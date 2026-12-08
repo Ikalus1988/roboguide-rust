@@ -8,7 +8,11 @@
 //! - `不一致`：两侧都有这个字段，但值不同 ⇒ 差在哪、两边各是什么，都要说出来。
 //! - `待对拍`：**RG 侧没有这个字段**（或 rgx 侧算不出来）⇒ **绝不能判成「一致」**。
 //!
-//! 退出码：`0` 全一致 / `1` 有不一致 / `2` 用法或输入错。
+//! 退出码（与 `rgx check` 的四态口径对齐，**不许只看 0**）：
+//! - `0`：`fields` 全一致 **且** `fully_compared == true`（C1 真闭合）
+//! - `1`：有 `不一致`
+//! - `2`：用法或输入错
+//! - `3`：无不一致，但仍有待对拍或缺口头（`fully_compared == false`）⇒ C1 未闭合
 //!
 //! **两层面口径（不许混）**：
 //! - `fields`：**两侧都有对应口径**的字段（程序名 / 字节数 / 纯 CRLF / 装载器接不接受）
@@ -386,7 +390,15 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
     } else {
         "一致"
     };
-    let exit_code = if differ > 0 { 1 } else { 0 };
+    // 退出码跟 `rgx check` 对齐：0 只在「真闭全」时给，否则 3（INCOMPLETE）。
+    // ⇒ 只查退出码的 CI 脚本不会把「待对拍 / C1 未闭合」当成全一致放行。
+    let exit_code = if differ > 0 {
+        1
+    } else if !gaps.is_empty() || pending > 0 {
+        3
+    } else {
+        0
+    };
 
     DiffReport {
         program: facts.program.clone(),
@@ -444,7 +456,7 @@ pub fn facts_from_check_json(value: &serde_json::Value) -> Result<(String, Vec<S
     Ok((verdict.to_string(), skipped))
 }
 
-/// `rgx diff-rg <rg-report.json> [--ls <program.ls>] [--json]`
+/// `rgx diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]`
 pub fn run(args: &[&str]) -> ExitCode {
     let mut report_path: Option<PathBuf> = None;
     let mut ls_path: Option<PathBuf> = None;
@@ -614,6 +626,9 @@ pub fn run(args: &[&str]) -> ExitCode {
                 "crlf_only": facts.crlf_only,
                 "rg_loadable": facts.rg_loadable,
                 "rg_loadable_reasons": facts.rg_loadable_reasons,
+                // 体检结论要能被机器按字段读，而不是只拼在一句中文 gaps 里。
+                "check_verdict": facts.check_verdict,
+                "check_skipped": facts.check_skipped,
             },
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());

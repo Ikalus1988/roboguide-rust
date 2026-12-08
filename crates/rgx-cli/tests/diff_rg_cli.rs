@@ -81,7 +81,7 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn 两边一致时判一致并返回零() {
+fn 两侧都有的字段一致时判一致但退出码为三() {
     let dir = tmpdir("same");
     let ls = write_ls(&dir, "RGXOK01");
     // 用真机样本报告，但字节数改成实际值（样本里的 bytes 是当时那份文件的）。
@@ -92,9 +92,17 @@ fn 两边一致时判一致并返回零() {
     std::fs::write(&rep, patched).expect("write rep");
 
     let (code, stdout, stderr) = run(&["diff-rg", &rep.to_string_lossy(), "--ls", &ls, "--json"]);
-    assert_eq!(code, 0, "一致 ⇒ 退出码 0：{stdout}{stderr}");
+    assert_eq!(
+        code, 3,
+        "两侧都有口径的字段一致，但没给 --check ⇒ C1 未闭合，退出码 3：{stdout}{stderr}"
+    );
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(v["verdict"], serde_json::json!("一致"));
+    assert_eq!(
+        v["fully_compared"],
+        serde_json::json!(false),
+        "没给 --check ⇒ 覆盖面不完整"
+    );
     assert_eq!(v["differ"], serde_json::json!(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -109,8 +117,8 @@ fn rg_侧字段缺失时判待对拍而不是一致() {
 
     let (code, stdout, stderr) = run(&["diff-rg", &rep.to_string_lossy(), "--ls", &ls, "--json"]);
     assert_eq!(
-        code, 0,
-        "只是待对拍不该算不一致（退出码 0）：{stdout}{stderr}"
+        code, 3,
+        "只是待对拍不该算不一致（退出码 3 = 未闭合）：{stdout}{stderr}"
     );
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(v["verdict"], serde_json::json!("待对拍"));
@@ -171,8 +179,8 @@ fn 给了体检结论就进缺口而不是当成一致() {
         "--json",
     ]);
     assert_eq!(
-        code, 0,
-        "只是缺口不该算不一致（退出码 0）：{stdout}{stderr}"
+        code, 3,
+        "只是缺口不该算不一致（退出码 3 = 未闭合）：{stdout}{stderr}"
     );
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(
