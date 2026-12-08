@@ -893,3 +893,34 @@ print('new_errall:', out['new_errall'])
 - **`CHECK_EPOS` 是拿到 RG 侧笛卡尔可达性判定的正确入口**，现在只差一个参数类型签名；
   下一步要么查 FANUC KAREL 手册（`CHECK_EPOS` 的参数表），要么继续二分试错（编译器报错已经收敛到 1 个参数）。
 - 当前**尚未**产出「RG 侧可达性判定」数据，C1 不能据此宣称任何东西。
+
+### P1-B 追加（2026-12-08 晚）：`CHECK_EPOS` 签名已破，KAREL 执行未通
+
+**签名（编译器实校，377 字节 p-code 通过）**：
+
+```
+CHECK_EPOS(jpos   : JOINTPOS   := CURJPOS(0,0,1),
+           uframep: XYZWPR     -- 不是帧号！是帧的变换本身
+           utoolp : XYZWPR,
+           status : INTEGER,   -- 出参
+           group  : INTEGER)
+```
+
+关键点：`UFRAME`/`UTOOL` 形参的类型是 **`XYZWPR`**（把帧的变换直接传进去），
+不是 `INTEGER` 帧号——这一条是靠「逐个类型试编译」试出来的（`INTEGER`/`REAL`/`BOOLEAN`/
+`ARRAY[1] OF INTEGER` 全报 `argument data type does not match`，只有 `XYZWPR` 通过，
+`XYZWPREXT` 也能编过）。同批确认的还有：
+
+| 写法 | 结论 |
+|---|---|
+| `jp = CURJPOS(0,0,1)` | 返回 `JOINTPOS` |
+| `CNV_REL_JPOS(arr, jp, status)` | 过程（`ARRAY[6] OF REAL` → JOINTPOS） |
+| `ib = J_IN_RANGE(jp, 1)` | 返回 `BOOLEAN` |
+| `uf : XYZWPR` + `uf.x/.y/.z/.w/.p/.r` | 帧变换字段可用 |
+
+**执行侧现状（未通）**：`.PC` 用 FTP `STOR MD:RGPCHK.PC` 上传成功，
+`SHOW PROG RGPCHK` 认出 `Program name: RGPCHK PC`（379 bytes）；
+但 KCL `RUN RGPCHK` 返回空、`SHOW TASK` 说 `Task is not found`、
+`MD:\RGPCHK.TXT` 也没有生成（`RETR` 550）、`logfile.txt` 无新行。
+⇒ **KAREL 程序还没在虚拟控制器上真正跑起来**；候选原因：KAREL 需 TP 侧 `CALL`、
+需 `$KAREL_ENB` 之类的使能、或 `RUN` 对 `PC` 程序不适用。下一轮用这 3 个方向二分。
