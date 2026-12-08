@@ -751,11 +751,25 @@ pub struct RgCompat {
     /// 与 [`RgCompat::reasons`] **一一对应**（同序同长）的稳定错因码，给脚本/对拍用。
     ///
     /// 为什么要有码：原因是人话，会改措辞；码是判据的身份。对拍与门禁只认码：
-    /// `arc_c`（圆弧）/ `bare_lf`（裸 LF）/ `joint_config`（关节块带 CONFIG）/
+    /// `arc_c`（圆弧）/ `bare_lf`（裸 LF）/ `lone_cr`（孤立 CR）/ `double_cr`（双 CR
+    /// `\r\r\n`）/ `joint_config`（关节块带 CONFIG）/
     /// `attr_incomplete`（`/ATTR` 缺字段或 `DEFAULT_GROUP` 写错）/ `prog_file_mismatch`
     /// （`/PROG` 名 ≠ 文件名）/ `gp2_unsupported`（外部轴 `GP2`）/ `ut_zero`（`UT : 0`）/
     /// `joint_multi_per_line`（一行多个 J）/ `cartesian_no_config`（笛卡尔块缺 CONFIG）。
     pub codes: Vec<&'static str>,
+}
+
+/// 行尾异常的错因码（[`RgCompat::crlf_only`] 认这三个）。
+pub const LINE_ENDING_CODES: [&str; 3] = ["bare_lf", "lone_cr", "double_cr"];
+
+impl RgCompat {
+    /// 行尾是否**只有单 CRLF**（没有裸 LF / 孤立 CR / 双 CR）。
+    ///
+    /// 只回答「行尾」这一维：`crlf_only() == true` **不代表**可装载（可能还有圆弧
+    /// 或块形态问题）；反过来 `loadable == false` 也不一定是行尾问题。
+    pub fn crlf_only(&self) -> bool {
+        !self.codes.iter().any(|c| LINE_ENDING_CODES.contains(c))
+    }
 }
 
 /// 判定一份 **`.ls` 字节** 是否满足 RG 装载器的接受条件。
@@ -788,26 +802,76 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         }};
     }
 
-    // ① 行尾必须全是 CRLF（规则 1）：LF 版控制器直接回 `Error occurred during load`。
-    let bare_lf = bytes.iter().filter(|b| **b == b'\n').count();
-    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
-    if bare_lf > crlf {
+    // ① 行尾必须全是**单 CRLF**（规则 1）：LF 版控制器直接回 `Error occurred during load`。
+    //
+    // 三种异常要分得开（旧实现只数「`\n` 数 == `\r\n` 数」，对 `\r\r\n` 判不出来；
+    // 2026-12-08 探针实测过行尾双 CR：能解析、但装载行为异常）：
+    // - 裸 LF（`\n` 前面不是 `\r`）；
+    // - 孤立 CR（`\r` 后面不是 `\n`，典型是旧 Mac 行尾）；
+    // - 双 CR（`\r\r\n`，一行尾巴多一个 CR）。
+    // 三者互斥地数：`\r\n` 校成一双就被吞掉，不会被重复计账。
+    let mut crlf = 0usize;
+    let mut bare_lf = 0usize;
+    let mut lone_cr = 0usize;
+    let mut double_cr = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                crlf += 1;
+                i += 2;
+            }
+            b'\r' if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') => {
+                double_cr += 1;
+                i += 3;
+            }
+            b'\r' => {
+                lone_cr += 1;
+                i += 1;
+            }
+            b'\n' => {
+                bare_lf += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if bare_lf > 0 {
         fail!(
             "bare_lf",
             format!(
-                "行尾混了裸 LF（{bare_lf} 个 LF，只有 {crlf} 个 CRLF）：RG 装载器只收 CRLF，\
+                "行尾混了裸 LF（{bare_lf} 处裸 LF、{crlf} 处 CRLF）：RG 装载器只收 CRLF，\
                  LF 版直接回 Error occurred during load"
+            )
+        );
+    }
+    if lone_cr > 0 {
+        fail!(
+            "lone_cr",
+            format!(
+                "行尾有 {lone_cr} 处孤立 CR（`\\r` 后面不是 `\\n`）：装载器只认 `\\r\\n`，\
+                 孤立 CR 不是行尾 ⇒ 整文件会被当成一行读"
+            )
+        );
+    }
+    if double_cr > 0 {
+        fail!(
+            "double_cr",
+            format!(
+                "行尾有 {double_cr} 处双 CR（`\\r\\r\\n`）：能解析但装载行为异常\
+                 （2026-12-08 探针实测形态）⇒ 行尾只允许单个 `\\r\\n`"
             )
         );
     }
 
     let text = String::from_utf8_lossy(bytes);
-    // 行拆分：**先按 `\n` 再剥尾 `\r`**。旧实现直接 `split("\r\n")`，遇裸 LF 会把两行
-    // 黏成一个 `&str` ⇒ `/MN`、`/POS` 的逐行检测（圆弧、关节块、块尾 `};`）全漏报。
-    let lines: Vec<&str> = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+    // 行拆分：**CRLF / LF / 孤立 CR 都当行尾**。旧实现直接 `split("\r\n")`，遇裸 LF 会把
+    // 两行黏成一个 `&str` ⇒ `/MN`、`/POS` 与块尾 `};` 的逐行检测全漏报。
+    // 行尾**异常本身**由规则 ① 单独报（bare_lf / lone_cr / double_cr）；这里的逐行结构
+    // 检查必须照样切得开——否则行尾一坏，就会把「/ATTR 明明在」误报成「缺 /ATTR 段」
+    // （归因错，对拍时比漏报更误导）。行号仍按真实行算（先归一再切）。
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
 
     // ② `/PROG` 名 == 文件名去扩展名（规则 2）：同一份字节，改名即拒收。
     if let Some(stem) = file_stem {

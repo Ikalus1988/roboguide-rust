@@ -458,3 +458,63 @@ fn 笛卡尔块缺config仍是硬拒不是warning() {
         ok.reasons
     );
 }
+
+/// 规则 1 的三种行尾异常必须**分得开**：旧实现只数「`\n` 数 == `\r\n` 数」，
+/// 对 `\r\r\n`（双 CR，2026-12-08 探针实测形态）判不出来 ⇒ 会把装不进的文件报成可装载。
+#[test]
+fn 行尾三种异常各给各的码() {
+    let base = ok_ls("RGXOK01");
+    let cases = [
+        ("bare_lf", base.replace("\r\n", "\n")),
+        ("lone_cr", base.replace("\r\n", "\r")),
+        ("double_cr", base.replace("\r\n", "\r\r\n")),
+    ];
+    for (code, text) in cases {
+        let c = compat(&text, Some("RGXOK01"));
+        assert!(!c.loadable, "{code} 必须判装不进");
+        assert_eq!(
+            c.codes,
+            vec![code],
+            "{code} 只该报这一条：codes={:?} reasons={:?}",
+            c.codes,
+            c.reasons
+        );
+        assert!(!c.crlf_only(), "{code} 的 crlf_only 必须是 false");
+    }
+}
+
+/// 反向：正常单 CRLF **不得**被误判成行尾异常。
+#[test]
+fn 正常_crlf_不算行尾异常() {
+    let base = ok_ls("RGXOK01");
+    let c = compat(&base, Some("RGXOK01"));
+    assert!(c.crlf_only(), "正常 CRLF 不该判行尾异常：{:?}", c.codes);
+    assert!(
+        !c.codes
+            .iter()
+            .any(|x| rgx_fmt::emit::LINE_ENDING_CODES.contains(x)),
+        "不该出现行尾码：{:?}",
+        c.codes
+    );
+    assert_eq!(base.matches("\r\n").count(), base.matches('\n').count());
+}
+
+/// 双 CR 只要**一处**就要抓到：不能因为「绝大多数行尾是好的」就放过。
+#[test]
+fn 一处双_cr_也要被抓住() {
+    let one = ok_ls("RGXOK01").replacen("\r\n", "\r\r\n", 1);
+    let c = compat(&one, Some("RGXOK01"));
+    assert!(!c.loadable, "一处双 CR 也必须判装不进：{:?}", c.reasons);
+    assert_eq!(c.codes, vec!["double_cr"], "{:?}", c.reasons);
+    assert!(c.reasons[0].contains("双 CR"), "{:?}", c.reasons);
+}
+
+/// 文件末尾的孤立 CR（既不是 CRLF 也不是 LF）也算行尾异常。
+#[test]
+fn 末尾孤立_cr_也算异常() {
+    let mut text = ok_ls("RGXOK01");
+    text.push('\r');
+    let c = compat(&text, Some("RGXOK01"));
+    assert_eq!(c.codes, vec!["lone_cr"], "{:?}", c.reasons);
+    assert!(!c.loadable);
+}
