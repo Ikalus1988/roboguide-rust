@@ -1,0 +1,105 @@
+PROGRAM C2CHK
+%NOLOCKGROUP
+%NOABORT=ERROR+COMMAND
+%NOPAUSE=ERROR+COMMAND+TPENABLE
+--
+-- C2 可达性对拍：RG 侧 KAREL 批量探针（CHECK_EPOS）
+--
+-- 用法：每批 20 个笛卡尔点由 gen_c2.py 展开成本文件（坐标写成数组），程序名随批号
+--     变化（C2R2B01..）；`FR:` 是**追加写**，换点集必须换程序名，否则旧结果会残留在
+--     同一个 TXT 里（本次 v1→v2 就是这样做的）。
+--
+-- 口径（docs/c2-reach-protocol.md §2.2）：
+--   * uframe / utool 首轮锁恒等变换（x/y/z/w/p/r 全 0）；
+--   * `CHECK_EPOS(pose, uf, ut, status, group)`，group=1；**status==0 即可达**
+--     （手册 KAREL Ref 6.31 §A.3.7 p.A-50 原文）；
+--   * 控制器 `config_data` 是打包整数（CURPOS 实测 base = 0xB0000100 =
+--     -1342177024）。实测在 0..4095 扫描里只有 base 与 0/256 能返回 0 ⇒ 本探针
+--     对每点扫 8 个候选 config（base,0,256,512,1024,2048,4096,8192），任一
+--     status==0 即记 REACHABLE（语义对齐 rgx 的「存在任一限位内解」）。
+--     这不是「8 组标准构型」的完整解码——打包编码未破解，风险已在报告里写明。
+--   * 输出格式（KAREL 的 WRITE **不换行**，下游按模式扫）：
+--       begin <prog> base= <int> points= <n>
+--       p <i> c <j> s <status>     （i=点号, j=config 候选号 1..8）
+--       end <prog>
+--
+-- 执行链（实测，见 docs/rg-check-probe-plan.md §P1-B 结论）：
+--   ktrans.exe 编译（.pc 落在 ktrans 的**当前目录**，不是源目录）
+--   → FTP STOR MD:<prog>.PC
+--   → TP `.LS`（/MN 里一行 `CALL <prog>`）→ FTP STOR UD1: → KCL
+--     `COPY FILE UD1:<tp>.LS TO MD:<tp>.LS OVERWRITE`
+--   → `SET VAR $RMT_MASTER=1` → `ABORT <tp>` → `RUN <tp>`
+--   → FTP `RETR FR:<prog>.TXT` → `SET VAR $RMT_MASTER=2`
+--   `$KAREL_ENB` 必须为 1（为 0 时 RUN 静默无效）；不删 MD: 上任何东西。
+--
+-- ⚠ 本文件是**模板**：下面 2 个点是占位样例（一个可达、一个超臂展不可达），
+--   真批次由 gen_c2.py 展开，见 D:\roboguide-rust-data\rg-probes\2026-12-08\c2\。
+VAR
+  ep : XYZWPR
+  uf : XYZWPR
+  ut : XYZWPR
+  st : INTEGER
+  i : INTEGER
+  j : INTEGER
+  base : INTEGER
+  cfg : ARRAY[8] OF INTEGER
+  px : ARRAY[2] OF REAL
+  py : ARRAY[2] OF REAL
+  pz : ARRAY[2] OF REAL
+  pw : ARRAY[2] OF REAL
+  pp : ARRAY[2] OF REAL
+  pr : ARRAY[2] OF REAL
+  ff : FILE
+BEGIN
+  uf.x = 0.0
+  uf.y = 0.0
+  uf.z = 0.0
+  uf.w = 0.0
+  uf.p = 0.0
+  uf.r = 0.0
+  ut.x = 0.0
+  ut.y = 0.0
+  ut.z = 0.0
+  ut.w = 0.0
+  ut.p = 0.0
+  ut.r = 0.0
+  ep = CURPOS(0, 1)
+  base = ep.config_data
+  cfg[1] = base
+  cfg[2] = 0
+  cfg[3] = 256
+  cfg[4] = 512
+  cfg[5] = 1024
+  cfg[6] = 2048
+  cfg[7] = 4096
+  cfg[8] = 8192
+  px[1] = 1200.000
+  py[1] = 0.000
+  pz[1] = 800.000
+  pw[1] = 180.000
+  pp[1] = 0.000
+  pr[1] = 0.000
+  px[2] = 3000.000
+  py[2] = 0.000
+  pz[2] = 2500.000
+  pw[2] = 180.000
+  pp[2] = 0.000
+  pr[2] = 0.000
+  OPEN FILE ff ('AP', 'FR:C2CHK.TXT')
+  WRITE ff ('begin C2CHK base=', base, ' points=', 2)
+  FOR i = 1 TO 2 DO
+    ep.x = px[i]
+    ep.y = py[i]
+    ep.z = pz[i]
+    ep.w = pw[i]
+    ep.p = pp[i]
+    ep.r = pr[i]
+    FOR j = 1 TO 8 DO
+      ep.config_data = cfg[j]
+      CHECK_EPOS(ep, uf, ut, st, 1)
+      WRITE ff ('p', i, ' c', j, ' s', st)
+    ENDFOR
+  ENDFOR
+  WRITE ff ('end C2CHK')
+  CLOSE FILE ff
+END C2CHK
