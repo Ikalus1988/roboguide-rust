@@ -203,6 +203,8 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 
 - **拒收理由对拍当前上限为「粗粒度吻合（`coarse`）」**：2026-12-08 第二轮实测证实 `ASBN-082` 被「关节块带 `CONFIG`」与「笛卡尔缺 `CONFIG`」共享、`ASBN-092/009/002/008` 本身即多因共享、`UT : 0`（`ASBN-022`）本轮未测 ⇒ **在单凭 ASBN 子串匹配的当前形态下，排他凭据为空集**（[`docs/rg-diff-protocol.md`](rg-diff-protocol.md) §2.4）。⇒ 双方都判拒收时，`rgx diff-rg` 的拒收理由最多只能到 `coarse`（退出码 `3`），**不许宣称「已确认同因」**；突破该上限须依赖排他 ASBN 实测，或结合 `ASBN-009 on line N` 行号落区的联合凭据判据。
 
+- **`rgx compat ls` 是离线预检，不是与 RG 对拍**：`rgx compat ls` / `rgx compat scan` 仅按已知规则（[`docs/rg-accept-rules.md`](rg-accept-rules.md)）离线预测「装载器是否可能接受」，其 `loadable=true`（退出码 `0`）**只代表未命中已知拒收规则，绝不等于「已与 RG 对拍通过」**；宣称与 RG 一致必须拿 RG 现场报告走 `rgx diff-rg`（且只有退出码 `0`、`fully_compared=true` 才算 C1 闭合）。
+
 ### 1.13 待用户拍板区（Q1–Q2 已答；Q3 待签许可边界；Q4 仍待答）
 
 | # | 要拍板的问题 | 状态 / 选项 | 不拍会怎样 |

@@ -656,3 +656,50 @@ fn 块内注释提到_config_不算关节块带_config() {
     assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
     assert!(c.reasons[0].contains("ASBN-082"), "{:?}", c.reasons);
 }
+
+/// 2026-12-08 第三轮实测（102 份真备份矩阵里 3 处「假接受」逐项做受控实验）新增的三条规则。
+mod third_round_rules {
+    use super::*;
+
+    #[test]
+    fn 空位置块被拒() {
+        // 实测：`P[2]{ GP1: };` ⇒ ASBN-082 Syntax error in position data（R3EMPTY1）
+        let mut ls = ok_ls("R3EMPTY1");
+        let start = ls.find("P[1]{").expect("有 P[1]");
+        let end = ls[start..].find("};").expect("有块尾") + start + 2;
+        ls.replace_range(start..end, "P[1]{\r\n   GP1:\r\n};");
+        let c = compat(&ls, Some("R3EMPTY1"));
+        assert!(!c.loadable, "空位置块必须判装不进：{:?}", c.reasons);
+        assert!(c.codes.contains(&"empty_position_block"), "{:?}", c.codes);
+    }
+
+    #[test]
+    fn end_带参数被拒() {
+        // 实测：`END(0) ;` ⇒ ASBN-009 line 27 col 12 + ASBN-092 Undefined instruction（R3ENDA01）
+        let mut ls = ok_ls("R3ENDA01");
+        ls = ls.replace(
+            "   1:  J P[1] 100% FINE    ;",
+            "   1:  J P[1] 100% FINE    ;\r\n   2:  END(0) ;",
+        );
+        let c = compat(&ls, Some("R3ENDA01"));
+        assert!(!c.loadable, "END 带参数必须判装不进：{:?}", c.reasons);
+        assert!(c.codes.contains(&"end_with_args"), "{:?}", c.codes);
+    }
+
+    #[test]
+    fn pos_段里的注释行被拒() {
+        // 实测：/POS 里放 `!comment` ⇒ ASBN-009 line 28 col 2 + ASBN-082（R3CMT01）
+        let mut ls = ok_ls("R3CMT01");
+        ls = ls.replace("/POS\r\n", "/POS\r\n!comment\r\n");
+        let c = compat(&ls, Some("R3CMT01"));
+        assert!(!c.loadable, "/POS 里的注释行必须判装不进：{:?}", c.reasons);
+        assert!(c.codes.contains(&"pos_section_comment"), "{:?}", c.codes);
+    }
+
+    #[test]
+    fn 基线程序仍然可装载_不被新规则误伤() {
+        let c = compat(&ok_ls("RGXOK01"), Some("RGXOK01"));
+        assert!(c.loadable, "基线不该被新规则误伤：{:?}", c.reasons);
+        assert!(c.codes.is_empty(), "{:?}", c.codes);
+    }
+}

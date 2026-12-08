@@ -986,6 +986,23 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             continue;
         };
         let mnemonic = rest.split_whitespace().next().unwrap_or("");
+        // 规则 9（2026-12-08 第三轮实测）：`END` **不带参数**。写成 `END(0)` 会被装载器
+        //   读成未定义指令（ASBN-009 on line 27, column 12 + ASBN-092）。
+        let end_with_args = rest
+            .trim_start()
+            .strip_prefix("END")
+            .map(|r| r.trim_start().starts_with('('))
+            .unwrap_or(false);
+        if end_with_args {
+            fail!(
+                "end_with_args",
+                format!(
+                    "第 {} 行的 END 带了参数（`{}`）：装载器读成未定义指令                     （实测 ASBN-092 Undefined instruction）⇒ 结尾只能写 `END ;`",
+                    n + 1,
+                    rest.trim()
+                )
+            );
+        }
         if mnemonic == "C" {
             fail!(
                 "arc_c",
@@ -1024,6 +1041,19 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         }
         if !in_pos {
             continue;
+        }
+        // 规则 10（2026-12-08 第三轮实测）：`/POS` 段里出现 `!` 注释行 ⇒ 拒收
+        //   （`!comment` 放进去，装载器报 ASBN-009 line 28 col 2 + ASBN-082）。
+        if t.starts_with('!') {
+            fail!(
+                "pos_section_comment",
+                format!(
+                    "/POS 段第 {} 行是注释 `{}`：实测装载器拒收（ASBN-082 Syntax error in \
+                     position data）⇒ /POS 里只许放位置块",
+                    n + 1,
+                    t
+                )
+            );
         }
         // 块首行 `P[1]{` / `P[1:"OUT:0"]{`：**只用来定块，不做内容检查**。
         // 注释里的 `OUT:0` 不是 UT、`GP2_PICK` 不是外部轴（实查踩过：两者都会被误判）。
@@ -1069,6 +1099,18 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             // 关节块**漏报**。这里直接复用“一行几个 J”的那个计数器。
             let has_j = count_joint_assignments(&buf) > 0;
             let has_xyz = has_assignment(&buf, "X");
+            // 规则 8（2026-12-08 第三轮实测）：位置块里**必须有坐标**。
+            //   `P[2]{ GP1: };` 这种空块被装载器拒收（ASBN-082 Syntax error in position data，
+            //   实测报两遍：line 41 column 2 / column 3）。
+            if !has_j && !has_xyz {
+                fail!(
+                    "empty_position_block",
+                    format!(
+                        "P[{label}] 里没有任何坐标（既无 J 也无 X/Y/Z）：实测装载器报 \
+                         ASBN-082 Syntax error in position data ⇒ 空位置块会被拒"
+                    )
+                );
+            }
             // ⚠ 只认 **字段形式** 的 `CONFIG`（`UF : 3, UT : 3,\t\tCONFIG : 'N U T, 0, 0, 0',`）：
             // 旧实现用 `buf.contains("CONFIG")`，块内注释里写一个 CONFIG 就会被当成
             // 「关节块带 CONFIG」⇒ 又一条误拒路径（planner 实查）。

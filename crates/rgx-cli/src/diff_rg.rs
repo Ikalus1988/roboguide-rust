@@ -303,6 +303,12 @@ pub fn evidence_spec(code: &str) -> (&'static [&'static str], bool) {
         "bare_lf" => (&["ASBN-002", "Error occurred during load"], false),
         // 双 CR / 孤立 CR（2026-12-08 探针实踩过的行尾形态）：同样只有通用尾行可循
         "double_cr" | "lone_cr" => (&["ASBN-002", "Error occurred during load"], false),
+        // 空位置块：2026-12-08 第三轮实测（R3EMPTY1）ASBN-082
+        "empty_position_block" => (&["ASBN-082"], false),
+        // `END` 带参数：第三轮实测（R3ENDA01）ASBN-092 Undefined instruction
+        "end_with_args" => (&["ASBN-092"], false),
+        // `/POS` 段里的 `!` 注释：第三轮实测（R3CMT01）ASBN-082
+        "pos_section_comment" => (&["ASBN-082"], false),
         // 笛卡尔块缺 CONFIG：2026-12-08 第二轮实测**确实拒收**（ASBN-082 Syntax error in position data,
         // line 53 column 9）⇒ 硬拒是对的；与 `joint_config` 共享 ASBN-082，故不排他。
         "cartesian_no_config" => (&["ASBN-082"], false),
