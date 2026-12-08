@@ -924,3 +924,54 @@ CHECK_EPOS(jpos   : JOINTPOS   := CURJPOS(0,0,1),
 `MD:\RGPCHK.TXT` 也没有生成（`RETR` 550）、`logfile.txt` 无新行。
 ⇒ **KAREL 程序还没在虚拟控制器上真正跑起来**；候选原因：KAREL 需 TP 侧 `CALL`、
 需 `$KAREL_ENB` 之类的使能、或 `RUN` 对 `PC` 程序不适用。下一轮用这 3 个方向二分。
+
+### P1-B 结论（2026-12-08 深夜）：**RG 侧可达性判定已经拿到**
+
+KAREL 执行链全部打通，`CHECK_EPOS` 就是 RG 侧的笛卡尔可达性裁判。以下是可复跑的完整配方。
+
+#### 1. 执行链（四步，全部实测通过）
+
+| 步 | 动作 | 关键点 |
+|---|---|---|
+| ① 编译 | `ktrans.exe <src.kl>`（`D:\program\fanuc roboguide\WinOLPC\bin`） | 输出 `.pc` **落在 ktrans 的当前目录**，不是源文件目录 |
+| ② 上传 | FTP `STOR MD:RGPCHK4.PC` | `.PC` 传进去后被认出 `Program name: RGPCHK4 PC` |
+| ③ 使能 | KCL `SET VAR $KAREL_ENB=1`（原值 0）+ `SET VAR $RMT_MASTER=1`（原值 2） | **`$KAREL_ENB=0` 时 `RUN` 静默无效**——这是之前「跑不起来」的真正原因 |
+| ④ 触发 | TP 程序（ASCII `.LS`）里 `CALL RGPCHK4`，再 KCL `RUN <TP 程序>` | 直接 `RUN <PC 程序>` 无效；**必须由 TP `CALL`** |
+| ⑤ 取数 | KAREL `OPEN FILE f ('AP','FR:RGPCHK4.TXT')` + `WRITE`，FTP `RETR FR:RGPCHK4.TXT` | `'w'` 不是合法模式；用 `'AP'`（追加）或 `'RO'`/`'RW'`；写 `FR:` 而不是 `MD:` |
+
+KAREL 源的完整写法见 [`scripts/rg-probe/RGPCHK4.kl`](../scripts/rg-probe/RGPCHK4.kl)。
+
+#### 2. `CHECK_EPOS` 的签名与语义（编译器 + 运行双实校）
+
+```
+CHECK_EPOS(pose   : XYZWPR | JOINTPOS,   -- 笛卡尔或关节点位都收
+           uframe : XYZWPR,              -- ⚠ 帧的**变换**，不是帧号
+           utool  : XYZWPR,
+           status : INTEGER,             -- 出参
+           group  : INTEGER)
+```
+
+`status` 实测取值：
+
+| 场景 | status |
+|---|---|
+| 当前 TCP 位姿（`CURPOS(0,1)`）原样送回 | **0** |
+| 当前位姿 +50 mm（x） | **0** |
+| 当前位姿 +300 mm（x） | **0** |
+| 当前位姿 +1500 mm（z） | **15018** |
+| 当前位姿 +1800 mm（y） | **15017** |
+| 当前位姿 R+180° | **15017** |
+
+⇒ **`0` = 通过；`15017` / `15018` = 两类不同的拒因**（`15017` 出现在「偏得远」与「姿态翻 180°」，
+`15018` 出现在「竖直方向拉太远」）。两类码对应的中文名还要查控制器错误字典再落锤，
+但**「可不可达」这个二值结论已经可机器取得**。
+
+#### 3. 这条对 C1/C2 的意义（诚实版）
+
+- **C2（可达性对拍）不再是空的**：rgx 侧 `rgx reach` 给结论，RG 侧用这条 KAREL 探针给结论，
+  两边可以逐点比对——**不需要 GUI、不需要运动、不需要 ROBOGUIDE 的 Program Check**。
+- **仍然缺的是碰撞**（本体/刀尖）：`frvirtual.exe` 没有 3D 网格，碰撞在 PC 侧 CHUIWorld，
+  本轮没有找到非 GUI 取数路径（见 §2）。⇒ C1 的「体检分项」目前能拿到的是**可达性那一项**，
+  碰撞两项仍待解。
+- **环境副作用已复原**：探测后 `$KAREL_ENB` 置回 `0`、`$RMT_MASTER` 置回 `2`（两者原值），
+  `MD:` 侧留下的 `RGPCHK*.PC` / `RGPTP0*.LS` 是探针产物，不影响装载器判定。

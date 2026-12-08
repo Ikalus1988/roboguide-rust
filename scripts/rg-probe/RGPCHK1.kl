@@ -1,0 +1,29 @@
+PROGRAM RGPCHK
+%NOLOCKGROUP
+%NOABORT=ERROR+COMMAND
+%NOPAUSE=ERROR+COMMAND+TPENABLE
+VAR
+  jp : JOINTPOS
+  uf : XYZWPR
+  ut : XYZWPR
+  status : INTEGER
+  ff : FILE
+BEGIN
+  jp = CURJPOS(0, 0, 1)
+  uf.x = 0.0
+  uf.y = 0.0
+  uf.z = 0.0
+  uf.w = 0.0
+  uf.p = 0.0
+  uf.r = 0.0
+  ut.x = 0.0
+  ut.y = 0.0
+  ut.z = 0.0
+  ut.w = 0.0
+  ut.p = 0.0
+  ut.r = 0.0
+  CHECK_EPOS(jp, uf, ut, status, 1)
+  OPEN FILE ff ('AP', 'FR:RGPCHK.TXT')
+  WRITE ff ('CHK status=', status)
+  CLOSE FILE ff
+END RGPCHK
