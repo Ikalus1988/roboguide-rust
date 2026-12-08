@@ -167,7 +167,8 @@ pub struct DiffReport {
     pub gaps: Vec<String>,
     /// 整体：有不一致 ⇒ `不一致`；否则有待对拍 ⇒ `待对拍`；否则 `一致`。
     pub verdict: &'static str,
-    /// 退出码：0 一致 / 1 不一致。
+    /// 退出码：0 全一致且已闭合 / 1 有不一致 / 3 待对拍或缺口（C1 未闭合）。
+    /// 用法或输入错不走这里（直接退 2）。
     pub exit_code: u8,
 }
 
