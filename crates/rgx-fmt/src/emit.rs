@@ -1069,7 +1069,10 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             // 关节块**漏报**。这里直接复用“一行几个 J”的那个计数器。
             let has_j = count_joint_assignments(&buf) > 0;
             let has_xyz = has_assignment(&buf, "X");
-            let has_cfg = buf.contains("CONFIG");
+            // ⚠ 只认 **字段形式** 的 `CONFIG`（`UF : 3, UT : 3,\t\tCONFIG : 'N U T, 0, 0, 0',`）：
+            // 旧实现用 `buf.contains("CONFIG")`，块内注释里写一个 CONFIG 就会被当成
+            // 「关节块带 CONFIG」⇒ 又一条误拒路径（planner 实查）。
+            let has_cfg = has_config_field(&buf);
             if has_j && has_cfg {
                 fail!(
                     "joint_config",
@@ -1207,6 +1210,37 @@ fn ut_value(line: &str) -> Option<i64> {
 /// 旧实现只认 `t == "};"` ⇒ 块尾写 `} ;` 时块**永不结算**，该块的 CONFIG 检查全被吐掉。
 fn is_block_end(t: &str) -> bool {
     t.starts_with('}') && t.chars().filter(|c| !c.is_whitespace()).eq("};".chars())
+}
+
+/// 块里是否真有 `CONFIG` **字段**（`UF : 3, UT : 3,\t\tCONFIG : 'N U T, 0, 0, 0',`）。
+///
+/// 不用 `text.contains("CONFIG")`：块内注释（如 `; CONFIG removed on purpose`）或
+/// `CONFIG_NOTE` 这类标识符会被当成字段 ⇒ 误判「关节块带 CONFIG」= 误拒。
+/// 判据：`CONFIG` 后面接可选空白 + `:`（字段赋值形式），且前面不是标识符字符。
+fn has_config_field(text: &str) -> bool {
+    for line in text.lines() {
+        let b = line.as_bytes();
+        let mut from = 0usize;
+        while let Some(pos) = line[from..].find("CONFIG") {
+            let abs = from + pos;
+            from = abs + "CONFIG".len();
+            // 标识符边界：`CONFIG_NOTE` / `CONFIGS` 都不是字段。
+            let starts_word =
+                abs == 0 || !(b[abs - 1].is_ascii_alphanumeric() || b[abs - 1] == b'_');
+            let ends_word = !matches!(b.get(abs + "CONFIG".len()), Some(c) if c.is_ascii_alphanumeric() || *c == b'_');
+            if !(starts_word && ends_word) {
+                continue;
+            }
+            let mut k = abs + "CONFIG".len();
+            while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b':' {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 文本里是否有 `<name> =` 形式的赋值（`X =`、`X=`、`X\t=` 都算；不算 `MAX =`）。

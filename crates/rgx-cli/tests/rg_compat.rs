@@ -628,3 +628,31 @@ fn 块尾带空格的写法不许把块吞掉() {
     );
     assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
 }
+
+/// `has_cfg` 只认**字段形式**的 `CONFIG`：块内注释/标识符里出现 `CONFIG` 不算
+/// 「关节块带 CONFIG」（旧实现 `buf.contains("CONFIG")` 会直接误拒）。
+#[test]
+fn 块内注释提到_config_不算关节块带_config() {
+    for comment in ["\t; CONFIG removed on purpose", "\tCONFIG_NOTE : none"] {
+        let ls = ok_ls("RGXOK01").replace(
+            "\tJ6 =     -1.753 deg",
+            &format!("{comment}\r\n\tJ6 =     -1.753 deg"),
+        );
+        let c = compat(&ls, Some("RGXOK01"));
+        assert!(
+            c.loadable,
+            "注释 {comment:?} 不是 CONFIG 字段，不许判关节块带 CONFIG：{:?}",
+            c.reasons
+        );
+        assert!(!c.codes.contains(&"joint_config"), "{:?}", c.codes);
+    }
+
+    // 反向：真字段（`CONFIG : '...'`）仍必须抓到，且理由要指出 082 不专属本条。
+    let bad = ok_ls("RGXOK01").replace(
+        "\tUF : 0, UT : 1,",
+        "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+    );
+    let c = compat(&bad, Some("RGXOK01"));
+    assert_eq!(c.codes, vec!["joint_config"], "{:?}", c.reasons);
+    assert!(c.reasons[0].contains("ASBN-082"), "{:?}", c.reasons);
+}
