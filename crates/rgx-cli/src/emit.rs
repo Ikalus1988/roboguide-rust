@@ -27,12 +27,14 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "usage: rgx emit ls <moves.json> --name <PROG> [--out <file.ls>] [--uf N] [--ut N] \
     [--comment <ascii>] [--joint-speed <100%|200mm/sec|0.5sec>] [--config '<N U T, 0, 0, 0>'] \
-    [--positions-to-pr] [--pr-table-out <path>] [--json]";
+    [--positions-to-pr] [--pr-table-out <path>] [--require-rg-loadable] [--json]";
 
 /// 三条固定 `notes[]`。**不许省**（否则使用方会以为「能跑」或「姿态是我要的」）。
 const NOTES: [&str; 3] = [
     "ASCII 装载器注册的程序 RUN 即 ABORTED（F90③，3 次复现）⇒ 只有原生 .TP 能跑运动 ⇒ \
-     本工具交付顶格是「可编译 + 可注册 + 可离线校验」，不是「能跑」。",
+     本工具交付顶格是「可编译 + 可注册 + 可离线校验」，不是「能跑」。\
+     ⚠ 2026-12-08 真机实测补充：「可编译 + 可注册」**只对 J/L 成立**——含圆弧（C）的 .ls \
+     会被装载器拒收（ASBN-092）⇒ 摘要里的 rg_loadable 字段才是权威判定。",
     "默认单程：END 收尾 ⇒ 程序跑完 ABORTED，这是控制器语义不是 bug；\
      循环形态（LBL/JMP）尚未实现，且需控制器窗口验证。",
     "moves.json 中未指定姿态角（W/P/R）的笛卡尔点会按 0,0,0 写入（这是 moves.json 既有\
@@ -53,6 +55,7 @@ struct Opts {
     config: Option<String>,
     positions_to_pr: bool,
     pr_table_out: Option<String>,
+    require_rg_loadable: bool,
     json: bool,
 }
 
@@ -69,6 +72,7 @@ impl Default for Opts {
             config: None,
             positions_to_pr: false,
             pr_table_out: None,
+            require_rg_loadable: false,
             json: false,
         }
     }
@@ -169,6 +173,7 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
                         .to_string(),
                 );
             }
+            "--require-rg-loadable" => opts.require_rg_loadable = true,
             "--json" => opts.json = true,
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             other => {
@@ -246,6 +251,7 @@ fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {
         "positions_lost": lost,
         "positions_to_pr": opts.positions_to_pr,
         "pr_table": out.pr_table.is_some(),
+        "rg_loadable": rgx_fmt::emit::rg_compat_bytes(&out.ls).loadable,
         "warn": out.warnings,
         "notes": NOTES,
         "ls": if opts.out.is_none() { Some(String::from_utf8_lossy(&out.ls).to_string()) } else { None },
@@ -269,7 +275,19 @@ fn execute(opts: &Opts, from_mcp: bool) -> Result<EmitOutput, String> {
         );
     }
     let req = build_request(Path::new(input), name, opts)?;
-    let out = rgx_fmt::emit::render(&req).map_err(|e| e.to_string())?;
+    let mut out = rgx_fmt::emit::render(&req).map_err(|e| e.to_string())?;
+    // RG 装载器兼容判定（唯一判据来源在 rgx-fmt::emit::rg_compat_bytes）：
+    // **落盘前**判，不合格且开了严格开关 ⇒ 拒绝出文件。
+    let compat = rgx_fmt::emit::rg_compat_bytes(&out.ls);
+    if opts.require_rg_loadable && !compat.loadable {
+        return Err(format!(
+            "这份程序**装不进 ROBOGUIDE**（--require-rg-loadable）：\n  - {}\n             ⇒ 要么去掉圆弧，要么把弧展开为 L 序列，要么走原生 .TP。",
+            compat.reasons.join("\n  - ")
+        ));
+    }
+    if !compat.loadable {
+        out.warnings.extend(compat.reasons.clone());
+    }
 
     if let Some(path) = &opts.out {
         std::fs::write(path, &out.ls).map_err(|e| format!("cannot write {path}: {e}"))?;

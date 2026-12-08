@@ -1,0 +1,33 @@
+{
+  "_comment": "ROBOGUIDE 侧的**现场报告**样本（2026-12-08 实测采集）：含圆弧 C 的 .ls 被装载器**拒收**。rgx diff-rg 拿它做「不一致 / 待对拍」的负样本。",
+  "rg_version": "V9.40179",
+  "workcell": "M4_R558_TEST",
+  "robot_model": "R558",
+  "captured_at": "2026-12-08",
+  "capture_method": "FTP STOR UD1:<prog>.LS -> KCL COPY FILE UD1:<prog>.LS TO MD:<prog>.LS OVERWRITE -> SHOW PROG <prog>",
+  "program": "RGXDEMO04",
+  "file": "RGXDEMO04.LS",
+  "bytes": 1936,
+  "crlf_only": true,
+  "compile": {
+    "copy_message": "Error occurred during load",
+    "registered": false,
+    "registered_lines": 0
+  },
+  "asbn": [
+    "ASBN-009 on line 28, column 5",
+    "ASBN-092 Undefined instruction",
+    "ASBN-008 file 'RGXDEMO04'",
+    "ASBN-002 Error occurred during load"
+  ],
+  "rgx_side": {
+    "program": "RGXDEMO04",
+    "bytes": 1936,
+    "positions": 7,
+    "rg_loadable": false,
+    "warn": [
+      "含圆弧（C）指令：ROBOGUIDE 的 ASCII .LS 装载器实测拒收（2026-12-08 实测：ASBN-009/ASBN-092/ASBN-002）⇒ 这份 .ls 装不进控制器；圆弧必须走原生 .TP 或展开为 L 序列。"
+    ]
+  },
+  "verdict": "不一致"
+}
