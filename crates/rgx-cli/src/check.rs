@@ -92,6 +92,27 @@ pub struct ReachSection {
     pub skip_reason: Option<String>,
 }
 
+impl ReachSection {
+    /// 逐段原因（供 [`Section::reason`]）：跳过就抄 `skip_reason`，失败就给不可达/超限点数，通过为空。
+    fn reason(&self) -> Option<String> {
+        if let Some(r) = &self.skip_reason {
+            return Some(r.clone());
+        }
+        let mut parts = Vec::new();
+        if self.fail > 0 {
+            parts.push(format!("{} 点不可达", self.fail));
+        }
+        if self.limit > 0 {
+            parts.push(format!("{} 点超出关节限位", self.limit));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("；"))
+        }
+    }
+}
+
 /// 本体自碰撞的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelfSection {
@@ -105,6 +126,25 @@ pub struct SelfSection {
     pub skip_reason: Option<String>,
 }
 
+impl SelfSection {
+    /// 逐段原因：跳过就抄 `skip_reason`，有干涉就给「几对连杆 / 几个采样」，通过为空。
+    fn reason(&self) -> Option<String> {
+        if let Some(r) = &self.skip_reason {
+            return Some(r.clone());
+        }
+        if self.hits.is_empty() {
+            None
+        } else {
+            let samples: usize = self.hits.iter().map(|h| h.2).sum();
+            Some(format!(
+                "{} 对连杆干涉（合计 {} 个采样）",
+                self.hits.len(),
+                samples
+            ))
+        }
+    }
+}
+
 /// 刀尖（工具）碰撞的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSection {
@@ -112,6 +152,42 @@ pub struct ToolSection {
     pub samples: usize,
     pub violations: Vec<(usize, [f64; 3], String)>,
     pub skip_reason: Option<String>,
+}
+
+impl ToolSection {
+    /// 逐段原因：跳过就抄 `skip_reason`，有碰撞就给「几个采样撞」，通过为空。
+    fn reason(&self) -> Option<String> {
+        if let Some(r) = &self.skip_reason {
+            return Some(r.clone());
+        }
+        if self.violations.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{} 个采样撞到障碍物（共查 {} 个）",
+                self.violations.len(),
+                self.samples
+            ))
+        }
+    }
+}
+
+/// 逐段结论（`--json` 输出的 `sections` 数组元素）。
+///
+/// **为什么要这个**：验收口径 C1 要求「同一份 `.ls`，rgx 的体检结论与 ROBOGUIDE 现场报告
+/// 逐字段一致」，而只有 `verdict` + `failed_sections`/`skipped_sections` 两个名字表时，
+/// 输出只能回答「有 2 段跳过」，回答不了「哪一段、为什么跳过」⇒ 无法逐段对拍。
+///
+/// 段名沿用既有口径（中文名）并保留既有 JSON 键当 `key`，不另起一套名字。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    /// 既有 JSON 键（`reach` / `self_collision` / `tool_collision`），给脚本稳定定位用。
+    pub key: &'static str,
+    /// 人读段名（可达性 / 本体碰撞 / 刀尖碰撞）。
+    pub name: &'static str,
+    pub status: Status,
+    /// 跳过或失败的人话原因；**通过时为空**（正常通过不必解释）。
+    pub reason: Option<String>,
 }
 
 /// 一次程序体检的**纯数据**结果（无 stdout、无退出码）。
@@ -133,6 +209,9 @@ pub struct CheckReport {
     pub reach: ReachSection,
     pub self_collision: SelfSection,
     pub tool_collision: ToolSection,
+    /// 逐段明细（顺序固定：可达性 → 本体碰撞 → 刀尖碰撞）。
+    /// `failed_sections` / `skipped_sections` 由它派生，不另存第二份判据。
+    pub sections: Vec<Section>,
     pub failed_sections: Vec<&'static str>,
     pub skipped_sections: Vec<&'static str>,
 }
@@ -399,20 +478,39 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
         }
     };
 
-    // ---- 总结论 ----
-    let mut failed: Vec<&str> = Vec::new();
-    let mut skipped: Vec<&str> = Vec::new();
-    for (name, status) in [
-        ("可达性", reach.status),
-        ("本体碰撞", self_sec.status),
-        ("刀尖碰撞", tool_sec.status),
-    ] {
-        match status {
-            Status::Fail => failed.push(name),
-            Status::Skipped => skipped.push(name),
-            Status::Pass => {}
-        }
-    }
+    // ---- 逐段明细（段名沿用既有口径；reason 只在跳过/失败时给）----
+    let sections = vec![
+        Section {
+            key: "reach",
+            name: "可达性",
+            status: reach.status,
+            reason: reach.reason(),
+        },
+        Section {
+            key: "self_collision",
+            name: "本体碰撞",
+            status: self_sec.status,
+            reason: self_sec.reason(),
+        },
+        Section {
+            key: "tool_collision",
+            name: "刀尖碰撞",
+            status: tool_sec.status,
+            reason: tool_sec.reason(),
+        },
+    ];
+
+    // ---- 总结论（名字表从 sections 派生：同一判据只留一份实现）----
+    let failed: Vec<&str> = sections
+        .iter()
+        .filter(|s| s.status == Status::Fail)
+        .map(|s| s.name)
+        .collect();
+    let skipped: Vec<&str> = sections
+        .iter()
+        .filter(|s| s.status == Status::Skipped)
+        .map(|s| s.name)
+        .collect();
     let verdict = if !failed.is_empty() {
         "FAIL"
     } else if !skipped.is_empty() {
@@ -437,6 +535,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
         reach,
         self_collision: self_sec,
         tool_collision: tool_sec,
+        sections,
         failed_sections: failed,
         skipped_sections: skipped,
     })
@@ -577,43 +676,52 @@ pub fn report_json(r: &CheckReport) -> Value {
         "unresolved": r.unresolved.iter().map(|u| json!({
             "line": u.line_no, "raw": u.raw, "reason": u.reason,
         })).collect::<Vec<_>>(),
-        "sections": {
-            "reach": {
-                "status": r.reach.status.as_str(),
-                "points": r.reach.total,
-                "ok": r.reach.ok,
-                "limit": r.reach.limit,
-                "fail": r.reach.fail,
-                "limits_applied": r.reach.limits_applied,
-                "limits_source": &r.reach.limits_source,
-                "skip_reason": &r.reach.skip_reason,
-                "details": &r.reach.details,
-            },
-            "self_collision": {
-                "status": r.self_collision.status.as_str(),
-                "samples": r.self_collision.samples,
-                "pairs_checked": r.self_collision.pairs_checked,
-                "links_with_mesh": r.self_collision.links_with_mesh,
-                "missing_links": r.self_collision.missing_links,
-                "ik_filled_samples": r.self_collision.ik_filled,
-                "skip_reason": &r.self_collision.skip_reason,
-                "hits": r.self_collision.hits.iter().map(|(a, b, n, kind)| json!({
-                    "a_link": a, "b_link": b, "samples": n, "first_kind": kind
-                })).collect::<Vec<_>>(),
-            },
-            "tool_collision": {
-                "status": r.tool_collision.status.as_str(),
-                "samples": r.tool_collision.samples,
-                "violation_count": r.tool_collision.violations.len(),
-                "skip_reason": &r.tool_collision.skip_reason,
-                "violations": r.tool_collision.violations.iter().map(|(i, p, kind)| json!({
-                    "sample": i, "tcp": p, "kind": kind
-                })).collect::<Vec<_>>(),
-            },
-        },
+        // 逐段明细：`key` 段定位 / `name` 沿用中文口径 / `status` 三态 / `reason` 人话 / `detail` 各段原有字段。
+        // 与 RG 对拍时按段取这五项比，别比字节（键序不保证稳定）。
+        "sections": r.sections.iter().map(|s| json!({
+            "key": s.key,
+            "name": s.name,
+            "status": s.status.as_str(),
+            "reason": &s.reason,
+            "detail": section_detail(r, s.key),
+        })).collect::<Vec<_>>(),
         "failed_sections": &r.failed_sections,
         "skipped_sections": &r.skipped_sections,
     })
+}
+
+/// `sections[i].detail`：各段原有字段原样搬进来（名不改、值不改，只换位置）。
+fn section_detail(r: &CheckReport, key: &str) -> Value {
+    match key {
+        "reach" => json!({
+            "points": r.reach.total,
+            "ok": r.reach.ok,
+            "limit": r.reach.limit,
+            "fail": r.reach.fail,
+            "limits_applied": r.reach.limits_applied,
+            "limits_source": &r.reach.limits_source,
+            "details": &r.reach.details,
+        }),
+        "self_collision" => json!({
+            "samples": r.self_collision.samples,
+            "pairs_checked": r.self_collision.pairs_checked,
+            "links_with_mesh": r.self_collision.links_with_mesh,
+            "missing_links": r.self_collision.missing_links,
+            "ik_filled_samples": r.self_collision.ik_filled,
+            "hits": r.self_collision.hits.iter().map(|(a, b, n, kind)| json!({
+                "a_link": a, "b_link": b, "samples": n, "first_kind": kind
+            })).collect::<Vec<_>>(),
+        }),
+        "tool_collision" => json!({
+            "samples": r.tool_collision.samples,
+            "violation_count": r.tool_collision.violations.len(),
+            "violations": r.tool_collision.violations.iter().map(|(i, p, kind)| json!({
+                "sample": i, "tcp": p, "kind": kind
+            })).collect::<Vec<_>>(),
+        }),
+        // 段名只由 [`Section::key`] 决定；到此说明新增段时忘了加 detail，宁可出 null 也不编。
+        _ => Value::Null,
+    }
 }
 
 /// MCP 工具 `check_program` 的 schema（单点在本文件；B3 只引用）。
