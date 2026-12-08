@@ -292,6 +292,8 @@ pub fn evidence_spec(code: &str) -> (&'static [&'static str], bool) {
         "joint_multi_per_line" => (&["ASBN-092"], false),
         // 裸 LF：COPY 报通用尾行（不排他）
         "bare_lf" => (&["ASBN-002", "Error occurred during load"], false),
+        // 双 CR / 孤立 CR（2026-12-08 探针实踩过的行尾形态）：同样只有通用尾行可循
+        "double_cr" | "lone_cr" => (&["ASBN-002", "Error occurred during load"], false),
         // 笛卡尔块缺 CONFIG：**尚未实测**，没有凭据可断言
         "cartesian_no_config" => (&[], false),
         _ => (&[], false),
