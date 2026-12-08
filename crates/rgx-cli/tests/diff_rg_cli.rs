@@ -326,8 +326,8 @@ fn 两边都拒收时理由必须同因() {
     );
     assert_eq!(
         field_verdict(&v, "rg_reject_reason"),
-        "same",
-        "错因码 arc_c 与 ASBN-092 对得上 ⇒ 同因"
+        "coarse",
+        "arc_c 只对上多因共享的 ASBN-092/009 ⇒ 只能算粗粒度吻合，不许算同因"
     );
 
     // ② 我判 arc_c，RG 却因关节块带 CONFIG（ASBN-082）拒收 ⇒ 布尔一样但**不同因**，不许算一致

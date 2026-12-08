@@ -120,24 +120,36 @@ pub enum FieldVerdict {
     Differ { rg: String, rgx: String },
     /// 某一侧缺这个字段 ⇒ **不能算一致**。
     Pending { missing: String },
+    /// 两侧对得上，但只能到「粗粒度」的程度。
+    ///
+    /// 用于「拒收理由」这类本来就不排他的凭据：RG 的 ASBN 码是共享的
+    /// （`ASBN-092` 圆弧/头残缺/GP2/一行多 J 都会报），恰好撞上不等于同因。
+    /// 这种情形既不能算 `一致`（会让人以为已确认），也不该算 `不一致`（会冤枉 RG）。
+    Coarse {
+        rg: String,
+        rgx: String,
+        why: String,
+    },
 }
 
 impl FieldVerdict {
-    /// 三态的中文标签。
+    /// 三态（实为五态）的中文标签。
     pub fn label(&self) -> &'static str {
         match self {
             FieldVerdict::Same => "一致",
             FieldVerdict::Differ { .. } => "不一致",
             FieldVerdict::Pending { .. } => "待对拍",
+            FieldVerdict::Coarse { .. } => "粗粒度吻合",
         }
     }
 
-    /// 机器可读的三态标签。
+    /// 机器可读的标签。
     pub fn code(&self) -> &'static str {
         match self {
             FieldVerdict::Same => "same",
             FieldVerdict::Differ { .. } => "differ",
             FieldVerdict::Pending { .. } => "pending",
+            FieldVerdict::Coarse { .. } => "coarse",
         }
     }
 }
@@ -186,6 +198,10 @@ impl DiffReport {
     /// 待对拍的字段数。
     pub fn pending_count(&self) -> usize {
         self.count("pending")
+    }
+    /// 只有粗粒度吻合的字段数（既不是「一致」也不是「不一致」）。
+    pub fn coarse_count(&self) -> usize {
+        self.count("coarse")
     }
     /// 覆盖面是否完整（＝没有任何「rgx 有、RG 无」的项）。
     ///
@@ -246,32 +262,39 @@ pub struct RgxFacts {
     pub check_sections: Vec<CheckSection>,
 }
 
-/// rgx 错因码 ↔ RG 现场日志里应有的凭据片段。
+/// rgx 错因码 ↔ RG 现场日志里应有的凭据片段，以及**该凭据是否排他**。
 ///
-/// 为什么要这个：两边都判「不接受」不等于同因（planner 审 #5 的「双假一致」）。
-/// RG 因关节块带 `CONFIG` 拒收，而我因笛卡尔缺 `CONFIG` 判不可装载 ⇒ 两个 `false`
-/// 理由风牛马不相及，不能因为布尔值相等就算一致。
-pub fn expected_rg_evidence(code: &str) -> &'static [&'static str] {
+/// 为什么要「排他」这层：RG 的 ASBN 码是**共享**的。planner 拿真机样本核过：
+/// - `ASBN-008 file '<prog>'` 只是报错堆栈里的**上下文行**，文件名完全匹配的圆弧拒收里也有；
+/// - `ASBN-002 Error occurred during load` 是**通用尾行**；
+/// - `ASBN-092` 被圆弧 / 头残缺 / GP2 / 一行多 J 四类共享。
+///
+/// ⇒ 撞上这些只能算「粗粒度吻合」，不许判成同因（否则就是高置信度假象）。
+/// 只有真正只指向一类错的凭据（当前：`ASBN-082` 关节块语法、`ASBN-022` UT 错）才算排他。
+///
+/// 返回 `(tokens, exclusive)`；`tokens` 为空 = **尚未建立凭据映射**（如笛卡尔缺 CONFIG
+/// 还没做过 RG 实测）⇒ 调用方必须归 `Pending`，不许当成「对不上」而去冤枉 RG。
+pub fn evidence_spec(code: &str) -> (&'static [&'static str], bool) {
     match code {
-        // 圆弧：实测 ASBN-009 + ASBN-092 + ASBN-002
-        "arc_c" => &["ASBN-092", "ASBN-009"],
-        // 关节块带 CONFIG：实测 ASBN-082
-        "joint_config" => &["ASBN-082"],
-        // 头字段残缺：实测报在 `/MN` 里、ASBN-009 + ASBN-092
-        "attr_incomplete" => &["ASBN-009", "ASBN-092"],
-        // 文件名与 `/PROG` 不一致：实测 ASBN-008 file '…'
-        "prog_file_mismatch" => &["ASBN-008"],
-        // 外部轴 GP2 写法：实测 ASBN-092
-        "gp2_unsupported" => &["ASBN-092"],
-        // `UT : 0`：实测 ASBN-022
-        "ut_zero" => &["ASBN-022"],
-        // 一行多个 J：实测 ASBN-092
-        "joint_multi_per_line" => &["ASBN-092"],
-        // 裸 LF：COPY 直接报 load 失败（不一定带 ASBN）
-        "bare_lf" => &["Error occurred during load"],
-        // 笛卡尔块缺 CONFIG：尚未实测（按 R9 先硬拒），因此没有凭据可断言
-        "cartesian_no_config" => &[],
-        _ => &[],
+        // 关节块带 CONFIG：ASBN-082 Syntax error in position data（只对这一类见过）
+        "joint_config" => (&["ASBN-082"], true),
+        // `UT : 0`：ASBN-022（只对这一类见过）
+        "ut_zero" => (&["ASBN-022"], true),
+        // 圆弧：ASBN-009/092/002 —— 三者都是共享码
+        "arc_c" => (&["ASBN-092", "ASBN-009", "ASBN-002"], false),
+        // 头字段残缺：同样落 ASBN-009/092
+        "attr_incomplete" => (&["ASBN-009", "ASBN-092", "ASBN-002"], false),
+        // 文件名与 `/PROG` 不一致：ASBN-008 是上下文行，不排他（真机反例见 RGXDEMO04）
+        "prog_file_mismatch" => (&["ASBN-008"], false),
+        // 外部轴 GP2：ASBN-092
+        "gp2_unsupported" => (&["ASBN-092"], false),
+        // 一行多个 J：ASBN-092
+        "joint_multi_per_line" => (&["ASBN-092"], false),
+        // 裸 LF：COPY 报通用尾行（不排他）
+        "bare_lf" => (&["ASBN-002", "Error occurred during load"], false),
+        // 笛卡尔块缺 CONFIG：**尚未实测**，没有凭据可断言
+        "cartesian_no_config" => (&[], false),
+        _ => (&[], false),
     }
 }
 
@@ -412,38 +435,75 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
         }
     });
 
-    // ④b 两边都判「不接受」时，**理由还得是同因**。
+    // ④b 两边都判「不接受」时，**理由还得核**。
     //
     //   两个 `false` 相等 ≠ 一致：RG 因关节块带 CONFIG 拒收、而我因笛卡尔缺 CONFIG 判不可装载，
-    //   布尔值碰巧一样但背因完全不同（planner 审 #5 的「双假一致」）。拿 `asbn[]` 当凭据核。
+    //   布尔值碰巧一样但背因完全不同（「双假一致」）。
+    //   而「有一个凭据撞上」也不等于同因：ASBN 码是多因共享的（见 `evidence_spec`）
+    //   ⇒ 只有**排他凭据**才敢判 `一致`，共享凭据只能判「粗粒度吻合」。
     if rg_registered == Some(false) && !facts.rg_loadable {
-        let evidence = report.asbn.join(" ");
-        let matched: Vec<&str> = facts
-            .rg_loadable_codes
-            .iter()
-            .filter(|c| {
-                expected_rg_evidence(c)
-                    .iter()
-                    .any(|tok| evidence.contains(tok))
-            })
-            .map(|c| c.as_str())
-            .collect();
+        // 凭据 = `asbn[]` 原文 + `compile.copy_message`（裸 LF 这类可能只有回执正文、没有 ASBN）。
+        let mut evidence = report.asbn.join(" ");
+        if let Some(msg) = report.compile.as_ref().and_then(|c| c.copy_message.clone()) {
+            evidence.push(' ');
+            evidence.push_str(&msg);
+        }
+        let mut exclusive_hit: Vec<&str> = Vec::new();
+        let mut coarse_hit: Vec<&str> = Vec::new();
+        let mut unknown: Vec<&str> = Vec::new();
+        let mut unmatched: Vec<&str> = Vec::new();
+        for code in &facts.rg_loadable_codes {
+            let (tokens, exclusive) = evidence_spec(code);
+            if tokens.is_empty() {
+                unknown.push(code.as_str());
+                continue;
+            }
+            let hit = tokens.iter().any(|t| evidence.contains(t));
+            match (hit, exclusive) {
+                (true, true) => exclusive_hit.push(code.as_str()),
+                (true, false) => coarse_hit.push(code.as_str()),
+                (false, _) => unmatched.push(code.as_str()),
+            }
+        }
         let rgx_desc = if facts.rg_loadable_codes.is_empty() {
             facts.rg_loadable_reasons.join("；")
         } else {
             facts.rg_loadable_codes.join("、")
         };
-        let verdict = if report.asbn.is_empty() {
+        let verdict = if facts.rg_loadable_codes.is_empty() {
             FieldVerdict::Pending {
-                missing: "RG 报告没有 asbn[] ⇒ 无法核对拒收理由是否同因".into(),
+                missing: "rgx 侧没有错因码（旧版本 compat？）⇒ 无法核对拒收理由".into(),
             }
-        } else if matched.is_empty() {
+        } else if report.asbn.is_empty() && report.compile.is_none() {
+            FieldVerdict::Pending {
+                missing: "RG 报告既没有 asbn[] 也没有 compile 回执 ⇒ 无凭据可核".into(),
+            }
+        } else if !unmatched.is_empty() {
             FieldVerdict::Differ {
                 rg: format!("RG 拒收凭据：{evidence}"),
-                rgx: format!("rgx 错因码：{rgx_desc}（找不到对应凭据 ⇒ 不是同因）"),
+                rgx: format!(
+                    "rgx 错因码：{rgx_desc}（其中 {} 在 RG 凭据里找不到 ⇒ 不是同因）",
+                    unmatched.join("、")
+                ),
             }
-        } else {
+        } else if !unknown.is_empty() {
+            FieldVerdict::Pending {
+                missing: format!(
+                    "rgx 错因 {} 尚未建立 RG 凭据映射（待实测）⇒ 既不算同因也不算异因",
+                    unknown.join("、")
+                ),
+            }
+        } else if coarse_hit.is_empty() {
             FieldVerdict::Same
+        } else {
+            FieldVerdict::Coarse {
+                rg: format!("RG 拒收凭据：{evidence}"),
+                rgx: format!("rgx 错因码：{rgx_desc}"),
+                why: format!(
+                    "{} 只对上了多因共享的 ASBN（如 ASBN-092/009/002/008）⇒ 只能算粗粒度吻合，不能确认为同因",
+                    coarse_hit.join("、")
+                ),
+            }
         };
         fields.push(FieldDiff {
             field: "rg_reject_reason".into(),
@@ -492,9 +552,13 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
         .iter()
         .filter(|f| f.verdict.code() == "pending")
         .count();
+    let coarse = fields
+        .iter()
+        .filter(|f| f.verdict.code() == "coarse")
+        .count();
     let verdict = if differ > 0 {
         "不一致"
-    } else if pending > 0 {
+    } else if pending > 0 || coarse > 0 {
         "待对拍"
     } else {
         "一致"
@@ -503,7 +567,7 @@ pub fn compare(report: &RgReport, facts: &RgxFacts) -> DiffReport {
     // ⇒ 只查退出码的 CI 脚本不会把「待对拍 / C1 未闭合」当成全一致放行。
     let exit_code = if differ > 0 {
         1
-    } else if !gaps.is_empty() || pending > 0 {
+    } else if !gaps.is_empty() || pending > 0 || coarse > 0 {
         3
     } else {
         0
@@ -770,6 +834,10 @@ pub fn run(args: &[&str]) -> ExitCode {
                         serde_json::Value::String(missing.clone()),
                         serde_json::Value::Null,
                     ),
+                    FieldVerdict::Coarse { rg, rgx, .. } => (
+                        serde_json::Value::String(rg.clone()),
+                        serde_json::Value::String(rgx.clone()),
+                    ),
                 };
                 serde_json::json!({
                     "field": f.field,
@@ -786,6 +854,7 @@ pub fn run(args: &[&str]) -> ExitCode {
             "exit_code": diff.exit_code,
             "differ": diff.differ_count(),
             "pending": diff.pending_count(),
+            "coarse": diff.coarse_count(),
             // 覆盖面：`fully_compared=false` = 还有「rgx 有、RG 无」的项 ⇒ **C1 未闭合**。
             "fully_compared": diff.fully_compared(),
             "gaps": diff.gaps,
@@ -848,6 +917,12 @@ pub fn run(args: &[&str]) -> ExitCode {
                 FieldVerdict::Pending { missing } => {
                     println!("  [{}] {}：{missing}", f.verdict.label(), f.label);
                 }
+                FieldVerdict::Coarse { rg, rgx, why } => {
+                    println!("  [{}] {}", f.verdict.label(), f.label);
+                    println!("             RG  侧：{rg}");
+                    println!("             rgx 侧：{rgx}");
+                    println!("             原因：{why}");
+                }
             }
         }
         // RG 侧的回执原文要露出来：那是「它到底说了什么」的唯一凭证。
@@ -861,10 +936,11 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         println!();
         println!(
-            "整体：{}（不一致 {} 项，待对拍 {} 项）",
+            "整体：{}（不一致 {} 项，待对拍 {} 项，粗粒度吻合 {} 项）",
             diff.verdict,
             diff.differ_count(),
-            diff.pending_count()
+            diff.pending_count(),
+            diff.coarse_count()
         );
         if !diff.gaps.is_empty() {
             println!();
@@ -879,4 +955,101 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     }
     ExitCode::from(diff.exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(codes: &[&str]) -> RgxFacts {
+        RgxFacts {
+            program: "P1".into(),
+            bytes: 10,
+            crlf_only: true,
+            rg_loadable: false,
+            rg_loadable_reasons: codes.iter().map(|c| format!("reason:{c}")).collect(),
+            rg_loadable_codes: codes.iter().map(|c| c.to_string()).collect(),
+            check_verdict: None,
+            check_skipped: Vec::new(),
+            check_sections: Vec::new(),
+        }
+    }
+
+    fn report(asbn: &[&str]) -> RgReport {
+        RgReport {
+            program: Some("P1".into()),
+            bytes: Some(10),
+            crlf_only: Some(true),
+            compile: Some(Compile {
+                copy_message: Some("Error occurred during load".into()),
+                registered: Some(false),
+                registered_lines: Some(0),
+            }),
+            asbn: asbn.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn reject_verdict(r: &RgReport, f: &RgxFacts) -> FieldVerdict {
+        compare(r, f)
+            .fields
+            .into_iter()
+            .find(|f| f.field == "rg_reject_reason")
+            .map(|f| f.verdict)
+            .expect("两边都拒收时必须产出「拒收理由」字段")
+    }
+
+    #[test]
+    fn 排他凭据才算同因() {
+        // ASBN-082 只对关节块语法这一类见过 ⇒ 排他，可以判同因
+        let v = reject_verdict(
+            &report(&["ASBN-082 Syntax error"]),
+            &facts(&["joint_config"]),
+        );
+        assert_eq!(v, FieldVerdict::Same);
+    }
+
+    #[test]
+    fn 共享_asbn_只算粗粒度吻合() {
+        // ASBN-092 被四类错共享 ⇒ 撞上不算同因
+        let v = reject_verdict(
+            &report(&["ASBN-092 Undefined instruction"]),
+            &facts(&["arc_c"]),
+        );
+        assert!(matches!(v, FieldVerdict::Coarse { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn 凭据对不上判不一致() {
+        let v = reject_verdict(&report(&["ASBN-082 Syntax error"]), &facts(&["arc_c"]));
+        assert!(matches!(v, FieldVerdict::Differ { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn 未建立凭据映射的错因归待对拍() {
+        // 笛卡尔缺 CONFIG 还没做过 RG 实测 ⇒ 没有凭据可断言，不许判「同因」也不许判「异因」
+        let v = reject_verdict(
+            &report(&["ASBN-082 Syntax error"]),
+            &facts(&["cartesian_no_config"]),
+        );
+        assert!(matches!(v, FieldVerdict::Pending { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn 多错因里有一个对不上就判不一致() {
+        // 存在一个命中就全体放行 = 高置信度假象 ⇒ 必须逐码核，有对不上就是不一致
+        let v = reject_verdict(
+            &report(&["ASBN-082 Syntax error"]),
+            &facts(&["joint_config", "arc_c"]),
+        );
+        assert!(matches!(v, FieldVerdict::Differ { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn 裸_lf_可以靠回执正文当凭据() {
+        let mut r = report(&[]);
+        r.asbn.clear();
+        let v = reject_verdict(&r, &facts(&["bare_lf"]));
+        assert!(matches!(v, FieldVerdict::Coarse { .. }), "{v:?}");
+    }
 }
