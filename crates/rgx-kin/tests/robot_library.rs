@@ -272,3 +272,93 @@ fn non_z_placement_index_models_solve_and_are_geometrically_sane() {
     }
     assert!(checked > 0, "一个 case 都没跑到 ⇒ 库路径不对");
 }
+
+/// `P350iA_45` 的「假不可达」回归（2026-12-09）：**自闭合 `LinkBase` 吞掉 `Axis1`**。
+///
+/// 现象（修前实测）：冒烟门拿 `kin fk` 打印的 3 位小数位姿反解，残差卡在
+/// `pos=4.451e-4 mm / ori=1.556e-5 deg`，被 `pos_tol_mm=1e-4` 判 `NotConverged`，
+/// 再由 `reach` 归成 `unreachable`。根因**不在 IK 求解器**：那个 def 的第一节写成
+/// `<UnitLink Name="LinkBase" ... />`（自闭合），旧解析器往后找第一个 `</UnitLink>`
+/// 命中 `Axis1` 的闭合 ⇒ `LinkBase` 拿走 `Axis1` 的 `ToZero`、`Axis1` 整个消失。
+/// `joint_count()` 按「最大轴号 + 1」算 ⇒ 仍是 6、**不报错**，但 J1 是个没人用的
+/// 轴号，FK 实际只有 5 自由度 ⇒ 一般位姿真的够不着。
+///
+/// 这条测试吃厂商 def ⇒ 与本文件其余用例一样 `#[ignore]`（数据政策：不入库），
+/// 采集机上跑：
+/// `cargo test -p rgx-kin --test robot_library -- --include-ignored --nocapture`
+#[test]
+#[ignore = "needs the ROBOGUIDE robot library on disk (vendor data, never committed)"]
+fn p350ia45_self_closing_linkbase_keeps_j1_and_solves_the_smoke_pose() {
+    let Some(dir) = library_dir() else {
+        panic!(
+            "robot library not found at {} — set RGX_ROBOT_LIB",
+            robot_library_dir().display()
+        );
+    };
+    let path = dir.join("P350iA_45-3d.def");
+    if !path.is_file() {
+        println!("skip: {} not in this library", path.display());
+        return;
+    }
+    let text = std::fs::read_to_string(&path).expect("def readable");
+    let model = parse_robot_def(&text).expect("def must parse");
+
+    let names: Vec<String> = model.links.iter().map(|l| l.name.clone()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "LinkBase",
+            "Axis1",
+            "Axis2",
+            "Axis3",
+            "Axis4",
+            "Axis5",
+            "Axis6",
+            "FacePlate"
+        ],
+        "自闭合 LinkBase 吞掉了 Axis1：{names:?}"
+    );
+    assert_eq!(model.joint_count(), 6);
+
+    let j = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let raw = fk::forward(&model, &j).expect("fk").tcp_pose();
+    let moved = {
+        let mut j2 = j;
+        j2[0] += 30.0;
+        let b = fk::forward(&model, &j2).expect("fk").tcp_pose();
+        ((raw.x - b.x).powi(2) + (raw.y - b.y).powi(2) + (raw.z - b.z).powi(2)).sqrt()
+    };
+    assert!(moved > 100.0, "J1 转 30° 只动了 {moved:.3} mm ⇒ J1 没进链");
+
+    // 与冒烟门同口径：3 位小数回灌
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let target = pose::Pose::new(
+        r3(raw.x),
+        r3(raw.y),
+        r3(raw.z),
+        r3(raw.w),
+        r3(raw.p),
+        r3(raw.r),
+    );
+    let opts = rgx_kin::ik::IkOptions::default();
+    let sols = rgx_kin::ik::solve(&model, &target, &opts).unwrap_or_else(|e| {
+        panic!("P350iA_45 的 3 位小数位姿必须可解（修前这里就是 Unreachable）：{e}")
+    });
+    let best = sols.first().expect("至少一个解");
+    println!(
+        "P350iA_45: links={} joints={} J1 moves {:.1} mm; solutions={} best pos={:.3e} mm ori={:.3e} deg",
+        model.links.len(),
+        model.joint_count(),
+        moved,
+        sols.len(),
+        best.pos_err_mm,
+        best.ori_err_deg
+    );
+    assert!(
+        best.pos_err_mm <= opts.pos_tol_mm,
+        "pos_err={:.3e} 超过判据 {:.3e} mm",
+        best.pos_err_mm,
+        opts.pos_tol_mm
+    );
+    assert!(best.ori_err_deg <= opts.ori_tol_deg);
+}
