@@ -148,8 +148,44 @@ fn tool_specs() -> Value {
         },
         crate::check::mcp_tool_spec(),
         crate::emit::mcp_tool_spec(),
-        crate::validate_chunk::mcp_tool_spec()
+        crate::validate_chunk::mcp_tool_spec(),
+        compat_ls_tool_spec(),
+        diff_rg_tool_spec()
     ])
+}
+
+/// MCP 工具 `compat_ls` 的 schema。
+fn compat_ls_tool_spec() -> Value {
+    json!({
+        "name": "compat_ls",
+        "description": "判一份**现成的** .ls 能不能被 ROBOGUIDE 的 ASCII 装载器接受（等价 `rgx compat ls --json`）：\
+            loadable + 结构化错因码 codes[] + 命中规则。只判「装载器接受」，不等于「程序能跑」\
+            （ASCII 装载器注册的程序 RUN 即 ABORTED）；离线只读，不碰控制器。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": ".ls 文件路径（与 text 二选一）"},
+            "text": {"type": "string", "description": "内联 .ls 文本（与 path 二选一；按原样字节判，不做行尾转换）"},
+            "name": {"type": "string", "description": "可选：期望程序名（等价 CLI 的 --name）；不给就用文件名 stem"}
+        }}
+    })
+}
+
+/// MCP 工具 `diff_rg` 的 schema。
+fn diff_rg_tool_spec() -> Value {
+    json!({
+        "name": "diff_rg",
+        "description": "与 ROBOGUIDE 现场报告逐字段对拍（等价 `rgx diff-rg --json`）：fields[] 五态 + gaps + verdict + fully_compared。\
+            ⚠ MCP 没有退出码：看 overall_verdict / success / exit_code —— 只有 exit_code==0 才算通过；\
+            exit_code=3 表示 C1 未闭合（待对拍 / 粗粒度吻合 / 未比对缺口），**绝不能当成功**；\
+            输入错（读不到、JSON 不合法、体检与报告不是同一份程序）直接 isError=true，不产生半份结论。\
+            离线只读，不碰控制器。",
+        "inputSchema": {"type": "object", "properties": {
+            "report": {"type": "string", "description": "RG 现场报告 JSON 路径（与 report_json 二选一）"},
+            "report_json": {"description": "内联 RG 报告（JSON 对象或 JSON 字符串）"},
+            "ls": {"type": "string", "description": "可选：.ls 路径；不给就按报告里的 file 在报告同级目录找"},
+            "check": {"type": "string", "description": "可选：`rgx check --json` 的输出路径（与 check_json 二选一）"},
+            "check_json": {"description": "可选：内联体检 JSON（`rgx check --json` 的输出）"}
+        }}
+    })
 }
 
 fn call_tool(req: &Value) -> Result<Value, (i64, String)> {
@@ -172,6 +208,8 @@ fn call_tool(req: &Value) -> Result<Value, (i64, String)> {
         "check_program" => crate::check::tool_check_program(args),
         "emit_ls" => crate::emit::tool_emit_ls(args),
         "validate_chunk" => crate::validate_chunk::tool_validate_chunk(args),
+        "compat_ls" => tool_compat_ls(args),
+        "diff_rg" => tool_diff_rg(args),
         other => Err(format!("unknown tool: {other}")),
     };
 
@@ -608,6 +646,339 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
     }))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// `compat_ls` / `diff_rg`（三端同源：与 `rgx compat ls --json` / `rgx diff-rg --json`
+// 逐字段一致）
+//
+// 判定**一律复用现成实现**，这里不另写一套：
+// - 装载器兼容性 = `rgx_fmt::emit::rg_compat_bytes_named`（唯一实现）；
+// - 对拍 = `crate::diff_rg::{parse_report, facts_from_ls, facts_from_check_json, compare}`。
+// 序列化也只留一份：`diff_rg` 的返回体 = `crate::diff_rg::to_json_value`（`rgx diff-rg --json`
+// 的唯一序列化入口）的输出 + MCP 侧固定追加的几个键（见 `diff_rg_payload`）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 错因码 → `docs/rg-accept-rules.md` §1 的规则编号与人读标题（**只读字典，不参与判定**）。
+fn rule_of_code(code: &str) -> (&'static str, &'static str) {
+    match code {
+        "bare_lf" | "lone_cr" | "double_cr" => {
+            ("规则 1", "全文 CRLF（裸 LF / 孤立 CR / 双 CR 都不许）")
+        }
+        "prog_file_mismatch" => ("规则 2", "/PROG 名必须等于文件名（去扩展名）"),
+        "attr_incomplete" => (
+            "规则 3",
+            "/ATTR 头字段必须齐（DEFAULT_GROUP 必须是 1,*,*,*,*）",
+        ),
+        "joint_multi_per_line" => ("规则 4", "关节位置块里每个 J 必须独占一行"),
+        "joint_config" => ("规则 5", "关节位置块不许带 CONFIG"),
+        "arc_c" => ("规则 6", "圆弧 C 指令一律被拒"),
+        "cartesian_no_config" => ("规则 7", "笛卡尔位置块必须带 CONFIG"),
+        "empty_position_block" => ("规则 8", "位置块里必须有坐标（空块被拒）"),
+        "end_with_args" => ("规则 9", "END 不许带参数（只能写 `END ;`）"),
+        "pos_section_comment" => ("规则 10", "/POS 段里不许出现 `!` 注释行"),
+        "gp2_unsupported" => (
+            "§4/§5（不在 §1 的 10 条里）",
+            "GP2 外部轴块不是 ASCII 标准形（实测拒收，ASBN-038）",
+        ),
+        "ut_zero" => (
+            "历史记录（待实测）",
+            "`UT : 0` ⇒ ASBN-022（2026-12-08 那轮未复测，不算已实测规则）",
+        ),
+        _ => ("未建档", "错因码尚未映射到 docs/rg-accept-rules.md 的规则"),
+    }
+}
+
+/// 一个输入文件的指纹 JSON（与 `rgx check --json` 的 `context.pr_table` / `frames` 同形状）。
+///
+/// `fnv64` 是 **FNV-1a 64 位指纹，不是加密哈希**：只用来区分「同一份 / 不同份」字节。
+fn file_fingerprint_json(path: &str, data: &[u8]) -> Value {
+    json!({
+        "path": path,
+        "bytes": data.len(),
+        "fnv64": format!("{:016x}", crate::check::fnv1a64(data)),
+    })
+}
+
+/// MCP 工具 `compat_ls`（等价 `rgx compat ls <program.ls> [--name <PROG>] --json`）。
+fn tool_compat_ls(args: &Value) -> Result<Value, String> {
+    let path_arg = args.get("path").and_then(|v| v.as_str());
+    let text_arg = args.get("text").and_then(|v| v.as_str());
+    let (input_kind, shown_path, bytes): (&'static str, String, Vec<u8>) =
+        match (path_arg, text_arg) {
+            (Some(_), Some(_)) => {
+                return Err("'path' 与 'text' 只能给一个（磁盘文件 或 内联文本）".into());
+            }
+            (Some(p), None) => {
+                let b = std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"))?;
+                ("path", std::path::Path::new(p).display().to_string(), b)
+            }
+            (None, Some(t)) => ("text", String::new(), t.as_bytes().to_vec()),
+            (None, None) => {
+                return Err("需要 'path'（.ls 文件路径）或 'text'（内联 .ls 文本）之一".into());
+            }
+        };
+    // 期望程序名：`name` 优先，否则文件名去扩展名（与 CLI 的 `--name` / file_stem 同口径）。
+    let name_arg = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let program = name_arg.clone().or_else(|| {
+        path_arg
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    });
+    let program_source = if name_arg.is_some() {
+        "name"
+    } else if program.is_some() {
+        "file_stem"
+    } else {
+        "none"
+    };
+    let compat = rgx_fmt::emit::rg_compat_bytes_named(&bytes, program.as_deref());
+
+    // 命中规则：逐码点名（只读字典，判定仍只来自上面那个唯一实现）。
+    let rules: Vec<Value> = compat
+        .codes
+        .iter()
+        .map(|c| {
+            let (rule, title) = rule_of_code(c);
+            json!({"code": c, "rule": rule, "title": title})
+        })
+        .collect();
+    let mut rule_numbers: Vec<String> = rules
+        .iter()
+        .filter_map(|r| r["rule"].as_str().map(|s| s.to_string()))
+        .filter(|r| r.starts_with("规则 "))
+        .collect();
+    rule_numbers.sort();
+    rule_numbers.dedup();
+
+    let exit_code = if compat.loadable { 0 } else { 1 };
+    Ok(json!({
+        // ── 与 `rgx compat ls --json` 逐字段同名的部分（三端同源，逐字段对拍钉住）──
+        "path": shown_path,
+        "program": program.clone().unwrap_or_default(),
+        "bytes": bytes.len(),
+        "crlf_only": compat.crlf_only(),
+        "loadable": compat.loadable,
+        "codes": compat.codes,
+        "reasons": compat.reasons,
+        // ── MCP 侧补充 ──
+        "input": input_kind,
+        "rules": rules,
+        "rule_numbers": rule_numbers,
+        // 上下文指纹：与 `rgx check --json` 的 `context` 同算法（同 fnv1a64）。
+        "context": {
+            "ls": file_fingerprint_json(&shown_path, &bytes),
+            "expected_program": program,
+            "program_source": program_source,
+            "fingerprint_note": "fnv64 = FNV-1a 64 位指纹（非加密哈希），与 rgx check --json 的 context 同算法",
+        },
+        // MCP 没有退出码：显式写出语义，不让调用方把「装不进」读成成功。
+        "exit_code": exit_code,
+        "exit_code_meaning": {
+            "0": "RG 装载器接受（loadable=true）",
+            "1": "装不进（loadable=false，reasons/codes 里点名原因）",
+            "2": "用法或读文件错（MCP 侧表现为 isError=true，不产生半份结论）"
+        },
+        "note": "只判「装载器接受」，不等于「程序能跑」（ASCII 装载器注册的程序 RUN 即 ABORTED）",
+    }))
+}
+
+/// MCP 工具 `diff_rg`（等价 `rgx diff-rg <rg-report.json> [--ls] [--check] --json`）。
+fn tool_diff_rg(args: &Value) -> Result<Value, String> {
+    use crate::diff_rg as dr;
+
+    // ① RG 报告：路径 或 内联 JSON。
+    let report_arg = args.get("report").and_then(|v| v.as_str());
+    let report_inline = args.get("report_json");
+    let (report_value, report_path, report_fp): (Value, Option<String>, Value) =
+        match (report_arg, report_inline) {
+            (Some(_), Some(_)) => {
+                return Err("'report' 与 'report_json' 只能给一个".into());
+            }
+            (Some(p), None) => {
+                let raw = std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"))?;
+                let v: Value = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("RG 报告不是合法 JSON（{p}）：{e}"))?;
+                (v, Some(p.to_string()), file_fingerprint_json(p, &raw))
+            }
+            (None, Some(v)) => {
+                let v = match v.as_str() {
+                    Some(s) => serde_json::from_str(s)
+                        .map_err(|e| format!("report_json 不是合法 JSON：{e}"))?,
+                    None => v.clone(),
+                };
+                (v, None, Value::Null)
+            }
+            (None, None) => {
+                return Err(
+                    "缺 RG 报告：给 'report'（JSON 路径）或 'report_json'（内联 JSON）".into(),
+                );
+            }
+        };
+    let report = dr::parse_report(&report_value);
+
+    // ② `.ls`：显式给就用给的；否则按报告里的 `file` 在报告同级目录找（与 CLI 同口径）。
+    let ls_path: std::path::PathBuf = match args.get("ls").and_then(|v| v.as_str()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let Some(file) = report.file.as_ref() else {
+                return Err(
+                    "RG 报告里没有 file 字段 ⇒ 不知道拿哪份 .ls 对拍；请用 'ls' 指定".into(),
+                );
+            };
+            let base = report_path
+                .as_deref()
+                .map(|p| {
+                    std::path::Path::new(p)
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                })
+                .unwrap_or_else(|| std::path::Path::new("."));
+            base.join(file)
+        }
+    };
+    let ls_bytes =
+        std::fs::read(&ls_path).map_err(|e| format!("cannot read {}: {e}", ls_path.display()))?;
+    let mut facts = dr::facts_from_ls(&ls_bytes, ls_path.file_stem().and_then(|s| s.to_str()));
+
+    // ③ 体检结论（可选）：`rgx check --json` 的输出，只读不重算。
+    let check_arg = args.get("check").and_then(|v| v.as_str());
+    let check_inline = args.get("check_json");
+    let mut check_fp = Value::Null;
+    match (check_arg, check_inline) {
+        (Some(_), Some(_)) => return Err("'check' 与 'check_json' 只能给一个".into()),
+        (None, None) => {}
+        (Some(p), None) => {
+            let raw = std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"))?;
+            let v: Value = serde_json::from_slice(&raw)
+                .map_err(|e| format!("体检 JSON 不合法（{p}）：{e}"))?;
+            apply_check_facts(&mut facts, &report, &v)?;
+            check_fp = file_fingerprint_json(p, &raw);
+        }
+        (None, Some(v)) => {
+            let v = match v.as_str() {
+                Some(s) => {
+                    serde_json::from_str(s).map_err(|e| format!("check_json 不是合法 JSON：{e}"))?
+                }
+                None => v.clone(),
+            };
+            apply_check_facts(&mut facts, &report, &v)?;
+        }
+    }
+
+    let diff = dr::compare(&report, &facts);
+
+    let rg_ctx = report.context.as_ref();
+    let context = json!({
+        // 输入指纹：先问「两侧吃的是不是同一份前提」，再比结论。
+        "ls": file_fingerprint_json(&ls_path.display().to_string(), &ls_bytes),
+        "report": report_fp,
+        "check": check_fp,
+        "rgx_side": {
+            "model": facts.check_model,
+            "pr_table_fnv64": facts.check_pr_fnv64,
+            "frames_fnv64": facts.check_frames_fnv64,
+        },
+        "rg_side": {
+            "model": rg_ctx.and_then(|c| c.model.clone()),
+            "pr_table_fnv64": rg_ctx.and_then(|c| c.pr_table_fnv64.clone()),
+            "frames_fnv64": rg_ctx.and_then(|c| c.frames_fnv64.clone()),
+        },
+        "calibrated": false,
+        "calibration_note": CALIBRATION_NOTE,
+        "fingerprint_note": "fnv64 = FNV-1a 64 位指纹（非加密哈希），与 rgx check --json 的 context 同算法",
+    });
+
+    Ok(diff_rg_payload(&diff, &report, &facts, context))
+}
+
+/// 把 `rgx check --json` 的结论灌进 `RgxFacts`（含「不是同一份程序就拒绝混比」的硬校验）。
+fn apply_check_facts(
+    facts: &mut crate::diff_rg::RgxFacts,
+    report: &crate::diff_rg::RgReport,
+    value: &Value,
+) -> Result<(), String> {
+    let chk = crate::diff_rg::facts_from_check_json(value)?;
+    // 防「拿 A 程序的体检对 B 程序的报告」：对不上就是输入错，不许拼成缺口蒙过去。
+    if let Some(p) = &chk.program {
+        let want = report
+            .program
+            .clone()
+            .or_else(|| report.file.clone())
+            .unwrap_or_default();
+        let stem = |s: &str| {
+            s.rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(s)
+                .trim_end_matches(".LS")
+                .trim_end_matches(".ls")
+                .to_string()
+        };
+        if !want.is_empty() && stem(p) != stem(&want) {
+            return Err(format!(
+                "体检 JSON 说的程序是 {}（{}），而这份 RG 报告/`.ls` 是 {} ⇒ 不是同一份程序，拒绝混比",
+                p, chk.verdict, want
+            ));
+        }
+    }
+    facts.check_verdict = Some(chk.verdict);
+    facts.check_skipped = chk.skipped;
+    facts.check_sections = chk.sections;
+    facts.check_model = chk.model;
+    facts.check_pr_fnv64 = chk.pr_table_fnv64;
+    facts.check_frames_fnv64 = chk.frames_fnv64;
+    Ok(())
+}
+
+/// MCP 的 `diff_rg` 返回体 = **共享序列化函数**（[`crate::diff_rg::to_json_value`]，也是
+/// `rgx diff-rg --json` 的唯一序列化入口）的输出，再**追加** MCP 侧自己的键。
+///
+/// 这里**不再复刻**一份序列化：共享部分逐字段由那一个函数负责，本函数只往上面加键，
+/// 不改任何一个已有键的值（漂移守卫见 `crates/rgx-cli/tests/mcp_rg_tools.rs` 与本文件的
+/// 单测 `diff_rg_返回体等于共享序列化加固定补充键`）。
+///
+/// ⚠ `overall_verdict` 与 CLI 的 `verdict` **不是一回事**（两层面口径，见
+/// `docs/rg-diff-protocol.md` §2.1）：`verdict` 只说 `fields` 层；`overall_verdict`
+/// 才说整体，**`fully_compared=false` 时绝不给「一致」**。
+fn diff_rg_payload(
+    diff: &crate::diff_rg::DiffReport,
+    report: &crate::diff_rg::RgReport,
+    facts: &crate::diff_rg::RgxFacts,
+    context: Value,
+) -> Value {
+    // 整体口径：有不一致 ⇒ 不一致；只有 exit_code==0（fields 全一致 且 fully_compared）
+    // 才算一致；否则一律「待对拍」（C1 未闭合）。
+    let overall = if diff.differ_count() > 0 {
+        "不一致"
+    } else if diff.exit_code == 0 {
+        "一致"
+    } else {
+        "待对拍"
+    };
+    let mut v = crate::diff_rg::to_json_value(diff, report, facts);
+    let Some(obj) = v.as_object_mut() else {
+        // 共享序列化永远返回 object；真不是就宁可报错也不编一份。
+        return json!({"error": "shared serializer did not return an object"});
+    };
+    obj.insert("overall_verdict".into(), json!(overall));
+    obj.insert("c1_closed".into(), json!(diff.exit_code == 0));
+    // success 只在 exit_code==0 时为 true：3 = 未闭合，不许当成功。
+    obj.insert("success".into(), json!(diff.exit_code == 0));
+    obj.insert(
+        "exit_code_meaning".into(),
+        json!({
+            "0": "fields 全一致 且 fully_compared=true ⇒ C1 真闭合（唯一算通过的态）",
+            "1": "存在明确不一致",
+            "2": "用法或输入错（MCP 侧表现为 isError=true，不产生半份结论）",
+            "3": "无不一致，但有待对拍 / 粗粒度吻合 / 未比对缺口 ⇒ C1 未闭合，**不得当作成功**",
+        }),
+    );
+    obj.insert("context".into(), context);
+    v
+}
+
 /// stdio 主循环：逐行读请求、逐行回响应。
 pub fn serve() -> i32 {
     let stdin = std::io::stdin();
@@ -664,7 +1035,10 @@ mod tests {
         assert!(names.contains(&"check_program"), "{names:?}");
         assert!(names.contains(&"emit_ls"), "{names:?}");
         assert!(names.contains(&"validate_chunk"), "{names:?}");
-        assert_eq!(tools.len(), 10, "工具面应为 10 个：{names:?}");
+        // 2026-12-09：装载兼容与 RG 对拍补进 MCP（三端同源）。
+        assert!(names.contains(&"compat_ls"), "{names:?}");
+        assert!(names.contains(&"diff_rg"), "{names:?}");
+        assert_eq!(tools.len(), 12, "工具面应为 12 个：{names:?}");
         // instructions 三句：单位 / 离线边界 / 三端同源。
         let init = call(9, "initialize", json!({}));
         let ins = init["result"]["instructions"].as_str().unwrap_or("");
@@ -724,6 +1098,70 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
         assert!(text.contains("read no/such.ls"), "{text}");
+    }
+
+    /// 三端同源的**单测那一环**：MCP 返回体必须等于「共享序列化函数的输出 + 固定追加键」。
+    ///
+    /// 集成测试（`tests/mcp_rg_tools.rs`）再把 MCP 返回体与 `rgx diff-rg --json` 的解析结果
+    /// 整体对比 ⇒ 三者（共享函数 / MCP / CLI）传递性地相等。
+    #[test]
+    fn diff_rg_返回体等于共享序列化加固定追加键() {
+        use crate::diff_rg as dr;
+        let report = dr::parse_report(&json!({
+            "rg_version": "V9.40179",
+            "workcell": "M4_R558_TEST",
+            "program": "RGXOK01",
+            "file": "RGXOK01.LS",
+            "bytes": 690,
+            "crlf_only": true,
+            "compile": {"copy_message": "Copied", "registered": true, "registered_lines": 1},
+            "asbn": []
+        }));
+        let facts = dr::RgxFacts {
+            program: "RGXOK01".into(),
+            bytes: 690,
+            crlf_only: true,
+            mn_statements: Some(1),
+            rg_loadable: true,
+            ..Default::default()
+        };
+        let diff = dr::compare(&report, &facts);
+        let shared = dr::to_json_value(&diff, &report, &facts);
+        let payload = diff_rg_payload(&diff, &report, &facts, json!({"ls": null}));
+
+        let shared_obj = shared.as_object().expect("共享序列化必须返回 object");
+        let payload_obj = payload.as_object().expect("MCP 返回体必须为 object");
+        // ① 共享字段一个不许少、一个不许改。
+        for (k, v) in shared_obj {
+            assert_eq!(
+                payload_obj.get(k),
+                Some(v),
+                "共享字段 `{k}` 被 MCP 侧改动了"
+            );
+        }
+        // ② 多出来的键必须正好是 MCP 约定的那几个。
+        let mut extra: Vec<&str> = payload_obj
+            .keys()
+            .filter(|k| !shared_obj.contains_key(*k))
+            .map(|s| s.as_str())
+            .collect();
+        extra.sort_unstable();
+        assert_eq!(
+            extra,
+            vec![
+                "c1_closed",
+                "context",
+                "exit_code_meaning",
+                "overall_verdict",
+                "success"
+            ],
+            "MCP 追加的键与约定不符"
+        );
+        // ③ 未闭合（没给体检结论 ⇒ gaps 非空）时不得报一致。
+        assert!(!diff.fully_compared());
+        assert_eq!(payload["overall_verdict"], json!("待对拍"));
+        assert_eq!(payload["success"], json!(false));
+        assert_eq!(payload["c1_closed"], json!(false));
     }
 
     #[test]

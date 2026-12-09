@@ -877,6 +877,94 @@ pub fn facts_from_check_json(value: &serde_json::Value) -> Result<CheckFacts, St
     })
 }
 
+/// `rgx diff-rg --json` 的**唯一序列化入口**（三端同源 / ADR-002）。
+///
+/// 为什么抽出来：CLI 的 `--json` 打印路径与 `rgx mcp` 的 `diff_rg` 工具必须给**同一份**
+/// 结构化结果；此前 MCP 侧逐字段复刻了一份序列化，两份迟早漂移。现在两端都只调这一个函数
+/// （MCP 侧只往上面**加**自己的键，不改任何一个已有键的值）。
+///
+/// ⚠ 这里只做「把 [`DiffReport`] / [`RgReport`] / [`RgxFacts`] 摊成 JSON」，**不参与判定**：
+/// 五态、`fields`/`gaps` 的口径全部在 [`compare`] 里，本函数不许改它们。
+///
+/// 消费方按字段读，不比字节（`serde_json` 的 `preserve_order` 会随构建形态变化）。
+pub fn to_json_value(diff: &DiffReport, report: &RgReport, facts: &RgxFacts) -> serde_json::Value {
+    let fields: Vec<serde_json::Value> = diff
+        .fields
+        .iter()
+        .map(|f| {
+            let (rg, rgx) = match &f.verdict {
+                FieldVerdict::Same => (serde_json::Value::Null, serde_json::Value::Null),
+                FieldVerdict::Differ { rg, rgx } => (
+                    serde_json::Value::String(rg.clone()),
+                    serde_json::Value::String(rgx.clone()),
+                ),
+                FieldVerdict::Pending { missing } => (
+                    serde_json::Value::String(missing.clone()),
+                    serde_json::Value::Null,
+                ),
+                FieldVerdict::Coarse { rg, rgx, .. } => (
+                    serde_json::Value::String(rg.clone()),
+                    serde_json::Value::String(rgx.clone()),
+                ),
+            };
+            serde_json::json!({
+                "field": f.field,
+                "label": f.label,
+                "verdict": f.verdict.code(),
+                "rg": rg,
+                "rgx": rgx,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "program": diff.program,
+        "verdict": diff.verdict,
+        "exit_code": diff.exit_code,
+        "differ": diff.differ_count(),
+        "pending": diff.pending_count(),
+        "coarse": diff.coarse_count(),
+        // 覆盖面：`fully_compared=false` = 还有「rgx 有、RG 无」的项 ⇒ **C1 未闭合**。
+        "fully_compared": diff.fully_compared(),
+        "gaps": diff.gaps,
+        "fields": fields,
+        "rg_report": {
+            "rg_version": report.rg_version,
+            "workcell": report.workcell,
+            "robot_model": report.robot_model,
+            "captured_at": report.captured_at,
+            "asbn": report.asbn,
+            // 回执原文与注册行数：证据不许只留在人读输出里。
+            "compile": {
+                "registered": report.compile.as_ref().and_then(|c| c.registered),
+                "registered_lines": report.compile.as_ref().and_then(|c| c.registered_lines),
+                "copy_message": report.compile.as_ref().and_then(|c| c.copy_message.clone()),
+            },
+        },
+        "rgx_side": {
+            "program": facts.program,
+            "bytes": facts.bytes,
+            "crlf_only": facts.crlf_only,
+            "rg_loadable": facts.rg_loadable,
+            "rg_loadable_reasons": facts.rg_loadable_reasons,
+            "rg_loadable_codes": facts.rg_loadable_codes,
+            // 体检结论要能被机器按字段读，而不是只拼在一句中文 gaps 里。
+            "check_verdict": facts.check_verdict,
+            "check_skipped": facts.check_skipped,
+            // 逐段明细（`sections[]` 原样搬入）：段级对拍的入口。
+            "check_sections": facts
+                .check_sections
+                .iter()
+                .map(|s| serde_json::json!({
+                    "key": s.key,
+                    "name": s.name,
+                    "status": s.status,
+                    "reason": s.reason,
+                }))
+                .collect::<Vec<_>>(),
+        },
+    })
+}
+
 /// `rgx diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]`
 pub fn run(args: &[&str]) -> ExitCode {
     let mut report_path: Option<PathBuf> = None;
@@ -1028,82 +1116,11 @@ pub fn run(args: &[&str]) -> ExitCode {
     let diff = compare(&report, &facts);
 
     if json {
-        let fields: Vec<serde_json::Value> = diff
-            .fields
-            .iter()
-            .map(|f| {
-                let (rg, rgx) = match &f.verdict {
-                    FieldVerdict::Same => (serde_json::Value::Null, serde_json::Value::Null),
-                    FieldVerdict::Differ { rg, rgx } => (
-                        serde_json::Value::String(rg.clone()),
-                        serde_json::Value::String(rgx.clone()),
-                    ),
-                    FieldVerdict::Pending { missing } => (
-                        serde_json::Value::String(missing.clone()),
-                        serde_json::Value::Null,
-                    ),
-                    FieldVerdict::Coarse { rg, rgx, .. } => (
-                        serde_json::Value::String(rg.clone()),
-                        serde_json::Value::String(rgx.clone()),
-                    ),
-                };
-                serde_json::json!({
-                    "field": f.field,
-                    "label": f.label,
-                    "verdict": f.verdict.code(),
-                    "rg": rg,
-                    "rgx": rgx,
-                })
-            })
-            .collect();
-        let v = serde_json::json!({
-            "program": diff.program,
-            "verdict": diff.verdict,
-            "exit_code": diff.exit_code,
-            "differ": diff.differ_count(),
-            "pending": diff.pending_count(),
-            "coarse": diff.coarse_count(),
-            // 覆盖面：`fully_compared=false` = 还有「rgx 有、RG 无」的项 ⇒ **C1 未闭合**。
-            "fully_compared": diff.fully_compared(),
-            "gaps": diff.gaps,
-            "fields": fields,
-            "rg_report": {
-                "rg_version": report.rg_version,
-                "workcell": report.workcell,
-                "robot_model": report.robot_model,
-                "captured_at": report.captured_at,
-                "asbn": report.asbn,
-                // 回执原文与注册行数：证据不许只留在人读输出里。
-                "compile": {
-                    "registered": report.compile.as_ref().and_then(|c| c.registered),
-                    "registered_lines": report.compile.as_ref().and_then(|c| c.registered_lines),
-                    "copy_message": report.compile.as_ref().and_then(|c| c.copy_message.clone()),
-                },
-            },
-            "rgx_side": {
-                "program": facts.program,
-                "bytes": facts.bytes,
-                "crlf_only": facts.crlf_only,
-                "rg_loadable": facts.rg_loadable,
-                "rg_loadable_reasons": facts.rg_loadable_reasons,
-                "rg_loadable_codes": facts.rg_loadable_codes,
-                // 体检结论要能被机器按字段读，而不是只拼在一句中文 gaps 里。
-                "check_verdict": facts.check_verdict,
-                "check_skipped": facts.check_skipped,
-                // 逐段明细（`sections[]` 原样搬入）：段级对拍的入口。
-                "check_sections": facts
-                    .check_sections
-                    .iter()
-                    .map(|s| serde_json::json!({
-                        "key": s.key,
-                        "name": s.name,
-                        "status": s.status,
-                        "reason": s.reason,
-                    }))
-                    .collect::<Vec<_>>(),
-            },
-        });
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&to_json_value(&diff, &report, &facts))
+                .unwrap_or_default()
+        );
     } else {
         println!("对拍程序：{}", diff.program);
         println!(

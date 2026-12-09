@@ -383,8 +383,15 @@ fn mcp_stdio_lists_emit_ls_and_the_other_two() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 10, "{names:?}");
-    for want in ["emit_ls", "check_program", "validate_chunk"] {
+    // 2026-12-09：装载兼容与 RG 对拍补进工具面（10 → 12），见 mcp_rg_tools.rs。
+    assert_eq!(names.len(), 12, "{names:?}");
+    for want in [
+        "emit_ls",
+        "check_program",
+        "validate_chunk",
+        "compat_ls",
+        "diff_rg",
+    ] {
         assert!(names.contains(&want), "缺 {want}: {names:?}");
     }
 }
