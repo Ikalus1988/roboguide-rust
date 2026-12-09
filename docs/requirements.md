@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v14，2026-12-08）
+## 一、产品定义（v15，2026-12-09）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -146,7 +146,7 @@
 | C5 | **碰撞/干涉判对**：rgx 判碰的，RG 也判碰 | G2.1（20/20 边界用例） | 已有判据 |
 | C6 | **节拍**：rgx 估算带误差带 vs Profiler 权威 | G3.3（≤7%） | 已有判据（**不争权威**） |
 
-**常见机型基本功能基线门（2026-12-08 用户定）**：用户原话「165F 不适配可以接受，但 210F/280/270/360/400L 这些常见机型要保证能用、能仿真、能运动」。已落地可复跑冒烟脚本 [`scripts/model_smoke.sh`](../scripts/model_smoke.sh)（全库 156 def 实测 **`pass=116 / fail=2 / skip=38`**；点名四款 210F/280/360/400L 的四条判据 + `rgx-studio-selftest` 无头 3D 自检均 **9/9**）。「能仿真」的完整机器可验判据与真显示器边界见 [`docs/next-round-plan.md`](next-round-plan.md) §2。
+**常见机型基本功能基线门（2026-12-08 用户定）**：用户原话「165F 不适配可以接受，但 210F/280/270/360/400L 这些常见机型要保证能用、能仿真、能运动」。已落地可复跑冒烟脚本 [`scripts/model_smoke.sh`](../scripts/model_smoke.sh)（全库 156 def 实测 **`pass=117 / fail=1 / skip=38`**，2026-12-09 复跑；2026-12-08 首测为 `116/2/38`，差额来自 `P350iA_45` def 解析缺陷修复 `a1fedbe`；点名四款 210F/280/360/400L 的四条判据 + `rgx-studio-selftest` 无头 3D 自检均 **9/9**）。「能仿真」的完整机器可验判据与真显示器边界见 [`docs/next-round-plan.md`](next-round-plan.md) §2。
 
 ⚠ **需要分清两类前提**：
 - **不需要**：真机器人（physical robot）、真实工位备份。
@@ -218,7 +218,7 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 - **C2 可达性对拍是单项对拍，不是 C1 闭合，同样受快照纪律约束**：[`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 定义的 `rgx reach` ↔ RG KAREL `CHECK_EPOS` 对拍只覆盖**可达性与限位**单项（不含本体自碰撞与障碍物碰撞，也不改变 F90③「ASCII 装载程序不可 `RUN`」的边界）；即便 C2 达到 ≥98% 过门，C1 仍因碰撞分项缺非 GUI 参照而未闭合（`fully_compared=false`）。每次 C2 结论仅对固定四元组（**RG 版本 × 工位/机型与限位帧快照 × `rgx` 提交 × 冻结点集 `points_sha256`**）有效，任一条件变化必须重跑，不得外推为跨版本/跨机型永久保证。
 
 - **「无头能仿真（9/9）」≠「真显示器窗口已验」且 ≠「厂商真实 CAD 网格」**：`rgx-studio-selftest` 用的是**程序生成的占位棱柱连杆**与 480×360 软光栅出图，只证明 FK/轨迹/逐帧连杆世界变换/时间轴/导出链路闭环；Bevy 窗口层（`rgx-gui`）在 WSL 侧仍受 ALSA 限制（`crates/rgx-viz/Cargo.toml` 的 `bevy` 尚未关 default features），也**没在 Windows 真显示器验过**；`rgx-replay` 导出的 `.rrd` 当前仍是关节空间轨迹（`crates/rgx-viz/src/replay.rs` 的 `joint_space`），待接 FK 升格为真实 TCP；且一套夹具不能通吃所有机型。
-- **全库 156 def 冒烟门的 2 处失败在账不隐瞒**：`P350iA_45` 是 **IK 假不可达**（残差 `4.4e-4 mm` 卡在 `1e-4 mm` 容差外，根因在 `crates/rgx-kin/src/ik.rs` 的单边差分雅可比，下轮 P0 修）；`P-700iA-15P` 的 def 只有 `<DhParameter>` 无 `<UnitLink>`（解析器拒建空链，属未支持形态）。`skip=38` 是非 6 轴机型，既不算 PASS 也不算 FAIL。
+- **全库 156 def 冒烟门：唯一剩余失败在账不隐瞒**（2026-12-09 复跑 `pass=117 / fail=1 / skip=38`）：`P-700iA-15P` 的 def 只有 `<DhParameter>` 无 `<UnitLink>`（解析器拒建空链，属未支持形态，需要独立 DH 参数化分支）。**归因订正**：`P350iA_45` 的「假不可达」不是 IK 数值精度问题——真因是该 def 第一节写成自闭合 `<UnitLink ... />`，旧解析器往后找第一个 `</UnitLink>` 时把它与 Axis1 的闭合成对，`LinkBase` 拿走了 Axis1 的 `ToZero`、Axis1 整个消失（`joint_count()` 按最大轴号算仍是 6 ⇒ 不报错，但 FK 实际只有 5 个自由度，一般位姿真够不着）；已修（`a1fedbe`，`crates/rgx-kin/src/model.rs` 识别自闭合节），修后 `kin ik` 出 4 解、best `pos_err = 1.5e-7 mm`，**IK 求解器与容差一字未改**。原「单边差分雅可比 `h=0.01°` 的截断误差是根因」的假设**在本机型上被实测证伪**（前向差分/中心差分/自适应 LM 三种实现都停在 4.45e-4 mm），故只保留为「无实测证据的潜在隐患」，不写成已修复结论。`skip=38` 是非 6 轴机型，既不算 PASS 也不算 FAIL。
 - **C3 / C6（轨迹差分与节拍）仍未闭环**：离线轨迹采样缺速度包络与 CNT 混合模型，RG 侧仍需 Profiler 采样链对拍，不争节拍权威。
 
 ### 1.13 待用户拍板区（Q1–Q2 已答；Q3 待签许可边界；Q4 仍待答）
@@ -299,6 +299,8 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v12** | 2026-12-08 | **第三轮真机实测：99 份真实备份全量矩阵 0 误判 + 规则 8/9/10（装载器层面规模实证，C1 仍未闭合）**：① 在 `M4_R558_TEST/Robot_1/UD1` 全量 99 份真实 `.ls` 上逐份对拍 `rgx compat scan` ↔ RG 装载器，初轮抓出 3 处假接受 / 0 假拒收；② 经单变量受控实验定位并落地三条新硬规则（[`docs/rg-accept-rules.md`](rg-accept-rules.md) §1 规则 8–10，commit `168897c`）：**空位置块**（`ASBN-082`）、**`END` 带参数**（`ASBN-092`）、**`/POS` 段 `!` 注释行**（`ASBN-082`），并证实反例**空 `/POS` 段头可装载**（`R3NOPOS1.LS`）；同步收紧 `has_cfg` 防块内注释误判（`b86048b`）；③ 修完复测达成 **`tp=50 / tn=49 / 0 假接受 / 0 假拒收`（99/99 一致）**，写入 §1.15 并同步 R9 规则数为 10 条；④ §1.12 新增**快照硬规则**：明确 99/99 是固定版本/工位/语料的有界快照，可作回归基线但不得外推为永久保证或 C1 闭合 | 把 R8/R9 离线判据从零散标尺样本推进到真实备份全量目录级实证，同时在需求真源里钉死「规模快照 ≠ 永久保证 / ≠ C1 闭合」的纪律边界 | 第三轮 99 份真备份矩阵与受控实验（`docs/handoff-2026-12-08.md` §五、`docs/rg-accept-rules.md` §1.5）+ commits `b86048b`/`a6c0a61`/`168897c`/`9616ab7` |
 | **v13** | 2026-12-08 | **固化 C2 可达性对拍可执行协议（`docs/c2-reach-protocol.md`）并同步 C1/C2 边界**：① 新增 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 为 C2 协议真源，定死 4 桶点集（`random ≥100` + `grid ≥20` + `boundary ≥20` + `extreme ≥10`，含可复现 `seed` 与 `points_sha256`）、两侧判定口径（`rgx reach` 显式 `verdict` 四态与 `limits_applied` 前提 ↔ RG KAREL `CHECK_EPOS` 手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达 + `config_data` 模式）、G2.2 一致率分母与 4 类不一致归因桶，以及机器可读报告 schema（`rgx-c2-reach-report/v0.1`）；② 更新 §1.11 C1/C2 行：登记 RG 侧 `CHECK_EPOS` 非 GUI 通道已打通（`b3401f3`，尚未跑 ≥100 点正式批采）与碰撞两项仍无非 GUI 路径（C1 未闭合）；③ §1.12 新增 C2 单项边界与四元组快照纪律；④ 修 `rgx reach --json` 两个机器可读坑（人读 `limits:` 行曾污染 stdout、缺显式 `verdict` 导致「超限位」与「FK 失败」都是 null） | 把 P1-B 打通的 RG 侧 `CHECK_EPOS` 能力沉淀为跨会话可复跑的 C2 协议真源，同时堵死「用 C2 可达性冒充 C1 闭合」与「删不一致点凑 98%」两类口径漏洞 | Lead 实测 `b3401f3` + Planner 起草 [`docs/c2-reach-protocol.md`](c2-reach-protocol.md) |
 | **v14** | 2026-12-08 | **记录用户范围拍板（放弃 165F、保常见机型能用/能仿真/能运动）与全库 156 def 冒烟基线及仿真边界**：① §1.11 更新 C2 行（165F 160 点 RG 真值归档 `D:\roboguide-rust-data\rg-probes\2026-12-08\c2\`，`status==0` 共 28 点；因用户拍板 165F 不适配可接受，对拍暂停，待换常见机型重启）并增补**常见机型基线门**（`scripts/model_smoke.sh` 全库 `pass=116 / fail=2 / skip=38`，点名四款 210F/280/360/400L 四判据 + 3D 无头自检均 9/9）；② §1.12 写清三条现存边界：无头 9/9 仅是占位棱柱 + 软光栅（Bevy 窗口未真屏验、`rgx-replay` 仍关节空间）、全库 2 处失败公开在账（`P350iA_45` 0.44 µm 假不可达 + `P-700iA-15P` DH-only def）、C3/C6 仍待 Profiler；③ 关联 [`docs/next-round-plan.md`](next-round-plan.md) 固化下一轮优先级与 14+5 条「能仿真」分级判据 | 用户拍板属正式范围与验收口径变更，必须进真源；同时把无头仿真与真屏窗口、占位棱柱与真实 CAD、以及 2 处已知 def 失败明账化，防止夸大「已可仿真」 | 用户原话拍板 + Lead 实跑 `scripts/model_smoke.sh` / `rgx-studio-selftest` + Planner 梳理 [`docs/next-round-plan.md`](next-round-plan.md) |
+
+| **v15** | 2026-12-09 | **`P350iA_45`「假不可达」归因订正并修复（def 解析缺陷，非 IK 数值精度）+ 冒烟基线 `116/2/38` → `117/1/38`**：① `crates/rgx-kin/src/model.rs` 识别自闭合 `<UnitLink ... />`（原解析器会把下一节首吞掉，导致 `LinkBase` 拿走 Axis1 的 `ToZero`、FK 少一个自由度）；IK 求解器零改动、`pos_tol_mm`/`ori_tol_deg` 未放宽（`a1fedbe`）；② 修后 `MODELS="P350iA_45"` 四判据 `PASS`、`kin ik` 4 解 best `pos_err = 1.5e-7 mm`，全库 `--all` 达 `pass=117 / fail=1 / skip=38`（唯一失败 `P-700iA-15P` DH-only），330L/280 逐项零退化；③ §1.12 把原「单边前向差分雅可比是根因」的表述订正为**被实测证伪的假设**并保留为潜在隐患；④ 同轮新增 `rgx mcp` 两个只读工具 `compat_ls`/`diff_rg`（工具面 10 → 12，与 `rgx compat ls --json`、`rgx diff-rg --json` 逐字段同源，`fully_compared=false` 时不许报一致）、装载器规则 1–10 的**变异测试**门（10/10 单点变异命中具体 `codes[]`、基线 0 误报）与外部借鉴评估 [`docs/external-borrows-2026-12-09.md`](external-borrows-2026-12-09.md) | 归因错了修法就错——本条是「不把没有实测证据的数值假设写进需求真源」的反向证据；同时把新增的 MCP 只读工具与规则自验门纳入验收基线 | Lead 独立复跑四条判据（`cargo test -p rgx-kin` 158 passed、单机型 `PASS`、`--all` `117/1/38`、330L/280 零退化）+ worker `a1fedbe`（P0）、`9fabee4`/`df7d87a`（规则自验与 mcp） |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 

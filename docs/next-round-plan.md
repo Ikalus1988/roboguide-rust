@@ -4,7 +4,7 @@
 > 1. 装载器规则 1–10 + 99 份真实备份全量矩阵 0 误判（`tp=50 / tn=49 / fp=0 / fn=0`，快照纪律入 `docs/requirements.md` v12）；
 > 2. C1 后半场工具与协议：`rgx diff-rg`（`fields`/`gaps` 两层、五态含 `coarse`、退出码 `0/1/2/3`）、`docs/rg-diff-protocol.md`（§2.4 当前排他凭据为空集）、`rgx check --json` 上下文指纹；
 > 3. C2 RG 侧非 GUI `CHECK_EPOS` 全链打通（手册 Ver.6.31 §A.3.7 p. A-50 `status==0` 即可达，`b3401f3`/`b19468c`），165F 160 点真值已采并归档于 `D:\roboguide-rust-data\rg-probes\2026-12-08\c2\`（`status==0` 共 28 点）；因用户拍板「165F 不适配可接受」，165F 对拍暂停、真值留档；
-> 4. 机型冒烟门 `scripts/model_smoke.sh`：全库 156 份 `-3d.def` ⇒ **`pass=116 / fail=2 / skip=38`**；用户点名四款常见机型（`R2000iC_210F` / `M-900iB_280` / `M-900iB_360` / `M-900iB_400L`）四判据 + `rgx-studio-selftest` 3D 无头自检均 **9/9**；
+> 4. 机型冒烟门 `scripts/model_smoke.sh`：全库 156 份 `-3d.def` ⇒ **`pass=117 / fail=1 / skip=38`**（2026-12-09 复跑；首测 `116/2/38` 的差额是 `P350iA_45` def 解析缺陷已修）；用户点名四款常见机型（`R2000iC_210F` / `M-900iB_280` / `M-900iB_360` / `M-900iB_400L`）四判据 + `rgx-studio-selftest` 3D 无头自检均 **9/9**；
 > 5. `rgx reach --json` 两处机器可读缺陷（stdout 污染与缺显式 `verdict`）已修，`docs/c2-reach-protocol.md` 已落为 C2 协议真源（`docs/requirements.md` v13）。
 
 ---
@@ -26,7 +26,7 @@
 
 | 优先级 | 任务 | 具体动作 | 过门判据（全部机器可验） | 预估耗时 | 卡在谁 |
 |---|---|---|---|---|---|
-| **P0** | **修 B：`P350iA_45` 0.44 µm IK 假不可达** | 检查 `crates/rgx-kin/src/ik.rs:418-451`：将 0.01° 单边前向差分改为中心差分（或小步长 + 自适应 LM 阻尼衰减），保持默认 `pos_tol_mm = 1e-4` 不放松；新增 `P350iA_45` 单测回归；复核不拖慢 76 种子求解耗时 | ① `cargo test -p rgx-kin` 全绿（含新回归）；<br>② `MODELS="P350iA_45" bash scripts/model_smoke.sh` 输出 `PASS`；<br>③ `bash scripts/model_smoke.sh --all` 达 **`pass=117 / fail=1 / skip=38`**；<br>④ 既有 330L/280L 回归零退化 | **0.5–1 小时** | **无外部阻塞**（WSL 离线可独立闭环） |
+| **P0** | **✅ 已完成（2026-12-09，`a1fedbe`）修 `P350iA_45` 假不可达** | ~~检查 `crates/rgx-kin/src/ik.rs:418-451`：将 0.01° 单边前向差分改为中心差分~~ **实测否决了本行假设**：真因是该 def 第一节写自闭合 `<UnitLink ... />`，旧解析器当它不存在，把 `LinkBase` 与 Axis1 的闭合成一对， Axis1 消失 ⇒ FK 实际只有 5 自由度。真实修法在 `crates/rgx-kin/src/model.rs`（识别自闭合节），**IK 求解器与容差零改动** | ① `cargo test -p rgx-kin` 全绿（含新回归）；<br>② `MODELS="P350iA_45" bash scripts/model_smoke.sh` 输出 `PASS`；<br>③ `bash scripts/model_smoke.sh --all` 达 **`pass=117 / fail=1 / skip=38`**；<br>④ 既有 330L/280L 回归零退化 | **0.5–1 小时** | **已完成**：Lead 独立复跑四条判据全过（`cargo test -p rgx-kin` 158 passed；单机型 `PASS`；`--all` `117/1/38`；330L/280 逐项零退化） |
 | **P1** | **补齐 D 离线半场：常见机型无头仿真门 + 解锁 WSL 窗口编译 + `rgx-replay` 升 TCP** | ① 扩展 `scripts/model_smoke.sh`（如 `--sim`）：对常见 7 机型（`R2000iC_210F / 270F / 270R / M-900iB_280 / 360 / 400L / 330L`）追加 `rgx-studio-selftest --def <def> --rgx <bin>`（9/9 强制走 `rgx kin traj` 真路，`crates/rgx-viz/src/studio/selftest.rs:175-182`）与 `rgx-replay` 导 `.rrd`；<br>② 改 `crates/rgx-viz/Cargo.toml:31`：`bevy` 改 `default-features = false` + 按需开渲染/窗口 feature（关 `audio` 绕开 ALSA，落实 `docs/requirements.md:239` §1.8；具体 feature 组合 **`[待实测]`**）；<br>③ 升级 `crates/rgx-viz/src/replay.rs:25-33`（当前仍画关节空间 `J1/J2/J3 as XYZ`），接 `rgx-kin::fk::forward` 补写 `/traj/{label}/tcp_space` 真实 3D TCP 幽灵线 | ① `bash scripts/model_smoke.sh --sim` 对常见 7 机型全部 `PASS`（每机型 FK/IK/REACH/TRAJ + selftest 9/9 + `.rrd` 字节 `>0`）；<br>② WSL 下 `cargo build -p rgx-viz --features workbench --bin rgx-gui` 退出码 `0`（零 ALSA 报错）；<br>③ `rgx-replay` 单测验证 `.rrd` 含 `/traj/*/tcp_space` 且与 `fk::forward` 残差 `<0.01 mm` | **2–4 小时**（拆 3 个独立小 PR） | **无外部阻塞**（WSL 离线；注：Bevy 最小 feature 组合需一次实编确认 **`[待实测]`**） |
 | **P2** | **常见机型首轮 C2 ≥100 点正式对拍** | 避开已放弃的 `165F`，在 Windows RG 采集机选一台同时具备「常见 6 轴机型 + 有 `-3d.def` + 有运行工位」（如既有 330L `RGX330L_HT` 或 `210F`/`280` 工位，**可用工位清单 `[待实测]`**）：先按 `docs/rg-check-probe-plan.md` §P1-A 采 `$MRR_GRP[1]` 限位表，再按 `docs/c2-reach-protocol.md` 生成冻结集（`random ≥100` + `grid ≥20` + `boundary ≥20` + `extreme ≥10`），跑通 RG `CHECK_EPOS` ↔ `rgx reach --limits-file --json` 并落盘 `rgx-c2-reach-report/v0.1` | ① 产出 `rgx-c2-reach-report/v0.1` JSON，`excluded == 0`、`limits_applied == true`、`random_comparable >= 100`、`extreme_tn_recall_pct == 100%`；<br>② 若 `agreement_random_pct >= 98.0%` ⇒ 该快照四元组 C2/G2.2 过门；若 `<98%` ⇒ `mismatches[]` 100% 归因（暴露如 `CouplingLimit` 未接 `IkOptions` 的真缺陷） | **0.5–1 人日** | **卡在 Windows ROBOGUIDE 常见机型工位窗口** |
 | **P3** | **D 的真显示器窗口验收（UX 补证）** | 在带真实显示器的 Windows 机跑 `rgx-gui.exe` 与 Rerun Viewer 打开 `.rrd`，载入常见机型（如 `R2000iC_210F` / `M-900iB_360`）与程序轨迹，走通 §2.2 的真屏 5 项核验（含导出 `.ls` 过 `rgx compat ls`） | ① `rgx-gui.exe` 3 秒内建窗、退出码 `0`；<br>② 留 2 个不同时间点截图证实连杆与轨迹视觉推进无异常；<br>③ 导出 `.ls` 经 `rgx compat ls --require-rg-loadable` 退出码 `0` | **1–2 小时**（依赖 P1 窗口编通） | **卡在 Windows 真显示器实机 + 人类目视确认** |
@@ -54,7 +54,7 @@
 |---|---|---|---|---|
 | **S1** | 能用 · 模型解析 | `rgx kin models <m>`（`scripts/model_smoke.sh:43-52`） | 首行 `joints=6`（非 6 轴标 `SKIP`，不混入 PASS/FAIL） | 已进 `model_smoke.sh` |
 | **S2** | 能用 · FK | `rgx kin fk <m> --j 10,20,30,40,50,60`（`model_smoke.sh:54-62`） | 输出有限 `tcp` 行 | 已进 `model_smoke.sh` |
-| **S3** | 能用 · IK | `rgx kin ik <m> --pose <tcp> --json`（`model_smoke.sh:65-73`） | `len(solutions) >= 1` | 已进 `model_smoke.sh`（P0 修 `P350iA_45` 后补全） |
+| **S3** | 能用 · IK | `rgx kin ik <m> --pose <tcp> --json`（`model_smoke.sh:65-73`） | `len(solutions) >= 1` | 已进 `model_smoke.sh`（`P350iA_45` 已于 2026-12-09 修复补全） |
 | **S4** | 能用 · 可达 | `rgx reach --model <m> --poses <tcp> --json`（`model_smoke.sh:75-81`） | `points[0].verdict == "reachable"` | 已进 `model_smoke.sh` |
 | **S5** | 能运动 · 轨迹采样 | `rgx kin traj moves_synth.json --model <m> --out <traj.jsonl>`（`model_smoke.sh:83-89`） | `samples > 0` 且输出合法 JSONL | 已进 `model_smoke.sh` |
 | **S6** | 能仿真 · 连杆装配 | `rgx-studio-selftest --def <def> --rgx <rgx>` 步 1–2/9（`crates/rgx-viz/src/studio/selftest.rs:97-137`） | 6 轴非空连杆网格、总三角面 `> 100`（明确标「占位棱柱，非厂商 CAD」） | 工具已存在；**待接入 `model_smoke.sh`（P1）** |
@@ -101,7 +101,7 @@
 ```markdown
 - **「无头能仿真（9/9）」≠「真显示器窗口已验」且 ≠「厂商真实 CAD 网格」**：`rgx-studio-selftest`（`crates/rgx-viz/src/studio/selftest.rs`）使用**程序生成的占位棱柱连杆**与 480×360 软光栅出图，仅证明 FK/轨迹/逐帧连杆世界变换/时间轴/导出链路闭环；Bevy 窗口层（`rgx-gui`）因 WSL 侧 ALSA 尚未按 §1.8 关 `audio` 且缺 Windows 真显示器实测，**仍属未在真显示器验证状态**；`rgx-replay` 导出的 `.rrd` 当前仍为关节空间轨迹（`crates/rgx-viz/src/replay.rs:25-33`），待接 FK 升格为真实 TCP 空间；且一套夹具不能通吃所有机型，真实连杆 CAD 仍由用户从合法渠道导入。
 
-- **全库 156 份 def 冒烟门的已知 2 处失败在账不隐瞒**：2026-12-08 `scripts/model_smoke.sh --all` 实测 `pass=116 / fail=2 / skip=38`（`skip=38` 为非 6 轴机型，既不算 PASS 也不算 FAIL）。2 处真实失败分别为：① **`P350iA_45` IK 假不可达**（残差 `4.4e-4 mm` 卡在 `1e-4 mm` 容差外，列为下轮 P0 修复）；② **`P-700iA-15P` 仅含 `<DhParameter>` 无 `<UnitLink>`**（解析器拒建空链，属已知未支持形态，需独立 DH 参数化分支）。
+- **全库 156 份 def 冒烟门：只剩 1 处失败在账不隐瞒**（2026-12-09 复跑 `pass=117 / fail=1 / skip=38`，`skip=38` 为非 6 轴机型，既不算 PASS 也不算 FAIL）：`P-700iA-15P` 仅含 `<DhParameter>` 无 `<UnitLink>`（解析器拒建空链，属已知未支持形态，需独立 DH 参数化分支）。`P350iA_45` 已修（`a1fedbe`）——原记为「0.44 µm IK 假不可达」是**错的归因**，真因是该 def 自闭合 `<UnitLink />` 使 FK 少一个自由度；原「单边差分雅可比截断误差」假设在本机型上被实测证伪，仅作无证据隐患保留。
 
 - **C3 / C6（轨迹差分与节拍）仍未闭环**：离线轨迹采样缺速度包络与 CNT 混合模型（`docs/error-bands.md` D4/D5），且 RG 侧仍需 ≥20Hz/125Hz Profiler 采样链对拍（`docs/rg-diff-protocol.md` §4.2），不争节拍权威。
 ```

@@ -241,6 +241,18 @@ pub fn parse_robot_def(xml: &str) -> Result<RobotModel, ModelError> {
         })?;
         let tag = &tail[..tag_end];
         let body_start = &tail[tag_end + 1..];
+        // **自闭合节**（`<UnitLink ... />`）没有子元素，也**没有 `</UnitLink>`**。
+        //
+        // 旧写法一律往后找第一个 `</UnitLink>`：遇到自闭合节（P350iA_45 的 `LinkBase`
+        // 就是这种写法）会把**下一个节的整段子元素**当成它的 body，并且把下一个节
+        // 整个吞掉——P350iA_45 因此丢了 `Axis1`（J1 只剩一个没人用的轴号），
+        // FK 变成 5 自由度：任何一般位姿都真的够不着，IK 残差卡在 4.4e-4 mm 被判
+        // 「不可达」（2026-12-09 实测；本仓 issue #2 的 P0 第一刀）。
+        if tag.trim_end().ends_with('/') {
+            links.push(parse_link(tag, "")?);
+            rest = body_start;
+            continue;
+        }
         let close = body_start
             .find("</UnitLink>")
             .ok_or_else(|| ModelError::UnclosedUnitLink(attr(tag, "Name").unwrap_or_default()))?;
@@ -510,6 +522,70 @@ mod tests {
         assert_eq!(
             parse_robot_def("<RobotCadFile/><RobotUnit></RobotUnit>"),
             Err(ModelError::NoLinks)
+        );
+    }
+
+    /// 自闭合节 `<UnitLink ... />`（P350iA_45 的 `LinkBase` 就是这么写的）
+    /// **只是它自己，不是下一个节的容器**。
+    ///
+    /// 2026-12-09 前实测的 bug：解析器一律往后找第一个 `</UnitLink>` ⇒ 自闭合的
+    /// `LinkBase` 把 `Axis1` 的子元素当成自己的、并把 `Axis1` 整个吞掉 ⇒ P350iA_45
+    /// 丢了 J1（6 关节的 def 只剩 5 个有效轴，`joint_count()` 还是 6 ⇒ 不报错），
+    /// FK 少一个自由度，IK 对任何一般位姿残差都卡在 4.4e-4 mm，被冒烟门判「不可达」。
+    const SELF_CLOSING_BASE: &str = r#"<RobotCadFolder>
+  <RobotCadFile CadFileName="SC-3d.csb" Name="SC SYNTH">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" PxyzRxyzIndex="-1" JointAxisIndex="-1" NegDirection="False" CollisionGroup="True" />
+      <UnitLink Name="Axis1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+        <PxyzRxyzByPreMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPreMul>
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPostMul>
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="600" Rz="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="True">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="160" Pz="600" Rx="-90" Ry="0" Rz="180" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="FacePlate" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Px="1600" Pz="1800" Rx="180" Ry="-90" /></PxyzRxyzByPostMul>
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>"#;
+
+    #[test]
+    fn self_closing_unit_link_does_not_swallow_the_next_link() {
+        let model = parse_robot_def(SELF_CLOSING_BASE).expect("self-closing fixture must parse");
+
+        // 四个节一个都不能少（旧解析器只出来 3 个：LinkBase 吞掉 Axis1）
+        let names: Vec<&str> = model.links.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["LinkBase", "Axis1", "Axis2", "FacePlate"],
+            "自闭合节吞掉了下一个节：{names:?}"
+        );
+        assert_eq!(model.joint_count(), 2, "J1/J2 都得在");
+
+        // 子元素归位：`Pz=600 Rz=90` 属于 Axis1，不属于 LinkBase
+        assert!(
+            model.links[0].to_zero.is_empty(),
+            "自闭合的 LinkBase 不该带走 Axis1 的 ToZero：{:?}",
+            model.links[0].to_zero
+        );
+        assert_eq!(model.links[1].name, "Axis1");
+        assert_eq!(model.links[1].joint_axis_index, 0);
+        assert_eq!(model.links[1].to_zero[0].pz, 600.0);
+        assert_eq!(model.links[1].to_zero[0].rz, 90.0);
+
+        // 行为判据：J1 必须真的动位姿（这是「假不可达」的直接观察面）
+        let a = crate::fk::forward(&model, &[10.0, 20.0])
+            .expect("fk")
+            .tcp_position();
+        let b = crate::fk::forward(&model, &[40.0, 20.0])
+            .expect("fk")
+            .tcp_position();
+        let moved = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        assert!(
+            moved > 100.0,
+            "J1 转 30° 必须改变位姿，实测只动了 {moved:.3} mm"
         );
     }
 
