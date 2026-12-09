@@ -6,8 +6,9 @@
 //!
 //! 做法：同一个输入各跑一遍 MCP（stdio 子进程）与 CLI（`rgx compat ls --json` /
 //! `rgx diff-rg --json`），**按约定字段逐个比**（不比字节：serde_json 键序不保证稳定）。
-//! 判定本身只有一份实现（`rgx_fmt::emit::rg_compat_bytes_named` / `crate::diff_rg::compare`），
-//! 这里钉的是「序列化口径不许漂移」。
+//! 判定本身只有一份实现（`rgx_fmt::emit::rg_compat_bytes_named` / `crate::diff_rg::compare`）；
+//! `diff_rg` 的**序列化也只有一份**（`crate::diff_rg::to_json_value`，CLI 的 `--json` 就是打印它），
+//! MCP 侧只许在它之上**追加**固定的那几个键 —— 本文件钉的就是这个。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,59 @@ fn assert_same_fields(mcp: &Value, cli: &Value, keys: &[&str], ctx: &str) {
             mcp[k], cli[k]
         );
     }
+}
+
+/// MCP 侧在**共享序列化**（`rgx diff-rg --json` 的唯一序列化入口
+/// `diff_rg::to_json_value`）之上**只许追加**这几个键（不多不少）。
+const MCP_EXTRA_KEYS: [&str; 5] = [
+    "c1_closed",
+    "context",
+    "exit_code_meaning",
+    "overall_verdict",
+    "success",
+];
+
+/// 三端同源的**集成那一环**：MCP 返回体 == 共享序列化的输出 == `rgx diff-rg --json` 的解析结果。
+///
+/// 共享序列化函数在仓内是 `diff_rg::to_json_value`（CLI 的 `--json` 就是打印它）；集成测试拿不到
+/// 仓内函数，所以这里拿 **CLI 的解析结果当共享序列化的代理**，再配合 `mcp.rs` 里的单测
+/// `diff_rg_返回体等于共享序列化加固定追加键`（MCP 返回体 == 共享函数 + 固定追加键），
+/// 三者传递性相等。
+///
+/// 比法（不再靠手写字段清单碰巧一样）：
+/// ① CLI 输出的**每一个键**，MCP 必须同值；
+/// ② MCP 多出来的键必须**正好**是 [`MCP_EXTRA_KEYS`]（不许悄悄改共享键、也不许乱加）；
+/// ③ 去掉追加键后，两个对象**整体深等**（键序无关）。
+fn assert_shared_identical(mcp: &Value, cli: &Value, ctx: &str) {
+    let cli_obj = cli.as_object().expect("CLI 输出必须是 object");
+    let mcp_obj = mcp.as_object().expect("MCP 返回体必须是 object");
+    for (k, v) in cli_obj {
+        let got = mcp_obj
+            .get(k)
+            .unwrap_or_else(|| panic!("{ctx}：MCP 缺共享字段 `{k}`\nMCP={mcp}"));
+        assert_eq!(
+            got, v,
+            "{ctx}：共享字段 `{k}` 两端不一致\nMCP={got}\nCLI={v}"
+        );
+    }
+    let mut extra: Vec<&str> = mcp_obj
+        .keys()
+        .filter(|k| !cli_obj.contains_key(*k))
+        .map(|s| s.as_str())
+        .collect();
+    extra.sort_unstable();
+    let mut want: Vec<&str> = MCP_EXTRA_KEYS.to_vec();
+    want.sort_unstable();
+    assert_eq!(extra, want, "{ctx}：MCP 追加的键与约定不符");
+    let mut stripped = mcp.clone();
+    let so = stripped.as_object_mut().expect("object");
+    for k in MCP_EXTRA_KEYS {
+        so.remove(k);
+    }
+    assert_eq!(
+        &stripped, cli,
+        "{ctx}：去掉 MCP 追加键后必须与 CLI 输出整体相同"
+    );
 }
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -379,24 +433,7 @@ fn diff_rg_字段全一致但未闭合时不得报一致() {
     assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
     let mcp_v = payload(&resp);
 
-    assert_same_fields(
-        &mcp_v,
-        &cli_v,
-        &[
-            "program",
-            "verdict",
-            "exit_code",
-            "differ",
-            "pending",
-            "coarse",
-            "fully_compared",
-            "gaps",
-            "fields",
-            "rg_report",
-            "rgx_side",
-        ],
-        "diff_rg(未闭合)",
-    );
+    assert_shared_identical(&mcp_v, &cli_v, "diff_rg(未闭合)");
 
     // ── 硬要求：未闭合时不得标成一致，退出码 3 不许当成功 ──
     assert_ne!(mcp_v["overall_verdict"], json!("一致"), "{mcp_v}");
@@ -449,24 +486,7 @@ fn diff_rg_带体检结论时仍与_cli_同源且不谎报闭合() {
     assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
     let mcp_v = payload(&resp);
 
-    assert_same_fields(
-        &mcp_v,
-        &cli_v,
-        &[
-            "program",
-            "verdict",
-            "exit_code",
-            "differ",
-            "pending",
-            "coarse",
-            "fully_compared",
-            "gaps",
-            "fields",
-            "rg_report",
-            "rgx_side",
-        ],
-        "diff_rg(带体检)",
-    );
+    assert_shared_identical(&mcp_v, &cli_v, "diff_rg(带体检)");
     // 逐段明细进了 rgx_side（与 CLI 同形状）。
     assert_eq!(
         mcp_v["rgx_side"]["check_sections"][1]["key"],
@@ -499,24 +519,7 @@ fn diff_rg_有不一致时整体判不一致且退出码为一() {
 
     let resp = mcp_call("diff_rg", json!({"report": rep, "ls": ls}));
     let mcp_v = payload(&resp);
-    assert_same_fields(
-        &mcp_v,
-        &cli_v,
-        &[
-            "program",
-            "verdict",
-            "exit_code",
-            "differ",
-            "pending",
-            "coarse",
-            "fully_compared",
-            "gaps",
-            "fields",
-            "rg_report",
-            "rgx_side",
-        ],
-        "diff_rg(不一致)",
-    );
+    assert_shared_identical(&mcp_v, &cli_v, "diff_rg(不一致)");
     assert_eq!(mcp_v["overall_verdict"], json!("不一致"));
     assert_eq!(mcp_v["success"], json!(false));
     assert_eq!(mcp_v["exit_code"], json!(1));

@@ -653,8 +653,8 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
 // 判定**一律复用现成实现**，这里不另写一套：
 // - 装载器兼容性 = `rgx_fmt::emit::rg_compat_bytes_named`（唯一实现）；
 // - 对拍 = `crate::diff_rg::{parse_report, facts_from_ls, facts_from_check_json, compare}`。
-// 本文件只做「读输入 → 调判据 → 序列化」，且序列化口径与两个 CLI 的 `--json` 逐字段对齐
-// （`crates/rgx-cli/tests/mcp_rg_tools.rs` 逐字段对拍钉住，防漂移）。
+// 序列化也只留一份：`diff_rg` 的返回体 = `crate::diff_rg::to_json_value`（`rgx diff-rg --json`
+// 的唯一序列化入口）的输出 + MCP 侧固定追加的几个键（见 `diff_rg_payload`）。
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// 错因码 → `docs/rg-accept-rules.md` §1 的规则编号与人读标题（**只读字典，不参与判定**）。
@@ -932,7 +932,12 @@ fn apply_check_facts(
     Ok(())
 }
 
-/// 把对拍结果序列化成与 `rgx diff-rg --json` **逐字段同名**的 JSON，再加 MCP 侧补充。
+/// MCP 的 `diff_rg` 返回体 = **共享序列化函数**（[`crate::diff_rg::to_json_value`]，也是
+/// `rgx diff-rg --json` 的唯一序列化入口）的输出，再**追加** MCP 侧自己的键。
+///
+/// 这里**不再复刻**一份序列化：共享部分逐字段由那一个函数负责，本函数只往上面加键，
+/// 不改任何一个已有键的值（漂移守卫见 `crates/rgx-cli/tests/mcp_rg_tools.rs` 与本文件的
+/// 单测 `diff_rg_返回体等于共享序列化加固定补充键`）。
 ///
 /// ⚠ `overall_verdict` 与 CLI 的 `verdict` **不是一回事**（两层面口径，见
 /// `docs/rg-diff-protocol.md` §2.1）：`verdict` 只说 `fields` 层；`overall_verdict`
@@ -943,26 +948,6 @@ fn diff_rg_payload(
     facts: &crate::diff_rg::RgxFacts,
     context: Value,
 ) -> Value {
-    use crate::diff_rg::FieldVerdict;
-    let fields: Vec<Value> = diff
-        .fields
-        .iter()
-        .map(|f| {
-            let (rg, rgx) = match &f.verdict {
-                FieldVerdict::Same => (Value::Null, Value::Null),
-                FieldVerdict::Differ { rg, rgx } => (json!(rg), json!(rgx)),
-                FieldVerdict::Pending { missing } => (json!(missing), Value::Null),
-                FieldVerdict::Coarse { rg, rgx, .. } => (json!(rg), json!(rgx)),
-            };
-            json!({
-                "field": f.field,
-                "label": f.label,
-                "verdict": f.verdict.code(),
-                "rg": rg,
-                "rgx": rgx,
-            })
-        })
-        .collect();
     // 整体口径：有不一致 ⇒ 不一致；只有 exit_code==0（fields 全一致 且 fully_compared）
     // 才算一致；否则一律「待对拍」（C1 未闭合）。
     let overall = if diff.differ_count() > 0 {
@@ -972,63 +957,26 @@ fn diff_rg_payload(
     } else {
         "待对拍"
     };
-    json!({
-        // ── 与 `rgx diff-rg --json` 逐字段同名的部分（三端同源，逐字段对拍钉住）──
-        "program": diff.program,
-        "verdict": diff.verdict,
-        "exit_code": diff.exit_code,
-        "differ": diff.differ_count(),
-        "pending": diff.pending_count(),
-        "coarse": diff.coarse_count(),
-        // 覆盖面：fully_compared=false = 还有「rgx 有、RG 无」的项 ⇒ **C1 未闭合**。
-        "fully_compared": diff.fully_compared(),
-        "gaps": diff.gaps,
-        "fields": fields,
-        "rg_report": {
-            "rg_version": report.rg_version,
-            "workcell": report.workcell,
-            "robot_model": report.robot_model,
-            "captured_at": report.captured_at,
-            "asbn": report.asbn,
-            "compile": {
-                "registered": report.compile.as_ref().and_then(|c| c.registered),
-                "registered_lines": report.compile.as_ref().and_then(|c| c.registered_lines),
-                "copy_message": report.compile.as_ref().and_then(|c| c.copy_message.clone()),
-            },
-        },
-        "rgx_side": {
-            "program": facts.program,
-            "bytes": facts.bytes,
-            "crlf_only": facts.crlf_only,
-            "rg_loadable": facts.rg_loadable,
-            "rg_loadable_reasons": facts.rg_loadable_reasons,
-            "rg_loadable_codes": facts.rg_loadable_codes,
-            "check_verdict": facts.check_verdict,
-            "check_skipped": facts.check_skipped,
-            "check_sections": facts
-                .check_sections
-                .iter()
-                .map(|s| json!({
-                    "key": s.key,
-                    "name": s.name,
-                    "status": s.status,
-                    "reason": s.reason,
-                }))
-                .collect::<Vec<_>>(),
-        },
-        // ── MCP 侧补充：退出码语义必须显式写出（没有退出码可看）──
-        "overall_verdict": overall,
-        "c1_closed": diff.exit_code == 0,
-        // success 只在 exit_code==0 时为 true：3 = 未闭合，不许当成功。
-        "success": diff.exit_code == 0,
-        "exit_code_meaning": {
+    let mut v = crate::diff_rg::to_json_value(diff, report, facts);
+    let Some(obj) = v.as_object_mut() else {
+        // 共享序列化永远返回 object；真不是就宁可报错也不编一份。
+        return json!({"error": "shared serializer did not return an object"});
+    };
+    obj.insert("overall_verdict".into(), json!(overall));
+    obj.insert("c1_closed".into(), json!(diff.exit_code == 0));
+    // success 只在 exit_code==0 时为 true：3 = 未闭合，不许当成功。
+    obj.insert("success".into(), json!(diff.exit_code == 0));
+    obj.insert(
+        "exit_code_meaning".into(),
+        json!({
             "0": "fields 全一致 且 fully_compared=true ⇒ C1 真闭合（唯一算通过的态）",
             "1": "存在明确不一致",
             "2": "用法或输入错（MCP 侧表现为 isError=true，不产生半份结论）",
             "3": "无不一致，但有待对拍 / 粗粒度吻合 / 未比对缺口 ⇒ C1 未闭合，**不得当作成功**",
-        },
-        "context": context,
-    })
+        }),
+    );
+    obj.insert("context".into(), context);
+    v
 }
 
 /// stdio 主循环：逐行读请求、逐行回响应。
@@ -1150,6 +1098,70 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true);
         let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
         assert!(text.contains("read no/such.ls"), "{text}");
+    }
+
+    /// 三端同源的**单测那一环**：MCP 返回体必须等于「共享序列化函数的输出 + 固定追加键」。
+    ///
+    /// 集成测试（`tests/mcp_rg_tools.rs`）再把 MCP 返回体与 `rgx diff-rg --json` 的解析结果
+    /// 整体对比 ⇒ 三者（共享函数 / MCP / CLI）传递性地相等。
+    #[test]
+    fn diff_rg_返回体等于共享序列化加固定追加键() {
+        use crate::diff_rg as dr;
+        let report = dr::parse_report(&json!({
+            "rg_version": "V9.40179",
+            "workcell": "M4_R558_TEST",
+            "program": "RGXOK01",
+            "file": "RGXOK01.LS",
+            "bytes": 690,
+            "crlf_only": true,
+            "compile": {"copy_message": "Copied", "registered": true, "registered_lines": 1},
+            "asbn": []
+        }));
+        let facts = dr::RgxFacts {
+            program: "RGXOK01".into(),
+            bytes: 690,
+            crlf_only: true,
+            mn_statements: Some(1),
+            rg_loadable: true,
+            ..Default::default()
+        };
+        let diff = dr::compare(&report, &facts);
+        let shared = dr::to_json_value(&diff, &report, &facts);
+        let payload = diff_rg_payload(&diff, &report, &facts, json!({"ls": null}));
+
+        let shared_obj = shared.as_object().expect("共享序列化必须返回 object");
+        let payload_obj = payload.as_object().expect("MCP 返回体必须为 object");
+        // ① 共享字段一个不许少、一个不许改。
+        for (k, v) in shared_obj {
+            assert_eq!(
+                payload_obj.get(k),
+                Some(v),
+                "共享字段 `{k}` 被 MCP 侧改动了"
+            );
+        }
+        // ② 多出来的键必须正好是 MCP 约定的那几个。
+        let mut extra: Vec<&str> = payload_obj
+            .keys()
+            .filter(|k| !shared_obj.contains_key(*k))
+            .map(|s| s.as_str())
+            .collect();
+        extra.sort_unstable();
+        assert_eq!(
+            extra,
+            vec![
+                "c1_closed",
+                "context",
+                "exit_code_meaning",
+                "overall_verdict",
+                "success"
+            ],
+            "MCP 追加的键与约定不符"
+        );
+        // ③ 未闭合（没给体检结论 ⇒ gaps 非空）时不得报一致。
+        assert!(!diff.fully_compared());
+        assert_eq!(payload["overall_verdict"], json!("待对拍"));
+        assert_eq!(payload["success"], json!(false));
+        assert_eq!(payload["c1_closed"], json!(false));
     }
 
     #[test]

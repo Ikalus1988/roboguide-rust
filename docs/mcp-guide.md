@@ -187,9 +187,15 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 `compat_ls` / `diff_rg` 是 2026-12-09 补进来的（三端同源：`rgx check --json` / `rgx compat ls --json` /
 `rgx diff-rg --json` 与 MCP 工具逐字段一致，回归见 `crates/rgx-cli/tests/mcp_rg_tools.rs`）。
 
-⚠ **`diff_rg` 没有退出码可看**：必须读 `overall_verdict` / `success` / `c1_closed`。
+⚠ **`diff_rg` 没有退出码可看**：必须读 `overall_verdict` / `c1_closed` / `exit_code`。
+**判 C1 是否闭合只看 `overall_verdict` / `c1_closed` / `exit_code`，不许读 `fields` 层的 `verdict`** ——
+那个 `verdict` 是 **fields 层口径**（只说「两侧都有口径的字段」对不对得上），未闭合时它也可能是「一致」。
 `fully_compared=false`（= C1 未闭合，CLI 退出码 `3`）时 `success` 恒为 `false`、`overall_verdict` **不给「一致」**；
 输入错（读不到、JSON 不合法、体检与报告不是同一份程序）直接 `isError=true`，不产生半份结论。
+
+`diff_rg` 的返回体 = 共享序列化函数 `diff_rg::to_json_value`（也是 `rgx diff-rg --json` 的唯一序列化入口）
+的输出 + MCP 侧固定追加的键（`overall_verdict` / `c1_closed` / `success` / `exit_code_meaning` / `context`），
+两端不会各写一份序列化。
 
 **什么时候别用它们**：需要建工位/灌程序/起停/读控制器/TP/录屏/造 DI 信号 ⇒ 去用 **roboguide-mcp**。
 rgx 的工具全部纯离线，它们的结论只在「这套运动学 + 这份输入」下成立（未对拍机型自带 `calibrated=false`）。
