@@ -6,30 +6,32 @@
 ## 当前任务
 
 - **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构；本阶段 **Windows 主力版 + 与 RG 对拍**
-  （requirements **v14**；Mac 发版暂缓 v8）
-- **进度（2026-12-08 夜场收口）**：
-  - **装载器规则 1–10**：工位 UD1 全量 **99 份真实 `.ls` 逐份对拍 ⇒ tp=50 / tn=49 / 假接受 0 / 假拒收 0**
-    （一次性快照，纪律见 requirements v12）；
-  - **C1 后半场工具**：`rgx diff-rg`（`fields`/`gaps` 两层、五态含 `coarse`、退出码 0/1/2/3）
-    + `docs/rg-diff-protocol.md` + `check --json` 的 `context` 指纹；
-  - **C2 RG 真值已采**：165F 160 点（`status==0` 28 点）存档 `D:\roboguide-rust-data\rg-probes\2026-12-08\c2\`；
-    **用户拍板 165F 不适配可接受** ⇒ 对拍暂停，待换常见机型；
-  - **机型冒烟门** `scripts/model_smoke.sh`：全库 156 def ⇒ **pass=116 / fail=2 / skip=38**；
-    点名四款 210F/280/360/400L 四判据 + 3D 无头自检均 9/9。
+  （requirements **v15**；Mac 发版暂缓 v8）
+- **进度（2026-12-09 场收口，PR #42 squash `b917220`）**：
+  - **P0 已完成，且归因被实测推翻**：`P350iA_45` 假不可达**不是** IK 数值精度（单边差分雅可比），
+    而是该 def 第一节写**自闭合** `<UnitLink ... />`，旧解析器把 `LinkBase` 与 Axis1 的闭合成对 ⇒
+    Axis1 消失、FK 少一个自由度（`joint_count()` 仍是 6 ⇒ 不报错）。修在 `model.rs`（`a1fedbe`），
+    IK 求解器与容差零改动；修后 `kin ik` 4 解、best `pos_err=1.53e-7 mm`；
+  - **全库冒烟**：`pass=117 / fail=1 / skip=38`（唯一 fail = `P-700iA-15P` DH-only）；330L/280 零退化；
+  - **`rgx mcp` 10 → 12 工具**：只读 `compat_ls` / `diff_rg`；`diff-rg --json` 序列化抽成
+    `diff_rg::to_json_value` 单一入口（CLI 与 MCP 共用，MCP 只追加 5 个键）；
+  - **规则自验**：装载器规则 1–10 变异测试 10/10 命中具体 `codes[]`；
+  - **外部借鉴评估**：`docs/external-borrows-2026-12-09.md`（100 对象 / 16 强相关逐条判，守 ADR-004）；
+  - 装载器规则 1–10 真机矩阵（99 份真备份 `tp=50/tn=49/0 假接受/0 假拒收`）仍是 12-08 快照。
 - **C1 现状**: **未闭合**（碰撞两项无非 GUI 取数路径），`fully_compared` 恒 `false`、退出码 `3`；**不得写成已验**
-- **下一步（`docs/next-round-plan.md`）**：
-  - **P0（≤1h，无阻塞，第一刀）** 修 `P350iA_45` 假不可达：`crates/rgx-kin/src/ik.rs` 单边前向差分雅可比
-    （`h=0.01°` + 固定阻尼）把 0.44 µm 卡在 1e-4 mm 容差外 ⇒ 误判不可达。**不许放宽容差**；
-    过门 = 330L/280L 零退化 + 全库变 `117/1/38`；
-  - **P1（2–4h）** 「能仿真」无头半场：`model_smoke.sh --sim` 接 `studio-selftest`、Bevy 关 `audio`、
-    `rgx-replay` 接 FK 出真实 TCP；
-  - **P2/P3** 换常见机型重启 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）；
+- **下一步（`docs/handoff-2026-12-09.md` §3.2）**：
+  - **P1** 「能仿真」无头半场：`model_smoke.sh --sim` 接 `studio-selftest`、Bevy 关 `audio`、
+    `rgx-replay` 接 FK 出真实 TCP（三条独立小 PR）；
+  - **CRX offset-wrist 离线 K1–K3**（`ik.rs` 已空出）：腕部拓扑分类 + 奇异面门控 + 合成夹具；
+  - **4 处「假接受」漏报需一次 RG 实测定向**（未结算位置块、缺 `/POS` 段头等），改前不得先拒收；
+  - **P2/P3** 常见机型 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）；
   - **P4 延后** `P-700iA-15P` 的 DH-only def、C3/C6（需 Profiler）。
+  - **已拍板不做**：备份只读体检（断 `CALL`/负载哨兵）与扩 `.va` 三类 ⇒ 用户定「先搁置」，不派卡。
 - **卡点**: GitHub Actions 因账户账单 **job 未启动**（非代码失败）⇒ 验收以本地门禁为准；
   真屏窗口与常见机型 C2 需外部条件。
 - **工位状态**: `M4_R558_TEST` 的 `$RMT_MASTER=2`（已复原）、`$KAREL_ENB=1`（按用户指示保留）。
-- **上次更新**: 2026-12-08 夜场（续崩溃会话的收口）
-- **交接文档**: `docs/handoff-2026-12-08.md`（含「夜场收口」节）+ `docs/next-round-plan.md`
+- **上次更新**: 2026-12-09 场（P0 收口 + mcp 12 工具 + 规则变异测试 + 借鉴评估）
+- **交接文档**: `docs/handoff-2026-12-09.md`（三段式）+ `docs/next-round-plan.md` + `docs/external-borrows-2026-12-09.md`
 
 ## 里程碑
 
@@ -199,38 +201,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
 
 ## 进度时间线
-- 2026-12-02 16:00: **T-04 裁定落卷**（主人电话）：`CTVI` **永不注册**（幻影）+ **收在 34/39（终值）**；
-  ADR-004③ 与条款表补裁定句、pending-todos 摘牌、台账加裁定头 ⇒ 零代码/零测试/零门禁影响。
-  **T-11 第 2 件前置确认（只读）**：无人在占（services.txt 停在引导时刻、logfile 静默 15h）、租约 free、
-  COM 可连、静止连读 5 次关节与笛卡尔**逐位相同**、FK(330L.def) 与控制器自报 XYZ 一致 ⇒ 确认是 330L 工位；
-  结论「同刻性只在运动/落位时可见」⇒ 必须占运动窗口（协议已写进 pending-todos，等时段）。
-  顺带修真 bug：`rgx_com.kcl()` 调不存在的 `r.Execute`（`require_identity` 一直坏）→ `r.KCL(cmd, timeout)`
-  + 离线回归 `test_rgx_com_kcl.py`（进 CI，反向验证过）；另一层 KCL 串被本 VRC 拒 ⇒ 记未修不猜。
-- 2026-12-02 16:10: **T-04 剩余 5 根立台账** `docs/t04-remaining-five.md`（只写不练）：
-  五根成色（`CTVI` 幻影 / `CRY` 终止位要另一套契约 / `SIGNAL` 会扩大对拍面 / `RAMPTO`+`UPDET_OFS` 无 example）、
-  「收在 34/39」**零代码/零测试/零门禁**影响（只需三处文字同步）、逐根最小改法与风险、本机无语料的测量命令。
-  ⇒ **裁定权在主人**，pending-todos 已挂「T-04 余量」一行。
-- 2026-12-02 15:20: **T-11 第 1 件已收** —— `Sample` 保留教点+回读两路，`FitOutcome` 报 `arrival_gap_rows / max_deg / target_labelled_rows`；`efit` 报告行 + 诊断表 Δj 列，`selrate` JSON 三字段 + 文本行；老文件打「判定不了」而非 `0/N`。
-  实测 330L：**15 / 1226 行、max Δj 0.00093°**，拟合数字逐位未变；workspace **386 passed**（+4）、fmt/clippy 绿、泛化门 117/0、G3.1② 32/32、selfcheck OK。
-  自曝：第一版 Δj 拿标签比标签 ⇒ 恒 0（报告 0/1226 看着像没问题），已改回读比教点 + 单测钉住 + 反向验证。
-- 2026-12-02 14:10: **T-07 细分归因收口** —— `bulk330l_all.jsonl`（1283 行）就在采集机 ⇒ 表已出：
-  尾巴是 **3 行采样侧「不同刻」**（`b2_pair_0028` 0.014177mm / `b2_pair_0040` 0.002050 / `m_pair_0337` 0.001052；
-  `Δj` 0.00089°~0.00043° 且换成回读标签后残差**更大**）；剔除后 max **0.001182mm（12×）**。
-  轴族 / J3 区段 / 批次**零信号** ⇒ 非模型。杠杆自证：0.000762°×1050mm=0.0140mm。
-  工具：`efit --diagnose` **过门也打**（+诊断/门禁同几何一致性检查，反向验证过）+ `scripts/t07_residual_attribution.py`。
-  判据：workspace **382 passed**、fmt/clippy 绿、泛化门 117/0、G3.1② 32/32、selfcheck OK。新登记 T-11。
-- 2026-12-01 18:52: 待办复核（T-06 改判为依赖数据、新增 T-07 330L efit 0.104mm 归因、b488b82→22aff69）+ 上下文判定不健康停手；交接见 handoff §二十九
-- 2026-12-01 深夜: T-07 收口 —— 330L `efit` worst 0.104153 → **0.014177mm**（超门行 460/1283 → 0/1283）；
-  真因 = 单轴族「零位」判据按角度而非按位移（J2 crank=1050mm ⇒ 0.02°=0.366mm）；
-  18 次 leave-one-out 只有剔 `m_pair_0832` 能过门；修法含**抗差拟圆 + 必报剔除行 + `efit --diagnose`**；
-  991 到位行 selrate 991/991；workspace 334 passed、fmt/clippy 绿。详见 handoff §三十。
-- 2026-12-01 深夜（续）: T-08 收口 —— `branch_flip_rows=65`（330L 1226 到位点、def 链）
-  **既不是数据导出分支、也不是阈值太松** ⇒ 是 **`P=±90°` 万向锁**（65/65 落在 |P|=90.00°、
-  W+R 守恒 65/65、姿态残差 ≤1.5e-5°）；**不得收紧阈值**。已加 `pose::AliasKind` +
-  `classify_alias_kind` + selrate `alias_kind_counts`；workspace 337 passed、fmt/clippy 绿。
-  同时自曝并修复：上一笔提交误删了 T-08 详情节（区间替换跨界）。
-- 2026-12-02 00:20: T-01 收口 —— 采集链动态对拍**三条判据全过**：6/6 到位、COM vs mcp
-  关节差 ≤2.7e-4° / 位置差 ≤0.0049mm / cfg 全一致、无残留、**CURPOS.DG 原子**（worst 0.0047mm）；
-  修两个真 bug（`McpChannel.run/unlock_http_kcl` 缺 `self.connect()` ⇒ 假绿；判据脚本三处）；
-  订正三条口径（PRGSTATE 真实格式 `status = ABORTED`、坑 1b 本工位不成立、原子性=原子）；
-  roboguide-mcp 仓回执 `8de3c2e`。详见 handoff §三十二。
+- 2026-12-10 01:10: P0 收口：P350iA_45 假不可达归因订正（def 自闭合 <UnitLink/>，非单边差分雅可比）+ 全库 117/1/38；rgx mcp 补 compat_ls/diff_rg（12 工具、序列化单一真源共享函数）；规则 1-10 变异测试 10/10；外部借鉴评估落卷；PR #42 squash b917220 入 main
