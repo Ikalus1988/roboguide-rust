@@ -703,3 +703,315 @@ mod third_round_rules {
         assert!(c.codes.is_empty(), "{:?}", c.codes);
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 规则引擎**变异测试**（mutation test）：向判据引擎植入**已知错误**，验它抓得住。
+//
+// 为什么要有这一组：99 份真语料矩阵只证明「引擎对真实文件的判定与 RG 一致」，
+// 不证明「某条规则的判定或错因码写对了」—— 规则本身写坏了，矩阵不会红。
+// 做法：拿一份**能通过**的合法合成 `.ls` 当基线，**只改一处**让它违反某条规则，
+// 然后三条一起断言：
+//   ① 变异体的 `codes[]` 里**出现**该规则对应的码；
+//   ② 同一份基线（未改）`codes[]` 为空且判可装载（否则变异体的红说明不了规则在起作用）；
+//   ③ 变异体的 `codes[]` **只有**这一个码（防误归因：只改一处不许带出别的码）。
+// 规则编号对应 `docs/rg-accept-rules.md` §1 的规则 1–10。
+// ─────────────────────────────────────────────────────────────────────────────
+mod mutation_matrix {
+    use super::*;
+
+    /// 一条规则的单点变异：合法基线 → 只改一处 → 期望错因码。
+    struct Mutation {
+        /// 规则编号（`docs/rg-accept-rules.md` §1）。
+        rule: &'static str,
+        /// 变异动作（一句话，给对照表用）。
+        action: &'static str,
+        /// 该规则对应的错因码。
+        code: &'static str,
+        base: String,
+        base_stem: Option<&'static str>,
+        mutated: String,
+        mutated_stem: Option<&'static str>,
+    }
+
+    /// 替换必须真的命中：锚点不存在或没改变字节就 panic（防「变异悄悄没生效」）。
+    fn must_replace(text: &str, from: &str, to: &str) -> String {
+        assert!(text.contains(from), "变异锚点不在基线里：{from:?}");
+        let out = text.replace(from, to);
+        assert_ne!(out, text, "替换没改变任何字节：{from:?}");
+        out
+    }
+
+    /// 删掉一段必须真的命中。
+    fn must_remove(text: &str, gone: &str) -> String {
+        assert!(text.contains(gone), "变异锚点不在基线里：{gone:?}");
+        let out = text.replace(gone, "");
+        assert_ne!(out, text, "删除没改变任何字节：{gone:?}");
+        out
+    }
+
+    /// 规则 1–6、8–10 的基线：关节块正样本（实测形态，全 CRLF）。
+    fn joint_base() -> String {
+        ok_ls("RGXOK01")
+    }
+
+    /// 规则 7 的基线：笛卡尔块**带** CONFIG（实测形态）。
+    fn cartesian_base() -> String {
+        cartesian_variant(true)
+    }
+
+    /// 规则 1–10 各一例单点变异（顺序与 §1 的规则编号一致）。
+    fn mutations() -> Vec<Mutation> {
+        let base = joint_base();
+        // 规则 8：把块里的六个 J 坐标全删掉（`P[1]{ GP1: UF.. };` 空块）。
+        let empty_block: String = base
+            .split("\r\n")
+            .filter(|l| {
+                let t = l.trim();
+                !(t.starts_with('J') && t.contains('='))
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_ne!(empty_block, base, "规则 8 的变异没改变任何字节");
+
+        vec![
+            Mutation {
+                rule: "规则 1",
+                action: "把第一处 CRLF 换成裸 LF（其余字节不动）",
+                code: "bare_lf",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: base.replacen("\r\n", "\n", 1),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 2",
+                action: "字节不动，只把文件名 RGXOK01 改成 RGXM11",
+                code: "prog_file_mismatch",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: base.clone(),
+                mutated_stem: Some("RGXM11"),
+            },
+            Mutation {
+                rule: "规则 3",
+                action: "删掉 /ATTR 的 CONTROL_CODE 整行",
+                code: "attr_incomplete",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: must_remove(&base, "CONTROL_CODE\t= 00000000 00000000;\r\n"),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 4",
+                action: "把 J2 并到 J1 那一行（一行两个 J）",
+                code: "joint_multi_per_line",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: must_replace(
+                    &base,
+                    "\tJ1 =     -3.151 deg,\r\n\tJ2 =     -3.369 deg,",
+                    "\tJ1 =     -3.151 deg,  J2 =     -3.369 deg,",
+                ),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 5",
+                action: "给关节位置块加一行 CONFIG 字段",
+                code: "joint_config",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: must_replace(
+                    &base,
+                    "\tUF : 0, UT : 1,",
+                    "\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',",
+                ),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 6",
+                action: "把 /MN 的运动行 J P[1] 改成圆弧 C P[1] P[2]",
+                code: "arc_c",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: must_replace(
+                    &base,
+                    "   1:  J P[1] 100% FINE    ;",
+                    "   1:  C P[1] P[2] 100% FINE ;",
+                ),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 7",
+                action: "笛卡尔块只删掉 CONFIG 字段（其余坐标不动）",
+                code: "cartesian_no_config",
+                base: cartesian_base(),
+                base_stem: Some("RGXOK01"),
+                mutated: cartesian_variant(false),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 8",
+                action: "删掉 P[1] 里全部 J 坐标（留空块）",
+                code: "empty_position_block",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: empty_block,
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 9",
+                action: "在 /MN 末尾加一行 END(0) ;",
+                code: "end_with_args",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: must_replace(
+                    &base,
+                    "   1:  J P[1] 100% FINE    ;",
+                    "   1:  J P[1] 100% FINE    ;\r\n   2:  END(0) ;",
+                ),
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 10",
+                action: "在 /POS 段头后面插一行 !comment",
+                code: "pos_section_comment",
+                base,
+                base_stem: Some("RGXOK01"),
+                mutated: {
+                    let b = joint_base();
+                    must_replace(&b, "/POS\r\n", "/POS\r\n!comment\r\n")
+                },
+                mutated_stem: Some("RGXOK01"),
+            },
+        ]
+    }
+
+    /// 对一条变异做三条断言（①码出现 ②基线干净 ③不出现无关码）。
+    fn check(m: &Mutation) {
+        // ② 基线必须干净：否则变异体的红说明不了「是这条规则在起作用」。
+        let b = compat(&m.base, m.base_stem);
+        assert!(b.loadable, "{}：基线必须判可装载：{:?}", m.rule, b.reasons);
+        assert!(
+            b.codes.is_empty(),
+            "{}：基线不许带错因码：{:?}",
+            m.rule,
+            b.codes
+        );
+        assert!(
+            b.reasons.is_empty(),
+            "{}：基线不许带 warn：{:?}",
+            m.rule,
+            b.reasons
+        );
+        assert!(
+            m.mutated != m.base || m.mutated_stem != m.base_stem,
+            "{}：变异体与基线完全相同，变异没生效",
+            m.rule
+        );
+
+        // ① 变异体必须判装不进，且带上该规则对应的码。
+        let c = compat(&m.mutated, m.mutated_stem);
+        assert!(
+            !c.loadable,
+            "{}：变异体必须判装不进：{:?}",
+            m.rule, c.reasons
+        );
+        assert!(
+            c.codes.contains(&m.code),
+            "{}（{}）：{} 必须出现在 codes 里：codes={:?} reasons={:?}",
+            m.rule,
+            m.action,
+            m.code,
+            c.codes,
+            c.reasons
+        );
+
+        // ③ 只许报这一个码（防误归因）+ 码与原因同序同长。
+        assert_eq!(
+            c.codes,
+            vec![m.code],
+            "{}（{}）：只许报 {}，实际 codes={:?} reasons={:?}",
+            m.rule,
+            m.action,
+            m.code,
+            c.codes,
+            c.reasons
+        );
+        assert_eq!(c.codes.len(), c.reasons.len(), "码与原因必须同序同长");
+    }
+
+    fn case(i: usize) -> Mutation {
+        mutations().swap_remove(i)
+    }
+
+    #[test]
+    fn 规则1_全文_crlf_单点变异被抓住() {
+        check(&case(0));
+    }
+
+    #[test]
+    fn 规则2_prog名等于文件名_单点变异被抓住() {
+        check(&case(1));
+    }
+
+    #[test]
+    fn 规则3_attr头字段齐全_单点变异被抓住() {
+        check(&case(2));
+    }
+
+    #[test]
+    fn 规则4_每个j独占一行_单点变异被抓住() {
+        check(&case(3));
+    }
+
+    #[test]
+    fn 规则5_关节块不带config_单点变异被抓住() {
+        check(&case(4));
+    }
+
+    #[test]
+    fn 规则6_圆弧被拒_单点变异被抓住() {
+        check(&case(5));
+    }
+
+    #[test]
+    fn 规则7_笛卡尔块带config_单点变异被抓住() {
+        check(&case(6));
+    }
+
+    #[test]
+    fn 规则8_位置块必须有坐标_单点变异被抓住() {
+        check(&case(7));
+    }
+
+    #[test]
+    fn 规则9_end不带参数_单点变异被抓住() {
+        check(&case(8));
+    }
+
+    #[test]
+    fn 规则10_pos段不许注释_单点变异被抓住() {
+        check(&case(9));
+    }
+
+    /// 汇总门：规则 1–10 每条都有 1 例、码两两不同、且全部过三条断言。
+    #[test]
+    fn 十条规则各有一例单点变异且断言到具体码() {
+        let all = mutations();
+        assert_eq!(all.len(), 10, "规则 1–10 各要有 1 例单点变异");
+
+        let mut rules: Vec<&str> = all.iter().map(|m| m.rule).collect();
+        rules.sort_unstable();
+        rules.dedup();
+        assert_eq!(rules.len(), 10, "10 例必须覆盖 10 条不同的规则：{rules:?}");
+
+        let mut codes: Vec<&str> = all.iter().map(|m| m.code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), 10, "10 条规则要各自断言到具体的码：{codes:?}");
+
+        for m in &all {
+            check(m);
+        }
+    }
+}
