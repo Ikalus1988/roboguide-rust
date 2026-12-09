@@ -681,6 +681,103 @@ mod tests {
             rods: vec![],
         }
     }
+    /// **P350iA_45「假不可达」的回归钉**（2026-12-09）。
+    ///
+    /// 现象：长臂 6 轴机型从 `kin fk` 拿到的**保留 3 位小数的位姿**，反解残差卡在
+    /// 4.4e-4 mm（判据 `pos_tol_mm = 1e-4`）⇒ 冒烟门报 `unreachable`。
+    /// 根因不在求解器：def 的 `LinkBase` 写成自闭合 `<UnitLink ... />`，解析器把它后面
+    /// 第一个 `</UnitLink>`（`Axis1` 的）当成它的闭合 ⇒ `Axis1` 被吞掉、J1 不参与 FK，
+    /// 模型实际只有 5 自由度 ⇒ 任何一般位姿都**真的**够不着。
+    ///
+    /// 本测试用**合成** def（数值自造，不含厂商数据）钉住三件事：
+    /// 1. 自闭合 `LinkBase` + 6 个关节节 ⇒ 7 个节全在、`joint_count()==6`、J1 真的动位姿；
+    /// 2. 同一 pose（FK 出、按 3 位小数取整，与冒烟门同口径）必须解出解；
+    /// 3. 解出的解 `pos_err_mm <= pos_tol_mm` 且 `ori_err_deg <= ori_tol_deg`——
+    ///    **判据阈值一个都没有放宽**（这里用的是 `IkOptions::default()`）。
+    const SELF_CLOSING_6R: &str = r#"<RobotCadFolder>
+  <RobotCadFile CadFileName="SC6R-3d.csb" Name="SC 6R SYNTH">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" CadUnitIndex="0" PxyzRxyzIndex="-1" JointAxisIndex="-1" NegDirection="False" CollisionGroup="True" />
+      <UnitLink Name="Axis1" CadUnitIndex="1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+        <PxyzRxyzByPreMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPreMul>
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPostMul>
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Rz="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis2" CadUnitIndex="2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="1300" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis3" CadUnitIndex="3" PxyzRxyzIndex="5" JointAxisIndex="2" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="1300" Pz="700" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis4" CadUnitIndex="4" PxyzRxyzIndex="5" JointAxisIndex="3" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="2200" Pz="700" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis5" CadUnitIndex="5" PxyzRxyzIndex="5" JointAxisIndex="4" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="2200" Pz="700" Rx="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis6" CadUnitIndex="6" PxyzRxyzIndex="5" JointAxisIndex="5" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="2200" Pz="700" Rx="90" Rz="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>"#;
+
+    #[test]
+    fn def_written_long_arm_solves_a_three_decimal_pose_within_tolerance() {
+        let model = crate::model::parse_robot_def(SELF_CLOSING_6R).expect("synthetic 6R def");
+        assert_eq!(model.links.len(), 7, "自闭合 LinkBase + 6 关节节 ⇒ 7 个节");
+        assert_eq!(model.joint_count(), 6);
+        let moved = {
+            let a = fk::forward(&model, &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+                .expect("fk")
+                .tcp_pose();
+            let b = fk::forward(&model, &[40.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+                .expect("fk")
+                .tcp_pose();
+            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+        };
+        assert!(moved > 100.0, "J1 转 30° 只动了 {moved:.3} mm ⇒ J1 没进链");
+
+        let raw = fk::forward(&model, &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+            .expect("fk")
+            .tcp_pose();
+        // 与 `scripts/model_smoke.sh` 同口径：`kin fk` 打印后按 3 位小数回灌
+        let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        let target = Pose::new(
+            r3(raw.x),
+            r3(raw.y),
+            r3(raw.z),
+            r3(raw.w),
+            r3(raw.p),
+            r3(raw.r),
+        );
+        let opts = IkOptions::default();
+        let sols = solve(&model, &target, &opts).unwrap_or_else(|e| {
+            panic!("3 位小数的位姿必须可解（旧 bug 下这里是 Unreachable）：{e}")
+        });
+        assert!(!sols.is_empty(), "必须至少一个解");
+        let best = &sols[0];
+        assert!(
+            best.pos_err_mm <= opts.pos_tol_mm,
+            "pos_err={:.3e} 超过判据 {:.3e} mm",
+            best.pos_err_mm,
+            opts.pos_tol_mm
+        );
+        assert!(
+            best.ori_err_deg <= opts.ori_tol_deg,
+            "ori_err={:.3e} 超过判据 {:.3e} deg",
+            best.ori_err_deg,
+            opts.ori_tol_deg
+        );
+        // 解出来的关节角喂回 FK，必须真的落在目标上（不靠残差自证）
+        let back = fk::forward(&model, &best.joints).expect("fk").tcp_pose();
+        let d = ((back.x - target.x).powi(2)
+            + (back.y - target.y).powi(2)
+            + (back.z - target.z).powi(2))
+        .sqrt();
+        assert!(d <= opts.pos_tol_mm, "FK 回代偏差 {d:.3e} mm 超判据");
+    }
+
     #[test]
     fn seed_grid_covers_multiple_levels_and_respects_max_seeds() {
         let mut opts = IkOptions::default();
