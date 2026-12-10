@@ -298,6 +298,30 @@ fn norm3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
 
+/// **多变体 def 的选择结果**（见 [`parse_robot_def_with_variant`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantChoice {
+    /// 选中那个 `<RobotCadFile>/@Name`。
+    pub name: String,
+    /// 选中那个 `<RobotCadFile>/@CadFileName`。
+    pub cad_file: String,
+    /// 在文件里第几个（1 基）。
+    pub index: usize,
+    /// 文件里一共几个 `<RobotCadFile>` 候选。
+    pub total: usize,
+    /// 在它之前被跳过的候选及原因（`#1 <Name>: no <UnitLink> found …`）。
+    ///
+    /// ⚠ 「跳过」= **这个候选没有几何**，不是「这个变体不支持」。
+    pub skipped: Vec<String>,
+}
+
+impl fmt::Display for VariantChoice {
+    /// 人读标签（给 `kin models` / 日志用）：`<Name> (5/5)`。
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}/{})", self.name, self.index, self.total)
+    }
+}
+
 /// 解析错误。所有分支都说明「哪一段结构/哪个数值」出了问题。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
@@ -307,6 +331,14 @@ pub enum ModelError {
     NoRobotUnit,
     /// 没有解析出任何 `<UnitLink>`。
     NoLinks,
+    /// 有 `<UnitLink>`，但**一个关节节都没有**（全是固定节）⇒ 不是机器人链。
+    NoJointLinks,
+    /// **多变体 def 里一个候选都建不出关节链**（如 `P-700iA-15P` 只导出 DH 标记）。
+    ///
+    /// `candidates` 逐条列出候选与各自的缺失原因（`#1 <Name>: no <UnitLink> …`）。
+    /// 为什么不用单一的 `NoLinks`：多变体 def 上说「no UnitLink」会被读成「缺数据」，
+    /// 实际是「**文件里有五个变体、一个都没几何**」，归因完全不同。
+    NoUsableVariant { candidates: Vec<String> },
     /// `<UnitLink>` 没有闭合。
     UnclosedUnitLink(String),
     /// 数值属性解析失败。
@@ -326,6 +358,21 @@ impl fmt::Display for ModelError {
             ModelError::NoRobotUnit => write!(f, "not a ROBOGUIDE robot def: no <RobotUnit>"),
             ModelError::NoLinks => {
                 write!(f, "no <UnitLink> found — refusing to build an empty chain")
+            }
+            ModelError::NoJointLinks => write!(
+                f,
+                "<UnitLink> exists but none of them is a joint link — not a robot chain"
+            ),
+            ModelError::NoUsableVariant { candidates } => {
+                write!(
+                    f,
+                    "no usable <RobotCadFile> variant: none of the {} candidate(s) has a joint chain",
+                    candidates.len()
+                )?;
+                for c in candidates {
+                    write!(f, "\n  - {c}")?;
+                }
+                Ok(())
             }
             ModelError::UnclosedUnitLink(name) => write!(f, "unclosed <UnitLink> near {name}"),
             ModelError::BadNumber {
@@ -355,6 +402,11 @@ pub fn robot_library_dir() -> PathBuf {
 
 /// 从机器人库目录解析指定模型的 `*-3d.def`。
 pub fn load_robot_def(name: &str) -> Result<RobotModel, ModelError> {
+    Ok(load_robot_def_with_variant(name)?.model)
+}
+
+/// [`load_robot_def`] 的**详细版**（带变体选择结果，见 [`parse_robot_def_with_variant`]）。
+pub fn load_robot_def_with_variant(name: &str) -> Result<ParsedDef, ModelError> {
     let dir = robot_library_dir();
     let path = dir.join(format!("{name}-3d.def"));
     let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -363,15 +415,174 @@ pub fn load_robot_def(name: &str) -> Result<RobotModel, ModelError> {
             path.display()
         ))
     })?;
-    parse_robot_def(&text)
+    parse_robot_def_with_variant(&text)
 }
 
-/// 解析 `RobotCadFolder` XML 文本（第一台 `RobotCadFile`）。
+/// 解析 `RobotCadFolder` XML 文本（多变体 def 时**确定性选一个带几何的变体**）。
+///
+/// ## 为什么不能只看第一个 `<RobotCadFile>`（2026-12-09 实测）
+///
+/// 部分机型（如 `P-700iA-15P`）同一个 def 里导出 **5 个 `<RobotCadFile>`**：
+/// 前 4 个是 `DhParameter` 的**变体标记**（`ArmType=0/16` × `ArmPrefer=Right/LeftOffset`，
+/// `KinematicCode=182/181`），`<RobotUnit>` 里**只有那个标记、没有 `<UnitLink>`**；
+/// 只有最后一个（`Name="P-700iA-New Righty Arm Right Offset"`，带 `ArmStyle="Regular6Axis"`）
+/// 有真正的 6 关节几何。旧实现只读第一个 `<RobotCadFile>` ⇒ 直接报
+/// 「no `<UnitLink>` found」，把「**选错了变体**」误报成「**缺数据**」。
+///
+/// ⇒ 现在的规则是**只按「有没有几何」筛，不按变体语义猜**：
+/// 1. 按文档顺序遍历所有 `<RobotCadFile>`；
+/// 2. 每个候选尝试建链，**取第一个能建出 ≥1 个串联关节节的**（顺序确定 ⇒ 可复现）；
+/// 3. 一个都建不出 ⇒ 报 [`ModelError::NoUsableVariant`]，**逐条列出候选与各自的缺失原因**；
+///    只有一个候选时保留旧错误（`NoRobotUnit` / `NoLinks`），不改变既有语义。
+///
+/// ⚠ **诚实边界（未建模、未验证）**：本规则**不是**「四个变体都支持」。`ArmType` /
+/// `ArmPrefer` / `KinematicCode` 这三个标记本解析器**完全不读**（DH 参数化不在本模块能力内），
+/// 选中哪个变体纯粹由「谁的 `<RobotUnit>` 里有 `<UnitLink>` 几何」决定。就 `P-700iA-15P`
+/// 而言：**建模的只是 `P-700iA-New Righty Arm Right Offset` 这一个变体**，其余三个标记
+/// 变体（Righty/Lefty × Right/Left Offset）**未建模、未验证**，也不得据此声称「多臂型已支持」。
+///
+/// 全库规模（2026-12-09 实测，156 份 `-3d.def`）：**8 份是多候选**（`M-710iC_50T` 1/6、
+/// `M20iA_20MT` 1/8、`M20iA_35MT` 1/8、`NGIP_Door` 1/4、`NGIP_Door_H694` 1/4、
+/// `P250iB_SA2Axis` 1/5、`P350iA_45` 1/2、`P-700iA-15P` **5/5**）。除 `P-700iA-15P` 外
+/// 其余 7 份的**候选 #1 本来就带几何** ⇒ 本改动对它们只是「把既有选择说出来」，
+/// 选择结果与改前逐字一致（冒烟 118/0/38 与四机型 FK/IK/可达/轨迹逐字节 A/B 已验证）。
 pub fn parse_robot_def(xml: &str) -> Result<RobotModel, ModelError> {
-    let cad_tag = open_tag(xml, "RobotCadFile").ok_or(ModelError::NoRobotCadFile)?;
-    let name = attr(cad_tag, "Name").unwrap_or_default();
-    let cad_file = attr(cad_tag, "CadFileName").unwrap_or_default();
-    let unit = element_body(xml, "RobotUnit").ok_or(ModelError::NoRobotUnit)?;
+    Ok(parse_robot_def_with_variant(xml)?.model)
+}
+
+/// [`parse_robot_def`] 的**详细版**：模型 + 「选了哪个变体」（只有多候选时才有）。
+///
+/// 为什么单开一个入口而不给 [`RobotModel`] 加字段（2026-12-09）：`RobotModel` 是公开
+/// 结构体、被rgx-viz / rgx-cli 等**直接用字面量构造**（测试合成模型），加字段会逼着
+/// 本仓其它 crate 跟着改——而这里的「变体」是**解析过程的产物**，不是模型的几何属性
+/// ⇒ 用单独的结果类型暴露，既有调用方的签名与语义一字不变。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedDef {
+    pub model: RobotModel,
+    /// 文件里只有 1 个 `<RobotCadFile>` ⇒ `None`（绝大多数机型）；否则是选中者。
+    pub variant: Option<VariantChoice>,
+}
+
+/// 解析 `RobotCadFolder` XML 文本（多候选 def 时按文档顺序选第一个带几何的）。
+///
+/// 规则与诚实边界见 [`parse_robot_def`] 的头注释。
+pub fn parse_robot_def_with_variant(xml: &str) -> Result<ParsedDef, ModelError> {
+    let candidates = cad_candidates(xml);
+    if candidates.is_empty() {
+        return Err(ModelError::NoRobotCadFile);
+    }
+    let total = candidates.len();
+    let mut rejected: Vec<String> = Vec::new();
+    // **单候选的兼容口子**：旧实现是在**整篇 XML** 里找第一个 `<RobotUnit>`，不看它属于
+    // 哪个 `<RobotCadFile>`（`<RobotCadFile/><RobotUnit></RobotUnit>` 这种错位写法也能读到）。
+    // 多候选时**绝不**用这个兜底——否则会把「候选 5 的几何」当成「候选 1 的几何」，
+    // 变体名与几何就对不上了（那正是本卡要修的坑的另一面）。
+    let fallback_unit = (total == 1)
+        .then(|| element_body(xml, "RobotUnit"))
+        .flatten();
+    // 单候选时把结构化错误原样返回（既有测试与调用方语义不变）。
+    for cand in &candidates {
+        match build_chain_from_unit(cand, fallback_unit) {
+            Ok(built) => {
+                let variant = (total > 1).then(|| VariantChoice {
+                    name: cand.name.clone(),
+                    cad_file: cand.cad_file.clone(),
+                    index: cand.index,
+                    total,
+                    skipped: rejected.clone(),
+                });
+                return Ok(ParsedDef {
+                    model: RobotModel {
+                        name: cand.name.clone(),
+                        cad_file: cand.cad_file.clone(),
+                        links: built.links,
+                        rods: built.rods,
+                        parallel_crank: built.parallel_crank,
+                    },
+                    variant,
+                });
+            }
+            Err(e) => {
+                if total == 1 {
+                    return Err(e);
+                }
+                rejected.push(format!("#{} <{}>: {e}", cand.index, cand.name));
+            }
+        }
+    }
+    Err(ModelError::NoUsableVariant {
+        candidates: rejected,
+    })
+}
+
+/// `parse_robot_def` 里一个候选变体。
+struct CadCandidate<'a> {
+    /// 在文件里第几个（1 基，写进 [`VariantChoice`]）。
+    index: usize,
+    name: String,
+    cad_file: String,
+    /// `<RobotUnit>` 的内容（`None` = 这个候选没有 `<RobotUnit>`）。
+    unit: Option<&'a str>,
+}
+
+/// 把一个候选变体的 `<RobotUnit>` 建成链。
+struct BuiltChain {
+    links: Vec<Link>,
+    rods: Vec<Link>,
+    parallel_crank: Option<[f64; 3]>,
+}
+
+/// 按文档顺序切出所有 `<RobotCadFile>` 候选（不解析几何，只定位）。
+fn cad_candidates(xml: &str) -> Vec<CadCandidate<'_>> {
+    let mut out: Vec<CadCandidate<'_>> = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<RobotCadFile") {
+        let tail = &rest[start..];
+        let Some(tag_end) = tail.find('>') else { break };
+        let tag = &tail[..tag_end];
+        let body_start = &tail[tag_end + 1..];
+        let index = out.len() + 1;
+        let name = attr(tag, "Name").unwrap_or_default();
+        let cad_file = attr(tag, "CadFileName").unwrap_or_default();
+        // 自闭合 `<RobotCadFile ... />`：没有 RobotUnit，自然也没有几何。
+        if tag.trim_end().ends_with('/') {
+            out.push(CadCandidate {
+                index,
+                name,
+                cad_file,
+                unit: None,
+            });
+            rest = body_start;
+            continue;
+        }
+        let Some(close) = body_start.find("</RobotCadFile>") else {
+            // 未闭合：剩下的全当 body 交给下游报错（不在这里猜）。
+            out.push(CadCandidate {
+                index,
+                unit: element_body(body_start, "RobotUnit"),
+                name,
+                cad_file,
+            });
+            break;
+        };
+        let body = &body_start[..close];
+        out.push(CadCandidate {
+            index,
+            unit: element_body(body, "RobotUnit"),
+            name,
+            cad_file,
+        });
+        rest = &body_start[close + "</RobotCadFile>".len()..];
+    }
+    out
+}
+
+/// 一个候选变体的 `<RobotUnit>` → 串联链。
+fn build_chain_from_unit(
+    cand: &CadCandidate<'_>,
+    fallback_unit: Option<&str>,
+) -> Result<BuiltChain, ModelError> {
+    let unit = cand.unit.or(fallback_unit).ok_or(ModelError::NoRobotUnit)?;
 
     let mut links = Vec::new();
     let mut rest = unit;
@@ -411,11 +622,14 @@ pub fn parse_robot_def(xml: &str) -> Result<RobotModel, ModelError> {
     if links.is_empty() {
         return Err(ModelError::NoLinks);
     }
+    // 只有固定节的「链」不是机器人：**必须至少有一个关节节**，否则这个候选不算
+    // 「带几何」（否则会选中一个 joint_count=0 的壳，把另一台真机当成 0 轴机器人）。
+    if !links.iter().any(|l| l.is_joint()) {
+        return Err(ModelError::NoJointLinks);
+    }
     // 四杆的曲柄向量（`WorkEnvelope/JointFrame[@Name="LowerArmOffset"]`）。
     let parallel_crank = parse_joint_frame_offset(unit, "LowerArmOffset");
-    Ok(RobotModel {
-        name,
-        cad_file,
+    Ok(BuiltChain {
         links,
         rods,
         parallel_crank,
