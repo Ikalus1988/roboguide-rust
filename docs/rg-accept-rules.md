@@ -7,7 +7,7 @@
 > 回归测试：`crates/rgx-cli/tests/rg_compat.rs`（离线可跑，不依赖 RG）。
 >
 > - 实测环境：本机 **ROBOGUIDE V9.40179**，工位 **`M4_R558_TEST`**（R558）。
-> - 实测日期：**2026-12-08**。
+> - 实测日期：**2026-12-08**（规则 1–10）/ **2026-12-12**（规则 11/12，见 §1.6）。
 > - 手段：FTP `STOR UD1:<prog>.LS` → KCL `COPY FILE UD1:<prog>.LS TO MD:<prog>.LS OVERWRITE`
 >   → `SHOW PROG <prog>` 看是否注册；被拒时看工位 `Robot_1/logfile.txt` 的 ASBN 码。
 
@@ -47,6 +47,8 @@ SHOW PROG RGXOK01
 | 8 | **位置块里必须有坐标**（空块 `P[n]{ GP1: };` ⇒ 拒） | `ASBN-009 on line 41, column 2` + `ASBN-082 Syntax error in position data`（报两遍） | **第三轮实测**：把已注册程序的 `P[2]` 挖空（`R3EMPTY1.LS`）⇒ 拒收 |
 | 9 | **`END` 不许带参数**（只能写 `END ;`） | `ASBN-009 on line 27, column 12` + `ASBN-092 Undefined instruction` | **第三轮实测**：`END(0) ;`（`R3ENDA01.LS`）⇒ 拒收 |
 | 10 | **`/POS` 段里不许出现 `!` 注释行** | `ASBN-009 on line 28, column 2` + `ASBN-082 Syntax error in position data` | **第三轮实测**：`/POS` 里放 `!comment`（`R3CMT01.LS`）⇒ 拒收；注：**空 `/POS` 段**（只有段头）实测**可以**装载（`R3NOPOS1.LS` 注册成功） |
+| 11 | **有位置块 `P[n]{` 就必须有 `/POS` 段头**（缺段头 ⇒ 拒收） | `ASBN-009 on line 27, column 2` + **`ASBN-031 Expecting ':'`** | **2026-12-12 实测**：只删 `/POS` 段头一行、块体原样紧跟 `/MN`（`FA_M3.LS`）⇒ 拒收 |
+| 12 | **`/MN` 里每条语句都要带 `n:` 行号前缀**（空行、`!` / `//` 注释行不算语句行） | `ASBN-009 on line 27, column 5` + **`ASBN-031 Expecting ':'`** | **2026-12-12 实测**：`/MN` 里加一行不带行号的圆弧行（`FA_M4.LS`）⇒ 拒收 |
 
 > **`UT : 0`（`ASBN-022`）：历史记录，本轮未实测。** 2026-12-03 探针矩阵记录过 `UT : 0`
 > 触发 `ASBN-022 Out of range`，但 **2026-12-08 第二轮没有复测**（本轮只测了 `Lines` 口径、
@@ -66,6 +68,44 @@ SHOW PROG RGXOK01
 | **假拒收**（rgx 说装不进、RG 接受） | **0** |
 
 ⇒ **99/99 一致**。其中第一轮跑出 3 处**假接受**，逐项做受控实验后定位成下面三条新规则（规则 8/9/10）。
+
+## 1.6 第四轮实测：5 份定向探针，补规则 11/12（2026-12-12）
+
+手段：工位 `M4_R558_TEST`（V9.40179，frvirtual 在跑）上做 5 份探针，
+`COPY FILE UD1:X.LS TO MD:X.LS OVERWRITE` + `SHOW PROG` 看是否注册；
+探针字节副本入库在 `tests/fixtures/rg_accept/`（合成夹具，无厂商数据；行尾原样保存，
+见 `.gitattributes`）。离线判定用改前/改后的 `rgx compat ls`。
+
+| 探针 | 构造 | 改前离线判定 | 改后离线判定 | RG 实测 | ASBN 原文 |
+|---|---|---|---|---|---|
+| `FA_CTRL` | 合法基线 | loadable `codes=[]` | loadable `codes=[]` | **registered**（接受） | — |
+| `FA_M1` | `P[1]` 缺 `};` + 块内带 CONFIG | not loadable `joint_config` | 同左（**没变**） | 拒收 | `ASBN-009 line 32 col 10` / `ASBN-082` / `ASBN-008` |
+| `FA_M2` | `P[1]` 缺 `};` + 后续块为空块 | not loadable `empty_position_block` | 同左（**没变**） | 拒收 | `ASBN-009 line 33 col 2` / `ASBN-082` / `ASBN-008` |
+| `FA_M3` | 删掉 `/POS` 段头、块体紧跟 `/MN` | **loadable `codes=[]`** ← 假接受 | not loadable `pos_section_missing` | 拒收 | `ASBN-009 line 27 col 2` / **`ASBN-031 Expecting ':'`** / `ASBN-008` |
+| `FA_M4` | `/MN` 里加圆弧行但不带 `n:` 行号 | **loadable `codes=[]`** ← 假接受 | not loadable `mn_line_without_number` | 拒收 | `ASBN-009 line 27 col 5` / **`ASBN-031`** / `ASBN-008` |
+
+⇒ 真**假接受**是 M3/M4（我们判可装、RG 拒收），所以补规则 11/12；M1/M2 本来就被现有
+规则抓住，不算漏洞。
+
+**零假拒收回归（2026-12-12）**：改完后用 `rgx compat scan` 重扫同一目录 **161 份** `.ls`，
+与改前基线（`scan_baseline.json`：66 loadable / 95 not）**逐份比对**：161/161 份的
+`loadable` 与 `codes[]` **完全不变**（0 份新增拒收、0 份新增可装、0 份码变化）。
+⇒ 两条新规则在真实语料上没有误伤。
+
+> **诚实订正框（关于「未结算位置块」的旧结论）**
+>
+> 旧结论（`docs/handoff-2026-12-09.md` §3.2 第 3 条，来自**离线变异测试**，当时标为
+> 「未修」）：「未结算位置块（缺 `};`）、带 CONFIG / 带空块 ⇒ `codes=[]` 假接受」。
+> **本次构造下未复现**：`FA_M1`/`FA_M2` 的离线判定分别是 `joint_config` /
+> `empty_position_block`，RG 也确实拒收——两边本来就一致，不构成假接受。
+> （同清单里的另两条——「缺 `/POS` 段头时位置块整体不检查」、「`/MN` 无行号前缀的圆弧行」——
+> 本轮用真机探针跟到了，就是新增的规则 11/12。）
+>
+> 差异在缺 `};` 的位置：本轮的 `FA_M1`/`FA_M2` 是**第一个块**缺 `};`、它后面紧跟一个
+> 能结算的块；离线实现遇 `P[n]{` 就重开块，判定落到后一个块上（它带 CONFIG / 它是空的）
+> ⇒ 仍然报码。如果缺 `};` 的是**最后一个**位置块（后面没有第二个块替它结算），
+> 离线仍不会报码 —— 这条盲区本轮**没有投真机探针**，别把 M1/M2 当成
+> 「未结算块已被覆盖」。
 
 ## 2. `/ATTR` 头字段清单（实测被接受的形态）
 
@@ -146,4 +186,8 @@ P[1]{
 - 上表是 **V9.40179 + R558 工位**的实测结论；换控制器版本需要重测。
 - **`UT : 0` 尚未实测**（见 §1 前注）：代码按历史记录硬拒，但真拒收回执还没拿到。
 - **`Lines: N` 口径 = `/MN` 语句数（含 `END ;`）**：2026-12-08 第二轮实测（2 运动+`END ;` ⇒ 3）。
+- **规则 11/12 是 2026-12-12 实测**（5 份定向探针，见 §1.6）；161 份真实语料的
+  离线判定在加这两条前后**逐份不变**（66 loadable / 95 not）。
+- **「未结算的最后一个位置块」仍是盲区**：缺 `};` 的块若在 `/POS` 末尾、后面没有块
+  替它结算，离线判据仍可能漏（§1.6 订正框）——本轮**没有**投这份探针。
 - 三份标尺文件的原始 ASBN 见 §5；`T2MOT` 是 **`ASBN-038 Invalid group number`**，不是 `ASBN-092`。

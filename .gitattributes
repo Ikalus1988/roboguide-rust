@@ -32,6 +32,11 @@
 *.pdf   binary
 Cargo.lock linguist-generated=true
 
+# ----- 装载器实测探针：字节要原样保存 -----
+# tests/fixtures/rg_accept/ 下是投给真 RG 装载器的探针副本（docs/rg-accept-rules.md §1.6）。
+# 行尾（CRLF）本身就是判据规则 1，被 eol=lf 转换过就不再是那几份探针 ⇒ 标 binary 跳过转换。
+tests/fixtures/rg_accept/** binary
+
 # ----- 数据政策兜底（真源在 D:\roboguide-rust-data\，永不入库）-----
 # 这里只做"万一被 add 了也标成二进制、别做行尾转换"的兜底；
 # 真正的拦截是 .gitignore + 提交前横扫，不靠这几行。

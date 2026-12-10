@@ -746,6 +746,11 @@ pub fn render_position_block(p: &EmitPoint) -> String {
 ///   `CONFIG : 'N U T, 0, 0, 0',` 后报 `ASBN-009 on line 53, column 9` + `ASBN-082`）。
 /// - **`GP2:`（外部轴）块**：实测拒收，控制器报 `ASBN-038 Invalid group number`
 ///   （2026-12-08 `T2MOT.LS`；可能伴随 `ASBN-009`/`092` 行）。
+/// - **有位置块 `P[n]{` 却缺 `/POS` 段头**：实测拒收（2026-12-12，探针 `FA_M3`）
+///   ⇒ `ASBN-009 on line 27, column 2` + `ASBN-031 Expecting ':'`。
+/// - **`/MN` 里的语句行没有 `n:` 行号前缀**：实测拒收（2026-12-12，探针 `FA_M4`）
+///   ⇒ `ASBN-009 on line 27, column 5` + `ASBN-031 Expecting ':'`。
+///   空行与 `!` / `//` 注释行不算语句行。
 ///
 /// 已知**不构成**问题的（实测别踩坑）：
 /// - `/APPL` 段可有可无；`/POS` 块后要不要空行都行；行号后的空格数无关。
@@ -765,7 +770,9 @@ pub struct RgCompat {
     /// `\r\r\n`）/ `joint_config`（关节块带 CONFIG）/
     /// `attr_incomplete`（`/ATTR` 缺字段或 `DEFAULT_GROUP` 写错）/ `prog_file_mismatch`
     /// （`/PROG` 名 ≠ 文件名）/ `gp2_unsupported`（外部轴 `GP2`）/ `ut_zero`（`UT : 0`）/
-    /// `joint_multi_per_line`（一行多个 J）/ `cartesian_no_config`（笛卡尔块缺 CONFIG）。
+    /// `joint_multi_per_line`（一行多个 J）/ `cartesian_no_config`（笛卡尔块缺 CONFIG）/
+    /// `pos_section_comment`（`/POS` 里的 `!` 注释行）/ `pos_section_missing`
+    /// （有位置块但缺 `/POS` 段头）/ `mn_line_without_number`（`/MN` 语句行缺 `n:` 行号）。
     pub codes: Vec<&'static str>,
 }
 
@@ -981,6 +988,29 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
         if !in_mn {
             continue;
         }
+        // 位置块起始行**不是 `/MN` 语句**。`/POS` 段头缺失时（规则 11）块体会紧跟在 `/MN` 里，
+        // 不在这里截断就会把块里每一行（`UF : 0, UT : 1,` / `GP1:` …）误报成「缺行号」
+        // （探针 `FA_M3` 实测：35 条噪声）。块/段头的缺席由规则 11 单独报。
+        if is_position_block_start(t) {
+            in_mn = false;
+            continue;
+        }
+        // 规则 12（2026-12-12 实测）：`/MN` 里的**语句行**必须带 `n:` 行号前缀。
+        //   漏写行号的语句（探针 `FA_M4` 的圆弧行 `   C P[1] P[2] 200mm/sec FINE ;`）实测拒收：
+        //   `ASBN-009 on line 27, column 5` + `ASBN-031 Expecting ':'`。
+        //   **空行、`!` / `//` 注释行不是语句行**，不得误报（161 份真实语料里同样没有这种行）。
+        if !t.is_empty() && !t.starts_with('!') && !t.starts_with("//") && !has_line_number(t) {
+            fail!(
+                "mn_line_without_number",
+                format!(
+                    "/MN 第 {} 行的语句没有 `n:` 行号前缀（`{}`）：实测装载器拒收\
+                     （ASBN-009 + ASBN-031 Expecting ':'）⇒ /MN 里每条语句都要带行号",
+                    n + 1,
+                    t
+                )
+            );
+            continue;
+        }
         // 形态： `   1:  J P[1] 100% FINE ;`
         let Some(rest) = t.split_once(':').map(|(_, r)| r.trim()) else {
             continue;
@@ -1015,6 +1045,28 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             );
             break;
         }
+    }
+
+    // ⑦ 出现位置块就必须有 `/POS` 段头（规则 11，2026-12-12 实测，探针 `FA_M3`）。
+    //   为什么旧实现漏了：下面的块形态检查只认 `/POS` 段里的块；段头一缺，整段块就
+    //   “看不见” ⇒ 关节块带 CONFIG / 空块都检查不到，判成可装载（假接受）。
+    //   实测控制器报 `ASBN-009 on line 27, column 2` + `ASBN-031 Expecting ':'`。
+    let has_pos_header = lines.iter().any(|l| l.trim().starts_with("/POS"));
+    if !has_pos_header
+        && let Some((n, line)) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| is_position_block_start(l.trim()))
+    {
+        fail!(
+            "pos_section_missing",
+            format!(
+                "第 {} 行出现了位置块 `{}`，但全文没有 `/POS` 段头：实测装载器拒收\
+                 （ASBN-009 + ASBN-031 Expecting ':'）⇒ 位置块必须放在 `/POS` 段里",
+                n + 1,
+                line.trim()
+            )
+        );
     }
 
     // ④–⑥ /POS 块形态（逐块 + **逐行**）：
@@ -1245,6 +1297,25 @@ fn ut_value(line: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// 行是否带 `<数字>:` 行号前缀（`   1:  J P[1] 100% FINE ;`；缩进与冒号前空白不敏感）。
+fn has_line_number(t: &str) -> bool {
+    let rest = t.trim_start();
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest[digits..].trim_start().starts_with(':')
+}
+
+/// 行是否位置块起始（`P[1]{` / `P[1:"HOME"]{`；容忍 `P[1] {`）。
+/// 只认块首行本身，不做内容判断（内容由块内逐行检查负责）。
+fn is_position_block_start(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("P[") else {
+        return false;
+    };
+    match rest.find(']') {
+        Some(close) => rest[close + 1..].trim_start().starts_with('{'),
+        None => false,
+    }
 }
 
 /// 块尾是否形如 `};`（容忍 `} ;` / `}  ;` / `}\t;`）。
