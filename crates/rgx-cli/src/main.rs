@@ -1168,13 +1168,21 @@ fn kin_models(args: &[&str]) -> ExitCode {
         shown += 1;
         match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|t| rgx_kin::model::parse_robot_def(&t).map_err(|e| e.to_string()))
-        {
-            Ok(m) => println!(
-                "{stem:<26} joints={} parallel_link={}",
-                m.joint_count(),
-                if m.has_parallel_link() { "yes" } else { "no" }
-            ),
+            .and_then(|t| {
+                rgx_kin::model::parse_robot_def_with_variant(&t).map_err(|e| e.to_string())
+            }) {
+            Ok(parsed) => {
+                let m = &parsed.model;
+                // 多变体 def（如 P-700iA-15P 的 5 个 <RobotCadFile>）才非 "-"：
+                // 说的是「本仓选了哪个变体」，不是「支持几个变体」。
+                let variant = parsed.variant.as_ref().map(|v| v.to_string());
+                println!(
+                    "{stem:<26} joints={} parallel_link={} variant={}",
+                    m.joint_count(),
+                    if m.has_parallel_link() { "yes" } else { "no" },
+                    variant.as_deref().unwrap_or("-")
+                );
+            }
             Err(e) => println!("{stem:<26} ! {e}"),
         }
     }
