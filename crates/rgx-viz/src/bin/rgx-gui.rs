@@ -818,7 +818,8 @@ fn studio_gizmos(mut gizmos: Gizmos, studio: Res<StudioRes>, framing: Res<Framin
         } else {
             Color::srgb(0.42, 0.34, 0.24)
         };
-        gizmos.line(v3(seg[0]), v3(seg[1]), color);
+        // `trail` 是 `[f64; 3]`（studio 口径，与 rgx-kin 同源）⇒ 必须走 `v3f`。
+        gizmos.line(v3f(seg[0]), v3f(seg[1]), color);
     }
     // TCP 十字：尺寸随取景半径缩放（固定尺寸在小场景里会吞掉一切，附录 C 实测）
     let s = (framing.radius * 0.03).clamp(0.02, 0.15);
