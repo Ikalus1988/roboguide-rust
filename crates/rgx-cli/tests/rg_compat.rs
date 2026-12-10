@@ -714,8 +714,56 @@ mod third_round_rules {
 //   ① 变异体的 `codes[]` 里**出现**该规则对应的码；
 //   ② 同一份基线（未改）`codes[]` 为空且判可装载（否则变异体的红说明不了规则在起作用）；
 //   ③ 变异体的 `codes[]` **只有**这一个码（防误归因：只改一处不许带出别的码）。
-// 规则编号对应 `docs/rg-accept-rules.md` §1 的规则 1–10。
+// 规则编号对应 `docs/rg-accept-rules.md` §1 的规则 1–12。
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-12 真机探针（`tests/fixtures/rg_accept/`）
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn 真机探针五种构造的判定与_rg_回执一致() {
+    // 这 5 份是 **2026-12-12 实际投给** `M4_R558_TEST` 装载器的字节副本
+    // （ASBN 回执见 docs/rg-accept-rules.md §1.6）：M3/M4 当时是假接受，必须判成拒收；
+    // M1/M2 当时就被现有规则抓住，错因码不许变。
+    let cases: [(&str, bool, &[&str]); 5] = [
+        ("FA_CTRL.LS", true, &[]),
+        ("FA_M1.LS", false, &["joint_config"]),
+        ("FA_M2.LS", false, &["empty_position_block"]),
+        ("FA_M3.LS", false, &["pos_section_missing"]),
+        ("FA_M4.LS", false, &["mn_line_without_number"]),
+    ];
+    for (name, loadable, want) in cases {
+        let path = fixture("rg_accept").join(name);
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("读不到探针 {}: {e}", path.display()));
+        let stem = path
+            .file_stem()
+            .expect("probe stem")
+            .to_string_lossy()
+            .into_owned();
+        let c = rgx_fmt::emit::rg_compat_bytes_named(&bytes, Some(&stem));
+        assert_eq!(c.loadable, loadable, "{name}: reasons={:?}", c.reasons);
+        assert_eq!(c.codes, want, "{name}: reasons={:?}", c.reasons);
+    }
+}
+
+#[test]
+fn mn里的空行与注释行不算语句行_不误报() {
+    // 规则 12 只要求「语句行」带行号：空行与 `!` / `//` 注释行不是语句行。
+    let base = ok_ls("RGXOK01");
+    let noisy = base.replace(
+        "   1:  J P[1] 100% FINE    ;\r\n",
+        "   1:  J P[1] 100% FINE    ;\r\n\r\n! note\r\n// note\r\n",
+    );
+    assert_ne!(noisy, base, "插入没生效");
+    let c = compat(&noisy, Some("RGXOK01"));
+    assert!(
+        c.loadable,
+        "空行/注释行不得被当成「缺行号」：{:?}",
+        c.reasons
+    );
+}
+
 mod mutation_matrix {
     use super::*;
 
@@ -759,7 +807,7 @@ mod mutation_matrix {
         cartesian_variant(true)
     }
 
-    /// 规则 1–10 各一例单点变异（顺序与 §1 的规则编号一致）。
+    /// 规则 1–12 各一例单点变异（顺序与 §1 的规则编号一致）。
     fn mutations() -> Vec<Mutation> {
         let base = joint_base();
         // 规则 8：把块里的六个 J 坐标全删掉（`P[1]{ GP1: UF.. };` 空块）。
@@ -875,11 +923,39 @@ mod mutation_matrix {
                 rule: "规则 10",
                 action: "在 /POS 段头后面插一行 !comment",
                 code: "pos_section_comment",
-                base,
+                base: base.clone(),
                 base_stem: Some("RGXOK01"),
                 mutated: {
                     let b = joint_base();
                     must_replace(&b, "/POS\r\n", "/POS\r\n!comment\r\n")
+                },
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 11",
+                action: "只删掉 /POS 段头一行（位置块原样跟在 /MN 后面）",
+                code: "pos_section_missing",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: {
+                    let b = joint_base();
+                    must_remove(&b, "/POS\r\n")
+                },
+                mutated_stem: Some("RGXOK01"),
+            },
+            Mutation {
+                rule: "规则 12",
+                action: "在 /MN 里加一条不带 `n:` 行号的语句行",
+                code: "mn_line_without_number",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: {
+                    let b = joint_base();
+                    must_replace(
+                        &b,
+                        "   1:  J P[1] 100% FINE    ;",
+                        "   1:  J P[1] 100% FINE    ;\r\n   C P[1] P[2] 100% FINE ;",
+                    )
                 },
                 mutated_stem: Some("RGXOK01"),
             },
@@ -994,21 +1070,31 @@ mod mutation_matrix {
         check(&case(9));
     }
 
-    /// 汇总门：规则 1–10 每条都有 1 例、码两两不同、且全部过三条断言。
     #[test]
-    fn 十条规则各有一例单点变异且断言到具体码() {
+    fn 规则11_pos段头必填_单点变异被抓住() {
+        check(&case(10));
+    }
+
+    #[test]
+    fn 规则12_mn语句行必须带行号_单点变异被抓住() {
+        check(&case(11));
+    }
+
+    /// 汇总门：规则 1–12 每条都有 1 例、码两两不同、且全部过三条断言。
+    #[test]
+    fn 十二条规则各有一例单点变异且断言到具体码() {
         let all = mutations();
-        assert_eq!(all.len(), 10, "规则 1–10 各要有 1 例单点变异");
+        assert_eq!(all.len(), 12, "规则 1–12 各要有 1 例单点变异");
 
         let mut rules: Vec<&str> = all.iter().map(|m| m.rule).collect();
         rules.sort_unstable();
         rules.dedup();
-        assert_eq!(rules.len(), 10, "10 例必须覆盖 10 条不同的规则：{rules:?}");
+        assert_eq!(rules.len(), 12, "12 例必须覆盖 12 条不同的规则：{rules:?}");
 
         let mut codes: Vec<&str> = all.iter().map(|m| m.code).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 10, "10 条规则要各自断言到具体的码：{codes:?}");
+        assert_eq!(codes.len(), 12, "12 条规则要各自断言到具体的码：{codes:?}");
 
         for m in &all {
             check(m);
