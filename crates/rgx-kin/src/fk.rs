@@ -116,6 +116,13 @@ pub trait KinematicModel {
     fn geometry(&self, _name: &str, _joints: &[f64]) -> Option<f64> {
         None
     }
+    /// **腕部拓扑**（J4/J5/J6 三条旋转轴是否交于一点）。
+    ///
+    /// 用途：IK 失败分诊的腕部面门控（[`crate::ik::classify_singular_faces_for`]）。
+    /// `None` = 不知道 ⇒ 调用方按**球形腕**的旧口径分诊（既有行为不变）。
+    fn wrist_topology(&self) -> Option<crate::model::WristTopology> {
+        None
+    }
     /// **位姿分辨不出的关节组**（机器自带的歧义，如 J4/J6 共轴）。
     ///
     /// 为什么需要：这类机器上「位姿只定下两根轴的**和**」⇒ 支里混着一整条
@@ -134,6 +141,10 @@ impl KinematicModel for RobotModel {
 
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
         Ok(forward(self, joints)?.tcp_pose())
+    }
+
+    fn wrist_topology(&self) -> Option<crate::model::WristTopology> {
+        RobotModel::wrist_topology(self)
     }
 
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {

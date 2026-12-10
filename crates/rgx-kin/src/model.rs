@@ -155,6 +155,147 @@ impl RobotModel {
             .map(|l| crate::pose::translation(&l.zero_placement()))
             .unwrap_or([0.0; 3])
     }
+
+    /// 某根关节的**零位旋转轴**（基座系直线，mm）。
+    ///
+    /// 口径与 [`crate::fk::forward`] 一致：轴过该节零位放置的平移点、方向是该节
+    /// **局部 Z** 摆到基座系后的指向（`θ=0 ⇒ T_i = Z_i`，见 `crate::fk` 头注释）。
+    /// 基座偏置是纯平移 ⇒ 不影响轴间距离。
+    ///
+    /// 轴号不存在 / 零位放置退化（失效方向）⇒ `None`，不猜。
+    pub fn joint_axis_line(&self, joint: usize) -> Option<JointAxisLine> {
+        let link = self
+            .links
+            .iter()
+            .find(|l| l.is_joint() && l.joint_axis_index == joint as i32)?;
+        let z = link.zero_placement();
+        // 局部 Z 在基座系的指向 = 旋转部分 × (0,0,1) = 矩阵第三列
+        let raw = [z[0][2], z[1][2], z[2][2]];
+        let d = norm3(raw);
+        if d < 1e-9 {
+            return None;
+        }
+        Some(JointAxisLine {
+            joint,
+            point: crate::pose::translation(&z),
+            dir: [raw[0] / d, raw[1] / d, raw[2] / d],
+        })
+    }
+
+    /// **腕部三条轴**（J4/J5/J6 = 轴号 3/4/5）。缺任一条 ⇒ `None`（非 6 轴，不猜）。
+    pub fn wrist_axes(&self) -> Option<[JointAxisLine; 3]> {
+        Some([
+            self.joint_axis_line(3)?,
+            self.joint_axis_line(4)?,
+            self.joint_axis_line(5)?,
+        ])
+    }
+
+    /// 腕部拓扑度量 `d_wrist`（mm）：三条轴**两两最近距离的最大值**。
+    ///
+    /// 球形腕 ⇒ 三条轴交于一点 ⇒ 三对距离都是 0。offset 腕（CRX 系列：J4/J6 平行
+    /// 但**不共线**，J6 轴带 `Py` 侧偏）⇒ 平行那对的间距 = 侧偏量 ⇒ `d_wrist > 0`。
+    ///
+    /// 取**最大值**而不是平均值：只要有一对轴不交，这个腕就不是球形的。
+    pub fn wrist_axis_spread_mm(&self) -> Option<f64> {
+        let [a4, a5, a6] = self.wrist_axes()?;
+        let pairs = [
+            line_distance_mm(a4, a5),
+            line_distance_mm(a4, a6),
+            line_distance_mm(a5, a6),
+        ];
+        Some(pairs.iter().copied().fold(0.0f64, f64::max))
+    }
+
+    /// **腕部拓扑分类**（只读、确定性）：看 J4/J5/J6 三条零位轴是否交于一点。
+    ///
+    /// 判据（K3，`docs/external-borrows-2026-12-09.md` §3.3）：
+    /// `d_wrist > `[`WRIST_OFFSET_TOL_MM`] ⇒ [`WristTopology::OffsetWrist`]，
+    /// 否则 [`WristTopology::SphericalWrist`]。
+    ///
+    /// 为什么需要：球形腕的 `J5≈0/±180` 是**腕部极点奇异**（位姿只定下 `J4±J6`）；
+    /// offset 腕上 `J5=0` **不是**极点奇异（CRX 实测 J6 轴侧偏 150mm）⇒ IK 分诊
+    /// 不能无条件拿 `|sin J5|` 报腕部奇异（见 [`crate::ik::classify_singular_faces_for`]）。
+    pub fn wrist_topology(&self) -> Option<WristTopology> {
+        let d = self.wrist_axis_spread_mm()?;
+        Some(if d > WRIST_OFFSET_TOL_MM {
+            WristTopology::OffsetWrist
+        } else {
+            WristTopology::SphericalWrist
+        })
+    }
+}
+
+/// **腕部拓扑**：J4/J5/J6 三条零位旋转轴的交汇方式（见 [`RobotModel::wrist_topology`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WristTopology {
+    /// 三条轴（两两）交于一点 ⇒ 球形腕：`J5≈0/±180` 是腕部极点奇异。
+    SphericalWrist,
+    /// 至少一对轴不交（最近距离 > [`WRIST_OFFSET_TOL_MM`]）⇒ offset 腕：
+    /// `J5≈0` 不再等价于「J4 与 J6 共线」⇒ 不许按球形腕报极点奇异。
+    OffsetWrist,
+}
+
+impl WristTopology {
+    /// 人读名字（写进 JSON / 报告）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WristTopology::SphericalWrist => "spherical_wrist",
+            WristTopology::OffsetWrist => "offset_wrist",
+        }
+    }
+}
+
+/// 判 [`WristTopology::OffsetWrist`] 的阈值（mm）：三条轴最近距离超过它 ⇒ 不交。
+///
+/// 0.001 mm 远低于任何真实差别（CRX 侧偏 130–185mm，实测），也远高于 def 里的
+/// 数值噪声（def 数值是整数 mm / 整数度 ⇒ 交于一点时算出来就是 0）。
+/// **不放宽它**：真机能造出的侧偏不可能在微米以下。
+pub const WRIST_OFFSET_TOL_MM: f64 = 1e-3;
+
+/// 一根关节旋转轴（基座系直线，mm），见 [`RobotModel::joint_axis_line`]。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointAxisLine {
+    /// 关节号（0 基：`3` = J4 … `5` = J6）。
+    pub joint: usize,
+    /// 轴上一点（该节零位放置的平移量）。
+    pub point: [f64; 3],
+    /// 单位方向（该节局部 Z 在基座系的指向）。
+    pub dir: [f64; 3],
+}
+
+/// 两条**无限长直线**的最近距离（mm）：斜交时是公垂线长度，平行时是点到线距离。
+pub fn line_distance_mm(a: JointAxisLine, b: JointAxisLine) -> f64 {
+    let w = [
+        b.point[0] - a.point[0],
+        b.point[1] - a.point[1],
+        b.point[2] - a.point[2],
+    ];
+    let n = cross3(a.dir, b.dir);
+    let nn = norm3(n);
+    if nn > 1e-9 {
+        // 不平行：|(w · n)| / |n|（n 已是单位方向的叉积 ⇒ 再除以 |n| = sin θ）
+        dot3(w, n).abs() / nn
+    } else {
+        // 平行：点到直线的距离 = |w × d|
+        norm3(cross3(w, a.dir))
+    }
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
 }
 
 /// 解析错误。所有分支都说明「哪一段结构/哪个数值」出了问题。
