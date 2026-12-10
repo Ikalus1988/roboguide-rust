@@ -59,7 +59,11 @@
 ```bash
 RGX_ROBOT_LIB="C:/ProgramData/FANUC/ROBOGUIDE/Robot Library" bash scripts/model_smoke.sh
 bash scripts/model_smoke.sh --all      # 扫全部可解析机型
+bash scripts/model_smoke.sh --sim      # 再加「能仿真」半场（2026-12-10 加）
 ```
+
+退出码：`0` 全过 / `1` 有 FAIL / `2` 用法或环境错（非法参数、缺二进制、缺 `RGX_ROBOT_LIB`）。
+不带 `--sim` 时表格与 2026-12-08 版**逐字节相同**（不多跑任何东西）。
 
 每机型四条判据（任一失败即 FAIL）：**FK** 出 tcp / **IK** 至少 1 解 / **可达** `reachable` /
 **运动** `kin traj` 出采样。默认机型表就是用户点名的那批（加 `M-900iB_330L` 对照）。
@@ -91,3 +95,27 @@ bash scripts/model_smoke.sh --all      # 扫全部可解析机型
 ⚠ 边界：这条门证的是**运动学层**（FK/IK/可达/轨迹采样）+ 无头 3D 变换链，不等于：
 厂商 CAD 外形/碰撞与真机一致（studio 的连杆是程序生成占位棱柱）、Bevy 窗口层已在真显示器验证
 （WSL 受 ALSA 限制）、FK 已与 ROBOGUIDE 校准（issue #2 S4）。
+
+### `--sim`：把「能仿真」半场并入冒烟门（2026-12-10）
+
+`[docs/next-round-plan.md](next-round-plan.md)` §2.1 的 **S6–S11** 由「工具已存在、待接入冒烟」改为
+**已接入**：每机型额外两条判据（任一失败即该机型 FAIL、整表 exit 1）：
+
+| 判据 | 命令 | 过门条件 |
+|---|---|---|
+| ⑤ 无头 3D（S6–S10） | `rgx-studio-selftest --def <库>/<m>-3d.def --fixtures <临时目录> --rgx <rgx>` | **9 PASS / 0 FAIL**（NOTE 不算失败） |
+| ⑥ `.rrd` 导出（S11） | `rgx-replay <临时>.rrd tests/fixtures/golden_synth.json` | 退出码 `0` 且字节 `> 0` |
+
+**实测（2026-12-10，本机 Robot Library）**：默认 7 机型 `--sim` **7/7 PASS**，逐机型
+`SIM=9/9`、`.rrd` 29.8–29.9 KB（`R2000iC_210F/270F/270R`、`M-900iB_280/360/400L/330L`）。
+
+- ⑤ 的轨迹程序由脚本在临时目录**现生成一份纯 J 段**程序（按构造对任何 6 轴机型可达），不走仓内
+  `moves_synth.json`——那份是给 ~0.9 m 级小机造的笛卡尔夹具，2.9 m 级的 `M-900iB_400L` 目标点落在
+  近基座不可达区（IK 残差 1977 mm）⇒ 9 步必挂；这不是 3D 链的缺陷，已按「换可达轨迹」处理。
+- ⑥ 的 `.rrd` 已不再只有关节空间占位线：`/traj/{label}/tcp_space` + `tcp_cursor` 由
+  `rgx_kin::fk::forward` 逐 sample 算出（`6a9a96a`）；`.rrd` 是不可解码的二进制，内容判据放在
+  `crates/rgx-viz` 的纯函数单测（与 `fk::forward` 差 < 0.01 mm），实体路径可在字节流里比对。
+
+⚠ **无头口径**（不许拿这条冒充真显示器验过）：⑤ 是软光栅 + 无窗口业务链，**不等于**真窗口画对了
+（`next-round-plan.md` §2.2 的 V1–V4：Swapchain、相机/深度、高 DPI 中文、视觉连续性）；⑥ 只证写出
+合法 `.rrd`，**不等于** Rerun Viewer 真打开能渲染（V5）。
