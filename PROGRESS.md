@@ -6,8 +6,8 @@
 ## 当前任务
 
 - **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构；本阶段 **Windows 主力版 + 与 RG 对拍**
-  （requirements **v15**；Mac 发版暂缓 v8）
-- **进度（2026-12-09 场收口，PR #42 squash `b917220`）**：
+  （requirements **v17**；Mac 发版暂缓 v8）
+- **进度（2026-12-09 场，PR #42 `b917220` / #43 `f5a683d` / #44 `64be978`）**：
   - **P0 已完成，且归因被实测推翻**：`P350iA_45` 假不可达**不是** IK 数值精度（单边差分雅可比），
     而是该 def 第一节写**自闭合** `<UnitLink ... />`，旧解析器把 `LinkBase` 与 Axis1 的闭合成对 ⇒
     Axis1 消失、FK 少一个自由度（`joint_count()` 仍是 6 ⇒ 不报错）。修在 `model.rs`（`a1fedbe`），
@@ -17,12 +17,17 @@
     `diff_rg::to_json_value` 单一入口（CLI 与 MCP 共用，MCP 只追加 5 个键）；
   - **规则自验**：装载器规则 1–10 变异测试 10/10 命中具体 `codes[]`；
   - **外部借鉴评估**：`docs/external-borrows-2026-12-09.md`（100 对象 / 16 强相关逐条判，守 ADR-004）；
-  - 装载器规则 1–10 真机矩阵（99 份真备份 `tp=50/tn=49/0 假接受/0 假拒收`）仍是 12-08 快照。
+  - 装载器规则 1–10 真机矩阵（99 份真备份 `tp=50/tn=49/0 假接受/0 假拒收`）仍是 12-08 快照；
+  - **CRX 腕部拓扑门控（需求 v16，`f5a683d`）**：`wrist_topology()` 按腕部轴线距离分类；
+    真库实测 210F/330L `d_wrist≈1e-13 mm`（Spherical）、CRX 5 台 130/150/150/150/185 mm（Offset），
+    `J5=0°` 上球腕报 `[WristPoleZero]`、CRX 报 `[]`（原来无条件按 `|sin J5|` 报，是假的）；
+  - **P1 无头仿真半场（需求 v17，`64be978`）**：`rgx-replay` 写真实 `tcp_space`/`tcp_cursor`
+    （`fk::forward` 同源，保留 `joint_space` 对照）；`model_smoke.sh --sim` 每机型加 9/9 自检
+    + `.rrd` 导出（默认 7 机型全 PASS，不带 `--sim` 输出逐字节不变）。
 - **C1 现状**: **未闭合**（碰撞两项无非 GUI 取数路径），`fully_compared` 恒 `false`、退出码 `3`；**不得写成已验**
 - **下一步（`docs/handoff-2026-12-09.md` §3.2）**：
-  - **P1** 「能仿真」无头半场：`model_smoke.sh --sim` 接 `studio-selftest`、Bevy 关 `audio`、
-    `rgx-replay` 接 FK 出真实 TCP（三条独立小 PR）；
-  - **CRX offset-wrist 离线 K1–K3**（`ik.rs` 已空出）：腕部拓扑分类 + 奇异面门控 + 合成夹具；
+  - ~~**P1**~~ **主体已完成**（replay TCP + `--sim` 已入 main）；**只余** `bevy` 关 `audio`（只证编得过、不证渲染对）；
+  - ~~**CRX offset-wrist 离线 K1–K3**~~ **已完成**（需求 v16）；**K4 仍需工位**（RG 真值核 `<ParallelLink>`）；
   - **4 处「假接受」漏报需一次 RG 实测定向**（未结算位置块、缺 `/POS` 段头等），改前不得先拒收；
   - **P2/P3** 常见机型 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）；
   - **P4 延后** `P-700iA-15P` 的 DH-only def、C3/C6（需 Profiler）。
