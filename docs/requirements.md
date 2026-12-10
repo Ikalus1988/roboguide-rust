@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v18，2026-12-09）
+## 一、产品定义（v19，2026-12-09）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -146,7 +146,7 @@
 | C5 | **碰撞/干涉判对**：rgx 判碰的，RG 也判碰 | G2.1（20/20 边界用例） | 已有判据 |
 | C6 | **节拍**：rgx 估算带误差带 vs Profiler 权威 | G3.3（≤7%） | 已有判据（**不争权威**） |
 
-**常见机型基本功能基线门（2026-12-08 用户定）**：用户原话「165F 不适配可以接受，但 210F/280/270/360/400L 这些常见机型要保证能用、能仿真、能运动」。已落地可复跑冒烟脚本 [`scripts/model_smoke.sh`](../scripts/model_smoke.sh)（全库 156 def 实测 **`pass=117 / fail=1 / skip=38`**，2026-12-09 复跑；2026-12-08 首测为 `116/2/38`，差额来自 `P350iA_45` def 解析缺陷修复 `a1fedbe`；点名四款 210F/280/360/400L 的四条判据 + `rgx-studio-selftest` 无头 3D 自检均 **9/9**）。「能仿真」的完整机器可验判据与真显示器边界见 [`docs/next-round-plan.md`](next-round-plan.md) §2。
+**常见机型基本功能基线门（2026-12-08 用户定）**：用户原话「165F 不适配可以接受，但 210F/280/270/360/400L 这些常见机型要保证能用、能仿真、能运动」。已落地可复跑冒烟脚本 [`scripts/model_smoke.sh`](../scripts/model_smoke.sh)（全库 156 def 实测 **`pass=118 / fail=0 / skip=38`**，2026-12-09 复跑；12-08 首测为 `116/2/38`，两处失败先后由 `a1fedbe`（`P350iA_45` 自闭合 `<UnitLink/>`）与 `e6a6b56`（`P-700iA-15P` 多变体选择）清掉；点名四款 210F/280/360/400L 的四条判据 + `rgx-studio-selftest` 无头 3D 自检均 **9/9**）。「能仿真」的完整机器可验判据与真显示器边界见 [`docs/next-round-plan.md`](next-round-plan.md) §2。
 
 ⚠ **需要分清两类前提**：
 - **不需要**：真机器人（physical robot）、真实工位备份。
@@ -219,7 +219,7 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 
 - **「无头能仿真（9/9）」≠「真显示器窗口已验」且 ≠「厂商真实 CAD 网格」**：`rgx-studio-selftest` 用的是**程序生成的占位棱柱连杆**与 480×360 软光栅出图，只证明 FK/轨迹/逐帧连杆世界变换/时间轴/导出链路闭环；Bevy 窗口层（`rgx-gui`）自 2026-12-09 起**在 WSL 能编过**（`bevy` 改 `default-features=false` + 显式 feature，同时关 `audio` 与 `bevy_gilrs`，见 §1.8 第 4 条），但**只证编得过、不证画得对**，也**没在 Windows 真显示器验过**；`rgx-replay` 导出的 `.rrd` **同时含** `joint_space`（对照用）与 `tcp_space` / `tcp_cursor`（**真实 TCP**，数据源是 `rgx_kin::fk::forward`，同一 crate 不另写一套 FK；2026-12-09 起）；且一套夹具不能通吃所有机型。
 - **IK 腕部极点分诊按腕部拓扑门控（CRX offset wrist 不再误报）**：`crates/rgx-kin/src/model.rs` 新增 `wrist_topology()`（轴 4/5/6 零位旋转轴线两两最近距离取最大 `d_wrist`，`> 1e-3 mm ⇒ OffsetWrist`）；`ik.rs` 的 `classify_singular_faces_for()` 与 `coupled_joints_for()` 对 offset 腕**不再仅凭 `|sin J5|` 报** `WristPoleZero`/`WristPolePi`、也不套 `[3,5]`（offset 腕真正的腕部奇异判据尚未建模 ⇒ 宁可不报也不报错）；球形腕与未知拓扑行为**一律不变**，IK 数值迭代未动。实测：真库 210F/330L `d_wrist≈1e-13 mm`；CRX 5 台 130/150/150/150/185 mm；`J5=0°` 面上球腕报 `[WristPoleZero]`、CRX 报 `[]`（`14d0e25`）。
-- **全库 156 def 冒烟门：唯一剩余失败在账不隐瞒**（2026-12-09 复跑 `pass=117 / fail=1 / skip=38`）：`P-700iA-15P` 的 def 只有 `<DhParameter>` 无 `<UnitLink>`（解析器拒建空链，属未支持形态，需要独立 DH 参数化分支）。**归因订正**：`P350iA_45` 的「假不可达」不是 IK 数值精度问题——真因是该 def 第一节写成自闭合 `<UnitLink ... />`，旧解析器往后找第一个 `</UnitLink>` 时把它与 Axis1 的闭合成对，`LinkBase` 拿走了 Axis1 的 `ToZero`、Axis1 整个消失（`joint_count()` 按最大轴号算仍是 6 ⇒ 不报错，但 FK 实际只有 5 个自由度，一般位姿真够不着）；已修（`a1fedbe`，`crates/rgx-kin/src/model.rs` 识别自闭合节），修后 `kin ik` 出 4 解、best `pos_err = 1.5e-7 mm`，**IK 求解器与容差一字未改**。原「单边差分雅可比 `h=0.01°` 的截断误差是根因」的假设**在本机型上被实测证伪**（前向差分/中心差分/自适应 LM 三种实现都停在 4.45e-4 mm），故只保留为「无实测证据的潜在隐患」，不写成已修复结论。`skip=38` 是非 6 轴机型，既不算 PASS 也不算 FAIL。
+- **全库 156 def 冒烟门：所有 6 轴机型已无失败**（2026-12-09 复跑 `pass=118 / fail=0 / skip=38`）。原以为 `P-700iA-15P` 是「只有 `<DhParameter>`、缺几何 ⇒ 需要外部 DH 表」，实测**不是**：该 def 有 5 个 `<RobotCadFile>`，前 4 个只带 `<DhParameter KinematicCode="181/182" ArmType="0/16" ArmPrefer="Right/Left Offset"/>` 这类**标记**，第 5 个才有 8 个 `<UnitLink>`；解析改为按文档顺序取**第一个能建出串联关节链**的变体（`e6a6b56`），`kin models` 现输出 `variant=<Name> (k/n)`。**诚实边界**：本仓目前只建模这**一个**变体（`P-700iA-New Righty Arm Right Offset`），其余 4 个标记变体未建模也未验，不得暗示四个变体都已支持。**归因订正**：`P350iA_45` 的「假不可达」不是 IK 数值精度问题——真因是该 def 第一节写成自闭合 `<UnitLink ... />`，旧解析器往后找第一个 `</UnitLink>` 时把它与 Axis1 的闭合成对，`LinkBase` 拿走了 Axis1 的 `ToZero`、Axis1 整个消失（`joint_count()` 按最大轴号算仍是 6 ⇒ 不报错，但 FK 实际只有 5 个自由度，一般位姿真够不着）；已修（`a1fedbe`，`crates/rgx-kin/src/model.rs` 识别自闭合节），修后 `kin ik` 出 4 解、best `pos_err = 1.5e-7 mm`，**IK 求解器与容差一字未改**。原「单边差分雅可比 `h=0.01°` 的截断误差是根因」的假设**在本机型上被实测证伪**（前向差分/中心差分/自适应 LM 三种实现都停在 4.45e-4 mm），故只保留为「无实测证据的潜在隐患」，不写成已修复结论。`skip=38` 是非 6 轴机型，既不算 PASS 也不算 FAIL。
 - **C3 / C6（轨迹差分与节拍）仍未闭环**：离线轨迹采样缺速度包络与 CNT 混合模型，RG 侧仍需 Profiler 采样链对拍，不争节拍权威。
 
 ### 1.13 待用户拍板区（Q1–Q2 已答；Q3 待签许可边界；Q4 仍待答）
@@ -322,6 +322,8 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v17** | 2026-12-09 | **P1 「能仿真」无头半场落地：`rgx-replay` 写真实 TCP + `model_smoke.sh --sim` 接入 selftest/rrd**：① `crates/rgx-viz/src/replay.rs` 按 golden 的 `robot_model` 走 `rgx_kin::fk::forward` 逐 sample 算 TCP，写 `/traj/{label}/tcp_space`（线路）与 `/traj/{label}/tcp_cursor`（随时间轴动），**保留** `joint_space` 作对照；模型名解析失败清晰报错不 panic（`6a9a96a`）；② `scripts/model_smoke.sh` 增 `--sim`：每 6 轴机型额外跑 `rgx-studio-selftest`（9 PASS/0 FAIL）与 `rgx-replay` 导 `.rrd`（>0 字节），**不带 `--sim` 时输出与改前逐字节相同**；退出码 0/1/2（`4099a49`）；③ 冒烟从「四判据」扩为「六判据」（+9/9 无头自检 + `.rrd` 导出），默认 7 机型全 PASS，`.rrd` 约 29.9KB | 把「能仿真」从口头承诺变成**可复跑的自动门**；同时订正 §1.12 原「`.rrd` 仍是关节空间」的陈述为「已含真实 TCP」 | Lead 独立复跑：`cargo test -p rgx-viz` 38 passed、`rgx-replay --` 导出 29904 字节且打印 `tcp=fk:M-10iA 12`、`--sim` 7/7 PASS、新旧默认输出 `diff` 为空、`fmt`/`clippy` 0 |
 
 | **v18** | 2026-12-09 | **C2（Bevy）的 ALSA 障碍在 WSL 拆除：`rgx-gui` 能编过（只证编得过，不证渲染对）**：`crates/rgx-viz/Cargo.toml` 的 `bevy` 改 `default-features = false` + 22 项显式 feature（清单与逐项理由写在该文件注释里，升级 Bevy 时必须重核）；关键发现：**只关 `audio` 不够**，`default_platform` 里的 `bevy_gilrs` → `gilrs-core` → `libudev-sys` 也会跑 `pkg-config libudev`，两条必须一起关；`Cargo.lock` 因此减 534 行（alsa-sys/libudev-sys 整支消失）。实测 `cargo build -p rgx-viz --features workbench --bin rgx-gui` 退出码 `0`、依赖树 `grep alsa|libudev|gilrs` = 0；默认 feature 构建与 `cargo test -p rgx-viz` 33 passed 不受影响。附带修 `rgx-gui.rs` 一处既有 `f64`/`f32` 类型错（与 feature 无关）| 用户点名的「能仿真」路线需要窗口层可构建；同时把 §1.8「ALSA 是障碍」的旧陈述改成「已在 WSL 拆除，真屏仍未验」，防止下一棒把「编得过」当「画得对」 | Lead 独立复跑：`cargo build --features workbench --bin rgx-gui` 退出 0、`cargo tree` 无 alsa/libudev/gilrs、`cargo build -p rgx-viz`（默认）与 `cargo test -p rgx-viz` 均绿 |
+
+| **v19** | 2026-12-09 | **全库冒烟门首次 `fail=0`：`P-700iA-15P` 归因订正为「多变体选择」而非「缺 DH 数据」**：该 def 有 5 个 `<RobotCadFile>`，前 4 个的 `<RobotUnit>` 只带 `<DhParameter KinematicCode="181/182" ArmType="0/16" ArmPrefer="Right/Left Offset"/>` 标记、无 `<UnitLink>`，第 5 个才有 8 个 `<UnitLink>`；解析改为按文档顺序取**第一个能建出串联关节链**的变体（`e6a6b56`），`kin models` 增 `variant=<Name> (k/n)` 列，全无几何时报错逐条列候选。实测 `--all` = **`pass=118 / fail=0 / skip=38`**；四台常见机型 FK 数值与改前**逐字节相同**；**诚实边界**：只建模 `P-700iA-New Righty Arm Right Offset` 这一个变体，其余 4 个未建模未验 | 这是本仓第一次「全库 6 轴机型无失败」，且订正了一条会被当成「需要外部 DH 表」而搁置的误判；同时把「多变体 def 怎么选」变成可复跑的判据 | Lead 独立复跑：单机型冒烟 `PASS`、`--all 118/0/38`、四机型 FK 与旧二进制逐字段相同、`cargo test --workspace` 32 个 test binary 全绿、fmt/clippy 0 |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 

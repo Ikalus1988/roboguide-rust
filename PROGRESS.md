@@ -6,13 +6,14 @@
 ## 当前任务
 
 - **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构；本阶段 **Windows 主力版 + 与 RG 对拍**
-  （requirements **v18**；Mac 发版暂缓 v8）
+  （requirements **v19**；Mac 发版暂缓 v8）
 - **进度（2026-12-09 场，PR #42 `b917220` / #43 `f5a683d` / #44 `64be978`）**：
   - **P0 已完成，且归因被实测推翻**：`P350iA_45` 假不可达**不是** IK 数值精度（单边差分雅可比），
     而是该 def 第一节写**自闭合** `<UnitLink ... />`，旧解析器把 `LinkBase` 与 Axis1 的闭合成对 ⇒
     Axis1 消失、FK 少一个自由度（`joint_count()` 仍是 6 ⇒ 不报错）。修在 `model.rs`（`a1fedbe`），
     IK 求解器与容差零改动；修后 `kin ik` 4 解、best `pos_err=1.53e-7 mm`；
-  - **全库冒烟**：`pass=117 / fail=1 / skip=38`（唯一 fail = `P-700iA-15P` DH-only）；330L/280 零退化；
+  - **全库冒烟**：**`pass=118 / fail=0 / skip=38`**（2026-12-09 首次零失败；`P-700iA-15P` 的
+    真因是「多变体 def 只选到没几何的那个」，不是缺 DH 数据，`e6a6b56`）；330L/280 零退化；
   - **`rgx mcp` 10 → 12 工具**：只读 `compat_ls` / `diff_rg`；`diff-rg --json` 序列化抽成
     `diff_rg::to_json_value` 单一入口（CLI 与 MCP 共用，MCP 只追加 5 个键）；
   - **规则自验**：装载器规则 1–10 变异测试 10/10 命中具体 `codes[]`；
@@ -33,7 +34,7 @@
   - ~~**CRX offset-wrist 离线 K1–K3**~~ **已完成**（需求 v16）；**K4 仍需工位**（RG 真值核 `<ParallelLink>`）；
   - **4 处「假接受」漏报需一次 RG 实测定向**（未结算位置块、缺 `/POS` 段头等），改前不得先拒收；
   - **P2/P3** 常见机型 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）；
-  - **P4 延后** `P-700iA-15P` 的 DH-only def、C3/C6（需 Profiler）。
+  - ~~**P4** 的 C 部分（`P-700iA-15P` DH-only）~~ **已提前完成**（`e6a6b56`，需求 v19）；只剩 C3/C6（需 Profiler）。
   - **已拍板不做**：备份只读体检（断 `CALL`/负载哨兵）与扩 `.va` 三类 ⇒ 用户定「先搁置」，不派卡。
 - **卡点**: GitHub Actions 因账户账单 **job 未启动**（非代码失败）⇒ 验收以本地门禁为准；
   真屏窗口与常见机型 C2 需外部条件。
