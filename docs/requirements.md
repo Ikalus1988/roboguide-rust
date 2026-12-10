@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v19，2026-12-09）
+## 一、产品定义（v20，2026-12-09）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -324,6 +324,8 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v18** | 2026-12-09 | **C2（Bevy）的 ALSA 障碍在 WSL 拆除：`rgx-gui` 能编过（只证编得过，不证渲染对）**：`crates/rgx-viz/Cargo.toml` 的 `bevy` 改 `default-features = false` + 22 项显式 feature（清单与逐项理由写在该文件注释里，升级 Bevy 时必须重核）；关键发现：**只关 `audio` 不够**，`default_platform` 里的 `bevy_gilrs` → `gilrs-core` → `libudev-sys` 也会跑 `pkg-config libudev`，两条必须一起关；`Cargo.lock` 因此减 534 行（alsa-sys/libudev-sys 整支消失）。实测 `cargo build -p rgx-viz --features workbench --bin rgx-gui` 退出码 `0`、依赖树 `grep alsa|libudev|gilrs` = 0；默认 feature 构建与 `cargo test -p rgx-viz` 33 passed 不受影响。附带修 `rgx-gui.rs` 一处既有 `f64`/`f32` 类型错（与 feature 无关）| 用户点名的「能仿真」路线需要窗口层可构建；同时把 §1.8「ALSA 是障碍」的旧陈述改成「已在 WSL 拆除，真屏仍未验」，防止下一棒把「编得过」当「画得对」 | Lead 独立复跑：`cargo build --features workbench --bin rgx-gui` 退出 0、`cargo tree` 无 alsa/libudev/gilrs、`cargo build -p rgx-viz`（默认）与 `cargo test -p rgx-viz` 均绿 |
 
 | **v19** | 2026-12-09 | **全库冒烟门首次 `fail=0`：`P-700iA-15P` 归因订正为「多变体选择」而非「缺 DH 数据」**：该 def 有 5 个 `<RobotCadFile>`，前 4 个的 `<RobotUnit>` 只带 `<DhParameter KinematicCode="181/182" ArmType="0/16" ArmPrefer="Right/Left Offset"/>` 标记、无 `<UnitLink>`，第 5 个才有 8 个 `<UnitLink>`；解析改为按文档顺序取**第一个能建出串联关节链**的变体（`e6a6b56`），`kin models` 增 `variant=<Name> (k/n)` 列，全无几何时报错逐条列候选。实测 `--all` = **`pass=118 / fail=0 / skip=38`**；四台常见机型 FK 数值与改前**逐字节相同**；**诚实边界**：只建模 `P-700iA-New Righty Arm Right Offset` 这一个变体，其余 4 个未建模未验 | 这是本仓第一次「全库 6 轴机型无失败」，且订正了一条会被当成「需要外部 DH 表」而搁置的误判；同时把「多变体 def 怎么选」变成可复跑的判据 | Lead 独立复跑：单机型冒烟 `PASS`、`--all 118/0/38`、四机型 FK 与旧二进制逐字段相同、`cargo test --workspace` 32 个 test binary 全绿、fmt/clippy 0 |
+
+| **v20** | 2026-12-09 | **装载器规则 10 → 12 条（真机实测新增），并订正「4 处假接受」实为 2 处**：① **规则 11**：出现位置块 `P[n]{` 但全文**没有 `/POS` 段头** ⇒ 拒收（实测 `ASBN-009 line 27 col 2` + **`ASBN-031 Expecting ':'`** + `ASBN-008`）；② **规则 12**：`/MN` 段语句行**缺 `n:` 行号前缀** ⇒ 拒收（`ASBN-009 line 27 col 5` + `ASBN-031`）；两条均由 Lead 在 `M4_R558_TEST`（V9.40179）投探针实测，探针副本入库 `tests/fixtures/rg_accept/FA_*.LS`（合成，无厂商数据）；③ **订正**：此前 worker 报的「未结算位置块 + CONFIG / + 空块 ⇒ codes=[] 假接受」在本次构造下**未复现**（离线用 `joint_config` / `empty_position_block` 抓住，RG 同样拒收）；④ **零假拒收**：对 161 份真实语料重扫，`66 可装载 → 66`，逐份无变化；⑤ **残存盲区（已入账）**：缺 `};` 的**最后一个**位置块仍不被判，未投真机探针 | 把此前只能「离线推测」的两类拒收变成了**真机回执**，同时把一个「4 处漏报」的夸大结论收回到「2 处真漏报 + 1 处残存盲区」；新码 `ASBN-031` 也首次进台账（此前台账只有 `009/082/092/038`） | Lead 真机探针（`COPY FILE` + `SHOW PROG` + logfile ASBN）+ 独立复跑（5 份夹具判定、161 份语料零假拒收、32 个 test binary、fmt/clippy 0） |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 
