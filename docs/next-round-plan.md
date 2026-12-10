@@ -57,15 +57,38 @@
 | **S3** | 能用 · IK | `rgx kin ik <m> --pose <tcp> --json`（`model_smoke.sh:65-73`） | `len(solutions) >= 1` | 已进 `model_smoke.sh`（`P350iA_45` 已于 2026-12-09 修复补全） |
 | **S4** | 能用 · 可达 | `rgx reach --model <m> --poses <tcp> --json`（`model_smoke.sh:75-81`） | `points[0].verdict == "reachable"` | 已进 `model_smoke.sh` |
 | **S5** | 能运动 · 轨迹采样 | `rgx kin traj moves_synth.json --model <m> --out <traj.jsonl>`（`model_smoke.sh:83-89`） | `samples > 0` 且输出合法 JSONL | 已进 `model_smoke.sh` |
-| **S6** | 能仿真 · 连杆装配 | `rgx-studio-selftest --def <def> --rgx <rgx>` 步 1–2/9（`crates/rgx-viz/src/studio/selftest.rs:97-137`） | 6 轴非空连杆网格、总三角面 `> 100`（明确标「占位棱柱，非厂商 CAD」） | 工具已存在；**待接入 `model_smoke.sh`（P1）** |
-| **S7** | 能仿真 · 逐帧连杆驱动 | `rgx-studio-selftest` 步 3–5/9（`selftest.rs:139-253`） | 走 `rgx kin traj` 子进程真路（`samples > 10, dur > 0.5s`）；20 帧全部摆出，首帧 vs 最大差异帧 `≥3` 节世界原点位移 `> 1 mm` | 同上（P1 接入） |
-| **S8** | 能仿真 · TCP 轨迹同源 | `rgx-studio-selftest` 步 6/9（`selftest.rs:12`） | 幽灵线点数 = 有 tcp 采样数；与 `rgx-kin::fk` 偏差 `< 0.01 mm` | 同上（P1 接入） |
-| **S9** | 能仿真 · 时间轴与导出 | `rgx-studio-selftest` 步 7–8/9（`selftest.rs:13-14`） | 播放 1s 关节变化 `> 1°` 且越尾归零；导出 `moves.json` 段数匹配且可回读 | 同上（P1 接入） |
-| **S10** | 能仿真 · 离线像素出图 | `rgx-studio-selftest` 步 9/9（`selftest.rs:15-18`） | 480×360 软光栅非背景像素 `> 3000`；首帧 vs 最大差异帧像素不同；写出 PPM | 同上（P1 接入） |
-| **S11** | 能仿真 · `.rrd` 回放导出 | `rgx-replay <out.rrd> <golden.json>`（`crates/rgx-viz/src/bin/rgx-replay.rs:28-95`） | 退出码 `0` 且 `.rrd` 文件字节 `> 0`；⚠ **诚实口径**：`crates/rgx-viz/src/replay.rs:25-33` 当前只写关节空间 `J1/J2/J3 as XYZ`，P1 接 `fk::forward` 后升格为「含 `/traj/*/tcp_space` 真实 TCP 幽灵线」 | 工具已存在；**TCP 升格 + 接入冒烟归 P1** |
+| **S6** | 能仿真 · 连杆装配 | `rgx-studio-selftest --def <def> --rgx <rgx>` 步 1–2/9（`crates/rgx-viz/src/studio/selftest.rs:97-137`） | 6 轴非空连杆网格、总三角面 `> 100`（明确标「占位棱柱，非厂商 CAD」） | **已接入** `model_smoke.sh --sim`（2026-12-10 实测默认 7 机型 7/7） |
+| **S7** | 能仿真 · 逐帧连杆驱动 | `rgx-studio-selftest` 步 3–5/9（`selftest.rs:139-253`） | 走 `rgx kin traj` 子进程真路（`samples > 10, dur > 0.5s`）；20 帧全部摆出，首帧 vs 最大差异帧 `≥3` 节世界原点位移 `> 1 mm` | **已接入** `--sim`（走子进程真路；轨迹用脚本生成的纯 J 段程序，见下条说明） |
+| **S8** | 能仿真 · TCP 轨迹同源 | `rgx-studio-selftest` 步 6/9（`selftest.rs:12`） | 幽灵线点数 = 有 tcp 采样数；与 `rgx-kin::fk` 偏差 `< 0.01 mm` | **已接入** `--sim`（9 步全绿才算 PASS） |
+| **S9** | 能仿真 · 时间轴与导出 | `rgx-studio-selftest` 步 7–8/9（`selftest.rs:13-14`） | 播放 1s 关节变化 `> 1°` 且越尾归零；导出 `moves.json` 段数匹配且可回读 | **已接入** `--sim`（9 步全绿才算 PASS） |
+| **S10** | 能仿真 · 离线像素出图 | `rgx-studio-selftest` 步 9/9（`selftest.rs:15-18`） | 480×360 软光栅非背景像素 `> 3000`；首帧 vs 最大差异帧像素不同；写出 PPM | **已接入** `--sim`（9 步全绿才算 PASS） |
+| **S11** | 能仿真 · `.rrd` 回放导出 | `rgx-replay <out.rrd> <golden.json>`（`crates/rgx-viz/src/bin/rgx-replay.rs`） | 退出码 `0` 且 `.rrd` 文件字节 `> 0`；TCP 幽灵线已升格：`/traj/{label}/tcp_space` + `tcp_cursor`（`fk::forward`，`6a9a96a`），`.rrd` 不可解码 ⇒ 内容由纯函数单测断言（<0.01mm），实体路径可在字节流里比对 | **已接入** `model_smoke.sh --sim`（2026-12-10 实测默认 7 机型 7/7，`.rrd` 29.8–29.9 KB） |
 | **S12** | 能用 · 离线体检不崩 | `rgx check <prog.ls> --model <m> --json` | 退出码 `0` 或 `3`（不崩/非 `2`），`sections[key="reach"].status == "PASS"` | 工具已存在；可选并入 `model_smoke.sh` |
 | **S13** | 能用 · `.ls` 装载兼容 | `rgx emit ls ... \| rgx compat ls --require-rg-loadable` | 退出码 `0`（通过 10 条实测装载器规则） | 已在仓内回归门 |
 | **S14** | 窗口层可编译不坏 | `cargo build -p rgx-viz --features workbench --bin rgx-gui` | 退出码 `0`（仅证编得过，**不证画得对**） | 当前被 `Cargo.toml:31` Bevy `audio`/ALSA 挡；**P1 改后即过门 `[待实测]`** |
+
+### 2.1.1 S6–S11 已进冒烟门：怎么跑、怎么读（2026-12-10）
+
+```bash
+RGX_ROBOT_LIB="<ROBOGUIDE>/Robot Library" RGX_BIN=/path/to/rgx bash scripts/model_smoke.sh --sim
+```
+
+`--sim` 每机型多跑两条（不带 `--sim` 时输出**逐字节不变**，不多跑任何东西）：
+
+- **⑤ 无头 3D（S6–S10）**：`rgx-studio-selftest --def <库>/<m>-3d.def --fixtures <临时> --rgx <rgx>`，
+  要 **9 PASS / 0 FAIL**（NOTE 不算失败）。它一次覆盖装配 → 逐帧连杆 → TCP 同源 → 时间轴 → 导出 → 软光栅出图。
+- **⑥ `.rrd` 导出（S11）**：`rgx-replay <临时>.rrd tests/fixtures/golden_synth.json`，要退出码 `0` 且字节 `> 0`。
+
+**实测（2026-12-10）**：默认 7 机型 `--sim` 全部 PASS（`9/9`，`.rrd` 29.8–29.9 KB）。
+
+**⑤ 的轨迹程序为什么要换**：仓内 `tests/fixtures/moves_synth.json` 是给 ~0.9 m 级小机造的**笛卡尔**程序，
+2.9 m 级的 `M-900iB_400L` 目标点落在近基座不可达区（IK 残差 1977 mm）⇒ 9 步必挂，且
+`rgx-replay` 那侧不该为它背锅。脚本因此在临时目录生成一份**纯 J 段**程序（按构造对任何 6 轴机型可达）
+喂给 `--fixtures`；4→5→6→7→8→9 的链一条不少。想复现旧口径的 400L 失败，直接用
+`rgx-studio-selftest --def …/M-900iB_400L-3d.def`（不带 `--fixtures`）即可。
+
+⚠ **无头口径**：⑤ 是软光栅 + 无窗口业务链，**不等于**真显示器上窗口画对了（见 §2.2 V1–V4）；
+⑥ 只证写出合法 `.rrd`，**不等于** Rerun Viewer 真打开能渲染（V5）。
 
 ### 2.2 必须有真显示器才能过门的判据（无头替代不了，严禁拿 S6–S14 冒充）
 
