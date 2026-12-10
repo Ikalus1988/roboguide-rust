@@ -28,7 +28,86 @@ rgx-kin = { path = "../rgx-kin" }
 serde_json = "1"
 # 版本锁（章程附录 A）：bevy_egui 0.43 只认 ^0.20 ⇒ 锁 0.20.1；
 # 下个 bevy minor 出来后按「滞后 1 版」策略单独排期升级。
-bevy = { version = "=0.20.1", optional = true }
+#
+# ## 为什么 `default-features = false` + 显式清单（2026-12-09 实测落地）
+#
+# bevy 0.20.1 的 `default = ["2d", "3d", "ui", "audio"]`；其中：
+#
+# - **`audio` → `bevy_audio` → `cpal` → `alsa-sys`**：`alsa-sys` 的 build script 要跑
+#   `pkg-config --libs --cflags alsa`（历史实测报 `Permission denied (os error 13)`，
+#   归因见 docs/requirements.md §1.8），于是 `cargo build --features workbench` 在
+#   **还没有一行 rgx 代码**之前就失败。工作台是**纯窗口 + 3D 渲染 + egui**，
+#   一行音频代码都没有 ⇒ 直接把音频整块关掉。
+# - **`default_platform` 里的 `bevy_gilrs`**（手柄）→ `gilrs-core` → `libudev-sys`，
+#   同样要在 build script 里调 `pkg-config libudev` ⇒ **WSL 上第二个 pkg-config 雷**。
+#   机器人工作台不接手柄 ⇒ 一并关掉（这是只关 `audio` 之外还必须多关的一项）。
+#
+# 当前选定的 feature 组合 = bevy 的 `default_app` + `default_platform`（去掉
+# `bevy_gilrs`/`webgl2`/`sysinfo_plugin`）+ `3d_bevy_render` 的核心渲染链
+# （去掉 `2d`/`ui` 与 ktx2/morph/smaa 等资产&特效项；egui 的 UI 走 `bevy_egui`，
+# 它自己有 `bevy_ui_render`/`bevy_picking` 的依赖，不需要 bevy 伞包的 `ui` feature）：
+#   app 骨架 : std, multi_threaded, async_executor, bevy_asset, bevy_log,
+#              bevy_state, reflect_auto_register
+#   窗口     : bevy_winit, bevy_window, default_font, custom_cursor, x11, wayland
+#   3D 渲染  : bevy_render, bevy_core_pipeline, bevy_pbr, bevy_light, bevy_material,
+#              bevy_mesh, bevy_image, bevy_shader, bevy_camera, bevy_color,
+#              bevy_gizmos, bevy_gizmos_render（线框/轨迹/TCP 十字都是 Gizmos 画的）,
+#              hdr, png
+#   glTF/场景: bevy_gltf, bevy_scene, bevy_world_serialization
+#              （`rgx-bench` 用 `gltf::GltfAssetLabel` + `world_serialization::WorldAsset`）
+#
+# 实测（2026-12-09，WSL，rustc 1.98，私有 target `/mnt/d/rgx-target-gui`）：
+#   `cargo build -p rgx-viz --features workbench --bin rgx-gui` ⇒ 退出码 0，
+#   日志**零 ALSA / 零 pkg-config 失败**；`--bins`（连 `rgx-bench`）同样 0；
+#   `Cargo.lock` 随之剔掉 `alsa/cpal/rodio/bevy_audio/bevy_gilrs/libudev-sys` 等 30+ 包。
+#   ⚠ 只证「编得过」，不证「画得对」（建窗/渲染仍需真显示器验收）。
+#
+# ⚠ **Bevy 升级时必须重新核这份清单**：feature 名按 minor 变过（0.20 是
+# `bevy_pbr`/`bevy_gltf` 这种「按 crate 命名的复合 feature」，老版本是 `pbr`/`gltf`）。
+# 核对方法：`sed -n "/^\[features\]/,$p" ~/.cargo/registry/src/*/bevy-<ver>/Cargo.toml`，
+# 确认 1) 新版本没有把 `audio` 塞进别的 meta-feature；2) `gilrs` 仍可单独排除；
+# 3) 本清单里每个名字都还在。改完必须重跑
+# `cargo build -p rgx-viz --features workbench --bin rgx-gui`，输出里**零 ALSA /
+# 零 pkg-config 失败**才算过（判据见 docs/requirements.md §1.8）。
+bevy = { version = "=0.20.1", optional = true, default-features = false, features = [
+    # app 骨架（bevy 的 `default_app`，展开写以便看清每一项）
+    "std",
+    "multi_threaded",
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_state",
+    "reflect_auto_register",
+    # 窗口 / 事件循环（`default_platform` 去掉 bevy_gilrs/webgl2/sysinfo_plugin）
+    "bevy_winit",
+    "bevy_window",
+    "default_font",
+    "custom_cursor",
+    "x11",
+    "wayland",
+    # 3D 渲染（`3d_bevy_render` 的核心链，无 2D/UI/音视频）
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_light",
+    "bevy_material",
+    "bevy_mesh",
+    "bevy_image",
+    "bevy_shader",
+    "bevy_camera",
+    "bevy_color",
+    # 线框/TCP 十字/轨迹都是用 `Gizmos` 画的（`rgx-gui.rs` 的 studio_gizmos）
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "hdr",
+    "png",
+    # glTF / 场景序列化（rgx-bench 的 Scene 装载与 WorldAsset）
+    "bevy_gltf",
+    "bevy_scene",
+    "bevy_world_serialization",
+] }
+# bevy_egui 保持默认 features：它自己的 `render`/`bevy_ui`/`picking`/`manage_clipboard`
+# 都只是 egui 的绘制与粘贴板（arboard/x11rb 纯 Rust），**不带音频**。
 bevy_egui = { version = "=0.43.1", optional = true }
 
 [[bin]]

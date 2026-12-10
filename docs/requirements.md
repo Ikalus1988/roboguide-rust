@@ -11,7 +11,7 @@
 
 ---
 
-## 一、产品定义（v17，2026-12-09）
+## 一、产品定义（v18，2026-12-09）
 
 ### 1.1 用户原话（**逐字，不要改写**）
 
@@ -217,7 +217,7 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 
 - **C2 可达性对拍是单项对拍，不是 C1 闭合，同样受快照纪律约束**：[`docs/c2-reach-protocol.md`](c2-reach-protocol.md) 定义的 `rgx reach` ↔ RG KAREL `CHECK_EPOS` 对拍只覆盖**可达性与限位**单项（不含本体自碰撞与障碍物碰撞，也不改变 F90③「ASCII 装载程序不可 `RUN`」的边界）；即便 C2 达到 ≥98% 过门，C1 仍因碰撞分项缺非 GUI 参照而未闭合（`fully_compared=false`）。每次 C2 结论仅对固定四元组（**RG 版本 × 工位/机型与限位帧快照 × `rgx` 提交 × 冻结点集 `points_sha256`**）有效，任一条件变化必须重跑，不得外推为跨版本/跨机型永久保证。
 
-- **「无头能仿真（9/9）」≠「真显示器窗口已验」且 ≠「厂商真实 CAD 网格」**：`rgx-studio-selftest` 用的是**程序生成的占位棱柱连杆**与 480×360 软光栅出图，只证明 FK/轨迹/逐帧连杆世界变换/时间轴/导出链路闭环；Bevy 窗口层（`rgx-gui`）在 WSL 侧仍受 ALSA 限制（`crates/rgx-viz/Cargo.toml` 的 `bevy` 尚未关 default features），也**没在 Windows 真显示器验过**；`rgx-replay` 导出的 `.rrd` **同时含** `joint_space`（对照用）与 `tcp_space` / `tcp_cursor`（**真实 TCP**，数据源是 `rgx_kin::fk::forward`，同一 crate 不另写一套 FK；2026-12-09 起）；且一套夹具不能通吃所有机型。
+- **「无头能仿真（9/9）」≠「真显示器窗口已验」且 ≠「厂商真实 CAD 网格」**：`rgx-studio-selftest` 用的是**程序生成的占位棱柱连杆**与 480×360 软光栅出图，只证明 FK/轨迹/逐帧连杆世界变换/时间轴/导出链路闭环；Bevy 窗口层（`rgx-gui`）自 2026-12-09 起**在 WSL 能编过**（`bevy` 改 `default-features=false` + 显式 feature，同时关 `audio` 与 `bevy_gilrs`，见 §1.8 第 4 条），但**只证编得过、不证画得对**，也**没在 Windows 真显示器验过**；`rgx-replay` 导出的 `.rrd` **同时含** `joint_space`（对照用）与 `tcp_space` / `tcp_cursor`（**真实 TCP**，数据源是 `rgx_kin::fk::forward`，同一 crate 不另写一套 FK；2026-12-09 起）；且一套夹具不能通吃所有机型。
 - **IK 腕部极点分诊按腕部拓扑门控（CRX offset wrist 不再误报）**：`crates/rgx-kin/src/model.rs` 新增 `wrist_topology()`（轴 4/5/6 零位旋转轴线两两最近距离取最大 `d_wrist`，`> 1e-3 mm ⇒ OffsetWrist`）；`ik.rs` 的 `classify_singular_faces_for()` 与 `coupled_joints_for()` 对 offset 腕**不再仅凭 `|sin J5|` 报** `WristPoleZero`/`WristPolePi`、也不套 `[3,5]`（offset 腕真正的腕部奇异判据尚未建模 ⇒ 宁可不报也不报错）；球形腕与未知拓扑行为**一律不变**，IK 数值迭代未动。实测：真库 210F/330L `d_wrist≈1e-13 mm`；CRX 5 台 130/150/150/150/185 mm；`J5=0°` 面上球腕报 `[WristPoleZero]`、CRX 报 `[]`（`14d0e25`）。
 - **全库 156 def 冒烟门：唯一剩余失败在账不隐瞒**（2026-12-09 复跑 `pass=117 / fail=1 / skip=38`）：`P-700iA-15P` 的 def 只有 `<DhParameter>` 无 `<UnitLink>`（解析器拒建空链，属未支持形态，需要独立 DH 参数化分支）。**归因订正**：`P350iA_45` 的「假不可达」不是 IK 数值精度问题——真因是该 def 第一节写成自闭合 `<UnitLink ... />`，旧解析器往后找第一个 `</UnitLink>` 时把它与 Axis1 的闭合成对，`LinkBase` 拿走了 Axis1 的 `ToZero`、Axis1 整个消失（`joint_count()` 按最大轴号算仍是 6 ⇒ 不报错，但 FK 实际只有 5 个自由度，一般位姿真够不着）；已修（`a1fedbe`，`crates/rgx-kin/src/model.rs` 识别自闭合节），修后 `kin ik` 出 4 解、best `pos_err = 1.5e-7 mm`，**IK 求解器与容差一字未改**。原「单边差分雅可比 `h=0.01°` 的截断误差是根因」的假设**在本机型上被实测证伪**（前向差分/中心差分/自适应 LM 三种实现都停在 4.45e-4 mm），故只保留为「无实测证据的潜在隐患」，不写成已修复结论。`skip=38` 是非 6 轴机型，既不算 PASS 也不算 FAIL。
 - **C3 / C6（轨迹差分与节拍）仍未闭环**：离线轨迹采样缺速度包络与 CNT 混合模型，RG 侧仍需 Profiler 采样链对拍，不争节拍权威。
@@ -248,6 +248,19 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 1. **Bevy 侧可一键关闭音频依赖**：`bevy 0.20.1` 的 `default` features 包含 `"audio"`（出处：Lead 实查 `~/.cargo/registry/src/*/bevy-0.20.1/Cargo.toml`），`alsa` 是由 `bevy_audio` 引入的可选依赖 ⇒ 改 `bevy` 依赖为 `default-features = false` 并仅启用所需功能即可彻底绕开 ALSA。
 2. **`egui/eframe` 侧零音频税且依赖已在树里**：`eframe 0.37.0` / `egui 0.36.2` / `wgpu 30.0.2` **已经在本机依赖树里**（由 `rerun = "=0.43.2"` 带入），且**三者均不依赖 `alsa`**（出处：Lead 实查本机依赖树）。
 3. **结论与子路线取舍**：C 完全走得通，分为 **C1（`egui/eframe + wgpu`）** 与 **C2（Bevy 关 `audio` feature）**。**Lead 裁定先走 C1（`egui/eframe`）**——依赖已在树里、零音频税、无 Bevy 大版本升级税（Bevy 每次大升级 2–4 人周，见 [p2-workbench-charter.md](p2-workbench-charter.md) §六）；其 3D 场景管线需自建、中文 IME 为已知短板（同见 §六），若后续 3D 场景管线代价过高再评估 C2。
+
+4. **实测落地（2026-12-09，C2 的 ALSA 障碍已在 WSL 拆除）**：`crates/rgx-viz/Cargo.toml`
+   里 `bevy` 改为 `default-features = false` + 显式 feature 清单（清单与逐项理由写在
+   该文件的注释里，升级 Bevy 时必须重核），实测 `cargo build -p rgx-viz --features
+   workbench --bin rgx-gui` **退出码 0**（7m36s，日志**零 ALSA、零 pkg-config 失败**）。
+   两条必须一起关的雷：
+   - `audio` → `bevy_audio` → `cpal` → **`alsa-sys`**（build script 跑 `pkg-config alsa`）；
+   - `default_platform` 里的 `bevy_gilrs`（手柄）→ `gilrs-core` → **`libudev-sys`**
+     （同样跑 `pkg-config libudev`）——**只关 `audio` 不够**，手柄也要关。
+   ⚠ 本项只证「**编得过**」，不证「画得对」：建窗 / 渲染 / 相机取景仍需 Windows 真显示器
+   验收（`docs/next-round-plan.md` §2.2 与 P3）。同时实测暴露出 `rgx-gui.rs` 一处**与
+   feature 无关的既有编译错误**（`trail` 是 `[f64;3]` 却传给 `v3([f32;3])`，已改走 `v3f`）——
+   即窗口层此前**从未真正编过**，不能把「有多少 feature」当成唯一成因。
 
 ### 1.9 平台节奏的工程后果（Q2 = A：Windows 优先；**2026-12-08 Mac 发版暂缓**）
 
@@ -304,8 +317,11 @@ ASCII 装载器注册的程序 RUN 即 ABORTED（F90③）⇒ 真要跑运动仍
 | **v15** | 2026-12-09 | **`P350iA_45`「假不可达」归因订正并修复（def 解析缺陷，非 IK 数值精度）+ 冒烟基线 `116/2/38` → `117/1/38`**：① `crates/rgx-kin/src/model.rs` 识别自闭合 `<UnitLink ... />`（原解析器会把下一节首吞掉，导致 `LinkBase` 拿走 Axis1 的 `ToZero`、FK 少一个自由度）；IK 求解器零改动、`pos_tol_mm`/`ori_tol_deg` 未放宽（`a1fedbe`）；② 修后 `MODELS="P350iA_45"` 四判据 `PASS`、`kin ik` 4 解 best `pos_err = 1.5e-7 mm`，全库 `--all` 达 `pass=117 / fail=1 / skip=38`（唯一失败 `P-700iA-15P` DH-only），330L/280 逐项零退化；③ §1.12 把原「单边前向差分雅可比是根因」的表述订正为**被实测证伪的假设**并保留为潜在隐患；④ 同轮新增 `rgx mcp` 两个只读工具 `compat_ls`/`diff_rg`（工具面 10 → 12，与 `rgx compat ls --json`、`rgx diff-rg --json` 逐字段同源，`fully_compared=false` 时不许报一致）、装载器规则 1–10 的**变异测试**门（10/10 单点变异命中具体 `codes[]`、基线 0 误报）与外部借鉴评估 [`docs/external-borrows-2026-12-09.md`](external-borrows-2026-12-09.md) | 归因错了修法就错——本条是「不把没有实测证据的数值假设写进需求真源」的反向证据；同时把新增的 MCP 只读工具与规则自验门纳入验收基线 | Lead 独立复跑四条判据（`cargo test -p rgx-kin` 158 passed、单机型 `PASS`、`--all` `117/1/38`、330L/280 零退化）+ worker `a1fedbe`（P0）、`9fabee4`/`df7d87a`（规则自验与 mcp） |
 
 | **v16** | 2026-12-09 | **IK 腕部极点分诊改为按腕部拓扑门控（CRX offset wrist 暗雷拆除，K2/K3 落地）**：① `crates/rgx-kin/src/model.rs` 新增 `wrist_topology()`（轴 4/5/6 零位旋转轴线两两最近距离取最大 `d_wrist`，`> 1e-3 mm ⇒ OffsetWrist`）；② `ik.rs` 新增 `classify_singular_faces_for()` / `coupled_joints_for()`，offset 腕不再仅凭 `|sin J5|` 报 `WristPoleZero`/`WristPolePi`、不套 `[3,5]`（真正的 offset 腕奇异判据尚未建模，宁可不报），球形腕与未知拓扑行为不变，IK 数值迭代未动；③ 新增合成夹具 `tests/fixtures/wrist_{spherical,offset}-3d.def`（无厂商数据，只差 Axis6 `Py`）与 `tests/wrist_topology.rs`（含 red 验证）；④ 真库实测 `d_wrist`：`R2000iC_210F` 1.1e-13mm / `M-900iB_330L` 1.5e-13mm ⇒ Spherical，`CRX-5iA/10iA/10iA_L/20iA_L/25iA` 130/150/150/150/185mm ⇒ Offset；同一 `J5=0°` 下球腕报 `[WristPoleZero]`、CRX 报 `[]`（`14d0e25`） | 这是经码读确认的**真实球形腕硬编码**（原 `classify_singular_faces` 无条件按 `|sin J5|` 判），不改会让 CRX 的诊断结果撒谎；同时把「外部借鉴只借口径、不引求解器」的红线（ADR-004）落到可执行检查项上 | Lead 独立复跑：`cargo test -p rgx-kin` 全绿（3 新例）、真库 `#[ignore]` 用例打印 7 台拓扑、8 机型冒烟全 PASS、`fmt`/`clippy` 0 |
+| **v17** | 2026-12-09 | **C2（Bevy）的 ALSA 障碍在 WSL 实测拆除（仅证编得过）**：① `crates/rgx-viz/Cargo.toml` 把 `bevy` 改 `default-features = false` 并显式列出窗口/3D 渲染/glTF-场景 feature（清单与「为什么不需要音频、不需要手柄、不需要 bevy 伞包的 `ui`」逐项写在文件注释里）；② 实测两条 pkg-config 雷都要关：`audio`→`alsa-sys`、`bevy_gilrs`→`libudev-sys`；③ 同时修掉 `rgx-gui.rs` 一处既有类型错（`[f64;3]` 传 `v3([f32;3])`），⇒ 该窗口层此前从未编过；④ 门禁：build 退出码 0、`cargo test --workspace` 31 binary 全绿、fmt/clippy 0；**不**声明渲染/建窗已验证。§1.8 第 4 条同步实测结论 | 把「ALSA 是硬障碍」这条从推断变成实测结论，并给下一次 Bevy 升级留下可复跑的清单与核对方法 | P1b（Orca worker，2026-12-09） |
 
 | **v17** | 2026-12-09 | **P1 「能仿真」无头半场落地：`rgx-replay` 写真实 TCP + `model_smoke.sh --sim` 接入 selftest/rrd**：① `crates/rgx-viz/src/replay.rs` 按 golden 的 `robot_model` 走 `rgx_kin::fk::forward` 逐 sample 算 TCP，写 `/traj/{label}/tcp_space`（线路）与 `/traj/{label}/tcp_cursor`（随时间轴动），**保留** `joint_space` 作对照；模型名解析失败清晰报错不 panic（`6a9a96a`）；② `scripts/model_smoke.sh` 增 `--sim`：每 6 轴机型额外跑 `rgx-studio-selftest`（9 PASS/0 FAIL）与 `rgx-replay` 导 `.rrd`（>0 字节），**不带 `--sim` 时输出与改前逐字节相同**；退出码 0/1/2（`4099a49`）；③ 冒烟从「四判据」扩为「六判据」（+9/9 无头自检 + `.rrd` 导出），默认 7 机型全 PASS，`.rrd` 约 29.9KB | 把「能仿真」从口头承诺变成**可复跑的自动门**；同时订正 §1.12 原「`.rrd` 仍是关节空间」的陈述为「已含真实 TCP」 | Lead 独立复跑：`cargo test -p rgx-viz` 38 passed、`rgx-replay --` 导出 29904 字节且打印 `tcp=fk:M-10iA 12`、`--sim` 7/7 PASS、新旧默认输出 `diff` 为空、`fmt`/`clippy` 0 |
+
+| **v18** | 2026-12-09 | **C2（Bevy）的 ALSA 障碍在 WSL 拆除：`rgx-gui` 能编过（只证编得过，不证渲染对）**：`crates/rgx-viz/Cargo.toml` 的 `bevy` 改 `default-features = false` + 22 项显式 feature（清单与逐项理由写在该文件注释里，升级 Bevy 时必须重核）；关键发现：**只关 `audio` 不够**，`default_platform` 里的 `bevy_gilrs` → `gilrs-core` → `libudev-sys` 也会跑 `pkg-config libudev`，两条必须一起关；`Cargo.lock` 因此减 534 行（alsa-sys/libudev-sys 整支消失）。实测 `cargo build -p rgx-viz --features workbench --bin rgx-gui` 退出码 `0`、依赖树 `grep alsa|libudev|gilrs` = 0；默认 feature 构建与 `cargo test -p rgx-viz` 33 passed 不受影响。附带修 `rgx-gui.rs` 一处既有 `f64`/`f32` 类型错（与 feature 无关）| 用户点名的「能仿真」路线需要窗口层可构建；同时把 §1.8「ALSA 是障碍」的旧陈述改成「已在 WSL 拆除，真屏仍未验」，防止下一棒把「编得过」当「画得对」 | Lead 独立复跑：`cargo build --features workbench --bin rgx-gui` 退出 0、`cargo tree` 无 alsa/libudev/gilrs、`cargo build -p rgx-viz`（默认）与 `cargo test -p rgx-viz` 均绿 |
 
 ### 1.14 与 RG 的衔接：**借组件，不借 RG 本体**（2026-12-08 用户定）
 
