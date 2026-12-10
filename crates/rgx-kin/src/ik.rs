@@ -27,6 +27,7 @@
 use std::fmt;
 
 use crate::fk::{FkError, KinematicModel};
+use crate::model::WristTopology;
 use crate::pose::{self, Pose};
 
 /// IK 求解选项。
@@ -106,11 +107,17 @@ impl Default for IkOptions {
 /// | 腕部 `J5 ≈ ±180°` | `\|sin(J5)\| < tol` 且 `cos(J5) < 0` ⇒ J4−J6 固定 |
 /// | 肘部 | 有效肘角 `\|elbow\| < tol`（完全伸展）或 `\|elbow\| > 180−tol`（完全折叠） |
 ///
+/// ⚠ **腕部两行只在球形腕上成立**：`J5≈0 ⇒ J4+J6 固定` 的前提是「J5=0 时 J4 与
+/// J6 共线」。offset 腕（CRX 系列，J6 轴侧偏）上不共线 ⇒ 这两行**不许报**，
+/// 由 [`classify_singular_faces_for`] 按 [`WristTopology`] 门控（K2）。
+///
 /// ⚠ **肘奇异的判据必须用实测肘角量**（`geometry("elbow_angle_deg")`），不能用
 /// 「J3 ≈ 0」这种关节角近似：M-900iB 的 J2 是四杆，J3=0 时手臂未必直（实测差 163mm）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SingularFace {
     /// 腕部奇异：J5 ≈ 0（J4 与 J6 同向）⇒ 只有 `J4 + J6` 被位姿固定。
+    ///
+    /// **仅球形腕**：见 [`classify_singular_faces_for`] 的拓扑门控。
     WristPoleZero,
     /// 腕部奇异：J5 ≈ ±180°（J4 与 J6 反向）⇒ 只有 `J4 − J6` 被位姿固定。
     WristPolePi,
@@ -142,6 +149,24 @@ impl SingularFace {
         }
     }
 
+    /// 同 [`SingularFace::coupled_joints`]，但**按腕部拓扑**给（推荐入口）。
+    ///
+    /// `[3,5]` 是**球形腕**的性质（`J5≈0/±180` 时 J4 与 J6 共线 ⇒ 位姿只定下和/差）。
+    /// offset 腕上 J4/J6 不共线 ⇒ 这两根轴**不是**可互换的一对 ⇒ 返回 `None`
+    /// （不猜一组假耦合）。`wrist = None` = 拓扑未知 ⇒ 沿用球形腕口径。
+    pub fn coupled_joints_for(self, wrist: Option<WristTopology>) -> Option<[usize; 2]> {
+        match self {
+            SingularFace::WristPoleZero | SingularFace::WristPolePi => {
+                if matches!(wrist, Some(WristTopology::OffsetWrist)) {
+                    None
+                } else {
+                    Some([3, 5])
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// 该面上需要**放开几个自由度**才能定出唯一解。
     pub fn lost_dof(self) -> usize {
         match self {
@@ -162,13 +187,38 @@ pub const SINGULAR_TOL_DEG: f64 = 0.5;
 ///
 /// `elbow_deg` 由调用方从模型取（`geometry("elbow_angle_deg")`）；
 /// 给 `None` 就只判腕部（不猜肘部）。
+///
+/// ⚠ **本函数假定球形腕**（`wrist = None`）。offset 腕要传拓扑，用
+/// [`classify_singular_faces_for`]。
 pub fn classify_singular_faces(
     joints: &[f64],
     elbow_deg: Option<f64>,
     tol_deg: f64,
 ) -> Vec<SingularFace> {
+    classify_singular_faces_for(None, joints, elbow_deg, tol_deg)
+}
+
+/// 判定奇异面，**腕部面按模型拓扑门控**（推荐入口，K2）。
+///
+/// 门控的原因（2026-12-09，见 `docs/external-borrows-2026-12-09.md` §3.3）：
+/// `|sin J5| < tol` 只有在 **J4 与 J6 在 `J5=0` 时共线**（球形腕）时才等价于
+/// 「位姿丢了一个自由度」。CRX 是 **offset wrist**（J6 轴侧偏 130–185mm）⇒
+/// `J5=0` 时两根轴仍不共线，位姿**仍然分辨得出** `J4` 与 `J6` ⇒ 报
+/// `WristPoleZero` / `WristPolePi` 是**假警报**（会误导调用方去放开一个没丢的自由度）。
+///
+/// - `wrist = Some(`[`WristTopology::OffsetWrist`]`)` ⇒ 腕部面**一律不报**
+///   （offset 腕真正的腕部奇异判据**尚未建模**，宁可报不到也不许报错）；
+/// - `SphericalWrist` / `None`（拓扑未知）⇒ 行为与 [`classify_singular_faces`] 完全一致；
+/// - 肘部面与拓扑无关，判据不变。
+pub fn classify_singular_faces_for(
+    wrist: Option<WristTopology>,
+    joints: &[f64],
+    elbow_deg: Option<f64>,
+    tol_deg: f64,
+) -> Vec<SingularFace> {
     let mut out = Vec::new();
-    if joints.len() >= 5 {
+    let spherical = !matches!(wrist, Some(WristTopology::OffsetWrist));
+    if spherical && joints.len() >= 5 {
         // 归一化到 (-180,180] 后再取 sin：J5=180 与 J5=-180 是同一个面
         let j5 = crate::normalize_deg(joints[4]);
         let s = j5.to_radians().sin().abs();
@@ -458,8 +508,10 @@ pub fn solve_from_with_residual(
             iterations: options.max_iterations,
             pos_err_mm: last.0,
             ori_err_deg: last.1,
-            // 用**收敛到的最好那个姿态**判面：它离奇异越近，说明卡住的原因就是它
-            faces: classify_singular_faces(
+            // 用**收敛到的最好那个姿态**判面：它离奇异越近，说明卡住的原因就是它。
+            // 腕部面按模型拓扑门控（offset 腕不许按 |sin J5| 报腕部极点，K2）。
+            faces: classify_singular_faces_for(
+                model.wrist_topology(),
                 &q,
                 model.geometry("elbow_angle_deg", &q),
                 SINGULAR_TOL_DEG,

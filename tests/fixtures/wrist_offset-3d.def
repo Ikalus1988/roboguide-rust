@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  合成夹具（**无厂商数据**，数值自造）：**offset 腕**（非球形）。
+  与 wrist_spherical-3d.def 的差**只有** Axis6 的 Py：150 → 300，即 J6 轴在 +Y 上**侧偏 150mm**：
+    J4 = 过 (300,150,250) 方向 +X
+    J5 = 过 (600,150,250) 方向 −Y
+    J6 = 过 (600,300,250) 方向 +X  ⇒ 与 J4 **平行但不共线**（最近距离 150mm）
+  ⚠ 不能把 Py 设成 0：那会让 J6 轴恰好落回 J2 轴那条线（两者都是「过 y=0,z=250 的 +X 轴」），
+    夹具就会自带一组 J2/J6 歧义，把「offset 腕没有 [J4,J6] 歧义」这条断言污染掉（2026-12-09 实测踩到）。
+  ⇒ J5=0 时 J4 与 J6 仍不共线 ⇒ 位姿仍分辨得出 J4/J6 ⇒ **不是**腕部极点奇异。
+-->
+<RobotCadFolder>
+  <General><DesignTime TraceTreeOn="False" /></General>
+  <RobotCadFile CadFileName="WRIST-OFF-3d.csb" Name="SYNTH WRIST OFFSET">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" CadUnitIndex="0" PxyzRxyzIndex="-1" JointAxisIndex="-1" NegDirection="False">
+        <PxyzRxyzByPreMul><PxyzRxyzDegree Pz="0" /></PxyzRxyzByPreMul>
+      </UnitLink>
+      <UnitLink Name="Axis1" CadUnitIndex="1" PxyzRxyzIndex="5" JointAxisIndex="0" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="250" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis2" CadUnitIndex="2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Pz="250" Ry="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis3" CadUnitIndex="3" PxyzRxyzIndex="5" JointAxisIndex="2" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="300" Pz="250" Rx="-90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis4" CadUnitIndex="4" PxyzRxyzIndex="5" JointAxisIndex="3" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="300" Py="150" Pz="250" Rx="90" Rz="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis5" CadUnitIndex="5" PxyzRxyzIndex="5" JointAxisIndex="4" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="600" Py="150" Pz="250" Rx="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="Axis6" CadUnitIndex="6" PxyzRxyzIndex="5" JointAxisIndex="5" NegDirection="False">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="600" Py="300" Pz="250" Rx="90" Rz="90" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="FacePlate" CadUnitIndex="-1" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Px="700" Py="150" Pz="250" /></PxyzRxyzByPostMul>
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>

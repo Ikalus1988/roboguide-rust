@@ -94,6 +94,8 @@
 
 ### 3.3 CRX offset-wrist 可执行检查项（5 条）
 
+> **2026-12-09 落地状态**：**K1/K2/K3 已完成并实测**（`14d0e25`，Lead 独立复跑）：真库 `d_wrist` = `R2000iC_210F` 1.1e-13mm / `M-900iB_330L` 1.5e-13mm ⇒ `SphericalWrist`；`CRX-5iA` 130 / `CRX-10iA` 150 / `CRX-10iA_L` 150 / `CRX-20iA_L` 150 / `CRX-25iA` 185 mm ⇒ `OffsetWrist`；同一 `J5=0°` 下球腕报 `[WristPoleZero]`、CRX 报 `[]`；8 机型冒烟全 `PASS`、全库仍 `117/1/38`。**K4 仍待 RG 真值**（要占工位），**K5 是未来解析 IK 的 PR 门禁**（现在还没有解析 IK 入口）。
+
 | 编号 | 检查项（具体动作） | 运行条件 | 判据（PASS / FAIL 机器条件） |
 |---|---|---|---|
 | **K1** | 针对本机 5 款 CRX 跑冒烟与多姿态往返：`MODELS="CRX-5iA CRX-10iA CRX-10iA_L CRX-20iA_L CRX-25iA" RGX_ROBOT_LIB="C:/ProgramData/FANUC/ROBOGUIDE/Robot Library" bash scripts/model_smoke.sh`，并追加 `J5=0°` 与大跨度关节姿态的 `rgx kin fk` → `rgx kin ik --json` | WSL 离线（需本地 `RGX_ROBOT_LIB`） | 5 款 CRX `model_smoke.sh` 全部 `PASS`；附加姿态 IK 残差均 ≤ `1e-4 mm / 1e-4°`，并输出各姿态收敛解个数 |
