@@ -59,11 +59,17 @@ pub const GATE_POS_MM: f64 = 0.05;
 pub const GATE_ORI_DEG: f64 = 0.01;
 
 /// 采样 WPR 三个分量的读法。
+///
+/// **2026-12-12 字母订正后**（`Pose` 的 `w` 改回绕 X、`r` 改回绕 Z，与 FANUC 同字母，
+/// 见 [`crate::pose`] 模块文档）：S4 回读 `xyzwpr_f2` 的真内容已经是**标准**
+/// `(W, P, R)` —— 当年叫它「`(R, P, W)`」用的是仓库把 W/R 反着当字母名的旧口径，
+/// 同一个数组在 FANUC 字母下就是标准序。⇒ 拟合器选中的读法从 `Rpw` 变成 `Wpr`，
+/// **残差与参数一个字节不变**（数组没变，只是名字正过来了）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WprOrder {
-    /// 采样给的是 `(R, P, W)`（S4 回读的真口径；`W` 与 `R` 互换）。
+    /// 采样给的是 `(R, P, W)`（首位是绕 Z 的角）—— 与 FANUC 标准序相反。
     Rpw,
-    /// 标准 `(W, P, R)`。
+    /// 标准 `(W, P, R)`（首位是绕 X 的角）。**S4 回读的真口径**。
     Wpr,
 }
 
@@ -299,7 +305,8 @@ pub fn load_samples(text: &str) -> Result<Vec<Sample>, FitError> {
     Ok(out)
 }
 
-/// 把采样姿态按 `order` 解成 `Pose`（仓库口径 `R = Rz(W)·Ry(P)·Rx(R)`）。
+/// 把采样姿态按 `order` 解成 `Pose`（FANUC 口径 `R = Rz(R)·Ry(P)·Rx(W)`：`order`
+/// 描述的是数据里三个分量的**字母顺序**）。
 fn pose_of(s: &Sample, order: WprOrder) -> crate::pose::Pose {
     let (w, p, r) = match order {
         WprOrder::Rpw => (s.wpr[2], s.wpr[1], s.wpr[0]),
@@ -1429,8 +1436,8 @@ mod tests {
                     id: format!("s{:?}", j.map(|v| v as i32)),
                     j,
                     pos: p,
-                    // Rpw 读法：(R, P, W)
-                    wpr: [pose.r, pose.p, pose.w],
+                    // 标准 FANUC `(W, P, R)` 序（`w` 绕 X、`r` 绕 Z）
+                    wpr: [pose.w, pose.p, pose.r],
                     // 合成采样没有「教点 vs 回读」之分 ⇒ 同刻性判定不了（分母 0）
                     target_j: None,
                     j_readback: None,
@@ -1568,15 +1575,15 @@ mod tests {
 
     #[test]
     fn the_fitter_picks_the_wpr_order_that_a_rigid_body_can_explain() {
-        // S4 回读是 (R,P,W)；按 (W,P,R) 读会把 J3/J5 族残差变成 2×关节角
-        // ⇒ 拟合器必须挑对那一读法
+        // 采样是按标准 FANUC `(W, P, R)` 造的；按 `(R, P, W)` 读会把 J3/J5 族残差
+        // 变成 2×关节角 ⇒ 拟合器必须挑对那一读法。
         let truth = synth_model();
         let samples = synth_samples(&truth);
         let outcome = fit(&samples, "ORDER").expect("fit");
         assert_eq!(
             outcome.order,
-            WprOrder::Rpw,
-            "采样是按 (R,P,W) 造的 ⇒ 必须选 r-p-w 读法；候选 {:?}",
+            WprOrder::Wpr,
+            "采样是按 (W,P,R) 造的 ⇒ 必须选 w-p-r 读法；候选 {:?}",
             outcome.candidates
         );
         // 候选里必须有两条（两种读法都试过）
@@ -1797,7 +1804,7 @@ mod tests {
 
     #[test]
     fn wpr_gimbal_branch_is_a_no_op_for_matrix_residuals() {
-        // 表示分支」(W,P,R) ≡ (W+180, 180−P, R+180) 在仓库口径 R=Rz(W)·Ry(P)·Rx(R)
+        // 表示分支」(W,P,R) ≡ (W+180, 180−P, R+180) 在口径 R=Rz(R)·Ry(P)·Rx(W)
         // 下是**同一个旋转矩阵** ⇒ 拟合/门禁比的是矩阵 ⇒ 分支免疫，「两支都试」是恒等操作。
         // 这条判据把这个事实钉死：谁再报「180° 表示分支」，先看是不是选择伪影（血债 ③）。
         let a = crate::pose::Pose::new(0.0, 0.0, 0.0, 30.0, 20.0, -40.0).to_mat4();

@@ -1,4 +1,28 @@
-//! FANUC 位姿口径：`XYZWPR`（位置 mm / 姿态 deg），旋转口径 `R = Rz(W) · Ry(P) · Rx(R)`。
+//! FANUC 位姿口径：`XYZWPR`（位置 mm / 姿态 deg），旋转口径
+//! **`R = Rz(R) · Ry(P) · Rx(W)`**，其中 `W` 绕 **X**、`P` 绕 **Y**、`R` 绕 **Z**。
+//!
+//! ## 2026-12-12 订正（真机 SHOW CURPOS 对拍）：字段名曾与轴反着用
+//!
+//! 本模块此前的文档口径写的是 `R = Rz(W)·Ry(P)·Rx(R)`，即**字段 `w` 存的是绕 Z 的角、
+//! 字段 `r` 存的是绕 X 的角**。数学自洽（`to_mat4`/`from_mat4` 互相逆、单测全绿），
+//! 但**字母与 FANUC 相反** ⇒ 同一组关节角，`rgx kin fk` 打印的 W/R 与控制器
+//! `SHOW CURPOS` 恰好互换（位置全对、P 全对，只有 W/R 对调）。实测（`CR-14iA/L`，
+//! 工位 `RGXCRX01HandlingPRO1`，`docs/k4-cr14-result.md` 那轮的 4 组关节角）：
+//!
+//! | 关节角 | 控制器 W/P/R | 本模块（修前） |
+//! |---|---|---|
+//! | `0,20,20,30,0,30` | 67.204 / −28.024 / 101.170 | 101.170 / −28.024 / 67.204 |
+//!
+//! 判据（不是猜的）：把 FK 的旋转阵 `M` 取出来，只有按
+//! `M = Rz(R_c)·Ry(P_c)·Rx(W_c)`（`R_c/W_c` 是控制器读数）**逐元素**对得上；
+//! 按旧的 `Rz(W_c)·Ry(P_c)·Rx(R_c)` 对不上。另有本仓自己量的控制器侧证据：
+//! 写 `$MNUFRAME` 的 `W:90` 等价于 `Rx(−90)`、`R:90` 等价于 `Rz(−90)`
+//! （`docs/handoff-2026-12-01.md` §2，三组实测）⇒ FANUC 的 `W` 就是绕 X 的角。
+//!
+//! ⇒ 字段含义改为与 FANUC 同名字母一致（`w` = 绕 X、`r` = 绕 Z），所有「按 FANUC
+//! `XYZWPR` 顺序」交换的边界（`kin fk` 打印/JSON、`.ls` 的 `/POS` 读写、`--pose`、
+//! 帧表 JSON）因此**不需要再各自记一次互换**——那正是本仓三次踩同一坑的来源
+//! （`docs/handoff-2026-12-01.md` §3）。
 //!
 //! 金标准（`rgx-golden/v0.1`）只存关节角，TCP 位姿一律由本模块口径换算，避免
 //! 「谁的四元数」一类口径分歧；与 RG 侧 `XYZWPR` 显示/`$SCR_GRP` 读数同口径。
@@ -35,11 +59,11 @@ impl Pose {
         Pose { x, y, z, w, p, r }
     }
 
-    /// 位姿 → 齐次阵。
+    /// 位姿 → 齐次阵：`R = Rz(R)·Ry(P)·Rx(W)`（`w` 绕 X、`p` 绕 Y、`r` 绕 Z）。
     pub fn to_mat4(self) -> Mat4 {
         let rot = mat4_mul(
-            mat4_mul(rot_z(self.w.to_radians()), rot_y(self.p.to_radians())),
-            rot_x(self.r.to_radians()),
+            mat4_mul(rot_z(self.r.to_radians()), rot_y(self.p.to_radians())),
+            rot_x(self.w.to_radians()),
         );
         let mut m = rot;
         m[0][3] = self.x;
@@ -50,45 +74,66 @@ impl Pose {
 
     /// 齐次阵 → 位姿。
     ///
-    /// 姿态口径：`P_WPR ∈ [-90, 90]`；**万向锁（P = ±90°）时约定 `R = 0`、偏航全部记到 `W`**。
-    /// 这是 FANUC `XYZWPR` 在 `|P| ≤ 90` 分支上的标准解，另一个分支（`|P| > 90`）
-    /// 与 RG 显示口径不同，等 S4 采样校准时再定是否要切分支。
+    /// 姿态口径（`R = Rz(R)·Ry(P)·Rx(W)`，`W` 绕 X、`P` 绕 Y、`R` 绕 Z）：
+    /// `P ∈ [-90, 90]`；**万向锁（P = ±90°）时约定 `R = 0`、偏航全部记到 `W`**。
+    /// 这条约定与控制器一致（实测零位：控制器 `W=180 P=−90 R=0`，本模块同样给
+    /// `W=180 P=−90 R=0`）——即在万向锁处报告「Z 角为 0、X 角吃掉合并量」。
     ///
-    /// **11-28 修的真 bug**：万向锁两个分支的符号曾写成一样，导致 **P = −90° 的姿态
-    /// 一律把 W 翻 180°**（M-900iB/330L 零位就是 P = −90 ⇒ J1 转 30° 时我们报
-    /// W=150、真机是 W=−150）。推导：`P = −90°` 时 `m[0][1] = −sin(R+W)`、
-    /// `m[1][1] = cos(R+W)` ⇒ `atan2(−m[0][1], m[1][1]) = R + W`，`R = 0` 时
-    /// **`W = combined`（不取负）**；`P = +90°` 时 `m[0][1] = sin(R−W)` ⇒ `W = −combined`。
+    /// 矩阵（`α = W` 绕 X、`β = P` 绕 Y、`γ = R` 绕 Z）：
+    ///
+    /// ```text
+    /// m[2][0] = -sin β                  ⇒ P = asin(-m[2][0])
+    /// m[1][0] = sin γ cos β, m[0][0] = cos γ cos β ⇒ R = atan2(m[1][0], m[0][0])
+    /// m[2][1] = cos β sin α, m[2][2] = cos β cos α ⇒ W = atan2(m[2][1], m[2][2])
+    /// ```
+    ///
+    /// 万向锁（`cos β = 0`）时 `α` 与 `γ` 只剩一个自由度：
+    ///
+    /// | 分支 | 可观测量 | 约定 `R = 0` 时的 `W` |
+    /// |---|---|---|
+    /// | `P = +90°` | `α − γ = atan2(m[0][1], m[1][1])` | `W = α − γ` |
+    /// | `P = −90°` | `α + γ = atan2(−m[0][1], m[1][1])` | `W = α + γ` |
+    ///
+    /// **11-28 修的真 bug**（当年字段名还是老的、`w` 是 Z 角）：万向锁两个分支的符号
+    /// 曾写成一样，导致 **P = −90° 的姿态一律把 Z 角翻 180°**（M-900iB/330L 零位就是
+    /// P = −90 ⇒ J1 转 30° 时我们报 W=150、真机是 W=−150）。符号分开这一步照旧，
+    /// 只是「合并量记到哪个字母」随 2026-12-12 的字母订正一起换成了 `W`（绕 X）。
     pub fn from_mat4(m: &Mat4) -> Pose {
         let sin_p = (-m[2][0]).clamp(-1.0, 1.0);
         let p = sin_p.asin();
         let cos_p = (1.0 - sin_p * sin_p).max(0.0).sqrt();
         let (w, r) = if cos_p < 1e-9 {
-            // 万向锁（P = ±90°）：W 与 R 只剩一个自由度，口径约定 R = 0、全部记到 W 上。
+            // 万向锁（P = ±90°）：W 与 R 只剩一个自由度，口径约定 R = 0（Z 角）、
+            // 合并量全部记到 W（绕 X）。
             let combined = if sin_p > 0.0 {
-                // P = +90°：m[0][1] = sin(R - W)，m[1][1] = cos(R - W) ⇒ (R - W)
+                // P = +90°：m[0][1] = sin(W − R)，m[1][1] = cos(W − R) ⇒ (W − R)
                 m[0][1].atan2(m[1][1])
             } else {
-                // P = -90°：m[0][1] = -sin(R + W)，m[1][1] = cos(R + W) ⇒ (R + W)
+                // P = -90°：m[0][1] = -sin(W + R)，m[1][1] = cos(W + R) ⇒ (W + R)
                 (-m[0][1]).atan2(m[1][1])
             };
-            if sin_p > 0.0 {
-                (-combined, 0.0)
-            } else {
-                (combined, 0.0)
-            }
+            (combined, 0.0)
         } else {
-            (m[1][0].atan2(m[0][0]), m[2][1].atan2(m[2][2]))
+            (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
         };
+        // `snap_zero` 只做一件事：把浮点残差（如 `-6.2e-15`，真值 0）收成 `0.0`，
+        // 免得 `rgx kin fk` 打出 `W=-0.000` 而控制器 `SHOW CURPOS` 打的是 `0.000`
+        // —— 对拍/人眼比对时会多一层噪声。阈值 1e-12（角度 deg / 位置 mm）远低于
+        // 任何物理意义，不影响数值结论。
         Pose::new(
-            m[0][3],
-            m[1][3],
-            m[2][3],
-            crate::normalize_deg(w.to_degrees()),
-            p.to_degrees(),
-            crate::normalize_deg(r.to_degrees()),
+            snap_zero(m[0][3]),
+            snap_zero(m[1][3]),
+            snap_zero(m[2][3]),
+            snap_zero(crate::normalize_deg(w.to_degrees())),
+            snap_zero(p.to_degrees()),
+            snap_zero(crate::normalize_deg(r.to_degrees())),
         )
     }
+}
+
+/// 浮点残差收成 0（`|v| < 1e-12`）；其余原样返回。
+fn snap_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
 }
 
 /// 单位阵。
@@ -200,8 +245,7 @@ pub fn rotation_angle_deg_mat(a: &Mat4, b: &Mat4) -> f64 {
 /// 姿态的**规范表示**：`P ∈ [-90°, 90°]`；万向锁（`P = ±90°`）时 `R = 0`、偏航全记到 `W`。
 ///
 /// 为什么要有它（2026-12-01，pair 姿 180° 翻转那条待裁决项）：
-/// **同一条旋转有无穷多组 `WPR`** —— 标准等价分支是 `(W+180, 180−P, R+180)`
-/// （本机数值验证：任何姿态下两者矩阵差 **0.000°**）。数据里落在哪个分支，取决于
+/// **同一条旋转有无穷多组 `WPR`** —— 标准等价分支是 `(W+180, 180−P, R+180)`/// （本机数值验证：任何姿态下两者矩阵差 **0.000°**）。数据里落在哪个分支，取决于
 /// 采集/导出/读回路径（`.va` 块的 `W:`/`R:` 本来就与轴序相反），**不是几何误差**。
 pub fn canonical_wpr(p: &Pose) -> Pose {
     Pose::from_mat4(&p.to_mat4())
@@ -247,9 +291,9 @@ pub fn is_wpr_branch_alias(a: &Pose, b: &Pose, mat_tol_deg: f64, comp_tol_deg: f
 /// | [`AliasKind::GimbalLock`] | `P = ±90°`（万向锁）⇒ **W 与 R 只通过和（或差）被定下**，两者之间的分配**任意**（连续自由度） | **不是误差**，也**不是“数据翻了分支”**；别去查采集/导出 |
 /// | [`AliasKind::WprBranch`] | 离散等价表示 `(W+180, 180−P, R+180)`（同一矩阵、另一支） | 查采集/导出的分支选择 |
 ///
-/// **数学**（仓库口径 `R = Rz(W)·Ry(P)·Rx(R)`）：
-/// `P = −90°` 时 `Ry(−90)·Rx(R) = Rz(R)·Ry(−90)` ⇒ 总旋转 `= Rz(W+R)·Ry(−90)`
-/// ⇒ **只有 `W+R` 可观测**；`P = +90°` 时同理只有 `W−R` 可观测。
+/// **数学**（仓库口径 `R = Rz(R)·Ry(P)·Rx(W)`，`W` 绕 X、`R` 绕 Z）：
+/// `P = −90°` 时 `Ry(−90)·Rx(W) = Rz(W)·Ry(−90)` ⇒ 总旋转 `= Rz(R+W)·Ry(−90)`
+/// ⇒ **只有 `R+W` 可观测**；`P = +90°` 时同理只有 `R−W` 可观测。
 ///
 /// **实测（330L，1226 独立到位点，def 链）**：65 行「矩阵一致但分量差大」的行
 /// **全部**落在 `|P| = 90.00°`，且 **65/65** 满足 `W+R` 守恒 ⇒ **没有一行**是离散分支。
@@ -458,14 +502,97 @@ mod tests {
 
     #[test]
     fn wpr_composes_as_z_then_y_then_x() {
-        // R = Rz(W)·Ry(P)·Rx(R)：单独一个 R 旋转不能带动 X 轴的 W 分量。
+        // R = Rz(R)·Ry(P)·Rx(W)：单独一个 R（绕 Z）旋转不能带动 X 轴的 W 分量。
         let only_r = Pose::new(0.0, 0.0, 0.0, 0.0, 0.0, 90.0).to_mat4();
-        assert!(close(only_r[0][0], 1.0, 1e-12));
-        assert!(close(only_r[1][0], 0.0, 1e-12));
+        assert!(close(only_r[0][0], 0.0, 1e-12));
+        assert!(close(only_r[1][0], 1.0, 1e-12));
 
         let only_w = Pose::new(0.0, 0.0, 0.0, 90.0, 0.0, 0.0).to_mat4();
-        assert!(close(only_w[0][0], 0.0, 1e-12));
-        assert!(close(only_w[1][0], 1.0, 1e-12));
+        assert!(close(only_w[0][0], 1.0, 1e-12));
+        assert!(close(only_w[1][0], 0.0, 1e-12));
+    }
+
+    /// **字母与轴绑定**（2026-12-12 控制器对拍后钉死）：`W` 绕 X、`P` 绕 Y、`R` 绕 Z。
+    ///
+    /// 这一条是旧的「标签互换」缺陷的钉子：单轴旋转只有绑对了轴，被转动的那根轴
+    /// 方向上的单位向量才会落回 `Ry`/`Rx` 的标准位置；若把 `w` 与 `r` 换回去，
+    /// 下面的第一组断言立刻红。
+    #[test]
+    fn the_letters_bind_to_the_fanuc_axes() {
+        // W = 90° 绕 X：Y→Z（第一列 (1,0,0) 不动，第二列 (0,0,1)）
+        let only_w = Pose::new(0.0, 0.0, 0.0, 90.0, 0.0, 0.0).to_mat4();
+        assert!(close(only_w[0][0], 1.0, 1e-12));
+        assert!(close(only_w[0][1], 0.0, 1e-12));
+        assert!(close(only_w[1][1], 0.0, 1e-12));
+        assert!(close(only_w[2][1], 1.0, 1e-12));
+        assert!(close(only_w[2][2], 0.0, 1e-12));
+        // P = 90° 绕 Y：Z→X（第二行不动）
+        let only_p = Pose::new(0.0, 0.0, 0.0, 0.0, 90.0, 0.0).to_mat4();
+        assert!(close(only_p[1][1], 1.0, 1e-12));
+        assert!(close(only_p[2][0], -1.0, 1e-12));
+        assert!(close(only_p[0][2], 1.0, 1e-12));
+        // R = 90° 绕 Z：X→Y（第三行/列不动）
+        let only_r = Pose::new(0.0, 0.0, 0.0, 0.0, 0.0, 90.0).to_mat4();
+        assert!(close(only_r[2][2], 1.0, 1e-12));
+        assert!(close(only_r[0][0], 0.0, 1e-12));
+        assert!(close(only_r[1][0], 1.0, 1e-12));
+    }
+
+    /// **反组矩阵 == `to_mat4`**（纯数学版，不需要机器人库）：
+    /// `Rz(R)·Ry(P)·Rx(W)` 逐元素等于 `Pose::to_mat4()`。
+    ///
+    /// 数值取自 2026-12-12 真机（`CR-14iA/L`，工位 `RGXCRX01HandlingPRO1`）控制器
+    /// `SHOW CURPOS` 的四组读数 —— 也就是修复前被我们**打印成 W/R 互换**的那四组。
+    /// 这条同时钉住「字母 ↔ 轴」与「反组一致」两件事；与
+    /// `tests/robot_library.rs::cr14ia_wpr_matches_the_controller_show_curpos`
+    /// （带 FK 的整链版）互补。
+    #[test]
+    fn the_wpr_letters_rebuild_the_same_rotation() {
+        // (控制器 W, P, R)
+        let cases = [
+            (67.204, -28.024, 101.170),
+            (0.0, -65.0, -165.0),
+            (77.791, -64.697, 169.012),
+            (0.0, -45.0, 180.0),
+        ];
+        for (w, p, r) in cases {
+            let pose = Pose::new(0.0, 0.0, 0.0, w, p, r);
+            let rebuilt = mat4_mul(
+                mat4_mul(rot_z(r.to_radians()), rot_y(p.to_radians())),
+                rot_x(w.to_radians()),
+            );
+            let got = pose.to_mat4();
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        close(got[i][j], rebuilt[i][j], 1e-12),
+                        "({w},{p},{r}) 反组矩阵 [{i}][{j}]: {:+.15} vs {:+.15}",
+                        got[i][j],
+                        rebuilt[i][j]
+                    );
+                }
+            }
+            // 分解回同一组字母（无万向锁时逐位相同）
+            let back = Pose::from_mat4(&rebuilt);
+            assert!(close(back.w, w, 1e-9), "({w},{p},{r}) -> {back:?}");
+            assert!(close(back.p, p, 1e-9), "({w},{p},{r}) -> {back:?}");
+            assert!(close(back.r, r, 1e-9), "({w},{p},{r}) -> {back:?}");
+        }
+        // 反向判据：把 W/R 换回去（旧缺陷的写法）必须**对不上**，否则本测试没在测这件事
+        let (w, p, r) = cases[0];
+        let swapped = mat4_mul(
+            mat4_mul(rot_z(w.to_radians()), rot_y(p.to_radians())),
+            rot_x(r.to_radians()),
+        );
+        let a = Pose::new(0.0, 0.0, 0.0, w, p, r).to_mat4();
+        let max_delta = (0..3)
+            .flat_map(|i| (0..3).map(move |j| (i, j)))
+            .map(|(i, j)| (a[i][j] - swapped[i][j]).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_delta > 0.1,
+            "旧写法（Rz(W)·Ry(P)·Rx(R)）若也能复现同一阵，本测试就失去意义：{max_delta}"
+        );
     }
 
     #[test]

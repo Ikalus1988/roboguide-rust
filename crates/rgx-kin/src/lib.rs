@@ -6,7 +6,7 @@
 //!
 //! ## 结构
 //!
-//! - [`pose`] 位姿口径（FANUC `XYZWPR`，`R = Rz(W)·Ry(P)·Rx(R)`）↔ 4×4 齐次阵；
+//! - [`pose`] 位姿口径（FANUC `XYZWPR`，`R = Rz(R)·Ry(P)·Rx(W)`，`W` 绕 X、`R` 绕 Z）↔ 4×4 齐次阵；
 //! - [`model`] ROBOGUIDE 机器人定义（`*-3d.def`）→ 连杆链。真源在 ROBOGUIDE 安装
 //!   目录（`RGX_ROBOT_LIB` 可覆盖），属厂商数据 ⇒ **不入库**（数据政策）；
 //! - [`fk`] 链式正运动学。合成顺序与轴口径尚未经 ROBOGUIDE 采样校准，

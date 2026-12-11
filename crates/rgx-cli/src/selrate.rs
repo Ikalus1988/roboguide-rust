@@ -252,11 +252,12 @@ struct Opts {
     /// （FK 在起点位姿上当然对得上 ⇒ 白送过门）⇒ 门禁就名不副实了。
     /// ⇒ 批量对拍必须带这个开关 ⇒ 门禁分母 = **真正采到的独立点**。
     require_arrived: bool,
-    /// 采样 `xyzwpr_f2` 的后三个分量是不是 **(R, P, W)**（S4 回读的真口径）。
+    /// 采样 `xyzwpr_f2` 的后三个分量是不是 **(R, P, W)**（首位是绕 Z 的角）。
     ///
-    /// 回读对象给的是 `[X, Y, Z, R, P, W]`——**W 与 R 互换**。按 `[W, P, R]` 读，
-    /// J3/J5 族的位置-姿态残差会变成 `2×关节角`，看着像「数据不自洽」，其实只是读反了
-    /// （docs/kin-model.md §3.6 有推导与判据）。
+    /// **2026-12-12 字母订正后**：回读对象给的是 `[X, Y, Z, R, P, W]`（这是**仓库旧字母**
+    /// 的描述，旧字母把 `r` 当绕 X、`w` 当绕 Z）；换成 FANUC 同名字母就是标准的
+    /// `[X, Y, Z, W, P, R]` ⇒ **默认按标准序读**（`w_p_r = true` 是反序开关，
+    /// 只在真拿到反序文件时用）。当年选反序是因为字母反着用，现在不用了。
     sample_wpr_rpw: bool,
     json: bool,
 }
@@ -279,7 +280,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         tool: None,
         model_only: false,
         require_arrived: false,
-        sample_wpr_rpw: true,
+        sample_wpr_rpw: false,
         json: false,
     };
     let mut i = 0usize;
@@ -1157,8 +1158,9 @@ fn load_samples(
                 lineno + 1
             )
         })?;
-        // `xyzwpr_f2` = [X, Y, Z, R, P, W]（S4 回读真口径：W 与 R 互换）。
-        // 仓库口径是 R = Rz(W)·Ry(P)·Rx(R) ⇒ 后三个分量要按 (W, P, R) 取。
+        // `xyzwpr_f2` = `[X, Y, Z, W, P, R]`（标准 FANUC 字母序；旧字母把它写成
+        // `[X, Y, Z, R, P, W]`，因为旧字母的 `r` 是绕 X、`w` 是绕 Z）。
+        // `Pose` 现在同为 FANUC 字母（`R = Rz(R)·Ry(P)·Rx(W)`）⇒ 标准序直取 3/4/5。
         let target = v.get("xyzwpr_f2").and_then(|x| x.as_array()).and_then(|a| {
             if a.len() == 6 {
                 let n: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).collect();

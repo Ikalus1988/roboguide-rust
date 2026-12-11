@@ -42,7 +42,9 @@ fn reach_json(poses: &str) -> (i32, serde_json::Value, String) {
 
 #[test]
 fn limits_file_with_json_keeps_stdout_pure() {
-    let (code, v, stderr) = reach_json("500,0,400,180,0,0");
+    // 位姿按 FANUC 字母给：`500,0,400,0,0,180` = 绕 Z 翻 180（2026-12-12 前写成
+    // `...,180,0,0`，因为旧代码把 `w` 当绕 Z 的角）。同一条物理位姿，只是字母正过来。
+    let (code, v, stderr) = reach_json("500,0,400,0,0,180");
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(
         stderr.contains("limits:"),
