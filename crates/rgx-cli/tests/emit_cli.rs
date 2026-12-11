@@ -395,3 +395,81 @@ fn mcp_stdio_lists_emit_ls_and_the_other_two() {
         assert!(names.contains(&want), "缺 {want}: {names:?}");
     }
 }
+
+/// `/POS` 的 W/P/R **字母序**：`moves.json` 的 `w/p/r` 必须原样落到 `/POS` 的
+/// 第 4/5/6 个数字，且标签顺序是 `W → P → R`（2026-12-11 需求 v24）。
+///
+/// 为什么单列一条：这条链路的**语义**全在「哪个字母是哪个轴」上，而 v22 的根因
+/// 正是 `Pose` 的 `w` 存了绕 Z 的角。当时 `emit` 没改代码就"对了"，因为
+/// `pose6()` 一直按 `[x,y,z,w,p,r]` 写；但那只是**碰巧**——没人钉住它，
+/// 下一次谁把 `Pose` 字段或 `pose6()` 改一处，`.ls` 就会静默写出另一个姿态。
+/// 取 W/P/R 三值互不相同、且 P 不在 ±90（避开万向锁的等价表示），
+/// 这样任何一次字母对调或顺序打乱都会立刻红。
+#[test]
+fn cartesian_pos_writes_wpr_in_fanuc_letter_order() {
+    let dir = tmp_dir("wpr_order");
+    let input = dir.join("moves_wpr.json");
+    let out = dir.join("RGXDEMO01.ls"); // --out 必须与 --name 同名
+    // W=30（绕 X）、P=20（绕 Y）、R=10（绕 Z）：三个都非零且互不相等。
+    std::fs::write(
+        &input,
+        r#"{"moves":[{"kind":"L",
+             "from":{"x":500.0,"y":100.0,"z":400.0,"w":30.0,"p":20.0,"r":10.0},
+             "to":{"x":600.0,"y":100.0,"z":400.0,"w":30.0,"p":20.0,"r":10.0},
+             "mm_per_s":200.0,"term":"FINE"}]}"#,
+    )
+    .expect("write moves");
+
+    let (code, stdout, stderr) =
+        emit_ok_into(input.to_str().expect("utf8"), out.to_str().expect("utf8"));
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let text = std::fs::read_to_string(&out).expect("read .ls");
+    let pos = text.split("/POS").nth(1).expect("/POS");
+    let block = pos
+        .split("P[1]{")
+        .nth(1)
+        .expect("P[1]")
+        .split("};")
+        .next()
+        .expect("block");
+
+    // ① 标签顺序：X → Y → Z → W → P → R 在文本里必须递增出现。
+    let mut cursor = 0usize;
+    for label in ["X =", "Y =", "Z =", "W =", "P =", "R ="] {
+        let at = block[cursor..]
+            .find(label)
+            .unwrap_or_else(|| panic!("缺 {label} 或顺序不对：{block}"));
+        cursor += at + label.len();
+    }
+
+    // ② 标签 → 数值：w/p/r 必须落在自己的字母上（不是互换后的位置）。
+    let value_of = |label: &str| -> f64 {
+        let after = block
+            .split(label)
+            .nth(1)
+            .unwrap_or_else(|| panic!("缺 {label}：{block}"));
+        after
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("{label} 后面不是数字：{after}"))
+    };
+    assert!((value_of("X =") - 500.0).abs() < 1e-6, "{block}");
+    assert!((value_of("Y =") - 100.0).abs() < 1e-6, "{block}");
+    assert!((value_of("Z =") - 400.0).abs() < 1e-6, "{block}");
+    assert!(
+        (value_of("W =") - 30.0).abs() < 1e-6,
+        "W 必须是绕 X 的那个角：{block}"
+    );
+    assert!((value_of("P =") - 20.0).abs() < 1e-6, "{block}");
+    assert!(
+        (value_of("R =") - 10.0).abs() < 1e-6,
+        "R 必须是绕 Z 的那个角：{block}"
+    );
+
+    // ③ 读回来也必须一致（读面与写面同一口径，不靠人眼）。
+    let (code, stdout, stderr) = rgx(&["compat", "ls", out.to_str().expect("utf8"), "--json"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("compat json");
+    assert_eq!(v["loadable"], serde_json::json!(true), "{v}");
+}

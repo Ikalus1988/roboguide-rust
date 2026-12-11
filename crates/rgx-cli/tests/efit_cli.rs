@@ -234,9 +234,12 @@ fn diagnose_prints_attribution_even_when_the_fit_passes() {
     for (i, j) in js.iter().enumerate() {
         let chain = model.forward(j).expect("equiv forward");
         let p = rgx_kin::pose::Pose::from_mat4(&chain.tcp);
+        // 2026-12-11 字母订正：`xyzwpr_f2` 就是标准序 `[X,Y,Z,W,P,R]`。
+        // 以前这里写成 `p.r, p.p, p.w`（旧字母的反序），靠 efit 的「两种读法都试」
+        // 才过 ⇒ 测的其实是反序回退分支，默认路径反而没人钉。
         lines.push_str(&format!(
             "{{\"id\":\"d{i}\",\"j_deg\":{j:?},\"xyzwpr_f2\":[{},{},{},{},{},{}]}}\n",
-            p.x, p.y, p.z, p.r, p.p, p.w
+            p.x, p.y, p.z, p.w, p.p, p.r
         ));
     }
     let samples = dir.join("samples.jsonl");
@@ -255,6 +258,11 @@ fn diagnose_prints_attribution_even_when_the_fit_passes() {
         assert_eq!(
             code, 0,
             "自洽采样必过门（这是夹具前提，不是被测契约）：\n{text}"
+        );
+        // 标准序的文件必须被认成标准序（否则就是默认读法又反了）。
+        assert!(
+            text.contains("chosen WPR order: w-p-r"),
+            "标准序 `[X,Y,Z,W,P,R]` 的采样必须选 `w-p-r`：\n{text}"
         );
         for needle in ["按单轴族", "按 J3 区段", "位置残差分位", "最差"] {
             assert!(
