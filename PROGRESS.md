@@ -219,3 +219,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 
 ## 进度时间线
 - 2026-12-11 12:44: 2026-12-11 收口：规则10→12（真机 ASBN-031）、现建 CR-14iA/L 工位做 K4、WPR 字母按 FANUC 归位（需求 v22/v23，PR #47/#48）；待补 G3.1① 金标准差分
+- 2026-12-11 13:20: 2026-12-11 晚场：G3.1① 补跑闭合（1226/1226，比基线更紧）+ WPR 口径残留清扫（rgx-geom + 5 份脚本副本 + 3 处文档，收成 rg_pose 唯一实现）+ 新判据 test_wpr_convention.py（需求 v24）
