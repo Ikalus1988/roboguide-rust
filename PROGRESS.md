@@ -218,4 +218,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
   ⇒ 那道门等于一直空转（2026-12-01 修了两条 zero-pose 断言，全库失败 114 → 1）
 
 ## 进度时间线
-- 2026-12-10 01:10: P0 收口：P350iA_45 假不可达归因订正（def 自闭合 <UnitLink/>，非单边差分雅可比）+ 全库 117/1/38；rgx mcp 补 compat_ls/diff_rg（12 工具、序列化单一真源共享函数）；规则 1-10 变异测试 10/10；外部借鉴评估落卷；PR #42 squash b917220 入 main
+- 2026-12-11 12:44: 2026-12-11 收口：规则10→12（真机 ASBN-031）、现建 CR-14iA/L 工位做 K4、WPR 字母按 FANUC 归位（需求 v22/v23，PR #47/#48）；待补 G3.1① 金标准差分
