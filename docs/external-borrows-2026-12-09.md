@@ -94,7 +94,7 @@
 
 ### 3.3 CRX offset-wrist 可执行检查项（5 条）
 
-> **2026-12-09 落地状态**：**K1/K2/K3 已完成并实测**（`14d0e25`，Lead 独立复跑）：真库 `d_wrist` = `R2000iC_210F` 1.1e-13mm / `M-900iB_330L` 1.5e-13mm ⇒ `SphericalWrist`；`CRX-5iA` 130 / `CRX-10iA` 150 / `CRX-10iA_L` 150 / `CRX-20iA_L` 150 / `CRX-25iA` 185 mm ⇒ `OffsetWrist`；同一 `J5=0°` 下球腕报 `[WristPoleZero]`、CRX 报 `[]`；8 机型冒烟全 `PASS`、全库仍 `117/1/38`。**K4 仍待 RG 真值**（要占工位），**K5 是未来解析 IK 的 PR 门禁**（现在还没有解析 IK 入口）。
+> **2026-12-09 落地状态**：**K1/K2/K3 已完成并实测**（`14d0e25`，Lead 独立复跑）：真库 `d_wrist` = `R2000iC_210F` 1.1e-13mm / `M-900iB_330L` 1.5e-13mm ⇒ `SphericalWrist`；`CRX-5iA` 130 / `CRX-10iA` 150 / `CRX-10iA_L` 150 / `CRX-20iA_L` 150 / `CRX-25iA` 185 mm ⇒ `OffsetWrist`；同一 `J5=0°` 下球腕报 `[WristPoleZero]`、CRX 报 `[]`；8 机型冒烟全 `PASS`、全库仍 `117/1/38`。**K4 已实测（2026-12-11，[`docs/k4-cr14-result.md`](k4-cr14-result.md)）**：新建 `CR-14iA/L` 工位，三个姿态（含 J2 曲柄）与 `rgx kin fk` 逐位相同，**K5 是未来解析 IK 的 PR 门禁**（现在还没有解析 IK 入口）。
 
 | 编号 | 检查项（具体动作） | 运行条件 | 判据（PASS / FAIL 机器条件） |
 |---|---|---|---|
