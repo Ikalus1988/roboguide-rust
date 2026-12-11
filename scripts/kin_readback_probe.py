@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rgx_com  # noqa: E402  COM 入口唯一（ADR-001/ADR-005）
+from rg_pose import wpr_to_matrix  # noqa: E402  口径唯一实现
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -87,19 +88,12 @@ def plan() -> int:
 # ---------- 数学 ----------
 
 def _rot(wpr):
-    """FANUC XYZWPR -> 3x3，R = Rz(W)·Ry(P)·Rx(R)。"""
-    w, p, r = (math.radians(v) for v in wpr)
-    cw, sw = math.cos(w), math.sin(w)
-    cp, sp = math.cos(p), math.sin(p)
-    cr, sr = math.cos(r), math.sin(r)
-    rz = [[cw, -sw, 0.0], [sw, cw, 0.0], [0.0, 0.0, 1.0]]
-    ry = [[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]]
-    rx = [[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]]
+    """FANUC XYZWPR -> 3x3，`R = Rz(R)·Ry(P)·Rx(W)`（口径唯一实现在 `rg_pose`）。
 
-    def mul(a, b):
-        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-
-    return mul(mul(rz, ry), rx)
+    **2026-12-11 订正**：此前写成 `Rz(W)·Ry(P)·Rx(R)`（把 `W` 当 Z 角），与
+    `rgx-kin::pose` 同一处标签缺陷；回读数组本身就是标准 `[X,Y,Z,W,P,R]`。
+    """
+    return wpr_to_matrix(*wpr)
 
 
 def _mat_to_list(m):

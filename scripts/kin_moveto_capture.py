@@ -10,7 +10,7 @@
 - IJoint.SetItem 是 (JointNum:int, value:double)；写未初始化的位置会报
   "Position not reachable" ⇒ 必须先 Record() 初始化。
 - 回读口径与 kin_calib_sample 一致：Formats(9)=关节、Formats(2)=XYZWPR
-  （数组序 [X,Y,Z,W_attr,P,R_attr]，selrate 按 r-p-w 读；见 rg_pose.py）。
+  （数组就是 FANUC 标准序 `[X,Y,Z,W,P,R]`，`selrate` 默认按 `w-p-r` 读；见 rg_pose.py）。
 
 用法:
   python scripts/kin_moveto_capture.py --poses <index.jsonl> --out <jsonl> [--max N] [--settle 2.0]

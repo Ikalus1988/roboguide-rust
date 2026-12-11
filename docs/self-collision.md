@@ -53,7 +53,7 @@ rgx selfcheck <program.ls|moves.json> --model <M> --robot-mesh <rig.json> \
   | 字段 | 含义 |
   |---|---|
   | `scale` | 等比例（导出件常是米制，`0.001` 转 mm） |
-  | `wpr_deg` | FANUC `XYZWPR` 口径旋转 `Rz(W)·Ry(P)·Rx(R)`，导出件的 −90° 轴系翻转直接写 `[0,-90,0]` |
+  | `wpr_deg` | FANUC `XYZWPR` 口径旋转 `R = Rz(R)·Ry(P)·Rx(W)`（`W` 绕 X、`R` 绕 Z），导出件的 −90° 轴系翻转直接写 `[0,-90,0]`（只动 `P`，新旧写法同矩阵） |
   | `translate` | 平移（mm） |
 
 ## 5. 判据现状

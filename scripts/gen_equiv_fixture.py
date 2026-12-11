@@ -15,7 +15,11 @@ CLI 测试会拿旧口径的数据判新口径的模型 ⇒ 假失败。
 """
 import json
 import math
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rg_pose import matrix_to_wpr as canonical_matrix_to_wpr  # noqa: E402  口径唯一实现
 
 MODEL = {
     "name": "SYNTH equivalent arm",
@@ -129,20 +133,13 @@ def forward(j):
 
 
 def matrix_to_wpr(m):
-    """矩阵 → (W, P, R)（与 `rgx_kin::pose::Pose::from_mat4` 同口径：
-    |P| ≤ 90；万向锁（P = ±90）时 R = 0、偏航全记到 W）。"""
-    sin_p = max(-1.0, min(1.0, -m[2][0]))
-    p = math.asin(sin_p)
-    cos_p = math.sqrt(max(0.0, 1.0 - sin_p * sin_p))
-    if cos_p < 1e-9:
-        combined = (math.atan2(m[0][1], m[1][1]) if sin_p > 0
-                    else math.atan2(-m[0][1], m[1][1]))
-        w = -combined if sin_p > 0 else combined
-        r = 0.0
-    else:
-        w = math.atan2(m[1][0], m[0][0])
-        r = math.atan2(m[2][1], m[2][2])
-    return math.degrees(w), math.degrees(p), math.degrees(r)
+    """矩阵 → (W, P, R)（口径唯一实现在 `rg_pose.matrix_to_wpr`）。
+
+    **2026-12-11 字母订正**：旧版本地把 **Z 角** 叫 `w`、**X 角** 叫 `r`，然后往
+    夹具里写 `[.., r, p, w]` —— 两个错位正好抵消，输出碰巧是标准序。现在两边
+    都正过来（`(W,P,R)` 直取），**夹具字节一个不变**（`--check` 可验）。
+    """
+    return canonical_matrix_to_wpr(m)
 
 
 def main() -> int:
@@ -154,13 +151,13 @@ def main() -> int:
         rows.append({
             "id": pid,
             "j_deg": list(j),
-            "xyzwpr_f2": [pos[0], pos[1], pos[2], r, p, w],
+            "xyzwpr_f2": [pos[0], pos[1], pos[2], w, p, r],
             "cfg": cfg,
             "arrived": True,
         })
-    out.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
-    )
+    # `newline=""` + 手写 `\n`：Windows 上也不会把行尾翻成 CRLF（.gitattributes 锁 LF）
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        fh.write("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
     print(f"wrote {len(rows)} rows -> {out}")
     return 0
 

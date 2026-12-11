@@ -200,6 +200,12 @@ jobs:
           echo "--- motion lease gate (blocks before touching the controller) ---"
           python scripts/test_channel_lease.py
 
+          # WPR 口径（2026-12-11）：`Pose` 的 W/R 字母曾与 FANUC 反着用，那个写错的式子
+          # `Rz(W)·Ry(P)·Rx(R)` 被抄进了 5 个脚本；根因在 Rust 侧修掉后必须有判据钉住脚本侧，
+          # 否则下一次「顺手再修一下」会改出一半对一半错。纯离线（纯数学 + 夹具复现）。
+          echo "--- WPR convention (scripts mirror the Rust one) ---"
+          python scripts/test_wpr_convention.py
+
           echo "gate scripts smoke OK"
 
   # macOS 可移植性锁（2026-12-02 移植战役）：防止后续合入的代码再次引入

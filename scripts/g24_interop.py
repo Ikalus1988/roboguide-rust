@@ -5,7 +5,8 @@
 ≤0.5mm / 0.1°**。本工具管判定层：按 Name 匹配帧，逐帧算
 位置差（欧氏，mm）+ 姿态差（测地角，度），超门即 FAIL（逐帧报告，不平均稀释）。
 
-口径：XYZWPR → R = Rz(W)·Ry(P)·Rx(R)（与 rgx-kin::pose / g31_diff.py 同款）。
+口径：XYZWPR → `R = Rz(R)·Ry(P)·Rx(W)`（`W` 绕 X、`R` 绕 Z；与 `rgx-kin::pose /
+rg_pose.wpr_to_matrix` 同款，不再自带一份公式）。
 
 用法：
   python scripts/g24_interop.py <ours.json> <rg.json> [--gate-mm 0.5] [--gate-deg 0.1] [--json out.jsonl]
@@ -15,21 +16,15 @@ import argparse
 import json
 import math
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rg_pose import wpr_to_matrix  # noqa: E402  口径唯一实现
 
 
 def rot(wpr):
-    w, p, r = (math.radians(v) for v in wpr)
-    cw, sw = math.cos(w), math.sin(w)
-    cp, sp = math.cos(p), math.sin(p)
-    cr, sr = math.cos(r), math.sin(r)
-    rz = [[cw, -sw, 0.0], [sw, cw, 0.0], [0.0, 0.0, 1.0]]
-    ry = [[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]]
-    rx = [[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]]
-
-    def mul(a, b):
-        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-
-    return mul(mul(rz, ry), rx)
+    """`(w, p, r)` → 3×3（口径唯一实现在 `rg_pose.wpr_to_matrix`）。"""
+    return wpr_to_matrix(*wpr)
 
 
 def geodesic_deg(wpr_a, wpr_b):

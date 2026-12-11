@@ -5,8 +5,8 @@
 口径：
 - FK 输出 = 法兰在基座假定（帧上下文 COM/RPC 读通道全堵，几何反证定案，
   handoff §四；**先跑零位锚点** FK(零位) vs 实测——不合则报 offset 矢量）。
-- 姿态比较走旋转矩阵测地角（FANUC 约定 R = Rz(W)·Ry(P)·Rx(R)，与
-  rgx-kin pose 模块同口径），不吃 WPR 数值差（分支翻转会误报）。
+- 姿态比较走旋转矩阵测地角（FANUC 约定 `R = Rz(R)·Ry(P)·Rx(W)`，即 `W` 绕 X、
+  `R` 绕 Z，与 `rgx-kin pose` 模块同口径），不吃 WPR 数值差（分支翻转会误报）。
 - 读数侧 Config 串 FK 不输出，只列不比。
 
 用法：
@@ -20,6 +20,7 @@ import sys as _sys
 from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 from rgx_paths import corpus, corpus_dir  # noqa: E402
+from rg_pose import wpr_to_matrix  # noqa: E402  口径唯一实现
 import argparse
 import json
 import math
@@ -35,20 +36,8 @@ ORI_GATE_DEG = 0.01
 
 
 def wpr_to_R(w_deg: float, p_deg: float, r_deg: float) -> list[list[float]]:
-    """FANUC XYZWPR 姿态 → 旋转矩阵，R = Rz(W)·Ry(P)·Rx(R)（rgx-kin pose 同口径）。"""
-    w, p, r = (math.radians(v) for v in (w_deg, p_deg, r_deg))
-    cw, sw = math.cos(w), math.sin(w)
-    cp, sp = math.cos(p), math.sin(p)
-    cr, sr = math.cos(r), math.sin(r)
-    rz = [[cw, -sw, 0], [sw, cw, 0], [0, 0, 1]]
-    ry = [[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]
-    rx = [[1, 0, 0], [0, cr, -sr], [0, sr, cr]]
-
-    def mmul(a, b):
-        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
-                for i in range(3)]
-
-    return mmul(mmul(rz, ry), rx)
+    """FANUC XYZWPR 姿态 → 旋转矩阵（口径唯一实现在 `rg_pose.wpr_to_matrix`）。"""
+    return wpr_to_matrix(w_deg, p_deg, r_deg)
 
 
 def geodesic_deg(r1: list[list[float]], r2: list[list[float]]) -> float:
@@ -79,8 +68,12 @@ def run_fk(bin_path: Path, model: str, j: list[float]) -> dict | None:
 
 
 def _pose_of(pose6) -> dict:
-    """S4 回读 `[X, Y, Z, R, P, W]` → 仓库口径的 x/y/z/w/p/r 字典。"""
-    x, y, z, r, p, w = pose6[:6]
+    """回读 `[X, Y, Z, W, P, R]` → 仓库口径的 x/y/z/w/p/r 字典。
+
+    2026-12-11 字母订正后：回读数组就是 FANUC 标准序（`W` 在索引 3、`R` 在索引 5），
+    不再互换。
+    """
+    x, y, z, w, p, r = pose6[:6]
     return {"x": x, "y": y, "z": z, "w": w, "p": p, "r": r}
 
 

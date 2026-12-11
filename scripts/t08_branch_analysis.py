@@ -9,13 +9,19 @@
 #
 # 用法：
 #   PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py \
-#       <samples.jsonl> <selrate.json> --rgx <rgx.exe> --model <model.json> [--no-rpw]
+#       <samples.jsonl> <selrate.json> --rgx <rgx.exe> --model <model.json> [--rpw]
 #   （selrate.json = rgx kin selrate --model-only --json 的输出；rows[].branch_alias 标记）
 #   不给 --model 时退化为「矩阵规范 = 规范(实测矩阵)」，万向锁边界行会失真。
+#   `--rpw`：故意按旧的 `(R,P,W)` 顺序读采样（2026-12-11 前 selrate 的默认读法），
+#            只为复现旧结论；现在的默认是标准 `(W,P,R)`，与 `selrate` 一致。
 import json
 import math
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rg_pose import matrix_to_wpr, wpr_to_matrix  # noqa: E402  口径唯一实现
 
 
 def norm180(d):
@@ -23,46 +29,15 @@ def norm180(d):
     return d if d != -180.0 else 180.0
 
 
-def rot_z(w):
-    c, s = math.cos(w), math.sin(w)
-    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
-
-
-def rot_y(p):
-    c, s = math.cos(p), math.sin(p)
-    return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
-
-
-def rot_x(r):
-    c, s = math.cos(r), math.sin(r)
-    return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
-
-
-def mul3(a, b):
-    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-
-
 def wpr_to_mat(w, p, r):
-    """R = Rz(W)·Ry(P)·Rx(R)（仓库口径，度输入）。"""
-    return mul3(mul3(rot_z(math.radians(w)), rot_y(math.radians(p))), rot_x(math.radians(r)))
+    """`R = Rz(R)·Ry(P)·Rx(W)`（口径唯一实现在 `rg_pose.wpr_to_matrix`）。"""
+    return wpr_to_matrix(w, p, r)
 
 
 def mat_to_wpr(m):
-    """Pose::from_mat4 同口径：P∈[-90,90]，万向锁(cos_p<1e-9)时 R=0、偏航记 W。"""
-    sin_p = max(-1.0, min(1.0, -m[2][0]))
-    p = math.asin(sin_p)
-    cos_p = math.sqrt(max(0.0, 1.0 - sin_p * sin_p))
-    if cos_p < 1e-9:
-        if sin_p > 0.0:
-            combined = math.atan2(m[0][1], m[1][1])
-            w, r = -combined, 0.0
-        else:
-            combined = math.atan2(-m[0][1], m[1][1])
-            w, r = combined, 0.0
-    else:
-        w = math.atan2(m[1][0], m[0][0])
-        r = math.atan2(m[2][1], m[2][2])
-    return (norm180(math.degrees(w)), math.degrees(p), norm180(math.degrees(r)))
+    """`Pose::from_mat4` 同口径（万向锁时 `R = 0`、合并量记到 `W`）。"""
+    w, p, r = matrix_to_wpr(m)
+    return (norm180(w), p, norm180(r))
 
 
 def wpr_gap(a, b):
@@ -87,8 +62,9 @@ def classify(meas, canon):
         return "std_flip(W+180,180-P,R+180)"
     # 万向锁 W-R 劈分：P 均在 ±90 附近，且 (W±R) 组合相同（矩阵一致的充要条件）
     if abs(abs(p) - 90.0) <= 0.01 and abs(abs(cp) - 90.0) <= 0.01:
-        comb_m = norm180(w + r) if p < 0 else norm180(r - w)
-        comb_c = norm180(cw + cr) if cp < 0 else norm180(cr - cw)
+        # 口径 R = Rz(R)·Ry(P)·Rx(W)：P=−90 时可观测量是 R+W，P=+90 时是 W−R
+        comb_m = norm180(w + r) if p < 0 else norm180(w - r)
+        comb_c = norm180(cw + cr) if cp < 0 else norm180(cw - cr)
         if abs(norm180(comb_m - comb_c)) <= 0.01:
             return "gimbal_WR_split(P=-90)" if p < 0 else "gimbal_WR_split(P=+90)"
     return "other"
@@ -111,7 +87,7 @@ def main():
         print(__doc__)
         sys.exit(2)
     samples_path, selrate_path = args
-    use_rpw = "--no-rpw" not in opts  # selrate 默认 sample_wpr_rpw=true
+    use_rpw = "--rpw" in opts  # 2026-12-11 起默认读标准 (W,P,R)；--rpw 复现旧读法
     rgx = opts.get("--rgx")
     model = opts.get("--model")
 

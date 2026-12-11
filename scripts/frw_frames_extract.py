@@ -48,7 +48,7 @@ def extract(frw: Path) -> dict:
         "schema": "rgx/g24-frames/v0.1",
         "source_frw": str(frw),
         "source_md5": hashlib.md5(text).hexdigest(),
-        "convention": "FANUC XYZWPR，R = Rz(W)·Ry(P)·Rx(R)；单位 mm/deg",
+        "convention": "FANUC XYZWPR，R = Rz(R)·Ry(P)·Rx(W)（W 绕 X、R 绕 Z）；单位 mm/deg",
         "frames": frames,
     }
 

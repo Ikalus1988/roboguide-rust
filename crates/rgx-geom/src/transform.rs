@@ -58,9 +58,14 @@ impl Transform {
         Ok(tr)
     }
 
-    /// FANUC `XYZWPR` 口径的纯旋转：`R = Rz(W)·Ry(P)·Rx(R)`（与 rgx-kin 位姿同口径）。
+    /// FANUC `XYZWPR` 口径的纯旋转：`R = Rz(R)·Ry(P)·Rx(W)`
+    /// （`W` 绕 **X**、`P` 绕 **Y**、`R` 绕 **Z**，与 `rgx-kin::pose` 同口径）。
     ///
-    /// 导出件常见的「-90° 轴系翻转」用它表达，不必手算矩阵。
+    /// 导出件常见的「-90° 轴系翻转」用它表达，不必手算矩阵；那种翻转只动 `P`
+    /// （`[0,-90,0]`），新旧两种写法给同一个矩阵。
+    ///
+    /// **2026-12-11 订正**：此前实现/文档写的是 `Rz(W)·Ry(P)·Rx(R)`（把 `W` 当 Z 角），
+    /// 与 `rgx-kin::pose` 同一处标签缺陷；真机 `SHOW CURPOS` 对拍后按 FANUC 归位。
     pub fn from_wpr_deg(w_deg: f64, p_deg: f64, r_deg: f64) -> Result<Transform, GeomError> {
         if !(w_deg.is_finite() && p_deg.is_finite() && r_deg.is_finite()) {
             return Err(GeomError::NonFiniteTransform);
@@ -69,28 +74,28 @@ impl Transform {
         let (cw, sw) = (w.cos(), w.sin());
         let (cp, sp) = (p.cos(), p.sin());
         let (cr, sr) = (r.cos(), r.sin());
-        // Rz·Ry
+        // Rz(R)·Ry(P)
         let rz_ry = [
-            [cw * cp, -sw, cw * sp],
-            [sw * cp, cw, sw * sp],
+            [cr * cp, -sr, cr * sp],
+            [sr * cp, cr, sr * sp],
             [-sp, 0.0, cp],
         ];
-        // (Rz·Ry)·Rx
+        // (Rz·Ry)·Rx(W)
         let rotation = [
             [
                 rz_ry[0][0],
-                rz_ry[0][1] * cr + rz_ry[0][2] * sr,
-                -rz_ry[0][1] * sr + rz_ry[0][2] * cr,
+                rz_ry[0][1] * cw + rz_ry[0][2] * sw,
+                -rz_ry[0][1] * sw + rz_ry[0][2] * cw,
             ],
             [
                 rz_ry[1][0],
-                rz_ry[1][1] * cr + rz_ry[1][2] * sr,
-                -rz_ry[1][1] * sr + rz_ry[1][2] * cr,
+                rz_ry[1][1] * cw + rz_ry[1][2] * sw,
+                -rz_ry[1][1] * sw + rz_ry[1][2] * cw,
             ],
             [
                 rz_ry[2][0],
-                rz_ry[2][1] * cr + rz_ry[2][2] * sr,
-                -rz_ry[2][1] * sr + rz_ry[2][2] * cr,
+                rz_ry[2][1] * cw + rz_ry[2][2] * sw,
+                -rz_ry[2][1] * sw + rz_ry[2][2] * cw,
             ],
         ];
         Transform::from_parts(rotation, [0.0; 3])
@@ -213,8 +218,16 @@ mod tests {
 
     #[test]
     fn from_wpr_deg_matches_rz_ry_rx() {
-        // W=90°：把 X 轴转到 Y 轴
+        // W 绕 X：W=90° 把 +Y 转到 +Z（旧写法把 W 当 Z 角，这条会立刻红）
         let t = Transform::from_wpr_deg(90.0, 0.0, 0.0).expect("wpr");
+        let p = t.apply_point([0.0, 1.0, 0.0]);
+        assert!((p[1]).abs() < 1e-12 && (p[2] - 1.0).abs() < 1e-12, "{p:?}");
+        // X 轴在自己轴上不动
+        let p = t.apply_point([1.0, 0.0, 0.0]);
+        assert!((p[0] - 1.0).abs() < 1e-12, "{p:?}");
+
+        // R 绕 Z：R=90° 把 +X 转到 +Y（旧写法把 R 当 X 角，这条会立刻红）
+        let t = Transform::from_wpr_deg(0.0, 0.0, 90.0).expect("wpr");
         let p = t.apply_point([1.0, 0.0, 0.0]);
         assert!((p[0]).abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12, "{p:?}");
 
@@ -237,12 +250,13 @@ mod tests {
 
     #[test]
     fn from_wpr_deg_compose_equals_manual_rotation() {
-        // R = Rz(W)·Ry(P)·Rx(R)：先转 R，再 P，最后 W —— 用点的连续变换验证
+        // R = Rz(R)·Ry(P)·Rx(W)：先转 W（绕 X），再 P（绕 Y），最后 R（绕 Z）
+        // —— 用点的连续变换验证
         let (w, p, r) = (30.0, 20.0, 10.0);
         let combined = Transform::from_wpr_deg(w, p, r).expect("wpr");
-        let rx = Transform::from_axis_angle([1.0, 0.0, 0.0], r.to_radians()).expect("rx");
+        let rx = Transform::from_axis_angle([1.0, 0.0, 0.0], w.to_radians()).expect("rx");
         let ry = Transform::from_axis_angle([0.0, 1.0, 0.0], p.to_radians()).expect("ry");
-        let rz = Transform::from_axis_angle([0.0, 0.0, 1.0], w.to_radians()).expect("rz");
+        let rz = Transform::from_axis_angle([0.0, 0.0, 1.0], r.to_radians()).expect("rz");
         let stepwise = rz.compose(&ry).compose(&rx);
         for p0 in [
             [1.0, 0.0, 0.0],
