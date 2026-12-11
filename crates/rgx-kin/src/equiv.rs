@@ -209,7 +209,7 @@ pub struct EquivModel {
     pub note: Option<String>,
     /// 零位 TCP 位置（基座系 mm）。
     pub tcp_zero: [f64; 3],
-    /// 零位 TCP 姿态（`WPR`，度，仓库口径 `R = Rz(W)·Ry(P)·Rx(R)`）。
+    /// 零位 TCP 姿态（`WPR`，度，FANUC 口径 `R = Rz(R)·Ry(P)·Rx(W)`）。
     pub tcp_zero_wpr: [f64; 3],
     pub j1: AxisJoint,
     pub j2: Parallelogram,

@@ -173,7 +173,8 @@ fn domain_out_rows_leave_the_denominator_and_stay_visible() {
 
 #[test]
 fn reading_the_sample_wpr_in_the_wrong_order_breaks_the_self_check() {
-    // S4 回读的 xyzwpr_f2 是 [X, Y, Z, R, P, W]；按 (W, P, R) 读必然对不上。
+    // 夹具的 `xyzwpr_f2` 是标准 FANUC 序 `[X, Y, Z, W, P, R]`（旧字母叫它「[X,Y,Z,R,P,W]」，
+    // 因为旧字母的 `r` 是绕 X）；按反序 `(R, P, W)` 读必然对不上。
     let (_code, text) = rgx(&[
         "kin",
         "selrate",
@@ -182,7 +183,7 @@ fn reading_the_sample_wpr_in_the_wrong_order_breaks_the_self_check() {
         "--equiv",
         &fx("equiv_synth_model.json"),
         "--sample-wpr",
-        "w-p-r",
+        "r-p-w",
         "--json",
     ]);
     let known = json_int(&text, "model_known").expect("model_known");

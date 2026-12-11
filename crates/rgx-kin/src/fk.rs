@@ -690,10 +690,12 @@ mod tests {
 
     #[test]
     fn tcp_pose_reports_wpr_of_the_chain() {
+        // 平面链只绕 Z 转（J1）：FANUC 口径下绕 Z 的是 `R`（`W` 绕 X、`P` 绕 Y）。
         let chain = forward(&planar_chain(), &[90.0, 0.0]).expect("planar chain must solve");
         let tcp = chain.tcp_pose();
         assert!((tcp.x - 0.0).abs() < 1e-9);
         assert!((tcp.y - 1000.0).abs() < 1e-9);
-        assert!((tcp.w - 90.0).abs() < 1e-9, "{tcp:?}");
+        assert!((tcp.r - 90.0).abs() < 1e-9, "{tcp:?}");
+        assert!(tcp.w.abs() < 1e-9, "{tcp:?}");
     }
 }
