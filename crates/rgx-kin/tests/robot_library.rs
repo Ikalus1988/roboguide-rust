@@ -362,3 +362,133 @@ fn p350ia45_self_closing_linkbase_keeps_j1_and_solves_the_smoke_pose() {
     );
     assert!(best.ori_err_deg <= opts.ori_tol_deg);
 }
+
+/// **W/P/R 与控制器逐位一致**（2026-12-12 P0 缺陷的回归，`CR-14iA/L`）。
+///
+/// 证据来源：Lead 在真 ROBOGUIDE 工位 `RGXCRX01HandlingPRO1`（机器人 `CR-14iA/L`）
+/// 用控制器 `SHOW CURPOS` 读的四组位姿，与 `rgx kin fk` 同一组关节角比对。
+/// 修前：位置全对、`P` 全对，**`W` 与 `R` 互换**（标签把 `w` 当成了绕 Z 的角）。
+/// 修后：`R = Rz(R)·Ry(P)·Rx(W)`（`W` 绕 X、`P` 绕 Y、`R` 绕 Z），与控制器同字母。
+///
+/// 期望值**照抄控制器读数**，不许改（改了就是拿我们自己的输出当金标准）。
+///
+/// 容差口径（2026-12-12 实测修正）：控制器 `SHOW CURPOS` 只显示**三位小数**，
+/// 读数本身带 ±5e-4 的量化误差 ⇒ 与它对拍时的物理下限就是「我们算的 3 位小数 ==
+/// 控制器显示的 3 位小数」（位置、姿态同一条规矩）。在此之上再加一条宽松界
+/// （位置 ≤ 1e-3 mm、姿态 ≤ 1e-3°），保证失败信息能看出差多少。
+/// 想按 1e-6° 对拍，得让 Lead 在控制器侧读**未截断**的内部值，不是这个屏幕字段。
+///
+/// 没有机器人库的机器上跳过（厂商 def 不入库，数据政策）。
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+#[test]
+fn cr14ia_wpr_matches_the_controller_show_curpos() {
+    let Some(dir) = library_dir() else {
+        eprintln!("skip: 没有机器人库（设 RGX_ROBOT_LIB）");
+        return;
+    };
+    let path = dir.join("CR-14iA_L-3d.def");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("skip: 读不到 {}", path.display());
+        return;
+    };
+    let model = parse_robot_def(&text).expect("CR-14iA_L def must parse");
+
+    // (关节角, 控制器 SHOW CURPOS) —— 4 组非对称姿态（零位与 J6=30 在互换下对称，不算证据）
+    let cases: [([f64; 6], [f64; 6]); 4] = [
+        (
+            [0.0, 20.0, 20.0, 30.0, 0.0, 30.0],
+            [658.364, 0.0, 617.364, 67.204, -28.024, 101.170],
+        ),
+        (
+            [15.0, -10.0, 25.0, 0.0, 0.0, 0.0],
+            [397.920, 106.622, 676.345, 0.0, -65.0, -165.0],
+        ),
+        (
+            [30.0, 15.0, -20.0, 60.0, 45.0, -30.0],
+            [524.005, 359.103, 321.479, 77.791, -64.697, 169.012],
+        ),
+        (
+            [0.0, 0.0, 0.0, 0.0, 45.0, 0.0],
+            [526.569, 0.0, 531.569, 0.0, -45.0, 180.0],
+        ),
+    ];
+
+    for (joints, want) in cases {
+        let chain = fk::forward(&model, &joints).expect("fk");
+        let got = chain.tcp_pose();
+        let got = [got.x, got.y, got.z, got.w, got.p, got.r];
+        println!("j={joints:?} -> got={got:?} want={want:?}");
+        for k in 0..3 {
+            assert!(
+                (got[k] - want[k]).abs() <= 1e-3,
+                "j={joints:?} 位置轴 {k}: got {:.6} want {:.3}",
+                got[k],
+                want[k]
+            );
+            // 逐位匹配：3 位小数必须与控制器显示的位数完全一致
+            assert!(
+                (round3(got[k]) - want[k]).abs() <= 1e-9,
+                "j={joints:?} 位置轴 {k}: 3 位小数 {:.3} != 控制器 {:.3}",
+                got[k],
+                want[k]
+            );
+        }
+        // 姿态按 360° 折算后比（±180 是同一个角）
+        for k in 3..6 {
+            let mut d = (got[k] - want[k]) % 360.0;
+            if d > 180.0 {
+                d -= 360.0;
+            }
+            if d < -180.0 {
+                d += 360.0;
+            }
+            assert!(
+                d.abs() <= 1e-3,
+                "j={joints:?} 姿态 {}: got {:.9} want {:.3}（差 {d:.9}°）",
+                ["W", "P", "R"][k - 3],
+                got[k],
+                want[k]
+            );
+            // 逐位匹配：3 位小数必须与控制器显示的位数完全一致
+            let mut dr = (round3(got[k]) - want[k]) % 360.0;
+            if dr > 180.0 {
+                dr -= 360.0;
+            }
+            if dr < -180.0 {
+                dr += 360.0;
+            }
+            assert!(
+                dr.abs() <= 1e-9,
+                "j={joints:?} 姿态 {}: 3 位小数 {:.3} != 控制器 {:.3}",
+                ["W", "P", "R"][k - 3],
+                got[k],
+                want[k]
+            );
+        }
+
+        // 判据 ②：**反组矩阵 == FK 旋转矩阵**（`Rz(R)·Ry(P)·Rx(W)`，逐元素 < 1e-9）。
+        // 这一条钉的是「字母 ↔ 轴」而不是「数字自洽」：若把 W/R 换回去，下面的
+        // `rz_ry_rx` 反组就与原阵对不上。
+        let m = chain.tcp;
+        let rebuilt = pose::mat4_mul(
+            pose::mat4_mul(
+                pose::rot_z(got[5].to_radians()),
+                pose::rot_y(got[4].to_radians()),
+            ),
+            pose::rot_x(got[3].to_radians()),
+        );
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(
+                    (m[i][j] - rebuilt[i][j]).abs() < 1e-9,
+                    "j={joints:?} 反组矩阵 [{i}][{j}]: {:+.12} vs {:+.12}",
+                    m[i][j],
+                    rebuilt[i][j]
+                );
+            }
+        }
+    }
+}

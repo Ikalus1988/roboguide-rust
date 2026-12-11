@@ -47,9 +47,10 @@ impl PxyzRxyz {
             .all(|v| *v == 0.0)
     }
 
-    /// 变换阵：先平移再按 `Rz·Ry·Rx` 转（FANUC XYZWPR 口径）。
+    /// 变换阵：先平移再按 `Rz·Ry·Rx` 转（FANUC XYZWPR 口径：`W` 绕 X、`P` 绕 Y、`R` 绕 Z
+    /// ⇒ `Rz(rz)·Ry(ry)·Rx(rx)`）。
     pub fn to_mat4(&self) -> Mat4 {
-        Pose::new(self.px, self.py, self.pz, self.rz, self.ry, self.rx).to_mat4()
+        Pose::new(self.px, self.py, self.pz, self.rx, self.ry, self.rz).to_mat4()
     }
 
     /// 一串 `PxyzRxyz` 按文档顺序左到右相乘。
