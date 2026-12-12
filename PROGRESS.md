@@ -223,3 +223,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-11 17:37: 晚场续：在线通道(custom_roboguide MCP)不可用 ⇒ K4/真机半边挂账；补两处钉子（emit ls /POS 字母序 + efit 默认读法，负控验过会红）；口径残留审计无第二处
 - 2026-12-12 00:04: 深夜场：MCP 通道修好（HTTP 8765 服务没起）→ 读侧闭环（get_pose+MINUTOOL 与 kin fk --tool 逐位相同）；K4 第三批靶子离线备好；G3.1 数字改可复跑口径并撤回「更紧」（同文件跑旧二进制逐位相同）
 - 2026-12-12 10:16: 补通上传通道：roboguide-mcp 新增 put_file（L1, dbbe769），实测 UPLOAD-OK 46B 并清理；K4 的 .LS 投放不再无路，只剩写开关
+- 2026-12-12 10:53: K4 第三批真机实测：万向锁分支闭合（G-90A/G+90A/G-8999 位置≤0.0071mm、姿态≤0.0091°），并证实三数逐位比会记假红；现场已还原、服务回只读
