@@ -224,3 +224,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-12 00:04: 深夜场：MCP 通道修好（HTTP 8765 服务没起）→ 读侧闭环（get_pose+MINUTOOL 与 kin fk --tool 逐位相同）；K4 第三批靶子离线备好；G3.1 数字改可复跑口径并撤回「更紧」（同文件跑旧二进制逐位相同）
 - 2026-12-12 10:16: 补通上传通道：roboguide-mcp 新增 put_file（L1, dbbe769），实测 UPLOAD-OK 46B 并清理；K4 的 .LS 投放不再无路，只剩写开关
 - 2026-12-12 10:53: K4 第三批真机实测：万向锁分支闭合（G-90A/G+90A/G-8999 位置≤0.0071mm、姿态≤0.0091°），并证实三数逐位比会记假红；现场已还原、服务回只读
+- 2026-12-12 12:39: 多 CONFIG 第一轮：受控探针证伪 cfg 符号启发式（8 观测中 1，翻 J1/J3 符号不变）⇒ synthetic_default 禁入判据；需求 v25，现场已还原
