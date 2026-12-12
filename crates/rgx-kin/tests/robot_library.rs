@@ -516,7 +516,7 @@ fn cr14_config_geometry_separates_real_u_d_and_t_b_observations() {
     let model = parse_robot_def(&text).expect("CR-14iA/L def must parse");
 
     // (关节, 真机 cfg 三字母)。来源：k4 §14.2 的 25 个唯一姿态 + §11 的 G-90A/G+90A + 本位。
-    let cases: [([f64; 6], char, char, char); 12] = [
+    let cases: [([f64; 6], char, char, char); 15] = [
         ([0.0, 20.0, 20.0, 0.0, 30.0, 0.0], 'F', 'U', 'T'),
         ([0.0, 20.0, 20.0, 0.0, -30.0, 0.0], 'N', 'U', 'T'),
         ([0.0, 20.0, 20.0, 0.0, 0.0, 0.0], 'N', 'U', 'T'),
@@ -539,6 +539,10 @@ fn cr14_config_geometry_separates_real_u_d_and_t_b_observations() {
             'D',
             'T',
         ),
+        // 边界近邻（2026-12-12 第三批）：模型肘角零点在 J3≈25.24；腕心零点在 J3≈71.3。
+        ([0.0, 60.0, 25.0, 0.0, 30.0, 0.0], 'F', 'U', 'T'), // elbow −0.24°，真机 U
+        ([0.0, 60.0, 26.0, 0.0, 30.0, 0.0], 'F', 'D', 'T'), // elbow +0.76°，真机 D
+        ([0.0, -20.0, 71.0, 0.0, 30.0, 0.0], 'F', 'U', 'T'), // wrist_x +3.2mm，真机 T
     ];
 
     let geom = |j: &[f64; 6]| -> (f64, f64) {

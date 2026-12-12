@@ -230,3 +230,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-12 18:06: T-03 第一轮（20 点真机）：`CURPOS.DG` 的 cfg = 控制器按解支推导（同 TCP 两腕解给出 F/N）；**第一字母 F/N = 腕解支**，本姿态族 `J5>0 ⇒ F`、`J5≤0 ⇒ N`（20/20）；订正 §12「T/B←J5」是读错字母；U/D 待补 CR-14iA/L 的 elbow 几何量，T/B 未翻出；现场已回 home，MD: 探针待删、MCP 服务当前可写（需求 v28、k4 §14、handoff §1.9）
 - 2026-12-12 19:31: T-03 第二轮（12 点）：**T/B = 腕心相对 J1 轴平面（腕心 x>0⇒T、x<0⇒B，边界 0）**；J1=120 证明用臂架坐标；U/D 待补四杆肘角（朴素代理是按阈值拟合，不许当判据）；现场已回 home；MD: 探针累计 RGXS/RGXT/RGXU/RGV 待删（需求 v29、k4 §14.2/14.3、handoff §1.9）
 - 2026-12-12 20:37: T-03 收口：`rgx kin fk --json` 新增 `geometry`（`elbow_angle_deg` + `wrist_x_mm`，def 四杆链）；判据 U/D=`elbow<0→U`、T/B=`wrist_x>0→T`、F/N=`J5>0→F`，真机 **27/27**；`fmt`/`clippy`/全量测试 + 机器人库 6 例全绿（需求 v30、k4 §14.3b、kin-model §3.9）
+- 2026-12-12 21:08: T-03 边界对拍（7 点）：J3=25/26 肘角 −0.24°/+0.76° ⇒ U/D 翻转；J3=71/72 腕心 +3.16/−3.99mm ⇒ T/B 翻转 ⇒ 控制器翻转点 = 模型结构零；测试补到 15 个代表姿态（需求 v31、k4 §14.3b）
