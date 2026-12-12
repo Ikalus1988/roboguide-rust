@@ -351,12 +351,58 @@ pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError>
         frames.push(acc);
     }
 
+    let geometry = geometry_map(model, &frames, joints_deg);
+
     Ok(Chain {
         frames,
         tcp: acc,
         unmodeled,
-        geometry: Vec::new(),
+        geometry,
     })
+}
+
+/// def 链的**机构几何量**（构型判据用；坐标一律是**臂架系** = 把 J1 回转去掉后的 x–z 平面）。
+///
+/// - `elbow_angle_deg`：有符号肘角 = 「肩（Axis2 原点）→ 肘（Axis3 原点）」到
+///   「肘 → 腕心（Axis5 原点）」的夹角，`atan2(u.x·f.z − u.z·f.x, u·f)`。
+///   **零 = 上臂与前臂共线**（结构零，不拟合）；U/D 的候选判据就是它的符号。
+/// - `wrist_x_mm`：腕心的径向 x。T/B 的候选判据是它的符号（2026-12-12 真机 12 点：
+///   `x>0 ⇒ T`、`x<0 ⇒ B`，边界 0）。
+///
+/// 为什么放在 FK 结果里：这两个量都只由**关节 + 连杆几何**决定，不该由调用方
+/// 各自从 TCP 反算（各写一套必然漂）。缺轴（非 6 轴模型）⇒ 返回空表，不猜。
+fn geometry_map(model: &RobotModel, frames: &[Mat4], joints_deg: &[f64]) -> Vec<(String, f64)> {
+    let point = |axis: i32| -> Option<[f64; 3]> {
+        let idx = model
+            .links
+            .iter()
+            .position(|l| l.joint_axis_index == axis)?;
+        Some(pose::translation(&frames[idx]))
+    };
+    let (Some(shoulder), Some(elbow), Some(wrist)) = (point(1), point(2), point(4)) else {
+        return Vec::new();
+    };
+    let Some(j1) = model.links.iter().find(|l| l.joint_axis_index == 0) else {
+        return Vec::new();
+    };
+    // 臂架系：绕 Z 反向转掉 J1（含 NegDirection 的符号）。
+    let theta = (if j1.neg_direction {
+        -joints_deg[0]
+    } else {
+        joints_deg[0]
+    })
+    .to_radians();
+    let (c, s) = (theta.cos(), theta.sin());
+    let unrot = |p: [f64; 3]| [p[0] * c + p[1] * s, -p[0] * s + p[1] * c, p[2]];
+    let (sh, el, wr) = (unrot(shoulder), unrot(elbow), unrot(wrist));
+    let u = [el[0] - sh[0], el[2] - sh[2]];
+    let f = [wr[0] - el[0], wr[2] - el[2]];
+    let cross = u[0] * f[1] - u[1] * f[0];
+    let dot = u[0] * f[0] + u[1] * f[1];
+    vec![
+        ("elbow_angle_deg".to_string(), cross.atan2(dot).to_degrees()),
+        ("wrist_x_mm".to_string(), wr[0]),
+    ]
 }
 
 /// 两条关节序列在同一模型下的 TCP 偏差签名（G3.2 的 TCP 口径）。

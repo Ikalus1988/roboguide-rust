@@ -309,6 +309,9 @@ fn tool_fk(args: &Value) -> Result<Value, String> {
         "model": model.name,
         "joints": joints,
         "tcp": {"x": tcp.x, "y": tcp.y, "z": tcp.z, "w": tcp.w, "p": tcp.p, "r": tcp.r},
+        "geometry": chain.geometry.iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect::<Vec<_>>(),
         "unmodeled": chain.unmodeled,
         "calibrated": false,
         "calibration_note": CALIBRATION_NOTE,

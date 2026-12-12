@@ -492,3 +492,101 @@ fn cr14ia_wpr_matches_the_controller_show_curpos() {
         }
     }
 }
+
+/// CR-14iA/L 的**构型几何量**：用 2026-12-12 真机 27 个观测当留出集（`docs/k4-cr14-result.md` §14）。
+///
+/// 判据全部是**结构零**，没有拟合阈值：
+/// - `elbow_angle_deg < 0 ⇒ U`、`> 0 ⇒ D`（零 = 上臂与前臂共线）；
+/// - `wrist_x_mm > 0 ⇒ T`、`< 0 ⇒ B`（零 = 腕心穿过 J1 轴平面）；
+/// - `J5 > 0 ⇒ F`、`≤ 0 ⇒ N`（腕解支）。
+///
+/// 真机观测（含边界点 +10.3/−4.0 与 J1=120 的臂架坐标对照）在下面逐条钉住；
+/// 同时钉两条不变性：J4/J5/J6 不许动肘角与腕心 x，J1 回转不许动臂架量。
+#[test]
+#[ignore = "needs the ROBOGUIDE robot library on disk (vendor data, never committed)"]
+fn cr14_config_geometry_separates_real_u_d_and_t_b_observations() {
+    let Some(dir) = library_dir() else {
+        panic!(
+            "robot library not found at {} — set RGX_ROBOT_LIB",
+            robot_library_dir().display()
+        );
+    };
+    let text = std::fs::read_to_string(dir.join("CR-14iA_L-3d.def"))
+        .expect("CR-14iA_L-3d.def must be readable");
+    let model = parse_robot_def(&text).expect("CR-14iA/L def must parse");
+
+    // (关节, 真机 cfg 三字母)。来源：k4 §14.2 的 25 个唯一姿态 + §11 的 G-90A/G+90A + 本位。
+    let cases: [([f64; 6], char, char, char); 12] = [
+        ([0.0, 20.0, 20.0, 0.0, 30.0, 0.0], 'F', 'U', 'T'),
+        ([0.0, 20.0, 20.0, 0.0, -30.0, 0.0], 'N', 'U', 'T'),
+        ([0.0, 20.0, 20.0, 0.0, 0.0, 0.0], 'N', 'U', 'T'),
+        ([0.0, 0.0, 0.0, 0.0, 45.0, 0.0], 'F', 'U', 'T'),
+        ([0.0, 20.0, 20.0, 180.0, -30.0, 180.0], 'N', 'U', 'T'),
+        ([0.0, -20.0, 68.0, 0.0, 30.0, 0.0], 'F', 'U', 'T'),
+        ([0.0, -20.0, 70.0, 0.0, 30.0, 0.0], 'F', 'U', 'T'),
+        ([0.0, -20.0, 72.0, 0.0, 30.0, 0.0], 'F', 'U', 'B'),
+        ([0.0, -20.0, 90.0, 0.0, 30.0, 0.0], 'F', 'U', 'B'),
+        ([0.0, -30.0, 90.0, 0.0, 30.0, 0.0], 'F', 'U', 'B'),
+        (
+            [1.644, 59.370, 64.131, -164.896, 64.917, 173.477],
+            'F',
+            'D',
+            'T',
+        ),
+        (
+            [5.370, 57.170, 59.241, -125.438, 70.961, -24.626],
+            'F',
+            'D',
+            'T',
+        ),
+    ];
+
+    let geom = |j: &[f64; 6]| -> (f64, f64) {
+        let chain = fk::forward(&model, j).expect("FK must succeed for CR-14iA/L");
+        let get = |name: &str| {
+            chain
+                .geometry
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("geometry 缺 {name}：{:?}", chain.geometry))
+        };
+        (get("elbow_angle_deg"), get("wrist_x_mm"))
+    };
+
+    for (j, f, u, t) in cases {
+        let (elbow, wrist_x) = geom(&j);
+        let got = (
+            if j[4] > 0.0 { 'F' } else { 'N' },
+            if elbow < 0.0 { 'U' } else { 'D' },
+            if wrist_x > 0.0 { 'T' } else { 'B' },
+        );
+        assert_eq!(
+            got,
+            (f, u, t),
+            "j={j:?}：真机 {f}{u}{t}、模型 {got:?}（elbow={elbow:.3}°, wrist_x={wrist_x:.3}mm）"
+        );
+    }
+
+    // 不变性 ①：J4/J5/J6 不许动肘角与腕心 x（腕关节只搬 TCP，不搬臂）。
+    let base = [0.0, -20.0, 70.0, 0.0, 30.0, 0.0];
+    let (e0, w0) = geom(&base);
+    for wrist in [
+        [0.0, 30.0, 0.0],
+        [90.0, -45.0, 120.0],
+        [180.0, -30.0, 180.0],
+    ] {
+        let j = [base[0], base[1], base[2], wrist[0], wrist[1], wrist[2]];
+        let (e, w) = geom(&j);
+        assert!((e - e0).abs() < 1e-9, "J4..J6 动了肘角：{e0} → {e}");
+        assert!((w - w0).abs() < 1e-9, "J4..J6 动了腕心 x：{w0} → {w}");
+    }
+
+    // 不变性 ②：J1 回转不许动臂架量（J1=120 时世界 x 已经翻负，臂架量仍不变）。
+    for j1 in [30.0, 90.0, 120.0, -120.0] {
+        let j = [j1, -20.0, 70.0, 0.0, 30.0, 0.0];
+        let (e, w) = geom(&j);
+        assert!((e - e0).abs() < 1e-9, "J1={j1} 动了肘角：{e0} → {e}");
+        assert!((w - w0).abs() < 1e-9, "J1={j1} 动了腕心 x：{w0} → {w}");
+    }
+}

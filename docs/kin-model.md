@@ -422,3 +422,19 @@ rgx kin selrate --samples $D/kin_calib_51poses.jsonl \
 `branch_flip_rows = rows.filter(branch_alias).count()`）⇒ 看到「70」与「65」时先确认
 **样本集是否相同**（70 来自另一个样本集），别以为是两个不同的现象。
 JSON 里现同时给出 `branch_flip_rows`（旧名，兼容）与 `branch_alias_rows`（正名）。
+
+## 3.9 def 链的机构量（2026-12-12）：`elbow_angle_deg` / `wrist_x_mm`
+
+`rgx kin fk --json` 的 `geometry` 字段（仅 6 轴 def 链、缺轴返回空表）：
+
+| 量 | 定义（**臂架系** = 去掉 J1 回转后的 x–z 平面） | 用途 |
+|---|---|---|
+| `elbow_angle_deg` | 「肩（Axis2 原点）→ 肘（Axis3 原点）」与「肘 → 腕心（Axis5 原点）」的有符号夹角；零 = 共线 | FANUC **U/D**：`<0 ⇒ U`、`>0 ⇒ D` |
+| `wrist_x_mm` | 腕心的径向 x | FANUC **T/B**：`>0 ⇒ T`、`<0 ⇒ B` |
+
+为什么不能用 `J3`：CR-14iA/L 带 `<ParallelLink>` 四杆，肘角 ≠ J3——同样 J3=+20，
+J2=+20 与 J2=+60 的肘角是 −45.24° / −5.24°，而 J2≈59/J3≈64 是 +38.26°（D）。
+
+口径：与 §3.6 的等效模型 `elbow_angle_deg`（有符号、结构零）同定义，但坐标原点按 def 的
+肩点取，**不与 rig 混用**。真机 27 姿验证见 `docs/k4-cr14-result.md` §14.3b；测试在
+`crates/rgx-kin/tests/robot_library.rs`（`#[ignore]`，需机器人库）。

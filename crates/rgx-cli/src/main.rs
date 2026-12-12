@@ -1434,6 +1434,9 @@ fn kin_fk(args: &[&str]) -> ExitCode {
                 "xyz": [t.x, t.y, t.z],
                 "wpr": [t.w, t.p, t.r],
             })),
+            "geometry": chain.geometry.iter()
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+                .collect::<Vec<_>>(),
             "unmodeled": chain.unmodeled,
             "calibrated": false,
             "calibration_note": "joint axis and parallel link not yet validated against ROBOGUIDE (issue #2 S4)",
