@@ -158,7 +158,8 @@ Lead 用 GUI 自动化现建了一台：
 
 ### 9.5 采集口径（同 §二，不新开口子）
 
-`rgx emit ls`（这批用**笛卡尔 L**，正好同时验「`/POS` 的 W/P/R 写进去能不能动」）→ FTP 投 `UD1:`
+`rgx emit ls`（这批用**笛卡尔 L**，正好同时验「`/POS` 的 W/P/R 写进去能不能动」）
+→ **MCP `put_file`**（`roboguide-mcp` `dbbe769`，L1；2026-12-12 补上，此前工具面只能下载）投 `UD1:`
 → `COPY FILE … TO MD: … OVERWRITE` → `unprotect()` 清 `[HTTPKCL]CMDS[]` → `SET VAR $RMT_MASTER=1`
 → `RUN` → `SHOW CURPOS` → `restore()` 写回原表。
 
