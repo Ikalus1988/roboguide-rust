@@ -227,3 +227,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-12 12:39: 多 CONFIG 第一轮：受控探针证伪 cfg 符号启发式（8 观测中 1，翻 J1/J3 符号不变）⇒ synthetic_default 禁入判据；需求 v25，现场已还原
 - 2026-12-12 14:35: 12-12 场收口：--loop 落地+真机验证（首版缺分号被拒收，compat 有洞）、PRD 对照入仓、handoff-2026-12-12 落卷
 - 2026-12-12 15:15: 规则 13 落地：`compat ls` 对缺尾部分号的 `LBL/JMP` 判拒收（错因码 `lbl_jmp_without_semicolon`），夹具 FA_M5/M6 + 变异矩阵 13 条 + 161 份语料 66/95 逐份不变；需求 v27、handoff §1.8；**下一棒第一优先 = T-03 构型字母几何采样（k4 §12.2）**
+- 2026-12-12 18:06: T-03 第一轮（20 点真机）：`CURPOS.DG` 的 cfg = 控制器按解支推导（同 TCP 两腕解给出 F/N）；**第一字母 F/N = 腕解支**，本姿态族 `J5>0 ⇒ F`、`J5≤0 ⇒ N`（20/20）；订正 §12「T/B←J5」是读错字母；U/D 待补 CR-14iA/L 的 elbow 几何量，T/B 未翻出；现场已回 home，MD: 探针待删、MCP 服务当前可写（需求 v28、k4 §14、handoff §1.9）
