@@ -375,7 +375,8 @@ MCP 侧 `emit_ls` 同时开 `loop` 参数（避免 CLI 能写、mcp 不能的两
 - `--loop` **可用**：离线产出 + 控制器可装载 + 连续运行 + 可中止。PRD 第 3 档 ② 的循环半边闭合。
 - **单程 vs 循环**：单程程序跑完必 `ABORTED`（`END` 语义），循环程序不会自己结束 ——
   这解释了前几天每次 `run_program` 都看到 `ABORTED` 的现象，不是失败。
-- **遗留（下一步就该做）**：给 `compat ls` 补一条规则 ——「`LBL/JMP` 语句行缺尾部分号 ⇒ 拒收」
-  （证据：本轮 `Error occurred during load` vs `PLOOP.LS` 的真实形态）。补规则时同时补夹具与回归，
-  并回头扫一遍 161 份真实语料确认零假拒收。
+- **遗留已闭合（2026-12-12 晚场）**：`compat ls` 补上规则 13 ——「`LBL/JMP` 语句行缺尾部分号 ⇒ 拒收」
+  （错因码 `lbl_jmp_without_semicolon`；证据：本节 `Error occurred during load` vs `PLOOP.LS` 的真实形态）。
+  夹具 `FA_M5/FA_M6.LS` + 变异矩阵 13 条；161 份真实语料重扫 **66/95 逐份不变**（0 假拒收）。
+  详见 `docs/rg-accept-rules.md` §1.7 与需求 v27。
 - 现场：`MD:` / `UD1:` 上的 `RGXL01` 已删；`[HTTPKCL] CMDS[]` 已 restore；服务回只读。

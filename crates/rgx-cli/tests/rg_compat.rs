@@ -714,7 +714,7 @@ mod third_round_rules {
 //   ① 变异体的 `codes[]` 里**出现**该规则对应的码；
 //   ② 同一份基线（未改）`codes[]` 为空且判可装载（否则变异体的红说明不了规则在起作用）；
 //   ③ 变异体的 `codes[]` **只有**这一个码（防误归因：只改一处不许带出别的码）。
-// 规则编号对应 `docs/rg-accept-rules.md` §1 的规则 1–12。
+// 规则编号对应 `docs/rg-accept-rules.md` §1 的规则 1–13。
 // ─────────────────────────────────────────────────────────────────────────────
 // ─────────────────────────────────────────────────────────────────────────────
 // 2026-12-12 真机探针（`tests/fixtures/rg_accept/`）
@@ -724,13 +724,16 @@ mod third_round_rules {
 fn 真机探针五种构造的判定与_rg_回执一致() {
     // 这 5 份是 **2026-12-12 实际投给** `M4_R558_TEST` 装载器的字节副本
     // （ASBN 回执见 docs/rg-accept-rules.md §1.6）：M3/M4 当时是假接受，必须判成拒收；
-    // M1/M2 当时就被现有规则抓住，错因码不许变。
-    let cases: [(&str, bool, &[&str]); 5] = [
+    // M1/M2 当时就被现有规则抓住，错因码不许变。M5/M6 是规则 13 的夹具（同一份基线，
+    // 分别只去掉 LBL / JMP 的尾部分号；实测回执见 §1.7）。
+    let cases: [(&str, bool, &[&str]); 7] = [
         ("FA_CTRL.LS", true, &[]),
         ("FA_M1.LS", false, &["joint_config"]),
         ("FA_M2.LS", false, &["empty_position_block"]),
         ("FA_M3.LS", false, &["pos_section_missing"]),
         ("FA_M4.LS", false, &["mn_line_without_number"]),
+        ("FA_M5.LS", false, &["lbl_jmp_without_semicolon"]),
+        ("FA_M6.LS", false, &["lbl_jmp_without_semicolon"]),
     ];
     for (name, loadable, want) in cases {
         let path = fixture("rg_accept").join(name);
@@ -753,13 +756,51 @@ fn mn里的空行与注释行不算语句行_不误报() {
     let base = ok_ls("RGXOK01");
     let noisy = base.replace(
         "   1:  J P[1] 100% FINE    ;\r\n",
-        "   1:  J P[1] 100% FINE    ;\r\n\r\n! note\r\n// note\r\n",
+        "   1:  J P[1] 100% FINE    ;\r\n\r\n! note\r\n// note\r\n! JMP LBL[1] 无分号\r\n",
     );
     assert_ne!(noisy, base, "插入没生效");
     let c = compat(&noisy, Some("RGXOK01"));
     assert!(
         c.loadable,
-        "空行/注释行不得被当成「缺行号」：{:?}",
+        "空行/注释行不得被当成「缺行号」或 LBL/JMP 缺分号：{:?}",
+        c.reasons
+    );
+}
+
+#[test]
+fn lbl与jmp缺尾部分号被拒_补分号后可装载() {
+    // 规则 13（2026-12-12 真机：`emit ls --loop` 首投被拒，`COPY FILE` 回
+    // `Error occurred during load`、程序未注册；补 `;` 后一次通过）。
+    // 真实控制器程序 `PLOOP.LS`：`   1:  LBL[1] ;` / `   3:  JMP LBL[1] ;`。
+    let loop_body = |lbl: &str, jmp: &str| {
+        ok_ls("RGXLP01").replace(
+            "   1:  J P[1] 100% FINE    ;\r\n",
+            &format!("   1:  {lbl}\r\n   2:  J P[1] 100% FINE    ;\r\n   3:  {jmp}\r\n"),
+        )
+    };
+
+    // 正控：真实形态必须可装载。
+    let c = compat(&loop_body("LBL[1] ;", "JMP LBL[1] ;"), Some("RGXLP01"));
+    assert!(c.loadable, "带分号的 LBL/JMP 必须可装载：{:?}", c.reasons);
+    assert!(c.codes.is_empty(), "{:?}", c.codes);
+
+    // LBL 缺分号：只报这一个码（防误归因）。
+    let c = compat(&loop_body("LBL[1]", "JMP LBL[1] ;"), Some("RGXLP01"));
+    assert!(!c.loadable, "LBL 缺分号必须判装不进：{:?}", c.reasons);
+    assert_eq!(
+        c.codes,
+        vec!["lbl_jmp_without_semicolon"],
+        "{:?}",
+        c.reasons
+    );
+
+    // JMP 缺分号：同样单码。
+    let c = compat(&loop_body("LBL[1] ;", "JMP LBL[1]"), Some("RGXLP01"));
+    assert!(!c.loadable, "JMP 缺分号必须判装不进：{:?}", c.reasons);
+    assert_eq!(
+        c.codes,
+        vec!["lbl_jmp_without_semicolon"],
+        "{:?}",
         c.reasons
     );
 }
@@ -807,7 +848,7 @@ mod mutation_matrix {
         cartesian_variant(true)
     }
 
-    /// 规则 1–12 各一例单点变异（顺序与 §1 的规则编号一致）。
+    /// 规则 1–13 各一例单点变异（顺序与 §1 的规则编号一致）。
     fn mutations() -> Vec<Mutation> {
         let base = joint_base();
         // 规则 8：把块里的六个 J 坐标全删掉（`P[1]{ GP1: UF.. };` 空块）。
@@ -959,6 +1000,22 @@ mod mutation_matrix {
                 },
                 mutated_stem: Some("RGXOK01"),
             },
+            Mutation {
+                rule: "规则 13",
+                action: "在 /MN 里加一条缺尾部分号的 `LBL[1]` 语句行",
+                code: "lbl_jmp_without_semicolon",
+                base: base.clone(),
+                base_stem: Some("RGXOK01"),
+                mutated: {
+                    let b = joint_base();
+                    must_replace(
+                        &b,
+                        "   1:  J P[1] 100% FINE    ;",
+                        "   1:  J P[1] 100% FINE    ;\r\n   2:  LBL[1]",
+                    )
+                },
+                mutated_stem: Some("RGXOK01"),
+            },
         ]
     }
 
@@ -1080,21 +1137,26 @@ mod mutation_matrix {
         check(&case(11));
     }
 
-    /// 汇总门：规则 1–12 每条都有 1 例、码两两不同、且全部过三条断言。
     #[test]
-    fn 十二条规则各有一例单点变异且断言到具体码() {
+    fn 规则13_lbl_jmp必须带尾部分号_单点变异被抓住() {
+        check(&case(12));
+    }
+
+    /// 汇总门：规则 1–13 每条都有 1 例、码两两不同、且全部过三条断言。
+    #[test]
+    fn 十三条规则各有一例单点变异且断言到具体码() {
         let all = mutations();
-        assert_eq!(all.len(), 12, "规则 1–12 各要有 1 例单点变异");
+        assert_eq!(all.len(), 13, "规则 1–13 各要有 1 例单点变异");
 
         let mut rules: Vec<&str> = all.iter().map(|m| m.rule).collect();
         rules.sort_unstable();
         rules.dedup();
-        assert_eq!(rules.len(), 12, "12 例必须覆盖 12 条不同的规则：{rules:?}");
+        assert_eq!(rules.len(), 13, "13 例必须覆盖 13 条不同的规则：{rules:?}");
 
         let mut codes: Vec<&str> = all.iter().map(|m| m.code).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 12, "12 条规则要各自断言到具体的码：{codes:?}");
+        assert_eq!(codes.len(), 13, "13 条规则要各自断言到具体的码：{codes:?}");
 
         for m in &all {
             check(m);

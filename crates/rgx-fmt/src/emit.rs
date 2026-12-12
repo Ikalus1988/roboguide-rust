@@ -786,6 +786,9 @@ pub fn render_position_block(p: &EmitPoint) -> String {
 /// - **`/MN` 里的语句行没有 `n:` 行号前缀**：实测拒收（2026-12-12，探针 `FA_M4`）
 ///   ⇒ `ASBN-009 on line 27, column 5` + `ASBN-031 Expecting ':'`。
 ///   空行与 `!` / `//` 注释行不算语句行。
+/// - **`LBL[n]` / `JMP LBL[n]` 语句行缺尾部分号**：实测拒收（2026-12-12，`--loop` 首投）
+///   ⇒ `COPY FILE` 回 `Error occurred during load`、程序未注册；补成 `LBL[1] ;` /
+///   `JMP LBL[1] ;` 后一次通过（真实程序 `PLOOP.LS` 同形）。
 ///
 /// 已知**不构成**问题的（实测别踩坑）：
 /// - `/APPL` 段可有可无；`/POS` 块后要不要空行都行；行号后的空格数无关。
@@ -807,7 +810,8 @@ pub struct RgCompat {
     /// （`/PROG` 名 ≠ 文件名）/ `gp2_unsupported`（外部轴 `GP2`）/ `ut_zero`（`UT : 0`）/
     /// `joint_multi_per_line`（一行多个 J）/ `cartesian_no_config`（笛卡尔块缺 CONFIG）/
     /// `pos_section_comment`（`/POS` 里的 `!` 注释行）/ `pos_section_missing`
-    /// （有位置块但缺 `/POS` 段头）/ `mn_line_without_number`（`/MN` 语句行缺 `n:` 行号）。
+    /// （有位置块但缺 `/POS` 段头）/ `mn_line_without_number`（`/MN` 语句行缺 `n:` 行号）/
+    /// `lbl_jmp_without_semicolon`（`LBL`/`JMP` 语句行缺尾部分号）。
     pub codes: Vec<&'static str>,
 }
 
@@ -1030,11 +1034,15 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             in_mn = false;
             continue;
         }
+        // 空行、`!` / `//` 注释行不是语句行（规则 12 的豁免口径，下面所有语句规则都适用）。
+        // 先整体跳过，免得注释里恰好带 `:` 时被当成语句（161 份真实语料里没有这种行）。
+        if t.is_empty() || t.starts_with('!') || t.starts_with("//") {
+            continue;
+        }
         // 规则 12（2026-12-12 实测）：`/MN` 里的**语句行**必须带 `n:` 行号前缀。
         //   漏写行号的语句（探针 `FA_M4` 的圆弧行 `   C P[1] P[2] 200mm/sec FINE ;`）实测拒收：
         //   `ASBN-009 on line 27, column 5` + `ASBN-031 Expecting ':'`。
-        //   **空行、`!` / `//` 注释行不是语句行**，不得误报（161 份真实语料里同样没有这种行）。
-        if !t.is_empty() && !t.starts_with('!') && !t.starts_with("//") && !has_line_number(t) {
+        if !has_line_number(t) {
             fail!(
                 "mn_line_without_number",
                 format!(
@@ -1051,6 +1059,29 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
             continue;
         };
         let mnemonic = rest.split_whitespace().next().unwrap_or("");
+        // 规则 13（2026-12-12 实测）：`LBL[n]` / `JMP LBL[n]` 语句行**必须以 `;` 收尾**。
+        //   证据：`emit ls --loop` 首版写 `   1:  LBL[1]` / `   4:  JMP LBL[1]`（无 `;`），
+        //   控制器 `COPY FILE` 回 `Error occurred during load`、程序未注册；同一份字节补成
+        //   `LBL[1] ;` / `JMP LBL[1] ;` 后一次通过。真实控制器程序 `PLOOP.LS` 同样是
+        //   `   1:  LBL[1] ;` / `   3:  JMP LBL[1] ;`。
+        //   ⚠ 首版是 LBL 与 JMP **同时**缺分号 ⇒ 本规则对两者一起判；哪一条单独也足以
+        //   拒收**尚未**分别做单点探针，按「保守从严」记账（docs/rg-accept-rules.md 规则 13）。
+        let is_lbl = rest
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("LBL["));
+        let is_jmp = mnemonic.eq_ignore_ascii_case("JMP");
+        if (is_lbl || is_jmp) && !rest.trim_end().ends_with(';') {
+            fail!(
+                "lbl_jmp_without_semicolon",
+                format!(
+                    "第 {} 行的 `{}` 没有尾部分号：实测装载器拒收\
+                     （Error occurred during load）⇒ LBL/JMP 语句行也要以 `;` 收尾\
+                     （真实程序写 `LBL[1] ;` / `JMP LBL[1] ;`）",
+                    n + 1,
+                    rest.trim()
+                )
+            );
+        }
         // 规则 9（2026-12-08 第三轮实测）：`END` **不带参数**。写成 `END(0)` 会被装载器
         //   读成未定义指令（ASBN-009 on line 27, column 12 + ASBN-092）。
         let end_with_args = rest
