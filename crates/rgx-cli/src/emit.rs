@@ -35,8 +35,9 @@ const NOTES: [&str; 3] = [
      本工具交付顶格是「可编译 + 可注册 + 可离线校验」，不是「能跑」。\
      ⚠ 2026-12-08 真机实测补充：「可编译 + 可注册」**只对 J/L 成立**——含圆弧（C）的 .ls \
      会被装载器拒收（ASBN-092）⇒ 摘要里的 rg_loadable 字段才是权威判定。",
-    "默认单程：END 收尾 ⇒ 程序跑完 ABORTED，这是控制器语义不是 bug；\
-     循环形态（LBL/JMP）尚未实现，且需控制器窗口验证。",
+    "程序收尾语义：默认单程 ⇒ 跑完 `ABORTED`（控制器语义，不是 bug）；\
+     `--loop` 写 `LBL[1]`/`JMP LBL[1]` ⇒ 连续 `RUNNING`，但该形态的语义**必须在控制器\
+     窗口实测**（离线实现不作数）。",
     "moves.json 中未指定姿态角（W/P/R）的笛卡尔点会按 0,0,0 写入（这是 moves.json 既有\
      解析语义，不是本工具引入）：姿态角决定工具朝向，若与实际不一致请在 moves.json 里\
      显式写出 w/p/r。",
@@ -54,6 +55,8 @@ struct Opts {
     joint_speed: Option<Speed>,
     config: Option<String>,
     positions_to_pr: bool,
+    /// `--loop`：写 `LBL[1]` / `JMP LBL[1]`（单程程序跑完必 ABORTED，量节拍要循环）。
+    loop_forever: bool,
     pr_table_out: Option<String>,
     require_rg_loadable: bool,
     json: bool,
@@ -71,6 +74,7 @@ impl Default for Opts {
             joint_speed: None,
             config: None,
             positions_to_pr: false,
+            loop_forever: false,
             pr_table_out: None,
             require_rg_loadable: false,
             json: false,
@@ -165,6 +169,7 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
                 );
             }
             "--positions-to-pr" => opts.positions_to_pr = true,
+            "--loop" => opts.loop_forever = true,
             "--pr-table-out" => {
                 i += 1;
                 opts.pr_table_out = Some(
@@ -471,6 +476,7 @@ fn build_request(path: &Path, name: &str, opts: &Opts) -> Result<EmitRequest, St
         points,
         motions,
         positions_to_pr: opts.positions_to_pr,
+        loop_forever: opts.loop_forever,
     })
 }
 
@@ -592,6 +598,8 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         .get("positions_to_pr")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // MCP 侧也开一个，免得「CLI 能写循环、mcp 不能」这种两套口径。
+    opts.loop_forever = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
     opts.pr_table_out = args
         .get("pr_table_out")
         .and_then(|v| v.as_str())

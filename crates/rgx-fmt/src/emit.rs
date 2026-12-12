@@ -256,6 +256,13 @@ pub struct EmitRequest {
     /// `true` ⇒ 运动行引用 `PR[n]`（`PosRef::reg = true`），并额外产出 PR 灌入表；
     /// `/POS` 段留空。这就是「`/POS` 不被控制器接受」时唯一的逃生口（BP/F100 记录）。
     pub positions_to_pr: bool,
+    /// `true` ⇒ 循环形态：`/MN` 里写 `LBL[1]` 开头、`JMP LBL[1]` 收尾（不写程序 `END`）。
+    ///
+    /// 为什么单列一个开关（2026-12-12）：单程程序在控制器上跑完必然 `ABORTED`
+    /// （`END` 收尾的语义），而「量节拍 / 看连续 RUNNING」要的是循环。
+    /// ⚠ 连续 `RUNNING` 的语义**必须在控制器窗口验**（本仓吃过「离线全绿、实机错」的亏）；
+    /// 在真机验过之前，`--loop` 的产物只能当「待验证形态」，不能当交付物。
+    pub loop_forever: bool,
 }
 
 /// 生成结果。
@@ -468,6 +475,13 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     }
 
     let mut warnings = Vec::new();
+    if req.loop_forever {
+        warnings.push(
+            "loop 形态：`LBL[1]` + `JMP LBL[1]`，不写程序 `END` ⇒ 「连续 RUNNING」的语义\
+             必须在控制器窗口实测（本仓离线实现不作数）"
+                .to_string(),
+        );
+    }
 
     // 点表：索引唯一、从 1 起、帧号合法、关节点不带 CONFIG。
     let mut by_index: Vec<(u32, &EmitPoint)> = Vec::with_capacity(req.points.len());
@@ -552,7 +566,10 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     // 实测被接受的形态里 `FILE_NAME` 是**空的**（由装载器自己填）。
     out.push_str("FILE_NAME\t= ;\r\n");
     out.push_str("VERSION\t\t= 0;\r\n");
-    out.push_str(&format!("LINE_COUNT\t= {};\r\n", req.motions.len()));
+    out.push_str(&format!(
+        "LINE_COUNT\t= {};\r\n",
+        req.motions.len() + if req.loop_forever { 2 } else { 0 }
+    ));
     out.push_str("MEMORY_SIZE\t= 0;\r\n");
     out.push_str("PROTECT\t\t= READ_WRITE;\r\n");
     out.push_str("TCD:  STACK_SIZE\t= 0,\r\n");
@@ -570,10 +587,28 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     out.push_str("  SPOT Welding Equipment Number : 1 ; \r\n");
     out.push_str("/MN\r\n");
 
+    // 循环形态：`LBL[1]` 占第 1 行，运动行顺延，`JMP LBL[1]` 收尾。
+    // 单程形态保持原样（第 1 行就是第 1 条运动）。
+    let line_offset = if req.loop_forever {
+        // 尾部分号不能省：控制器真实程序（`L10SIM_PNS02/UD1/PLOOP.LS`）
+        // 写的是 `   1:  LBL[1] ;`。不带 `;` 的形态 2026-12-12 实测被装载器拒收
+        // （`COPY FILE` 回 `Error occurred during load`），而本仓 `compat ls` 当时判可装载
+        // ⇒ 那条离线判据对 LBL/JMP 有洞，见 docs/k4-cr14-result.md §十三。
+        out.push_str("   1:  LBL[1] ;\r\n");
+        1usize
+    } else {
+        0usize
+    };
+
     for (mi, m) in req.motions.iter().enumerate() {
-        let line = render_motion_line(mi, m, req)?;
+        let line = render_motion_line(mi + line_offset, m, req)?;
         out.push_str(&line);
         out.push_str("\r\n");
+    }
+
+    if req.loop_forever {
+        let n = req.motions.len() + 2;
+        out.push_str(&format!("{n:>4}:  JMP LBL[1] ;\r\n"));
     }
 
     out.push_str("/POS\r\n");
@@ -1473,6 +1508,7 @@ mod tests {
                 Termination::Fine,
             )],
             positions_to_pr: false,
+            loop_forever: false,
         }
     }
 
@@ -1493,7 +1529,58 @@ mod tests {
                 Termination::Cnt(50),
             )],
             positions_to_pr: false,
+            loop_forever: false,
         }
+    }
+
+    #[test]
+    fn loop_forever_wraps_mn_with_lbl_and_jmp() {
+        // 2026-12-12：`--loop` = `LBL[1]` 开头 + `JMP LBL[1]` 收尾。
+        // 为什么单独一条：单程程序在控制器上跑完必然 ABORTED，量节拍/看连续 RUNNING 要循环；
+        // 而「行号顺延」「/MN 里不该出现程序 END」「读面还能读回」这三件都容易写漏。
+        let mut req = joint_req();
+        req.loop_forever = true;
+        let out = render(&req).expect("loop render");
+        let text = String::from_utf8(out.ls).expect("ascii");
+
+        let mn: Vec<&str> = text
+            .split("/MN\r\n")
+            .nth(1)
+            .expect("/MN")
+            .split("/POS")
+            .next()
+            .expect("/MN 段")
+            .lines()
+            .collect();
+        assert_eq!(mn[0].trim(), "1:  LBL[1] ;", "{text}");
+        assert_eq!(mn[1].trim(), "2:  J P[2] 100% FINE    ;", "{text}");
+        assert_eq!(mn[2].trim(), "3:  JMP LBL[1] ;", "{text}");
+
+        // 程序 END 不能出现（`/END` 是文件段，不算）
+        assert!(!text.contains("  END"), "loop 形态不许写程序 END：{text}");
+        // 行数与 /POS 块数仍要自洽（读面已经自检过一次，这里再钉 LINE_COUNT）
+        assert!(
+            text.contains("LINE_COUNT\t= 3"),
+            "motions(1) + LBL + JMP = 3：{text}"
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("控制器窗口实测")),
+            "{:?}",
+            out.warnings
+        );
+
+        // 读面必须仍然读得回（LBL/JMP 不得把解析器弄崩）
+        let parsed = crate::ls::LsFile::parse_bytes(text.as_bytes()).expect("loop 产物要能读回");
+        assert_eq!(parsed.positions.len(), req.points.len());
+    }
+
+    #[test]
+    fn single_shot_stays_single_shot() {
+        // 反向判据：不开 --loop 时**不许**出现 LBL/JMP（否则默认形态被污染）。
+        let out = render(&joint_req()).expect("render");
+        let text = String::from_utf8(out.ls).expect("ascii");
+        assert!(!text.contains("LBL["), "{text}");
+        assert!(!text.contains("JMP"), "{text}");
     }
 
     #[test]

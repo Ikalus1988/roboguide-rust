@@ -323,3 +323,59 @@ W/R 会掉到另一组数上 —— 也就是说，这条对拍在旧代码下**
 `RGXC*` 四个探针 + 回位程序 `RGXHM01` 已把机器人送回 `[0,0,0,0,45,0]`
 （读回 `820.02, 0, 825.02, W−180, P−45, R180`，cfg `F U T`）；`MD:`/`UD1:` 上的
 `RGXC1..4`、`RGXHM01` 已 `DELETE FILE` 删净；MCP 服务已恢复**只读**。
+
+## 十三、`emit ls --loop` 的真机验证（2026-12-12 14:2x）——顺带抓到 `compat ls` 的一个洞
+
+PRD 第 3 档 ② 一直挂着「`--loop` 循环形态实现与实测」。本轮先离线实现、再上控制器。
+
+### 13.1 离线实现
+
+`rgx emit ls --loop`：`/MN` 里 `LBL[1]` 开头、`JMP LBL[1]` 收尾（单程形态完全不变），
+`LINE_COUNT` 相应 +2，并在 `warnings` 里写清「连续 `RUNNING` 必须在控制器窗口实测」。
+MCP 侧 `emit_ls` 同时开 `loop` 参数（避免 CLI 能写、mcp 不能的两套口径）。
+
+### 13.2 第一次投上去就被拒 —— 因为少了尾部分号
+
+第一版写的是 `   1:  LBL[1]` / `   4:  JMP LBL[1]`（**没有 `;`**）。控制器回
+`Error occurred during load`（`COPY FILE` 那步），程序没注册，`RUN` 自然 `Program does not exist`。
+
+**而我们的离线判据说它能装载**：`rgx compat ls RGXL01.LS --json` ⇒
+`{"loadable": true, "codes": []}`。⇒ **`compat ls` 对 LBL/JMP 有洞**（这是「离线全绿、实机错」
+的又一个实例，值得单独立规则）。
+
+定位方式（可复跑）：翻真语料里的控制器程序 ——
+`D:\roboguide-rust-data\workcells_backup\L10SIM_PNS02_20261129\Robot_1\UD1\PLOOP.LS`：
+
+```text
+/MN
+   1:  LBL[1] ;
+   2:  CALL PICK_MP01F ;
+   3:  JMP LBL[1] ;
+```
+
+⇒ **语句行带尾部分号**，标签与跳转也一样。改成 `LBL[1] ;` / `JMP LBL[1] ;` 后一次通过。
+
+### 13.3 第二轮：装载成功且**真的在循环**
+
+- `put_file` ⇒ `UPLOAD-OK UD1:RGXL01.LS 1157B`；`COPY FILE` 无 `Error occurred during load`；
+- `RUN` 后每 3s 读一次 `get_status`（关节角换算成 deg）：
+
+| t | 关节角（deg） |
+|---|---|
+| +3s | `8.2, 4.4, 4.8, 0, 36.9, 0` |
+| +6s | `15.8, 8.0, 8.2, 0, 32.6, 0` |
+| +9s | `20.0, 10.0, 10.0, 0, 30.0, 0`（程序里的 A 点，到位）|
+| +12s | `19.8, 9.8, 9.6, 0, 31.0, 0`（**开始往回走**）|
+
+⇒ 到 A 点后没有停、也没有 `ABORTED`，而是继续执行第二条 `J` —— **`JMP LBL[1]` 生效**。
+`abort_program` 能正常停下（随后状态 `ABORTED`，关节回零）。
+
+### 13.4 结论与遗留
+
+- `--loop` **可用**：离线产出 + 控制器可装载 + 连续运行 + 可中止。PRD 第 3 档 ② 的循环半边闭合。
+- **单程 vs 循环**：单程程序跑完必 `ABORTED`（`END` 语义），循环程序不会自己结束 ——
+  这解释了前几天每次 `run_program` 都看到 `ABORTED` 的现象，不是失败。
+- **遗留（下一步就该做）**：给 `compat ls` 补一条规则 ——「`LBL/JMP` 语句行缺尾部分号 ⇒ 拒收」
+  （证据：本轮 `Error occurred during load` vs `PLOOP.LS` 的真实形态）。补规则时同时补夹具与回归，
+  并回头扫一遍 161 份真实语料确认零假拒收。
+- 现场：`MD:` / `UD1:` 上的 `RGXL01` 已删；`[HTTPKCL] CMDS[]` 已 restore；服务回只读。

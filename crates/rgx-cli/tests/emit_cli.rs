@@ -473,3 +473,62 @@ fn cartesian_pos_writes_wpr_in_fanuc_letter_order() {
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("compat json");
     assert_eq!(v["loadable"], serde_json::json!(true), "{v}");
 }
+
+/// `--loop`：`LBL[1]` 开头 + `JMP LBL[1]` 收尾，且**离线装载兼容判据仍判可装载**。
+///
+/// 为什么单列：单程程序在控制器上跑完必然 `ABORTED`（`END` 语义），量节拍/看连续
+/// `RUNNING` 要的是循环形态。而 `compat ls` 是我们离线的「装载器同不同意」代理——
+/// 它若把 `LBL/JMP` 判成不可装载，说明这条形态连第一关都没过。
+#[test]
+fn loop_flag_wraps_program_and_stays_loadable() {
+    let dir = tmp_dir("loop");
+    let out = dir.join("RGXDEMO01.ls");
+    let out_s = out.to_str().expect("utf8");
+    // 自己造 J+L：`moves_synth.json` 里有圆弧（C），而 `compat ls` 会（正确地）
+    // 判圆弧不可装载 —— 那是另一条已知边界，别让它污染本用例。
+    let input = dir.join("moves_loop.json");
+    std::fs::write(
+        &input,
+        r#"{"moves":[
+             {"kind":"J","from":[0,0,0,0,0,0],"to":[20,10,10,0,30,0],"seconds":2.0,"term":"FINE"},
+             {"kind":"L","from":{"x":600.0,"y":0.0,"z":500.0,"w":-180.0,"p":-40.0,"r":0.0},
+              "to":{"x":700.0,"y":0.0,"z":500.0,"w":-180.0,"p":-40.0,"r":0.0},
+              "mm_per_s":200.0,"term":"CNT50"}]}"#,
+    )
+    .expect("write moves");
+
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        input.to_str().expect("utf8"),
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--loop",
+        "--out",
+        out_s,
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let text = std::fs::read_to_string(&out).expect("read .ls");
+
+    assert!(
+        text.contains("   1:  LBL[1] ;"),
+        "LBL 尾部分号不能省（控制器样本 PLOOP.LS 就是 `LBL[1] ;`）：{text}"
+    );
+    assert!(text.contains("JMP LBL[1] ;"), "{text}");
+    // 程序 END 不许出现（`/END` 是文件段）
+    assert!(
+        !text.contains("  END\r\n"),
+        "loop 形态不许写程序 END：{text}"
+    );
+    // 行号必须连续且不重复（LBL 占 1，运动顺延）
+    assert!(text.contains("   2:  "), "{text}");
+
+    let (code, stdout, stderr) = rgx(&["compat", "ls", out_s, "--json"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("compat json");
+    assert_eq!(v["loadable"], serde_json::json!(true), "{v}");
+}

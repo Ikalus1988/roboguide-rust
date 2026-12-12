@@ -225,3 +225,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-12 10:16: 补通上传通道：roboguide-mcp 新增 put_file（L1, dbbe769），实测 UPLOAD-OK 46B 并清理；K4 的 .LS 投放不再无路，只剩写开关
 - 2026-12-12 10:53: K4 第三批真机实测：万向锁分支闭合（G-90A/G+90A/G-8999 位置≤0.0071mm、姿态≤0.0091°），并证实三数逐位比会记假红；现场已还原、服务回只读
 - 2026-12-12 12:39: 多 CONFIG 第一轮：受控探针证伪 cfg 符号启发式（8 观测中 1，翻 J1/J3 符号不变）⇒ synthetic_default 禁入判据；需求 v25，现场已还原
+- 2026-12-12 14:35: 12-12 场收口：--loop 落地+真机验证（首版缺分号被拒收，compat 有洞）、PRD 对照入仓、handoff-2026-12-12 落卷
