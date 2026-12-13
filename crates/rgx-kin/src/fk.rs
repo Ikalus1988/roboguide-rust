@@ -143,6 +143,17 @@ impl KinematicModel for RobotModel {
         Ok(forward(self, joints)?.tcp_pose())
     }
 
+    /// def 链的机构量（`elbow_angle_deg` / `wrist_x_mm`）：直接复用 [`forward`] 算出的
+    /// [`Chain::geometry`]，保证「构型约定」与「FK 输出」是**同一份数**，不另写一套。
+    fn geometry(&self, name: &str, joints: &[f64]) -> Option<f64> {
+        let chain = forward(self, joints).ok()?;
+        chain
+            .geometry
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
+
     fn wrist_topology(&self) -> Option<crate::model::WristTopology> {
         RobotModel::wrist_topology(self)
     }

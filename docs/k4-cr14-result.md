@@ -487,6 +487,18 @@ tool_z 由 FK 的 `W/P/R` 合成。**边界落在腕心 x = 0**：+10.3 还是 T
 - 口径：这套量是**def 链**的（不经 equiv/rig），与 §3.6 的等效模型 `elbow_angle_deg`
   同一定义（有符号夹角、结构零），但坐标原点按 def 的肩点取，不与 rig 混用。
 
+### 14.3c 接进产品：`kin cfg` 现在能直接产真 cfg 串
+
+- `LetterRule` 的几何量规则加了 `gain`（`-1` 表达「小于阈值」），新增
+  `Quantity::WristXmm`；def 链的 `KinematicModel::geometry` 暴露 `elbow_angle_deg` /
+  `wrist_x_mm`（与 `kin fk --json` 同一份数）。
+- `rgx kin cfg --joints … --model CR-14iA_L --convention <json>` 直接输出 cfg（含 turn）；
+  约定文件样例见 `docs/config.md` §3。
+- `kin ik --config` / MCP `ik` 的支选择也走**带模型**的判定（`select_by_branch_with_model`），
+  几何量规则不再被当成「不确定 ⇒ 两支都收」。
+- 对拍：`cr14_convention_derives_real_config_strings`（`#[ignore]`）用真机 6 条串
+  （含腕翻转的 `(0,1,1)`）逐条比 `to_string_canonical()`。
+
 ### 14.4 对 §12 结论的订正（重要）
 
 §12 写「`G-8999` 的 J5=−69.7 报 T ⇒ `T/B ← J5>0` 也假」。**是读错了字母**：那条观测是

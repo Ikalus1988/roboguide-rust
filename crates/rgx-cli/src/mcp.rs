@@ -357,7 +357,13 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
         };
         let sols =
             rgx_kin::ik::solve(&model, &target, &opts).map_err(|e| format!("IK failed: {e}"))?;
-        let sel = rgx_kin::config::select_by_branch(&sols, &requested, &conv);
+        let sel = rgx_kin::config::select_by_branch_with_model(
+            &sols,
+            &requested,
+            &conv,
+            rgx_kin::config::TieBreak::Neutral,
+            Some(&model),
+        );
         return Ok(json!({
             "model": model.name,
             "requested_config": requested.to_string_canonical(),

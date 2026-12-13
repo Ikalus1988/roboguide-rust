@@ -240,6 +240,9 @@ pub enum Quantity {
     /// 有效肘角（度）：臂平面内「上臂向量（基座原点 → 肘）」与「前臂向量（肘 → 腕心）」
     /// 的有符号夹角（逆时针为正）。用于 FANUC 的 **U/D**（腕朝上/朝下）。
     ElbowAngleDeg,
+    /// 腕心的**径向 x**（mm，臂架系 = 去掉 J1 回转）。用于 FANUC 的 **T/B**：
+    /// 2026-12-12 真机 12 点 + 边界：`>0 ⇒ T`、`<0 ⇒ B`（零点 = 腕心穿过 J1 轴平面）。
+    WristXmm,
 }
 
 impl Quantity {
@@ -247,6 +250,7 @@ impl Quantity {
     pub fn as_str(self) -> &'static str {
         match self {
             Quantity::ElbowAngleDeg => "elbow_angle_deg",
+            Quantity::WristXmm => "wrist_x_mm",
         }
     }
 
@@ -254,6 +258,7 @@ impl Quantity {
     pub fn parse(name: &str) -> Option<Quantity> {
         match name.trim().to_ascii_lowercase().as_str() {
             "elbow_angle_deg" | "elbow-angle-deg" | "elbowangle" => Some(Quantity::ElbowAngleDeg),
+            "wrist_x_mm" | "wrist-x-mm" | "wristx" => Some(Quantity::WristXmm),
             _ => None,
         }
     }
@@ -324,7 +329,9 @@ impl LetterRule {
                 let Some(value) = m.geometry(name.as_str(), joints) else {
                     return LetterVerdict::Indeterminate;
                 };
-                value
+                // 几何量也可以取负：如 U/D 的 `elbow_angle_deg < 0 ⇒ U`，
+                // 用 `gain = -1` 把「小于阈值」折成判断器的「> 阈值」形态。
+                self.gain * value
             }
         };
         if v > self.threshold + self.deadband_deg {
@@ -339,7 +346,13 @@ impl LetterRule {
     /// 人读描述：`J5 > 0` / `(+ J2 + J3) > 90` / `elbow_angle_deg > 0`（带死区时补 `±ε`）。
     pub fn describe(&self) -> String {
         if let Some(q) = self.quantity {
-            let base = format!("{} > {}", q.as_str(), self.threshold);
+            let base = if (self.gain + 1.0).abs() < f64::EPSILON {
+                format!("-{} > {}", q.as_str(), self.threshold)
+            } else if (self.gain - 1.0).abs() < f64::EPSILON {
+                format!("{} > {}", q.as_str(), self.threshold)
+            } else {
+                format!("{}·{} > {}", self.gain, q.as_str(), self.threshold)
+            };
             return if self.deadband_deg > 0.0 {
                 format!("{base} ±{}°", self.deadband_deg)
             } else {
@@ -457,6 +470,31 @@ impl ConfigConvention {
         }
     }
 
+    /// 同 [`ConfigConvention::derive`]，但**带模型**（几何量规则用得上）。
+    ///
+    /// `model = None` 时几何量字母判成**不确定 ⇒ 反支**（与 [`Self::derive`] 一致），
+    /// 不会静默给出错误字母：调用方应当准备好模型，或接受「该字母未辨识」的语义。
+    pub fn derive_with_model(
+        &self,
+        joints: &[f64; 6],
+        model: Option<&dyn crate::fk::KinematicModel>,
+    ) -> RobotConfig {
+        let turn = |axis: usize| -> i32 {
+            let rel = joints[axis] - self.turn_zero_deg[axis];
+            let raw = (rel / 360.0).round() as i32;
+            if self.turn_sign >= 0.0 { raw } else { -raw }
+        };
+        let (f, u, t) = self.derive_letters_with_model(joints, model);
+        RobotConfig {
+            front: f.unwrap_or(false),
+            up: u.unwrap_or(false),
+            top: t.unwrap_or(false),
+            turn_j1: turn(0),
+            turn_j4: turn(3),
+            turn_j6: turn(5),
+        }
+    }
+
     /// 从 JSON 载入约定（约定文件格式见 `docs/config.md` §3）。
     ///
     /// ```json
@@ -504,7 +542,8 @@ impl ConfigConvention {
                 None => None,
                 Some(name) => Some(Quantity::parse(name).ok_or_else(|| {
                     bad(format!(
-                        "'{name}.quantity' = '{name}' is not a known quantity (known: elbow_angle_deg)"
+                        "'{name}.quantity' = '{name}' is not a known quantity \
+                         (known: elbow_angle_deg, wrist_x_mm)"
                     ))
                 })?),
             };
@@ -518,9 +557,11 @@ impl ConfigConvention {
             }
             // 几何量形式：有 `quantity` ⇒ 不需要 axis/terms（量由模型给）。
             if quantity.is_some() {
+                // 几何量规则也允许 `gain`（默认 1；-1 = 取负，比如 elbow<0 ⇒ U）。
+                let gain = obj.get("gain").and_then(|v| v.as_f64()).unwrap_or(1.0);
                 return Ok(Some(LetterRule {
                     axis: 0,
-                    gain: 1.0,
+                    gain,
                     axis2: None,
                     gain2: 0.0,
                     threshold,
@@ -671,6 +712,19 @@ impl ConfigConvention {
             self.up.map(|r| r.is_positive(joints)),
             self.top.map(|r| r.is_positive(joints)),
         )
+    }
+
+    /// 同 [`ConfigConvention::derive_letters`]，但**带模型**：几何量形式的字母规则
+    /// （`elbow_angle_deg` / `wrist_x_mm`）需要模型给量；给不出 ⇒ 该字母按反支
+    /// （与 [`LetterRule::is_positive`] 的「死区算反支」同口径）。
+    pub fn derive_letters_with_model(
+        &self,
+        joints: &[f64; 6],
+        model: Option<&dyn crate::fk::KinematicModel>,
+    ) -> (Option<bool>, Option<bool>, Option<bool>) {
+        let (f, u, t) = self.judge_letters_with(joints, model);
+        let map = |v: Option<LetterVerdict>| v.map(|x| x == LetterVerdict::Positive);
+        (map(f), map(u), map(t))
     }
 
     /// 哪些字母是**已知**的（参与支比较）。
@@ -1017,7 +1071,7 @@ pub fn select_by_branch_with_model(
         // 先按请求的 turn 对齐（位姿只定下模 360° 的角 ⇒ 不对齐会误判「不在支里」）。
         let mut aligned = sol.clone();
         aligned.joints = convention.align_turns(requested, &sol.joints);
-        let cfg = convention.derive(&aligned.joints);
+        let cfg = convention.derive_with_model(&aligned.joints, model);
         if convention.branch_matches_with(requested, &aligned.joints, model) {
             in_branch.push(aligned);
         } else {
@@ -1122,6 +1176,73 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    /// 几何量规则要能取负（U/D = `elbow<0`）、也要能读 `wrist_x_mm`（T/B）。
+    #[test]
+    fn geometric_rules_honour_gain_and_wrist_x() {
+        struct DualGeom;
+        impl crate::fk::KinematicModel for DualGeom {
+            fn joint_count(&self) -> usize {
+                6
+            }
+            fn tcp_pose(&self, _j: &[f64]) -> Result<crate::pose::Pose, crate::fk::FkError> {
+                Ok(crate::pose::Pose::ZERO)
+            }
+            fn geometry(&self, name: &str, _j: &[f64]) -> Option<f64> {
+                match name {
+                    "elbow_angle_deg" => Some(-12.5),
+                    "wrist_x_mm" => Some(-3.0),
+                    _ => None,
+                }
+            }
+        }
+        let joints = [0.0; 6];
+        // elbow < 0 ⇒ U：用 gain = -1 折成判断器的「> 阈值」形态。
+        let up = LetterRule {
+            axis: 0,
+            gain: -1.0,
+            axis2: None,
+            gain2: 0.0,
+            threshold: 0.0,
+            quantity: Some(Quantity::ElbowAngleDeg),
+            deadband_deg: 0.0,
+        };
+        assert_eq!(
+            up.judge_with(&joints, Some(&DualGeom)),
+            LetterVerdict::Positive
+        );
+        assert_eq!(up.describe(), "-elbow_angle_deg > 0");
+        // wrist_x = -3 ⇒ B。
+        let top = LetterRule {
+            axis: 0,
+            gain: 1.0,
+            axis2: None,
+            gain2: 0.0,
+            threshold: 0.0,
+            quantity: Some(Quantity::WristXmm),
+            deadband_deg: 0.0,
+        };
+        assert_eq!(
+            top.judge_with(&joints, Some(&DualGeom)),
+            LetterVerdict::Negative
+        );
+        assert_eq!(top.describe(), "wrist_x_mm > 0");
+        assert_eq!(Quantity::parse("wrist_x_mm"), Some(Quantity::WristXmm));
+
+        // JSON 路径同样要读到 gain：U/D 用 `gain: -1` 写出来。
+        let json = r#"{
+            "front": {"axis": 5, "threshold": 0.0},
+            "up":    {"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0},
+            "top":   {"quantity": "wrist_x_mm", "threshold": 0.0},
+            "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "turn_sign": 1.0,
+            "calibrated": true
+        }"#;
+        let conv = ConfigConvention::from_json(json).expect("convention json");
+        let (f, u, t) = conv.derive_letters_with_model(&joints, Some(&DualGeom));
+        assert_eq!((f, u, t), (Some(false), Some(true), Some(false)));
+        assert!(!conv.synthetic);
     }
 
     #[test]

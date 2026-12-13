@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+use rgx_kin::config::ConfigConvention;
 use rgx_kin::fk;
 use rgx_kin::model::{parse_robot_def, robot_library_dir};
 use rgx_kin::pose;
@@ -592,5 +593,51 @@ fn cr14_config_geometry_separates_real_u_d_and_t_b_observations() {
         let (e, w) = geom(&j);
         assert!((e - e0).abs() < 1e-9, "J1={j1} 动了肘角：{e0} → {e}");
         assert!((w - w0).abs() < 1e-9, "J1={j1} 动了腕心 x：{w0} → {w}");
+    }
+}
+
+/// CR-14iA/L 的**约定文件**（2026-12-12 真机对拍）：三条规则都取结构零。
+///
+/// `front` = `J5 > 0`（腕解支，线性规则）、`up` = `-elbow_angle_deg > 0`（U ⇔ 肘角为负）、
+/// `top` = `wrist_x_mm > 0`（T ⇔ 腕心在 J1 轴平面正侧）。输出直接对拍**真机 cfg 串**（含 turn）。
+#[test]
+#[ignore = "needs the ROBOGUIDE robot library on disk (vendor data, never committed)"]
+fn cr14_convention_derives_real_config_strings() {
+    let Some(dir) = library_dir() else {
+        panic!(
+            "robot library not found at {} — set RGX_ROBOT_LIB",
+            robot_library_dir().display()
+        );
+    };
+    let text = std::fs::read_to_string(dir.join("CR-14iA_L-3d.def"))
+        .expect("CR-14iA_L-3d.def must be readable");
+    let model = parse_robot_def(&text).expect("CR-14iA/L def must parse");
+    let conv = ConfigConvention::from_json(
+        r#"{
+            "front": {"axis": 5, "threshold": 0.0},
+            "up":    {"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0},
+            "top":   {"quantity": "wrist_x_mm", "threshold": 0.0},
+            "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "turn_sign": 1.0,
+            "calibrated": true
+        }"#,
+    )
+    .expect("convention json");
+
+    // (关节, 真机 cfg 串) —— 含腕翻转的 turn（0,1,1）与 J1 回转、边界点。
+    let cases: [([f64; 6], &str); 6] = [
+        ([0.0, 20.0, 20.0, 0.0, 30.0, 0.0], "F U T, 0, 0, 0"),
+        ([0.0, 20.0, 20.0, 0.0, -30.0, 0.0], "N U T, 0, 0, 0"),
+        ([0.0, 20.0, 20.0, 180.0, -30.0, 180.0], "N U T, 0, 1, 1"),
+        ([0.0, -20.0, 72.0, 0.0, 30.0, 0.0], "F U B, 0, 0, 0"),
+        (
+            [0.0, 59.370, 64.131, -164.896, 64.917, 173.477],
+            "F D T, 0, 0, 0",
+        ),
+        ([120.0, 20.0, 20.0, 0.0, 30.0, 0.0], "F U T, 0, 0, 0"),
+    ];
+    for (j, want) in cases {
+        let cfg = conv.derive_with_model(&j, Some(&model));
+        assert_eq!(cfg.to_string_canonical(), want, "j={j:?}");
     }
 }

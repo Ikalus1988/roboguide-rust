@@ -68,10 +68,37 @@ F/N·U/D·T/B 背后是「各机型几何约定」，**必须与 ROBOGUIDE 对�
 - **某个字母未辨识 ⇒ 写 `null`**（如 `"top": null`）：该字母**不参与支比较**，也不算不匹配。
   用占位规则代替「未知」是最坏的一种错：真机基线分里约 24/51 行就死于它（占位规则把解
   标成 B，而请求支是 T ⇒ 支永远不命中）。**没数据就写没数据**，别拿占位糊。
-- 两种规则写法：
+- 三种规则写法：
   - **扁平（单轴）**：`{"axis": 5, "threshold": 0.0}`，可选 `gain` / `axis2` / `gain2`；
   - **复合（两轴带符号和）**：`{"terms": [[2, -1], [3, -1]], "threshold": -90.0}`，
-    含义 `-(J2) + -(J3) > -90` ⇔ `J2 + J3 < 90` ⇒ **U**（反过来 ⇒ D）。
+    含义 `-(J2) + -(J3) > -90` ⇔ `J2 + J3 < 90` ⇒ **U**（反过来 ⇒ D）；
+  - **几何量**：`{"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0}`
+    ⇒ 判据是 `gain × 模型给的量 > threshold`。量由**模型**给（`rgx kin fk --json` 的
+    `geometry`，或 `--model` 指定的 def/等效模型）；模型给不出 ⇒ 该字母判「不确定」。
+    可用的量：`elbow_angle_deg`、`wrist_x_mm`（定义见 `docs/kin-model.md` §3.9）。
+    `gain = -1` 用来把「小于阈值」折成正支（如 U/D 的 `elbow < 0 ⇒ U`）。
+- **几何量的零点就是结构零，不许再拟合阈值**：例子里 280L 的 `-90` 是从样本撑出来的，
+  而 CR-14iA/L（四杆）用 `elbow_angle_deg`/`wrist_x_mm` 的 0 点 —— 27 姿 + 边界都过。
+
+### 已对拍的约定：CR-14iA/L（2026-12-12，V9.40179 + `RGXCRX01HandlingPRO1`）
+
+```json
+{
+  "front": {"axis": 5, "threshold": 0.0},
+  "up":    {"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0},
+  "top":   {"quantity": "wrist_x_mm", "threshold": 0.0},
+  "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "turn_sign": 1.0,
+  "calibrated": true
+}
+```
+
+- 三条规则都取**结构零**：`J5>0`（腕解支）、`elbow_angle_deg<0`、`wrist_x_mm>0`。
+- 真机验证：27 姿 27/27；零点边界 `J3=25`（肘角 −0.24°）U / `J3=26`（+0.76°）D、
+  `J3=71`（腕心 +3.16mm）T / `J3=72`（−3.99mm）B ⇒ 翻转点就在结构零（±0.5°/±4mm）。
+- turn 也在同一批对拍：腕翻转 `J4=180,J6=180` ⇒ `(0,1,1)`，与控制器一致。
+- 复跑：`rgx kin cfg --joints 0,20,20,0,30,0 --model CR-14iA_L --convention <json> --json`。
+- 证据与采样细节：`docs/k4-cr14-result.md` §14。
 - **缺字段就报错并点名**（不默默用默认值）。
 - **缺 `calibrated` 或 `calibrated: false` ⇒ 载入的约定仍标记 synthetic**（未与
   ROBOGUIDE 对拍）。只有显式写 `"calibrated": true` 才解除标记——「已校准」是需要证据
