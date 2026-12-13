@@ -234,3 +234,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-13 10:21: 构型约定接进产品：`Quantity::WristXmm` + 几何量 `gain`；def 链 `geometry()` 暴露两量；`kin cfg --joints --model --convention` 直接产真 cfg（含 turn，腕翻转 (0,1,1) 对上）；`kin ik --config` 走带模型支选择；单测 + 真机 6 串回归（需求 v32、config.md §3、k4 §14.3c）
 - 2026-12-13 11:11: 现场收尾：探针全清（FTP DELE，MD 297→193、UD1 空、0 残留）+ 软限位读到（J1±170 / J2 −66..100 / J3 −139.789..244 / J4±190 / J5±120 / J6±360）；MOTN-017 与限位对不上，已入账（需求 v33）
 - 2026-12-13 11:36: IK 报面修：`selected_config`/`in_branch.config` 改用 `derive_with_model`（原先无模型 derive 把几何字母报成反支，选支对但显示 F D B）；真机 G-90A 端到端选支与真机关节逐位一致；回归 `cr14_ik_*`（需求 v34）
+- 2026-12-13 12:08: G1.4 虚拟腿回执：emit→compat→put_file→run_program→get_pose→kin fk --tool 对拍 Δpos 0.0031mm/Δori 0.0072°；`rg_run_cycles` 同程序回「没动」而 run_program 动了 25° ⇒ Profiler 段未过；真机下载缺硬件 ⇒ 门未闭（需求 v35、docs/g14-b1-receipt-2026-12-13.md）
