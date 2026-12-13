@@ -185,6 +185,124 @@ pub fn log_report(
     Ok(tcp.unwrap_or_default())
 }
 
+/// 一条**已规划**的采样（`rgx plan --out` 的 JSONL 行里用得着的三个字段）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanSample {
+    /// 相对本段起点的秒数。
+    pub t_s: f64,
+    /// 6 轴关节角（度）。
+    pub joints: [f64; 6],
+    /// TCP（mm）；没给模型做 FK 时为 `None`。
+    pub tcp: Option<[f64; 3]>,
+}
+
+/// 解析 `rgx plan --out` 的 JSONL（一行一个采样）。
+///
+/// 返回 `(samples, skipped)`：`joints` 缺行的（L 段没给模型时是 `null`）**跳过并计数**，
+/// 不静默丢也不整份失败；JSON 坏了 / `joints` 不是 6 个数 ⇒ 报错（宁可红，不猜）。
+pub fn parse_plan_jsonl(text: &str) -> Result<(Vec<PlanSample>, usize), String> {
+    let mut samples = Vec::new();
+    let mut skipped = 0usize;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("line {}: not JSON: {e}", n + 1))?;
+        let Some(joints) = v.get("joints").and_then(|j| j.as_array()) else {
+            skipped += 1;
+            continue;
+        };
+        if joints.len() != 6 {
+            return Err(format!("line {}: joints needs 6 numbers", n + 1));
+        }
+        let mut j = [0.0f64; 6];
+        for (k, slot) in j.iter_mut().enumerate() {
+            *slot = joints[k]
+                .as_f64()
+                .ok_or_else(|| format!("line {}: joints[{k}] is not a number", n + 1))?;
+        }
+        let tcp = v.get("tcp").and_then(|t| {
+            let g = |k: &str| t.get(k).and_then(|x| x.as_f64());
+            match (g("x"), g("y"), g("z")) {
+                (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                _ => None,
+            }
+        });
+        samples.push(PlanSample {
+            t_s: v.get("t_s").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            joints: j,
+            tcp,
+        });
+    }
+    Ok((samples, skipped))
+}
+
+/// 把 `rgx plan --out` 的采样序列记成 `.rrd`（人腿：Rerun Viewer 打开回放）。
+///
+/// 实体名与 [`log_report`] **同一套**（`traj/{label}/joint_space` /
+/// `tcp_space` / cursor / `joints/{label}/J1..J6`）⇒ 规划回放与 golden 回放在
+/// Viewer 里是同一张图的两种来源，不用另学一套口径。
+///
+/// `tcp` 只在**所有**样本都有时才画幽灵线：缺一截的线会被误读成「这段没走」。
+pub fn log_plan(
+    rec: &rerun::RecordingStream,
+    label: &str,
+    samples: &[PlanSample],
+) -> Result<(), String> {
+    if samples.is_empty() {
+        return Err(format!("{label}: empty samples"));
+    }
+    let joint_pts: Vec<[f64; 3]> = samples
+        .iter()
+        .map(|s| [s.joints[0], s.joints[1], s.joints[2]])
+        .collect();
+    rec.log_static(
+        format!("traj/{label}/joint_space"),
+        &rerun::LineStrips3D::new([joint_pts]),
+    )
+    .map_err(|e| format!("{label}: log joint track: {e}"))?;
+
+    let tcp: Option<Vec<[f64; 3]>> = samples.iter().map(|s| s.tcp).collect();
+    if let Some(track) = &tcp {
+        rec.log_static(
+            format!("traj/{label}/tcp_space"),
+            &rerun::LineStrips3D::new([track.clone()])
+                .with_colors([rerun::Color::from_rgb(80, 220, 120)]),
+        )
+        .map_err(|e| format!("{label}: log tcp track: {e}"))?;
+    }
+
+    for (i, s) in samples.iter().enumerate() {
+        rec.set_time_sequence("t_ms", (s.t_s * 1000.0).round() as i64);
+        rec.log(
+            format!("traj/{label}/cursor"),
+            &rerun::Points3D::new([[s.joints[0], s.joints[1], s.joints[2]]])
+                .with_radii([0.05])
+                .with_colors([rerun::Color::from_rgb(255, 80, 80)]),
+        )
+        .map_err(|e| format!("{label}: log cursor: {e}"))?;
+        if let Some(track) = &tcp {
+            rec.log(
+                format!("traj/{label}/tcp_cursor"),
+                &rerun::Points3D::new([track[i]])
+                    .with_radii([8.0])
+                    .with_colors([rerun::Color::from_rgb(80, 220, 120)]),
+            )
+            .map_err(|e| format!("{label}: log tcp cursor: {e}"))?;
+        }
+        for (j, v) in s.joints.iter().enumerate() {
+            rec.log(
+                format!("joints/{label}/J{}", j + 1),
+                &rerun::Scalars::new([*v]),
+            )
+            .map_err(|e| format!("{label}: log scalar: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// 记录口径/出处说明到 `/meta`。
 pub fn log_meta(rec: &rerun::RecordingStream, msg: &str) -> Result<(), String> {
     rec.log_static("/meta", &rerun::TextLog::new(msg))
@@ -330,6 +448,49 @@ mod tests {
     }
 
     /// 带模型写 `.rrd`：能落盘且字节 > 0（rrd 不可读 ⇒ 内容由上面的纯函数断言）。
+    #[test]
+    fn parse_plan_jsonl_keeps_good_rows_and_counts_skips() {
+        let text = r#"{"t_s":0.0,"joints":[0,0,0,0,45,0],"tcp":{"x":1,"y":2,"z":3}}
+{"t_s":0.05,"joints":null,"tcp":{"x":1,"y":2,"z":3}}
+{"t_s":0.1,"joints":[1,2,3,4,5,6]}
+"#;
+        let (samples, skipped) = parse_plan_jsonl(text).expect("parse");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(skipped, 1);
+        assert_eq!(samples[0].tcp, Some([1.0, 2.0, 3.0]));
+        assert_eq!(samples[1].tcp, None);
+        // 坏 JSON 与坏 joints 都要报错（不猜）。
+        assert!(parse_plan_jsonl("{not json").is_err());
+        assert!(parse_plan_jsonl(r#"{"joints":[1,2,3]}"#).is_err());
+    }
+
+    #[test]
+    fn log_plan_writes_bytes_and_requires_samples() {
+        let out = std::env::temp_dir().join(format!("rgx-viz-plan-{}.rrd", std::process::id()));
+        let rec = rerun::RecordingStreamBuilder::new("rgx_plan_test")
+            .save(&out)
+            .expect("open rrd");
+        let samples = [
+            PlanSample {
+                t_s: 0.0,
+                joints: [0.0, 0.0, 0.0, 0.0, 45.0, 0.0],
+                tcp: Some([820.0, 0.0, 825.0]),
+            },
+            PlanSample {
+                t_s: 0.5,
+                joints: [10.0, 20.0, 20.0, 0.0, 30.0, 0.0],
+                tcp: Some([900.0, 0.0, 900.0]),
+            },
+        ];
+        log_plan(&rec, "plan", &samples).expect("log plan");
+        // 空采样必须报错（不留「看起来回放成功」的空文件）。
+        assert!(log_plan(&rec, "empty", &[]).is_err());
+        drop(rec);
+        let n = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        assert!(n > 0, "plan .rrd 必须是合法非空文件，实际 {n} 字节");
+        let _ = std::fs::remove_file(&out);
+    }
+
     #[test]
     fn log_report_with_model_writes_bytes() {
         let m = synth_model();

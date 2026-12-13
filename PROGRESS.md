@@ -235,3 +235,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-13 11:11: 现场收尾：探针全清（FTP DELE，MD 297→193、UD1 空、0 残留）+ 软限位读到（J1±170 / J2 −66..100 / J3 −139.789..244 / J4±190 / J5±120 / J6±360）；MOTN-017 与限位对不上，已入账（需求 v33）
 - 2026-12-13 11:36: IK 报面修：`selected_config`/`in_branch.config` 改用 `derive_with_model`（原先无模型 derive 把几何字母报成反支，选支对但显示 F D B）；真机 G-90A 端到端选支与真机关节逐位一致；回归 `cr14_ik_*`（需求 v34）
 - 2026-12-13 12:08: G1.4 虚拟腿回执：emit→compat→put_file→run_program→get_pose→kin fk --tool 对拍 Δpos 0.0031mm/Δori 0.0072°；`rg_run_cycles` 同程序回「没动」而 run_program 动了 25° ⇒ Profiler 段未过；真机下载缺硬件 ⇒ 门未闭（需求 v35、docs/g14-b1-receipt-2026-12-13.md）
+- 2026-12-13 12:54: PRD 人腿半边：新增 `rgx-plan-rrd`（plan JSONL→.rrd，142 样本/60860B/RRF2）；G2.4 工具链验证（FEW_M7 7 帧自比 PASS、+1mm FAIL、NaN PARTIAL），但无自研场景/工位帧表为空 ⇒ 门未闭（需求 v36）

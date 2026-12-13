@@ -115,6 +115,13 @@ name = "rgx-replay"
 path = "src/bin/rgx-replay.rs"
 required-features = ["replay"]
 
+# `rgx plan --out` 的 JSONL → `.rrd`（PRD 第 2 档 ① 人腿半边）。
+# 与 rgx-replay 同一个 rerun 依赖；不用给 rgx-cli 加 rerun（CI 快层不拉大头）。
+[[bin]]
+name = "rgx-plan-rrd"
+path = "src/bin/rgx-plan-rrd.rs"
+required-features = ["replay"]
+
 # 工作台的无头冒烟（不需 workbench/Bevy）：本机 WSL 无显示器时的唯一可跑证路。
 # 它编译进来的只是 studio 模块（纯 Rust），与 bevy 无关 ⇒ 门禁快层照旧不拉 Bevy。
 [[bin]]
