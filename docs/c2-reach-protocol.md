@@ -501,8 +501,31 @@
 | 1 | `rgx reach --limits-file --json` 的 **stdout 污染** | ✅ **已修** | `crates/rgx-cli/src/reach.rs:166-171`：`--json` 时 `limits: ...` 走 `stderr`，非 `--json` 才走 `stdout` ⇒ stdout 是合法纯 JSON。**无需再动** |
 | 2 | `rgx reach --json` 逐点的**显式 `verdict` 字段** | ✅ **已修** | `crates/rgx-cli/src/reach.rs:189-213`：输出 `"verdict": "reachable" \| "outside_limits" \| "unreachable" \| "fk_error"`（⚠ **不是**草案写的 `"OK"/"LIMIT"/"FAIL"/"ERR"`，见 §2.1）。**无需再动** |
 | 3 | 目标工位 `$MRR_GRP[1].$LOWERLIMS/$UPPERLIMS` → `limits.json` | ⏸ **待控制器** | 需在目标工位上读 `$MRR_GRP[1]`（`docs/rg-check-probe-plan.md` §P1-A）⇒ **控制器恢复后第一件事**；J2/J3 耦合限位接入 `IkOptions` 可作为首轮暴露 `FP` 后的定向改进项，不阻塞首轮建基线 |
-| 4 | **采集脚本实现 §3.0 的三态映射** | ⏸ 待写 | 采集/对拍脚本必须输出 `match` + `tri_state` + `excluded_reason`，并按 §3.0.4 先判 ①② 两层（整批）再判 ③④⑤（单点） |
-| 5 | **点集生成器**（§1.1–§1.4 的规则可执行） | ⏸ 待写 | 规则已写死（含 `seed`/PRNG/小数位/冻结哈希/J 组合与姿态族清单）⇒ 控制器恢复后按规则生成即可；生成器未落地前，**点集不得声称已冻结**（`points_sha256` 缺失 ⇒ 报告 `INVALID`） |
+| 4 | **采集脚本实现 §3.0 的三态映射** | ✅ **已落地**（2026-12-14） | `rgx c2 report`（`crates/rgx-cli/src/c2_report.rs`）：逐点 `match` + `tri_state` + `excluded_reason`（枚举 6 值，**无理由即拒**）、§3.2 四类归因（**无兜底**，`boundary_tolerance` 过三条硬数值门）、§3.1 三式一致率 + 过门五条、§1.4C/D 覆盖自检。单测 7 条 + 端到端 4 条 |
+| 5 | **点集生成器**（§1.1–§1.4 的规则可执行） | ✅ **已落地**（2026-12-14） | `rgx reach dataset`（`crates/rgx-cli/src/reach_dataset.rs`）：四桶下限、1.35× 包络、SplitMix64 + `seed`、3 位小数、`points_sha256`（仓内自带 SHA-256，**零新依赖**）、§1.4 七族 J 组合 + 四族姿态 + `--counts` 不足即拒。单测 6 条 + 端到端 4 条 |
+| 6 | 在目标工位上按本协议跑一轮（≥100 随机点 + 另三桶） | ⏸ **待控制器** | 前置 3（读 `$MRR_GRP[1]`）恢复后第一件事；随后 `rgx reach` / KAREL 探针 / `rgx c2 report` 三步 |
+
+### 6.1 三步执行手册（工具已就位，2026-12-14）
+
+```bash
+# ① 点集：按 §1.1–§1.4 生成（冻结哈希写进文件；同 seed ⇒ 同点集）
+rgx reach dataset --out D:/roboguide-rust-data/c2-reach/datasets/c2_<model>_s20261208.json \
+  --model <label|.def> --limits <limits.json> --seed 20261208 \
+  [--counts 100,27,20,12] [--anchor-tcp 1600,0,1200] [--max-reach-mm 2500]
+
+# ② 两侧跑（rgx 侧 / RG 侧 KAREL 探针）——rgx 侧逐点 verdict 四态
+rgx reach --poses '<从点集导出>' --model <label|.def> --limits-file <limits.json> --json
+
+# ③ 归集：三态 + 归因 + 一致率 + 过门（不一致点必须先在 attributions 里归因）
+rgx c2 report --rgx <rgx-out.json> --rg <rg-out.json> \
+  --attrib <attributions.json> [--limits <limits.json>] --out <report.json>
+```
+
+- 退出码：`0` = 过门；`1` = 未过门（看 `gate_fail_reasons`）；`3` = 输入/用法错误。
+- **归因没有兜底**：`category` 只认 `sample_side` / `model_side` / `boundary_tolerance` / `rg_side_anomaly`；
+  写别的名字直接 `INVALID`（退出码 3）。
+- **`boundary_tolerance` 要过硬数值门**：`best_pos_mm < 2.0` 且 `best_ori_deg < 0.5`、
+  或 `|J5| < 1.0°`、或某轴距限位 `< 0.5°` —— 三条至少一条，否则拒收该归因。
 
 > **口径纪律**：本协议 v1.0 冻结的是**规则**（怎么采样、怎么比、怎么算、怎么归因）；
 > **数据**（点集、两侧读数、报告）必须等控制器恢复后现场产生 ——

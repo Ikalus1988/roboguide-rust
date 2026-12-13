@@ -223,6 +223,12 @@ impl CouplingLimit {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LimitTable {
     models: BTreeMap<String, JointLimits>,
+    /// 每机型的**耦合限位**条目（如 `J2+J3 ∈ [-61.8, 65.82]`）。
+    ///
+    /// 2026-12-14 加：耦合条目此前只被**校验**（`CouplingLimit::from_json_value`）却没被
+    /// **留存** ⇒ 外面拿不到窗口（`get()` 只给单轴）。G2.2 点集生成器要贴着耦合边界布点
+    /// ⇒ 这里把条目按机型存下来并提供查询（`couplings()`）。
+    couplings: BTreeMap<String, Vec<CouplingLimit>>,
 }
 
 /// 加载/查询错误。
@@ -267,6 +273,7 @@ impl LimitTable {
             .as_object()
             .ok_or_else(|| LimitError::BadShape("top level must be an object".into()))?;
         let mut models = BTreeMap::new();
+        let mut couplings: BTreeMap<String, Vec<CouplingLimit>> = BTreeMap::new();
         for (name, entry) in obj {
             let joints = entry
                 .get("joints")
@@ -306,12 +313,40 @@ impl LimitTable {
                 source,
             };
             limits.validate()?;
+            // 耦合条目（可选）：`"couplings": [{coeffs,min,max,source}, ...]`
+            let mut coupling_list: Vec<CouplingLimit> = Vec::new();
+            if let Some(arr) = entry.get("couplings").and_then(|c| c.as_array()) {
+                for item in arr {
+                    coupling_list.push(CouplingLimit::from_json_value(item)?);
+                }
+            }
             models.insert(name.clone(), limits);
+            if !coupling_list.is_empty() {
+                couplings.insert(name.clone(), coupling_list);
+            }
         }
         if models.is_empty() {
             return Err(LimitError::BadShape("table has no models".into()));
         }
-        Ok(LimitTable { models })
+        Ok(LimitTable { models, couplings })
+    }
+
+    /// 按机型名查**耦合限位条目**（无条目 ⇒ 空切片，不是错误）。
+    ///
+    /// 归一化口径与 [`Self::get`] 一致（去 `-3d` 后缀、大小写不敏感、忽略 `-` `_` `.` `/` 空格）。
+    pub fn couplings(&self, model: &str) -> Result<&[CouplingLimit], LimitError> {
+        let want = normalize(model);
+        let mut hits: Vec<&Vec<CouplingLimit>> = Vec::new();
+        for (name, list) in &self.couplings {
+            if normalize(name) == want {
+                hits.push(list);
+            }
+        }
+        match hits.as_slice() {
+            [] => Ok(&[]),
+            [one] => Ok(one.as_slice()),
+            _ => Err(LimitError::UnknownModel(model.to_string())),
+        }
     }
 
     /// 按机型名/`.def` 名查限位。
@@ -364,6 +399,38 @@ mod tests {
                     "source": "synthetic fixture"},
       "M-900iB/330L": {"joints": [[-180,180],[-90,90],[-90,90],[-180,180],[-125,125],[-360,360]]}
     }"#;
+
+    #[test]
+    fn couplings_are_retained_and_queryable() {
+        // 2026-12-14：耦合条目此前只被**校验**、没被**留存** ⇒ `get()` 只给单轴，
+        // 外面拿不到 `J2+J3` 窗口（G2.2 点集生成器要贴着耦合边界布点）。
+        let table = LimitTable::from_json(
+            r#"{
+              "SYNTH 6AX": {
+                "joints": [[-170,170],[-66,100],[-139.789,244],[-190,190],[-120,120],[-360,360]],
+                "couplings": [{"coeffs": {"j2": 1.0, "j3": 1.0}, "min": -61.8, "max": 65.82,
+                               "source": "synthetic"}],
+                "source": "synthetic fixture"
+              },
+              "NO COUPLING": {"joints": [[-1,1],[-1,1],[-1,1],[-1,1],[-1,1],[-1,1]]}
+            }"#,
+        )
+        .expect("table");
+        let list = table.couplings("SYNTH 6AX-3d").expect("couplings");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].min, Some(-61.8));
+        assert_eq!(list[0].max, Some(65.82));
+        assert_eq!(list[0].coeffs[1], 1.0);
+        assert_eq!(list[0].coeffs[2], 1.0);
+        // 窗口判定：窗口内 true / 窗口外 false
+        assert!(list[0].contains(&[0.0, 30.0, 20.0, 0.0, 0.0, 0.0]));
+        assert!(!list[0].contains(&[0.0, 60.0, 30.0, 0.0, 0.0, 0.0]));
+        // 没有耦合条目的机型 ⇒ 空切片（不是错误）
+        assert!(table.couplings("NO COUPLING").expect("empty").is_empty());
+        // 表里没有的机型 ⇒ 空切片（`get()` 仍然拒 —— 两种口径分开）
+        assert!(table.couplings("NOT IN TABLE").expect("empty").is_empty());
+        assert!(table.get("NOT IN TABLE").is_err());
+    }
 
     #[test]
     fn loads_and_normalizes_model_names() {
