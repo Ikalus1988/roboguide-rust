@@ -1,0 +1,8 @@
+{
+  "front": {"axis": 5, "threshold": 0.0},
+  "up": {"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0},
+  "top": {"quantity": "wrist_x_mm", "threshold": 0.0},
+  "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "turn_sign": 1.0,
+  "calibrated": true
+}

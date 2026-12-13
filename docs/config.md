@@ -82,6 +82,8 @@ F/N·U/D·T/B 背后是「各机型几何约定」，**必须与 ROBOGUIDE 对�
 
 ### 已对拍的约定：CR-14iA/L（2026-12-12，V9.40179 + `RGXCRX01HandlingPRO1`）
 
+仓内文件：`tests/fixtures/config_convention_cr14.json`（测试与命令都读这一份）。
+
 ```json
 {
   "front": {"axis": 5, "threshold": 0.0},

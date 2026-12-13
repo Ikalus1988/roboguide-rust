@@ -612,17 +612,13 @@ fn cr14_convention_derives_real_config_strings() {
     let text = std::fs::read_to_string(dir.join("CR-14iA_L-3d.def"))
         .expect("CR-14iA_L-3d.def must be readable");
     let model = parse_robot_def(&text).expect("CR-14iA/L def must parse");
-    let conv = ConfigConvention::from_json(
-        r#"{
-            "front": {"axis": 5, "threshold": 0.0},
-            "up":    {"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0},
-            "top":   {"quantity": "wrist_x_mm", "threshold": 0.0},
-            "turn_zero_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            "turn_sign": 1.0,
-            "calibrated": true
-        }"#,
-    )
-    .expect("convention json");
+    // 约定是**仓内夹具**（tests/fixtures/config_convention_cr14.json），不在这儿重打一遍：
+    // 文档、CLI 用法与测试读同一份文件，漂了会立刻红。
+    let conv_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/config_convention_cr14.json");
+    let conv_text =
+        std::fs::read_to_string(&conv_path).unwrap_or_else(|e| panic!("读不到 {conv_path:?}: {e}"));
+    let conv = ConfigConvention::from_json(&conv_text).expect("convention json");
 
     // (关节, 真机 cfg 串) —— 含腕翻转的 turn（0,1,1）与 J1 回转、边界点。
     let cases: [([f64; 6], &str); 6] = [
