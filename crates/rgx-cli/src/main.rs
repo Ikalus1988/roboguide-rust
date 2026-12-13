@@ -3499,10 +3499,10 @@ fn kin_ik(args: &[&str]) -> ExitCode {
                 "requested_config": requested.to_string_canonical(),
                 "found": sel.found(),
                 "selected_joints": sel.selected().map(|s| s.joints),
-                "selected_config": sel.selected().map(|s| conv.derive(&s.joints).to_string_canonical()),
+                "selected_config": sel.selected().map(|s| conv.derive_with_model(&s.joints, Some(model.as_dyn())).to_string_canonical()),
                 "in_branch": sel.in_branch.iter().map(|s| serde_json::json!({
                     "joints": s.joints,
-                    "config": conv.derive(&s.joints).to_string_canonical(),
+                    "config": conv.derive_with_model(&s.joints, Some(model.as_dyn())).to_string_canonical(),
                     "pos_err_mm": s.pos_err_mm,
                     "ori_err_deg": s.ori_err_deg,
                 })).collect::<Vec<_>>(),
@@ -3527,7 +3527,7 @@ fn kin_ik(args: &[&str]) -> ExitCode {
             );
             match sel.selected() {
                 Some(sol) => {
-                    let cfg = conv.derive(&sol.joints);
+                    let cfg = conv.derive_with_model(&sol.joints, Some(model.as_dyn()));
                     println!(
                         "  selected joints=[{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}] config={} pos_err={:.6}mm ori_err={:.6}deg iter={}",
                         sol.joints[0],

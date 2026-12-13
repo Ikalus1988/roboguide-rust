@@ -369,10 +369,10 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
             "requested_config": requested.to_string_canonical(),
             "found": sel.found(),
             "selected_joints": sel.selected().map(|s| s.joints),
-            "selected_config": sel.selected().map(|s| conv.derive(&s.joints).to_string_canonical()),
+            "selected_config": sel.selected().map(|s| conv.derive_with_model(&s.joints, Some(&model)).to_string_canonical()),
             "in_branch": sel.in_branch.iter().map(|s| json!({
                 "joints": s.joints,
-                "config": conv.derive(&s.joints).to_string_canonical(),
+                "config": conv.derive_with_model(&s.joints, Some(&model)).to_string_canonical(),
                 "pos_err_mm": s.pos_err_mm, "ori_err_deg": s.ori_err_deg,
             })).collect::<Vec<_>>(),
             "other_branches": sel.other_branches.iter().map(|(s, c)| json!({

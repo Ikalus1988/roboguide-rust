@@ -232,3 +232,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-12 20:37: T-03 收口：`rgx kin fk --json` 新增 `geometry`（`elbow_angle_deg` + `wrist_x_mm`，def 四杆链）；判据 U/D=`elbow<0→U`、T/B=`wrist_x>0→T`、F/N=`J5>0→F`，真机 **27/27**；`fmt`/`clippy`/全量测试 + 机器人库 6 例全绿（需求 v30、k4 §14.3b、kin-model §3.9）
 - 2026-12-12 21:08: T-03 边界对拍（7 点）：J3=25/26 肘角 −0.24°/+0.76° ⇒ U/D 翻转；J3=71/72 腕心 +3.16/−3.99mm ⇒ T/B 翻转 ⇒ 控制器翻转点 = 模型结构零；测试补到 15 个代表姿态（需求 v31、k4 §14.3b）
 - 2026-12-13 10:21: 构型约定接进产品：`Quantity::WristXmm` + 几何量 `gain`；def 链 `geometry()` 暴露两量；`kin cfg --joints --model --convention` 直接产真 cfg（含 turn，腕翻转 (0,1,1) 对上）；`kin ik --config` 走带模型支选择；单测 + 真机 6 串回归（需求 v32、config.md §3、k4 §14.3c）
+- 2026-12-13 11:11: 现场收尾：探针全清（FTP DELE，MD 297→193、UD1 空、0 残留）+ 软限位读到（J1±170 / J2 −66..100 / J3 −139.789..244 / J4±190 / J5±120 / J6±360）；MOTN-017 与限位对不上，已入账（需求 v33）
+- 2026-12-13 11:36: IK 报面修：`selected_config`/`in_branch.config` 改用 `derive_with_model`（原先无模型 derive 把几何字母报成反支，选支对但显示 F D B）；真机 G-90A 端到端选支与真机关节逐位一致；回归 `cr14_ik_*`（需求 v34）

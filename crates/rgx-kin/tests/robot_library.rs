@@ -12,8 +12,9 @@
 
 use std::path::Path;
 
-use rgx_kin::config::ConfigConvention;
+use rgx_kin::config::{ConfigConvention, RobotConfig, TieBreak, select_by_branch_with_model};
 use rgx_kin::fk;
+use rgx_kin::ik;
 use rgx_kin::model::{parse_robot_def, robot_library_dir};
 use rgx_kin::pose;
 
@@ -636,4 +637,48 @@ fn cr14_convention_derives_real_config_strings() {
         let cfg = conv.derive_with_model(&j, Some(&model));
         assert_eq!(cfg.to_string_canonical(), want, "j={j:?}");
     }
+}
+
+/// 端到端：给一个真机位姿，按约定选支，选出来的解与真机关节一致、cfg 串也一致。
+///
+/// 这条把「约定 → 支比较 → IK 选解 → 报 cfg」整条链钉住：只用几何量判支时，
+/// 选支与报字母必须同时正确（曾经只有选支对、`selected_config` 因为用无模型 derive 报成 B）。
+#[test]
+#[ignore = "needs the ROBOGUIDE robot library on disk (vendor data, never committed)"]
+fn cr14_ik_by_geometric_config_picks_the_real_g90a_solution() {
+    let Some(dir) = library_dir() else {
+        panic!(
+            "robot library not found at {} — set RGX_ROBOT_LIB",
+            robot_library_dir().display()
+        );
+    };
+    let text = std::fs::read_to_string(dir.join("CR-14iA_L-3d.def"))
+        .expect("CR-14iA_L-3d.def must be readable");
+    let model = parse_robot_def(&text).expect("CR-14iA/L def must parse");
+    let conv_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/config_convention_cr14.json");
+    let conv_text =
+        std::fs::read_to_string(&conv_path).unwrap_or_else(|e| panic!("读不到 {conv_path:?}: {e}"));
+    let conv = ConfigConvention::from_json(&conv_text).expect("convention json");
+
+    // 真机 G-90A 的两个解（同一 TCP）：选 F D T 必须落到 1.644,59.370,… 这组。
+    let target_joints = [1.644, 59.370, 64.131, -164.896, 64.917, 173.477];
+    let target = fk::forward(&model, &target_joints).expect("FK").tcp_pose();
+    let sols = ik::solve(&model, &target, &ik::IkOptions::default()).expect("IK");
+    let requested = RobotConfig::parse("F D T, 0, 0, 0").expect("cfg");
+    let sel =
+        select_by_branch_with_model(&sols, &requested, &conv, TieBreak::Neutral, Some(&model));
+    let picked = sel.selected().expect("F D T 必须有一组解");
+    for (got, want) in picked.joints.iter().zip(target_joints.iter()) {
+        assert!(
+            (got - want).abs() < 1e-3,
+            "选到的解不对：got={:?} want={target_joints:?}",
+            picked.joints
+        );
+    }
+    assert_eq!(
+        conv.derive_with_model(&picked.joints, Some(&model))
+            .to_string_canonical(),
+        "F D T, 0, 0, 0"
+    );
 }
