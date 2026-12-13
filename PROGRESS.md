@@ -237,3 +237,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-13 12:08: G1.4 虚拟腿回执：emit→compat→put_file→run_program→get_pose→kin fk --tool 对拍 Δpos 0.0031mm/Δori 0.0072°；`rg_run_cycles` 同程序回「没动」而 run_program 动了 25° ⇒ Profiler 段未过；真机下载缺硬件 ⇒ 门未闭（需求 v35、docs/g14-b1-receipt-2026-12-13.md）
 - 2026-12-13 12:54: PRD 人腿半边：新增 `rgx-plan-rrd`（plan JSONL→.rrd，142 样本/60860B/RRF2）；G2.4 工具链验证（FEW_M7 7 帧自比 PASS、+1mm FAIL、NaN PARTIAL），但无自研场景/工位帧表为空 ⇒ 门未闭（需求 v36）
 - 2026-12-13 13:01: roboguide-mcp 工具数对账（README 63→64）；selftest 17/17 PASS、gate_mcp_eval tools=64；TP 包装本体按「加工具要重采路由夹具」的规则留给专门一轮（提交 0f7cea3）
+- 2026-12-13 17:10: G2.4 真两源对照：FEW_M7 的 .frw vs $MNUFRAME **6/6 逐位相同**（0.0000mm/0.000°）；roboguide-mcp 新增 `tp_menu_open`（L2，第 65 工具，落屏断言 + 默认不点叶子），selftest 17/17、gate tools=65（f7bc46f）
