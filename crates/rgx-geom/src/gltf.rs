@@ -339,6 +339,36 @@ pub struct GltfLinkBinding {
     pub link_index: usize,
 }
 
+/// **只读节点层级**（不烘网格）的 glTF/GLB 解析。
+///
+/// 为什么要有这条入口（2026-12-13，G2.4 自研场景帧表）：
+/// [`import_gltf_path`] 会把场景里的网格烘成一份并集三角形汤，**没有网格时直接报
+/// [`ImportError::Empty`]**。但「自研场景」的第一版正是**只有帧、没有几何**的场景
+/// （工位布局层：节点 = 夹具/用户帧，变换 = 摆放位姿）⇒ 那条路会把它判成坏文件。
+///
+/// 这里只解析节点与变换（`asset`/`scenes`/`nodes`），**不碰 buffer、不碰网格**：
+/// - 场景里没有网格 ⇒ 正常返回；
+/// - 有网格 ⇒ 也正常返回（本函数不烘、不看几何）。
+///
+/// 口径：坐标系仍由调用方定义（本仓一律 FANUC 世界系，Z 上；**不做 Y-up 转换**）。
+pub fn import_gltf_nodes_path(path: &Path) -> Result<GltfScene, ImportError> {
+    let bytes = std::fs::read(path).map_err(|_| ImportError::Empty)?;
+    import_gltf_nodes_bytes(&bytes, path.parent())
+}
+
+/// [`import_gltf_nodes_path`] 的按字节版本（`base_dir` 只用于解析外部 buffer 的 `uri`）。
+pub fn import_gltf_nodes_bytes(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+) -> Result<GltfScene, ImportError> {
+    if bytes.is_empty() {
+        return Err(ImportError::Empty);
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let (json_text, bin) = split_container(bytes, &mut warnings)?;
+    parse_scene(&json_text, bin, base_dir, &mut warnings)
+}
+
 /// 按路径导入 glTF/GLB（`.gltf` 的外部 `.bin` 相对本文件所在目录解析）。
 pub fn import_gltf_path(path: &Path, options: &ImportOptions) -> Result<GltfImport, ImportError> {
     let bytes = std::fs::read(path).map_err(|_| ImportError::Empty)?;
@@ -1681,6 +1711,34 @@ mod tests {
             // 非刚体（带 scale）⇒ `rigid()` 必须诚实地给 None，不许硬塞进 Transform。
             assert!(node.transform.rigid().is_none());
         }
+    }
+
+    #[test]
+    fn node_only_import_accepts_a_mesh_less_scene() {
+        // 「自研场景帧表」的第一版场景**只有节点、没有几何**（G2.4）。
+        // 走 import_gltf_path 会被 bake_union 判成 Empty（没网格）⇒ 必须有只读节点的口子。
+        let text = r#"{
+            "asset": {"version": "2.0", "generator": "rgx-g24-selftest"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [
+                {"name": "BASE", "children": [1]},
+                {"name": "UF:FR_A", "translation": [100.0, 0.0, 0.0],
+                 "rotation": [0.7071067811865476, 0.0, 0.0, 0.7071067811865476]}
+            ]
+        }"#;
+        let scene = import_gltf_nodes_bytes(text.as_bytes(), None).expect("nodes only");
+        assert_eq!(scene.nodes.len(), 2);
+        assert_eq!(scene.nodes[1].name.as_deref(), Some("UF:FR_A"));
+        assert!(scene.meshes.is_empty());
+        let world = scene.node_world_transforms().expect("world");
+        let p = world[1].apply_point([0.0, 0.0, 0.0]);
+        assert!((p[0] - 100.0).abs() < 1e-12, "{p:?}");
+        // 同一份文件走「带网格烘焙」那条路 ⇒ 明确报错（不许悄悄当成空场景）。
+        assert!(matches!(
+            import_gltf_bytes(text.as_bytes(), None, &ImportOptions::default()),
+            Err(ImportError::Empty)
+        ));
     }
 
     #[test]

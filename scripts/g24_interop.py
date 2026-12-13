@@ -8,9 +8,17 @@
 口径：XYZWPR → `R = Rz(R)·Ry(P)·Rx(W)`（`W` 绕 X、`R` 绕 Z；与 `rgx-kin::pose /
 rg_pose.wpr_to_matrix` 同款，不再自带一份公式）。
 
+三态判定（2026-12-13 补）：`PASS` / `FAIL` / `INCOMPLETE`。
+⚠ `INCOMPLETE` 是**必需**的：RG 侧 `.frw` 的 `UserFrame` 有半值记录（只填了
+`FrameX..FrameR` 的一部分）。旧口径把半值当「不参与判定」⇒「7 帧里只有 1 帧可比」
+也会报 PASS（假绿）。现在：**有帧不可比 ⇒ INCOMPLETE**（退出码 2），不算过。
+Rust 侧同名工具 `rgx g24 interop` 是**另一份独立实现**（口径唯一实现在
+`rgx-kin::pose`），两份实现必须给出同一个结论（`scripts/g24_scene_gate.sh` 会对拍）。
+
 用法：
   python scripts/g24_interop.py <ours.json> <rg.json> [--gate-mm 0.5] [--gate-deg 0.1] [--json out.jsonl]
   python scripts/g24_interop.py --selftest
+退出码：0 = PASS，1 = FAIL，2 = INCOMPLETE。
 """
 import argparse
 import json
@@ -20,6 +28,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rg_pose import wpr_to_matrix  # noqa: E402  口径唯一实现
+
+if hasattr(sys.stdout, "reconfigure"):  # Windows 控制台默认 GBK ⇒ 箭头等字符会抛 UnicodeEncodeError
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def rot(wpr):
@@ -58,31 +69,53 @@ def compare(a_doc, b_doc, gate_mm, gate_deg):
             "d_mm": round(dmm, 4), "d_deg": round(ddeg, 4),
         })
     matched = [r for r in rows if r["status"] in ("OK", "OVER")]
-    passed = bool(matched) and all(r["status"] == "OK" for r in matched) \
-        and not any(r["status"] == "UNMATCHED" for r in rows)
+    has_over = any(r["status"] == "OVER" for r in rows)
+    has_unmatched = any(r["status"] == "UNMATCHED" for r in rows)
+    has_partial = any(r["status"] == "PARTIAL" for r in rows)
+    if has_over or has_unmatched:
+        verdict = "FAIL"
+    elif has_partial or not matched:
+        # 半值帧不可比 ⇒ **不算过**（旧口径会在这里报 PASS ⇒ 假绿）。
+        verdict = "INCOMPLETE"
+    else:
+        verdict = "PASS"
     return {
         "schema": "rgx/g24-interop/v0.1",
         "gate_mm": gate_mm, "gate_deg": gate_deg,
         "frames": rows,
         "worst_mm": round(worst_mm, 4), "worst_deg": round(worst_deg, 4),
-        "verdict": "PASS" if passed else "FAIL",
+        "verdict": verdict,
     }
 
 
 def selftest() -> int:
     mk = lambda name, x, w: {"frames": [{"name": name, "xyzwpr": [x, 0.0, 0.0, w, 0.0, 0.0]}]}
+    mk6 = lambda name, pose: {"frames": [{"name": name, "xyzwpr": list(pose)}]}
     cases = [
         ("0.4mm 同姿态", mk("F", 0.4, 0.0), mk("F", 0.0, 0.0), "PASS"),
         ("0.6mm 超位置门", mk("F", 0.6, 0.0), mk("F", 0.0, 0.0), "FAIL"),
         ("0.05° 超不过角度门", mk("F", 0.0, 0.05), mk("F", 0.0, 0.0), "PASS"),
         ("0.2° 超角度门", mk("F", 0.0, 0.2), mk("F", 0.0, 0.0), "FAIL"),
         ("缺帧", mk("A", 0.0, 0.0), mk("B", 0.0, 0.0), "FAIL"),
+        # 半值（NaN）帧不可比 ⇒ INCOMPLETE（旧口径在这里会报 PASS ⇒ 假绿）。
+        ("半值帧 ⇒ INCOMPLETE",
+         mk6("F", (0.0, 0.0, 0.0, 0.0, float("nan"), 0.0)), mk("F", 0.0, 0.0), "INCOMPLETE"),
+        # 口径区分力：W/R 写反（(30,20,10) vs (10,20,30)）⇒ 两个矩阵差 32.71° ⇒ FAIL。
+        ("W/R 互换 ⇒ FAIL",
+         mk6("F", (0.0, 0.0, 0.0, 30.0, 20.0, 10.0)),
+         mk6("F", (0.0, 0.0, 0.0, 10.0, 20.0, 30.0)), "FAIL"),
     ]
     for label, a, b, want in cases:
         got = compare(a, b, 0.5, 0.1)["verdict"]
         assert got == want, f"{label}: want {want} got {got}"
         print(f"  ok  {label} -> {got}")
-    print("selftest OK（5 例：位置门×2 / 角度门×2 / 缺帧）")
+    # 口径区分力的那个数也要钉住（Rust 侧 `swapped_wpr_convention_is_detected` 同款）。
+    # ⚠ 本实现把 worst_deg 四舍五入到 4 位小数 ⇒ 比到 1e-4（Rust 侧报未取整的数）。
+    d = compare(mk6("F", (0.0, 0.0, 0.0, 30.0, 20.0, 10.0)),
+                mk6("F", (0.0, 0.0, 0.0, 10.0, 20.0, 30.0)), 0.5, 0.1)
+    assert abs(d["worst_deg"] - 32.71093106335815) < 1e-4, d["worst_deg"]
+    print("  ok  W/R 互换的姿态差 = 32.710931°（与 Rust 侧同数）")
+    print("selftest OK（7 例：位置门×2 / 角度门×2 / 缺帧 / 半值 / 口径区分力）")
     return 0
 
 
@@ -108,7 +141,7 @@ def main() -> int:
     if args.json:
         with open(args.json, "a", encoding="utf-8") as f:
             f.write(json.dumps(rep, ensure_ascii=False) + "\n")
-    return 0 if rep["verdict"] == "PASS" else 1
+    return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[rep["verdict"]]
 
 
 if __name__ == "__main__":

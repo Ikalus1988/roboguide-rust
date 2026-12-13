@@ -8,9 +8,9 @@
     "excluded": "test_*.py 不计入 py_prod（测试不是重复实现；把测试算成债会逼人少写测试）"
   },
   "budget": {
-    "lines": 11440,
-    "measured_at": "2026-12-11",
-    "note": "macOS 移植战役 + 门禁 SKIP 文案订正后重测 = 11401（上次登记 11398）；2026-12-07 A0 修 artifact smoke 的产物定位缺陷（_rgx_release_bin 读 CARGO_TARGET_DIR，+12 行）⇒ 11413。2026-12-11 WPR 口径残留清扫：删掉 4 份重复公式、把唯一实现收进 `rg_pose.py`（+72 行含口径史与往返/万向锁说明），其余 8 个脚本净减 45 行 ⇒ 11440。"
+    "lines": 11473,
+    "measured_at": "2026-12-13",
+    "note": "macOS 移植战役 + 门禁 SKIP 文案订正后重测 = 11401（上次登记 11398）；2026-12-07 A0 修 artifact smoke 的产物定位缺陷（_rgx_release_bin 读 CARGO_TARGET_DIR，+12 行）⇒ 11413。2026-12-11 WPR 口径残留清扫：删掉 4 份重复公式、把唯一实现收进 `rg_pose.py`（+72 行含口径史与往返/万向锁说明），其余 8 个脚本净减 45 行 ⇒ 11440。 2026-12-13（G2.4 自研场景帧表）`scripts/g24_interop.py` +33 行：三态判定（半值帧 ⇒ INCOMPLETE，不再假绿）+ 口径区分力用例（W/R 互换 ⇒ 32.710931°，与 Rust 侧同数）+ Windows GBK 控制台兜底；产品路径的判定器已下沉 Rust（`rgx g24 interop`），本文件保留为**第二份独立实现**用于两套对拍 ⇒ 11473。"
   },
   "attribution": {
     "baseline_ref": "1c163ff",
@@ -85,7 +85,8 @@
       "delta": 27,
       "reason": "2026-12-11 WPR 字母归位（需求 v22）之后，脚本侧 `wpr_to_matrix`/`matrix_to_wpr` 收成**一份**（rg_pose.py），g24_interop / t08 / g31_diff / kin_readback_probe / gen_equiv_fixture 全部改为 import 它；rg_pose.py 的 +72 行里大部分是「口径史 + 万向锁约定 + 往返判据」的说明，其余 8 个文件净减 45 行。防漂移判据放在 `scripts/test_wpr_convention.py`（test_ ⇒ 不计入 py_prod）。",
       "repaid_by": "随采集脚本迁 roboguide-mcp 一并消失（与 calib_channel / kin_calib_sample 同批）"
-    },    {
+    },
+    {
       "file": "calib_channel.py",
       "class": "channel-adapter",
       "delta": 464,
@@ -217,6 +218,13 @@
       "delta": 61,
       "reason": "各采集脚本插入 rgx_paths 引导行（约 5 行/文件）",
       "repaid_by": "随采集脚本迁 roboguide-mcp 一并消失"
+    },
+    {
+      "file": "g24_interop.py",
+      "class": "orchestration",
+      "delta": 33,
+      "reason": "2026-12-13：判定器三态化（半值帧 ⇒ INCOMPLETE，修掉「7 帧只比 1 帧也报 PASS」的假绿）+ 口径区分力用例（32.710931°）+ Windows 控制台编码兜底。产品路径已下沉 Rust（`rgx g24 interop`），本文件作为**第二份独立实现**保留，两套实现由 `scripts/g24_scene_gate.sh` 逐帧对拍（结论必须一致）。",
+      "repaid_by": "偿还条件：若日后撤掉 Python 侧判定器（Rust 侧已覆盖产品路径与 CI），删除本文件并把预算降回 11440；在此之前不得再往本文件加新能力。"
     }
   ],
   "history": [

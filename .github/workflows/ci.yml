@@ -83,6 +83,17 @@ jobs:
           done
           echo "MCP smoke test OK (protocolVersion + parse_ls present)"
 
+      # G2.4「自研场景帧表」门（2026-12-13 新增）：整条链要能在 CI 里自己跑起来
+      # ——我方场景（合成 glTF）→ 帧表 → 与 RG 侧参考帧表逐帧对拍 → 两套独立判定
+      # 实现（Rust `rgx g24 interop` / Python `scripts/g24_interop.py`）结论必须一致
+      # → 再加一条 1mm 扰动负控。
+      # 为什么不放前面：它要 cargo 编译 `rgx-cli`（上面那步已经把依赖编好了）。
+      - name: G2.4 scene frame table gate (synthetic, self-contained)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/g24_scene_gate.sh --selftest
+
       # 门禁脚本本身也要在 CI 里活着（2026-12-01 自查发现的缺口）：
       # `preflight.sh` / `def_coverage_gate.sh` / `g31_2_holdout.sh` 都是**只在本地跑**的，
       # 而如果脚本自己坏了（写错路径、断言恒假、引用了不存在的文件），本地跑的人
