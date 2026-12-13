@@ -9,6 +9,19 @@
 > - rgx 侧唯一实现：`crates/rgx-kin/src/reach.rs:1-164`、`crates/rgx-kin/src/ik.rs:11-81`、`crates/rgx-kin/src/limits.rs:24-90`、`crates/rgx-cli/src/reach.rs:1-258`、`docs/reach.md:1-72`
 > - 上位对拍协议草案：`docs/rg-diff-protocol.md:171-200`（§4.1，本文将其落地为可执行细则）
 >
+> **协议版本**：**v1.0（2026-12-14 冻结为「可执行细则」）** —— 采样点生成规则、两侧对照口径、
+> 一致率阈值、逐点三态判定与失败分层**全部写死**；**执行**（起控制器、采 ≥100 点、跑对拍）
+> 待控制器恢复后按本文件直接跑，**不需要再设计**。
+>
+> **v1.0 相对 2026-12-08 草案的四处实质改动**：
+> 1. **§2.1 的 `--json` 状态词表按代码实际值订正**（`reachable` / `outside_limits` / `unreachable` /
+>    `fk_error`）—— 草案写的 `"OK"|"LIMIT"|"FAIL"|"ERR"` 是**文本输出标签**，机器侧照草案映射会错；
+> 2. **§6 的前置 1/2 标为「已完成」**（代码里早已修好：stdout 污染改 stderr、`verdict` 字段已补）——
+>    草案让下一棒去修**已经修好的东西**；
+> 3. **新增 §1.4（J 组合与姿态族覆盖口径）** 与 **§3.0（逐点三态判定 + 失败分层）** —— 把
+>    「含哪些 J 组合/姿态边界」与「命中/未命中/无信息」写成机器可判的表；
+> 4. **§3.1 增写一致率的分子/分母字面定义**（哪一桶、哪一面、无信息点算不算）。
+>
 > **协议红线**：
 > 1. **单项对拍，不冒充 C1 闭合**：C2 只裁定「可达性（`reach`）」，不含本体自碰撞与刀尖/障碍物碰撞（§4）。
 > 2. **零剔除凑数**：禁止在点集生成期先用 `rgx` 过滤掉不可达点，禁止事后删除不一致点重算一致率，禁止把模型报错（`ERR`）混作正常不可达点（§1、§3）。
@@ -98,6 +111,49 @@
 2. **坐标保留固定小数位**：所有 `x, y, z, w, p, r` 在冻结落盘前统一四舍五入到 **3 位小数**（0.001 mm / 0.001°），避免两侧因 JSON 浮点串 ↔ KAREL `REAL`（32 位单精度浮点，约 7 位有效数字）截断差引发无意义差异。
 3. **冻结即不可变**：正式对拍消费的是落盘后的 JSON 文件本身，报告必须记录 `points_sha256`；如需增删或修改任意点位，必须新建 `dataset_id`（不得覆盖旧文件）。
 
+### 1.4 J 组合与姿态族覆盖口径（`boundary` 桶与 `grid` 桶的「必含清单」）
+
+§1.1 只规定了四桶的**数量**；本节规定**必含的 J 组合族与姿态族**——
+否则「≥20 个 boundary 点」很容易全部落在同一种边界上，测不出系统性偏差。
+
+**A. `boundary` 桶必含的 J 组合族（每族 ≥2 点，族内落点必须逐点记进点集文件）**
+
+| 族 | 覆盖的组合 | 目的（对应哪类系统偏差） | 落点构造 |
+|---|---|---|---|
+| `bnd_reach` | 最大臂展外缘 ±20mm | 臂展尺度/基座高度偏差 | 以 `max_reach_mm` 反算 XYZ 方向 ±20mm |
+| `bnd_base_blind` | 基座内球盲区边缘 | 肩部近基座不可达区的判定差 | 基座正上方/侧上方盲区边界 |
+| `bnd_single_limit` | 单轴软限位附近（距 `$LOWERLIMS/$UPPERLIMS` ≤3°） | 限位表数值差、限位方向差 | 逐轴各取一个（**J1/J4/J6 与 J2/J3 分开取**） |
+| `bnd_coupling` | **J2+J3 耦合边界**（本机实测窗口 `J2+J3 ∈ [-61.8°, 65.82°]`，`rgx-kin/src/limits.rs:81-89`） | 耦合限位未接入 `rgx reach` ⇒ 预期 `FP` 高发区 | 沿 `J2+J3` 窗口上下沿各取点（窗口外 1~3°） |
+| `bnd_wrist_sing` | **腕部奇异邻域** `|J5| ≤ 3°` | 奇异面附近的 IK 分支/收敛差 | J5 = 0° / ±3°，配不同 J4/J6 |
+| `bnd_gimbal` | **万向锁** `|P| ∈ [87°, 89.9°]` | WPR 分支翻转 vs 真不可达的区分 | 姿态取该区间、位置取工作空间腹地 |
+| `bnd_j12_same` | J1 与 J2 同向大角 / 反向大角 | 大臂与前臂同向/反向的臂展差异 | `J1 ∈ {±120°}` × `J2 ∈ {±60°}` 四组合各 1 点 |
+
+**B. `grid` 桶必含的 4 组典型工装朝向**（与 §1.2 呼应，落到具体值）
+
+| 朝向族 | `W,P,R` | 目的 |
+|---|---|---|
+| 水平前伸 | `180, 0, 0` | 最常见的工装姿态 |
+| 竖直向下 | `180, -90, 0` | 俯冲加工 |
+| 侧向 90° | `180, 0, ±90` | 侧向工位（左右各一） |
+| 大滚转 | `180, 0, ±135` | 大滚转下的腕部可达 |
+
+**C. `random` 桶的 J 组合覆盖硬要求**
+
+`random` 点是**笛卡尔点**（不是 J 组合），因此它的「J 组合覆盖」= **它解算出来的 J 组合分布**。
+判据：跑完后统计 `rgx` 给出解的 **J1/J2/J5 三轴分位**：
+
+- `J1` 必须覆盖 `[-180°, 180°]` 的 ≥80% 区间（不许全落在一侧）；
+- `J2` 必须同时出现**正角**与**负角**两组（各 ≥15%）；
+- `J5` 必须出现 `|J5| ≤ 10°` 的点（腕部近零区）**且**出现 `|J5| ≥ 60°` 的点。
+
+不满足 ⇒ 该批 `random` **不算 G2.2 的随机桶**（判 `INVALID`，补采重跑）——
+理由：J 组合覆盖不足的随机桶会系统性偏向「容易解的位姿」，一致率会虚高。
+
+**D. 姿态覆盖的统计口径**
+
+每批必须报告：`|P| > 80°` 的点数（万向锁近邻）、`R` 的绝对值 > 135° 的点数（大切姿态）、
+`W` 落在四个象限的分布。任一为 0 ⇒ 该桶的姿态覆盖不成立（`INVALID`，补采）。
+
 ---
 
 ## 2. 两侧判定口径
@@ -108,12 +164,16 @@
 
 1. **底层四态与二值主口径**：
 
-| 内部 `ReachVerdict`（`rgx-kin/src/reach.rs:41-48`） | 文本输出标签（`reach.rs:212-246`） | 现行 `--json` 表现（`reach.rs:179-201`） | C2 二值判定 |
+| 内部 `ReachVerdict`（`rgx-kin/src/reach.rs:38-47`） | 文本输出标签（`rgx-cli/src/reach.rs:227-262`） | **现行 `--json` 的 `verdict` 字符串**（`reach.rs:189-213`，机器侧只认这个） | C2 二值判定 |
 |---|---|---|---|
-| `Reachable { solutions }` | `OK` | `reachable: true`, `joints: [6 个数]`, `best_pos_mm: 0.0`, `best_ori_deg: 0.0` | **`REACHABLE`** |
-| `OutsideLimits { solutions_found }` | `LIMIT` | `reachable: false`, `joints: null`, `best_pos_mm: null`, `best_ori_deg: null` | **`UNREACHABLE`**（限位拒收） |
-| `Unreachable { best_pos_mm, best_ori_deg }`（有限值） | `FAIL` | `reachable: false`, `joints: null`, `best_pos_mm: <有限数>`, `best_ori_deg: <有限数>` | **`UNREACHABLE`**（几何/收敛拒收） |
-| `Unreachable { INFINITY, INFINITY }`（源自 `IkError::Kinematics`，`rgx-kin/src/reach.rs:152-155`） | `ERR` | `reachable: false`, `joints: null`, `best_pos_mm: null`, `best_ori_deg: null`（⚠ 与 `LIMIT` 无法区分，见下条 4） | **`EXCLUDED`（模型 FK 错误，禁止算 `UNREACHABLE`）** |
+| `Reachable { solutions }` | `OK` | `"reachable"`（+ `reachable: true`、`joints: [6 个数]`、`best_pos_mm: 0.0`、`best_ori_deg: 0.0`） | **`REACHABLE`** |
+| `OutsideLimits { solutions_found }` | `LIMIT` | `"outside_limits"`（+ `reachable: false`、`joints: null`、两个 `best_*` 为 `null`） | **`UNREACHABLE`**（限位拒收） |
+| `Unreachable { best_pos_mm, best_ori_deg }`（有限值） | `FAIL` | `"unreachable"`（+ `reachable: false`、`joints: null`、`best_pos_mm: <有限数>`、`best_ori_deg: <有限数>`） | **`UNREACHABLE`**（几何/收敛拒收） |
+| `Unreachable { INFINITY, INFINITY }`（源自 `IkError::Kinematics`，`rgx-kin/src/reach.rs:152-155`） | `ERR` | `"fk_error"`（+ `reachable: false`、`joints: null`、两个 `best_*` 为 `null`） | **`EXCLUDED`（模型 FK 错误，禁止算 `UNREACHABLE`）** |
+
+> ⚠ **机器侧只认 `verdict` 字符串，不要用 `reachable` 布尔反推**：布尔只分「可达/不可达」，
+> 而 `outside_limits` 与 `fk_error` 的布尔都是 `false` ⇒ 只看布尔会把**模型 FK 失败**当成
+> **正常不可达**（这正是 §3.1 里 $E$ 集合要单独摘出去的那一类）。
 
 2. **不能只看 `reachable` 布尔——必须同时核查四项约束**：
    - **必须启用 `--limits-file`（`limits_applied == true`）**：未传限位表时，`rgx reach` 只把解归一化到 `(-180, 180]`，不查各轴真实上下限（`docs/reach.md:23,32-33`、`crates/rgx-cli/src/reach.rs:206`）。C2 正式对拍**强制传与目标工位同源的 `--limits-file`**（数值取自工位 `$MRR_GRP[1].$LOWERLIMS/$UPPERLIMS`，`docs/rg-check-probe-plan.md:95-105`），若 `limits_applied == false`，整批报告无效。
@@ -168,6 +228,62 @@
 
 ## 3. 一致率计算、过门判据与不一致点归类
 
+### 3.0 逐点三态判定（命中 / 未命中 / 无信息）与失败分层
+
+> **为什么要三态**：二值「一致/不一致」会把**「控制器没答」**混进「不一致」，
+> 分母被通信故障吃掉 ⇒ 一致率既不可信也不可复现。三态把**信息量**显式写进每个点。
+
+#### 3.0.1 三态定义（每个点恰有一个）
+
+| 三态 | 机器字段 | 含义 | 进入一致率分母？ |
+|---|---|---|---|
+| **命中** | `match = "AGREE"` | 两侧都判**可达**，或两侧都判**不可达** ⇒ 结论一致 | ✅ 进（且计入分子） |
+| **未命中** | `match = "FP"` 或 `"FN"` | 两侧结论相反 ⇒ 真不一致，必须归因归档 | ✅ 进（**不进分子**） |
+| **无信息** | `match = "EXCLUDED"` | 该点**没有得到有效判定**（任一侧没答/模型前提不成立） | ❌ 不进主一致率分母；但**进**保守一致率分母（§3.1 第 3 式） |
+
+#### 3.0.2 「控制器没答」与「真的不可达」的**硬区分**（本节是防假绿的核心）
+
+| RG 侧（KAREL `CHECK_EPOS`） | 含义 | 三态归属 |
+|---|---|---|
+| `status == 0` | 控制器答了：**可达** | 正常参与判定 |
+| `status != 0`（整数码，如 `15017`/`15018`） | 控制器答了：**不可达**（**这是有效信息**） | 正常参与判定 |
+| **没有 status**（探针没执行 / `$KAREL_ENB=0` / `FR:` 输出文件缺失或为空 / 读失败 / 状态码解析失败） | **控制器没答** ⇒ **不是不可达** | ⇒ `EXCLUDED`（无信息） |
+
+| rgx 侧（`rgx reach --json` 的 `verdict`） | 含义 | 三态归属 |
+|---|---|---|
+| `"reachable"` | 可达（有解） | 正常参与判定 |
+| `"outside_limits"` | 位姿够得着但**解都超限位** ⇒ 不可达 | 正常参与判定 |
+| `"unreachable"`（残差有限） | 几何/收敛拒收 ⇒ 不可达 | 正常参与判定 |
+| `"fk_error"` | **模型 FK 失败**（机型未校准等）⇒ **不是不可达** | ⇒ `EXCLUDED`（无信息） |
+
+⇒ **两条铁律**：
+1. **「没答」永远不是「不可达」**：RG 侧没有 status、rgx 侧 `fk_error` ⇒ 一律 `EXCLUDED`，
+   **禁止**把它们计入「不可达」或计入分子；
+2. **`EXCLUDED` 的来源必须逐点写明**（`excluded_reason` ∈
+   `rg_fk_error` / `rg_no_status` / `rg_probe_not_executed` / `rg_output_missing` /
+   `rg_read_failed` / `rg_status_parse_failed`），**不允许只报一个总数**。
+
+#### 3.0.3 状态组合矩阵（9 格，每格的处置写死）
+
+| rgx ＼ RG | `status == 0`（可达） | `status != 0`（不可达） | 无 status（没答） |
+|---|---|---|---|
+| `"reachable"` | **命中**（TP） | **未命中**（FP，**高危**：真机跑不了却放行） | **无信息**（EXCLUDED） |
+| `"outside_limits"` / `"unreachable"` | **未命中**（FN，误拒） | **命中**（TN） | **无信息**（EXCLUDED） |
+| `"fk_error"` | **无信息**（EXCLUDED） | **无信息**（EXCLUDED） | **无信息**（EXCLUDED） |
+
+#### 3.0.4 失败分层（**自上而下，先命中先归层**；一层只判一次）
+
+| 层 | 判据 | 影响面 | 处置 |
+|---|---|---|---|
+| ① 通道/环境层 | 任一侧整批「没答」（RG 侧无 status 的点占比 > 0，或 `rgx` 侧整批 `fk_error`） | **整批** | `gate_g22_pass = false`，标 `INVALID_ENV`，**整批作废重跑**；禁止抽点续跑 |
+| ② 前提层 | `limits_applied == false` / 两侧 `uframe`/`utool` 不逐位一致 / `rgx_calibrated == false` 且点集依赖该模型 | **整批** | 标 `INVALID_PRECOND`，对齐前提后重跑（§3.1 过门条件 3） |
+| ③ 样本层 | 单点差异，原因是构型口径（`fixed_config` 换构型后 RG 变 0）、小数位/单精度截断、帧不一致 | 单点 | 归 `sample_side`（§3.2），修正后重跑该点 |
+| ④ 模型层 | 单点差异，原因是 rgx 真实缺口（耦合限位未接入、IK 种子漏支、FK 未校准、限位表数值不符） | 单点 | 归 `model_side`，开缺陷/待办，修后重跑 |
+| ⑤ 边界层 | 两边都对但贴边阈值不同（且满足 §3.2 的硬数值门） | 单点 | 归 `boundary_tolerance`，允许 ≤2% 容忍余量内归档豁免，但须记录贴边量 |
+
+> **层序的意义**：① ② 是**整批**问题（重跑前不改任何单点结论），
+> ③④⑤ 才是**单点**归因 —— 顺序反了会出现「用单点解释整批故障」的错误结论。
+
 ### 3.1 分母口径与 G2.2 过门判据
 
 为杜绝「剔除难解点凑高分」或「拿 10 个极端点稀释随机桶」，报告**必须同时输出三组统计量**，并以明确的分母公式落地：
@@ -180,7 +296,10 @@
   - `TN`：RG 不可达 ∧ rgx 不可达；
   - `FP`（假可达 / 漏拒）：RG 不可达 ∧ rgx 可达（高危：会把真机跑不了的点放行）；
   - `FN`（假不可达 / 误拒）：RG 可达 ∧ rgx 不可达。
-- **三个必报一致率**：
+- **三个必报一致率**（**分子/分母的字面定义**，机器按此实现，不许另作解释）：
+  - **分子** = 该口径下 `match == "AGREE"` 的**点数**（即 `TP + TN`；`FP`/`FN` 一律**不进分子**）；
+  - **分母** = 该口径下**可比点**（`match != "EXCLUDED"`）的点数；
+  - **无信息点（`EXCLUDED`）不进主一致率与全批一致率的分母**，但**进保守一致率的分母**（第 3 式）；
   1. **G2.2 主一致率（随机桶可比面）**：
      $$\text{agreement\_random\_pct} = \frac{\text{TP}_{\text{random}} + \text{TN}_{\text{random}}}{|C_{\text{random}}|} \times 100\%$$
   2. **全批可比面一致率（四桶合计）**：
@@ -314,7 +433,8 @@
         "best_pos_mm": 0.0,
         "best_ori_deg": 0.0
       },
-      "match": "AGREE"
+      "match": "AGREE",
+      "tri_state": "HIT"
     }
   ],
   "mismatches": [
@@ -334,6 +454,17 @@
 ```
 
 `points[i].match` 严格取四值之一：`"AGREE"` | `"FP"` | `"FN"` | `"EXCLUDED"`。
+
+**新增 `points[i].tri_state`（三态视图，§3.0.1）**，与 `match` 一一对应、不得矛盾：
+
+| `match` | `tri_state` | 附加字段 |
+|---|---|---|
+| `"AGREE"` | `"HIT"` | — |
+| `"FP"` / `"FN"` | `"MISS"` | `mismatches[]` 里同 ID 的 `category` 必填 |
+| `"EXCLUDED"` | `"NO_INFO"` | **`excluded_reason` 必填**（枚举见 §3.0.2 铁律 2） |
+
+⇒ 机器侧**先读 `tri_state`**（信息量口径），再读 `match`（混淆矩阵口径）；
+`tri_state == "NO_INFO"` 的点**不进**主一致率分母（§3.1 分子/分母定义）。
 
 ### 5.2 人类审阅 / PR 归档汇总表模板
 
@@ -363,10 +494,16 @@
 
 ---
 
-## 6. 启动首次 ≥100 点正式对拍前的 3 项必清小前置
+## 6. 启动首次 ≥100 点正式对拍前的前置清单（**v1.0 已核销**）
 
-以下三项均已在当前仓内代码核实，建议在跑第一轮正式 150 点对拍前（或并行）清零，避免自动化脚本踩假失败：
+| # | 前置 | 状态（2026-12-14 核对） | 证据 / 剩余动作 |
+|---|---|---|---|
+| 1 | `rgx reach --limits-file --json` 的 **stdout 污染** | ✅ **已修** | `crates/rgx-cli/src/reach.rs:166-171`：`--json` 时 `limits: ...` 走 `stderr`，非 `--json` 才走 `stdout` ⇒ stdout 是合法纯 JSON。**无需再动** |
+| 2 | `rgx reach --json` 逐点的**显式 `verdict` 字段** | ✅ **已修** | `crates/rgx-cli/src/reach.rs:189-213`：输出 `"verdict": "reachable" \| "outside_limits" \| "unreachable" \| "fk_error"`（⚠ **不是**草案写的 `"OK"/"LIMIT"/"FAIL"/"ERR"`，见 §2.1）。**无需再动** |
+| 3 | 目标工位 `$MRR_GRP[1].$LOWERLIMS/$UPPERLIMS` → `limits.json` | ⏸ **待控制器** | 需在目标工位上读 `$MRR_GRP[1]`（`docs/rg-check-probe-plan.md` §P1-A）⇒ **控制器恢复后第一件事**；J2/J3 耦合限位接入 `IkOptions` 可作为首轮暴露 `FP` 后的定向改进项，不阻塞首轮建基线 |
+| 4 | **采集脚本实现 §3.0 的三态映射** | ⏸ 待写 | 采集/对拍脚本必须输出 `match` + `tri_state` + `excluded_reason`，并按 §3.0.4 先判 ①② 两层（整批）再判 ③④⑤（单点） |
+| 5 | **点集生成器**（§1.1–§1.4 的规则可执行） | ⏸ 待写 | 规则已写死（含 `seed`/PRNG/小数位/冻结哈希/J 组合与姿态族清单）⇒ 控制器恢复后按规则生成即可；生成器未落地前，**点集不得声称已冻结**（`points_sha256` 缺失 ⇒ 报告 `INVALID`） |
 
-1. **修 `rgx reach --limits-file --json` 的 stdout 污染**（`crates/rgx-cli/src/reach.rs:163-166`）：`--json` 模式下把 `limits: ...` 提示改打到 `stderr`（或仅在非 `--json` 时打印），保证 stdout 是合法纯 JSON。
-2. **给 `rgx reach --json` 逐点补齐显式 `verdict` 字段**（`crates/rgx-cli/src/reach.rs:179-201`）：输出 `"verdict": "OK" | "LIMIT" | "FAIL" | "ERR"`，消除 `OutsideLimits`（`NaN`）与 `ERR`（`INFINITY`）在 JSON 里均变成 `null` 而无法区分的隐患。
-3. **采集目标工位 `$MRR_GRP[1].$LOWERLIMS/$UPPERLIMS` 写入 `limits.json`**（`docs/rg-check-probe-plan.md` §P1-A）：确保 `rgx reach --limits-file` 吃的是与目标工位同源的单轴限位（J2/J3 耦合限位接入 `IkOptions` 可作为首轮暴露 `FP` 后的定向改进项，不阻塞首轮建基线）。
+> **口径纪律**：本协议 v1.0 冻结的是**规则**（怎么采样、怎么比、怎么算、怎么归因）；
+> **数据**（点集、两侧读数、报告）必须等控制器恢复后现场产生 ——
+> **禁止**用历史值、模型自证值或手工编的值冒充一次对拍。

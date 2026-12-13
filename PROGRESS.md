@@ -238,3 +238,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-13 12:54: PRD 人腿半边：新增 `rgx-plan-rrd`（plan JSONL→.rrd，142 样本/60860B/RRF2）；G2.4 工具链验证（FEW_M7 7 帧自比 PASS、+1mm FAIL、NaN PARTIAL），但无自研场景/工位帧表为空 ⇒ 门未闭（需求 v36）
 - 2026-12-13 13:01: roboguide-mcp 工具数对账（README 63→64）；selftest 17/17 PASS、gate_mcp_eval tools=64；TP 包装本体按「加工具要重采路由夹具」的规则留给专门一轮（提交 0f7cea3）
 - 2026-12-13 17:10: G2.4 真两源对照：FEW_M7 的 .frw vs $MNUFRAME **6/6 逐位相同**（0.0000mm/0.000°）；roboguide-mcp 新增 `tp_menu_open`（L2，第 65 工具，落屏断言 + 默认不点叶子），selftest 17/17、gate tools=65（f7bc46f）
+
+- 2026-12-14 03:45: 2026-12-14 夜班：P0 把 G1.4 Profiler 段的假阴性修掉（roboguide-mcp 8cc6784：短程序快照口径 + 6 轴采样 + 控制台死壳假回显降级 HTTP + 两工具共用起跑入口；实机复核「没动」→「真的动了 1/1 圈」moved_deg=25.0）；TP 菜单扫描 OCR 代价 150s→3.7s（roboguide-mcp 86284ad）；G2.2 可达性对拍协议冻结为 v1.0（docs/c2-reach-protocol.md：采样四桶+§1.4 J组合/姿态族必含清单、一致率三式的分子分母字面定义、§3.0 逐点三态命中/未命中/无信息 + 失败分层，§6 前置1/2 标已修）。⚠ 现场：本机 CRX 虚拟控制器卡在假活态（切工位触发 PMON 风暴），需真人加 ESET 排除项。三个外部依赖归档：roboguide-mcp#55/#56、roboguide-rust#51。PR #50 待主人合。
