@@ -217,6 +217,13 @@ jobs:
           echo "--- WPR convention (scripts mirror the Rust one) ---"
           python scripts/test_wpr_convention.py
 
+          # C2 探针产物 → `c2 report --rg` 的映射（2026-12-14）：`rgx c2 report --rg` 只吃
+          # `{points:[{id,status?,no_status_reason?}]}`，而探针产物是 `per_point`（8 个 config
+          # 候选）。核心语义：**任一候选 ==0 即可达**（不能拿主候选代替）+ 没结果 ⇒ no_status_reason。
+          # 纯离线映射逻辑，不碰控制器也不跑 c2 report。
+          echo "--- c2 probe -> c2 report --rg mapping ---"
+          python scripts/test_c2_rg_from_probe.py
+
           echo "gate scripts smoke OK"
 
   # macOS 可移植性锁（2026-12-02 移植战役）：防止后续合入的代码再次引入
