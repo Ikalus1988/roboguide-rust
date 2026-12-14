@@ -1,0 +1,40 @@
+{
+ "schema": "rgx/g24-frames/v0.1",
+ "source": "synthetic fixture（RG 侧参考值；与 scene_synthetic.gltf 同一场景的“另一侧”读数）",
+ "convention": "FANUC XYZWPR，R = Rz(R)·Ry(P)·Rx(W)（W 绕 X、R 绕 Z）；单位 mm/deg",
+ "frames": [
+  {
+   "name": "FR_A",
+   "xyzwpr": [
+    100.0,
+    0.0,
+    0.0,
+    90.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "name": "FR_B",
+   "xyzwpr": [
+    100.0,
+    0.0,
+    50.0,
+    90.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "name": "FR_C",
+   "xyzwpr": [
+    0.0,
+    0.0,
+    10.0,
+    0.0,
+    0.0,
+    90.0
+   ]
+  }
+ ]
+}
