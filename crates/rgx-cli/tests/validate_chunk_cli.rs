@@ -44,6 +44,11 @@ fn json_of(stdout: &str) -> serde_json::Value {
 const CLEAN_FRAME_A: &str = "-49.6,109.6,114.4,63.9,60.5,51.8";
 const CLEAN_FRAME_B: &str = "-16.3,118.9,53.9,57.3,30.9,62.9";
 
+/// `rgx kin ik` 对 TCP=(550,0,105) w=-157.12 p=-89.95 r=-22.87 的首解：
+/// TCP 落在 `obstacle_box_synth.json`（x500–600 / y±20 / z90–140）靠 z 面处 ⇒ 刀尖必撞
+/// （判定是 TCP 标记球 r=20mm 与箱面窄相）。issue #7 判据 1「注入自碰/碰撞必 FAIL」。
+const TOOL_HIT_FRAME: &str = "62.0264,119.9924,-117.2861,-111.3780,-129.9904,-46.3461";
+
 #[test]
 fn clean_chunk_passes_with_all_inputs() {
     let joint_spec = format!("{CLEAN_FRAME_A};{CLEAN_FRAME_B}");
@@ -136,6 +141,63 @@ fn jump_threshold_detects_frame() {
     assert_eq!(v["sections"]["smoothness"]["status"], "FAIL", "{v}");
     assert_eq!(v["first_failure"]["kind"], "smoothness", "{v}");
     assert_eq!(v["first_failure"]["frame"], 1, "{v}");
+}
+
+#[test]
+fn self_collision_fails_with_first_frame() {
+    // `rig_synth_hit` = 「命中本体网格」夹具；CLEAN 两帧在它下面自碰（已知 link1↔5）。
+    let joint_spec = format!("{CLEAN_FRAME_A};{CLEAN_FRAME_B}");
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        &joint_spec,
+        "--robot-mesh",
+        &fixture("rig_synth_hit.json"),
+        "--json",
+    ]);
+    assert_eq!(
+        code, 1,
+        "命中 rig 必 FAIL/1：stdout={stdout}\nstderr={stderr}"
+    );
+    let v = json_of(&stdout);
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["sections"]["self_collision"]["status"], "FAIL", "{v}");
+    assert_eq!(v["first_failure"]["kind"], "self_collision", "{v}");
+    assert_eq!(v["first_failure"]["frame"], 0, "{v}");
+    // FAIL 压过 SKIPPED：即使限位/平滑度缺输入，总判也不许从 FAIL 降成 INCOMPLETE。
+    let skipped = v["skipped_sections"].as_array().expect("skipped");
+    assert!(skipped.iter().any(|n| n == "limits"), "{v}");
+}
+
+#[test]
+fn tool_collision_fails_with_first_frame() {
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        TOOL_HIT_FRAME,
+        "--obstacle",
+        &fixture("obstacle_box_synth.json"),
+        "--json",
+    ]);
+    assert_eq!(
+        code, 1,
+        "TCP 在近箱内必 FAIL/1：stdout={stdout}\nstderr={stderr}"
+    );
+    let v = json_of(&stdout);
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["sections"]["tool_collision"]["status"], "FAIL", "{v}");
+    assert_eq!(v["first_failure"]["kind"], "tool_collision", "{v}");
+    assert!(
+        v["first_failure"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("障碍物"),
+        "{v}"
+    );
 }
 
 #[test]
