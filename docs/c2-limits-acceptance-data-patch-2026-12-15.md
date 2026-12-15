@@ -1,10 +1,10 @@
-# 数据补丁：`limits_cr14.json` 加 `acceptance`（2026-12-15，**待复核/未 apply**）
+# 数据补丁：`limits_cr14.json` 加 `acceptance`（2026-12-15，**已 APPLIED & VERIFIED**）
 
 > 状态：**APPLIED & VERIFIED（2026-12-15，经批准后 apply；见 `docs/c2-apply-verify-plan-a-e2a-2026-12-15.md`）**。
-> `D:\roboguide-rust-data\c2-reach\limits_cr14.json`（sha256 仍 `a5e83ee8a416679e482c6fcfc09361ca0a6e3eaf6d5835e8051b57ca5144c23b`）。
-> 按 planner：补丁合入/复核后才可 apply，再按 559 点确认 25 条 FP 转 outside_limits、101 TP 全保持。
+> `D:\roboguide-rust-data\c2-reach\limits_cr14.json` **已 APPLIED**：sha256 `a5e83ee8a416679e482c6fcfc09361ca0a6e3eaf6d5835e8051b57ca5144c23b` → **`3ea2a806a32b06fc48dc26141d7025ea48fdd785411b8c582297d6b9f9561009`**（备份 `review/pre_acceptance/limits_cr14.json`；verify `review/limits_cr14.acceptance_apply_verify.json`）。
+> apply 后 559 点重验已通过：25 条 FP 转 outside_limits、101 TP（及 E553/R151/R288）保持可达；详见 `docs/c2-apply-verify-plan-a-e2a-2026-12-15.md`。
 
-## 1. 待审 diff（精确）
+## 1. 补丁 diff（精确，历史记录）
 
 外部文件（数据目录，未入库）：
 - `analysis_20261215\review\limits_cr14.add_acceptance.diff`
