@@ -51,6 +51,23 @@ bash scripts/preflight.sh --closing    # 收尾：多查「改了 crates ⇒ 该
 - **改运动学** → 必跑金标准差分（`rgx golden selfcheck` 基线在）。
 - 修 bug 先根因后改测试；不 hack 测试/夹具/mock 换绿。
 
+## ☁️ 云端大脑（网页版 AI 当外部算力）
+
+长文档、长代码、疑难推敲这类**超出本地模型单步深度上限**的活，**先加载技能 `gwb-cloud-brain`**
+（装在 `~/.agents/skills/gwb-cloud-brain/`，本机已就绪），**不要自己手写浏览器脚本**去驱动网页版 AI。
+
+- **四步**（`~/ego/gwb-toolkit/gwb.py`）：
+  `switch on` → `ask --file <brief> --slug <slug>` → 把 `gwb-ask.payload.mjs` 作为 `ego-card`
+  插件 `ego_run` 的 script 传入（末段带 `final:true`）→ `reclaim`。
+- **数据政策不变**：本仓按**公网对外**口径管。外发前必须过 `gwb.py guard`（总闸 + 密钥/手机号/
+  绝对路径扫描）；**产线真源、金标准、语料、workcell 产物一律不许进 brief**。
+- **不许绕过闸**：脚本侧是 fail-closed 的（无凭证 / 正文被改 / 命中红线 ⇒ 页面都不开）；
+  绕过去等于没有安检。ego 脚本走 `ego_run`，输出在 **stderr**（stdout 恒为空）。
+- **每个 ego 空间必 `task.finish({keep:[]})`**：残留空间 ≈150MB 且**永不自动回收**。
+- **短问短答**走 `gas-bridge` 插件（ChatGPT 临时聊天，面板一键关闭外发）。两个额度池互为备份，都留着。
+- 细则见技能 `references/pitfalls.md`（9 条网页端实测陷阱：任务模式开关只在首页、发送后 URL 滞后、
+  0 宽隐藏框吞输入、evaluate 15s 超时、CSP 挡 evaluate……）。
+
 ## 多 agent 协作（细则在 SOP）
 
 - 软件轴按 crate 分线并行；**控制器/GUI 远征永远单线程专场**。
