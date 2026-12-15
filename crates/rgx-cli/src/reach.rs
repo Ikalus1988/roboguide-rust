@@ -41,6 +41,10 @@ pub(crate) fn apply_limits(
                 .map_err(|e| format!("{e}\n  表内机型：{:?}", table.model_names()))?
                 .to_vec();
             options.couplings = couplings;
+            options.acceptance = table
+                .acceptance(&model.name)
+                .map_err(|e| format!("{e}\n  表内机型：{:?}", table.model_names()))?
+                .cloned();
             let src = if limits.source.is_empty() {
                 "无出处注记".to_string()
             } else {
@@ -230,6 +234,7 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
             "calibrated": false,
             "limits_applied": options.ik.limits.is_some(),
             "couplings_applied": !options.couplings.is_empty(),
+            "acceptance_applied": options.acceptance.is_some(),
         });
         println!("{out}");
     } else {

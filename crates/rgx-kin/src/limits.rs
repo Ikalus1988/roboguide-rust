@@ -219,6 +219,83 @@ impl CouplingLimit {
     }
 }
 
+/// **接受面包络**（folded / extended 几何边界）。
+///
+/// 2026-12-15 C2 实测：控制器接受面除了单轴盒子与 J2/J3 耦合窗外，还存在两条
+/// 几何边界（均由实测点给出，不参与 FK/构型标定）：
+///
+/// - **folded 下界**：`J2 + J3 >= min_j2_plus_j3`（度；R147 接受端点 −45.527°）；
+/// - **extended 上界**：`wrist_x_mm <= max_wrist_x_mm`（mm；R193 接受端点 817.363mm，
+///   由模型 FK 的 `geometry("wrist_x_mm")` 给出）。
+///
+/// 边界字段都是可选的；至少给一个。值由 `limits` 数据文件提供，代码不内置机型数字。
+/// `contains` 只做**解接受面**筛选（全被筛掉按 `OutsideLimits` 处理），不改标定/单轴阈值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptanceSurface {
+    pub min_j2_plus_j3: Option<f64>,
+    pub max_wrist_x_mm: Option<f64>,
+    pub source: String,
+}
+
+impl AcceptanceSurface {
+    pub fn from_json_value(v: &serde_json::Value) -> Result<AcceptanceSurface, LimitError> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| LimitError::BadAcceptance("acceptance must be an object".into()))?;
+        let min = obj.get("min_j2_plus_j3").and_then(|x| x.as_f64());
+        let max = obj.get("max_wrist_x_mm").and_then(|x| x.as_f64());
+        if min.is_none() && max.is_none() {
+            return Err(LimitError::BadAcceptance(
+                "acceptance needs at least one of min_j2_plus_j3 / max_wrist_x_mm".into(),
+            ));
+        }
+        if let Some(a) = min
+            && !a.is_finite()
+        {
+            return Err(LimitError::BadAcceptance(
+                "min_j2_plus_j3 must be finite".into(),
+            ));
+        }
+        if let Some(a) = max
+            && !a.is_finite()
+        {
+            return Err(LimitError::BadAcceptance(
+                "max_wrist_x_mm must be finite".into(),
+            ));
+        }
+        let source = obj
+            .get("source")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(AcceptanceSurface {
+            min_j2_plus_j3: min,
+            max_wrist_x_mm: max,
+            source,
+        })
+    }
+
+    /// 单条关节解是否落在接受面内（端点含 1e-9 容差）。
+    /// `wrist_x_mm` 需要模型 FK 几何量；给不出时按不在接受面内处理（不静默放过）。
+    pub fn contains(&self, model: &crate::model::RobotModel, joints: &[f64; 6]) -> bool {
+        if let Some(lo) = self.min_j2_plus_j3
+            && joints[1] + joints[2] < lo - 1e-9
+        {
+            return false;
+        }
+        if let Some(hi) = self.max_wrist_x_mm {
+            use crate::fk::KinematicModel;
+            let Some(wx) = model.geometry("wrist_x_mm", joints) else {
+                return false;
+            };
+            if wx > hi + 1e-9 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// 机型限位表。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LimitTable {
@@ -229,6 +306,8 @@ pub struct LimitTable {
     /// **留存** ⇒ 外面拿不到窗口（`get()` 只给单轴）。G2.2 点集生成器要贴着耦合边界布点
     /// ⇒ 这里把条目按机型存下来并提供查询（`couplings()`）。
     couplings: BTreeMap<String, Vec<CouplingLimit>>,
+    /// 每机型的**接受面包络**（folded/extended 几何边界）；无条目 = 不启用。
+    acceptances: BTreeMap<String, AcceptanceSurface>,
 }
 
 /// 加载/查询错误。
@@ -244,6 +323,8 @@ pub enum LimitError {
     UnknownModel(String),
     /// 耦合限位条目形状不对（缺 coeffs / min、max 都缺 / 轴名不认）。
     BadCoupling(String),
+    /// 接受面包络条目形状不对（非对象 / 两界都缺 / 非有限）。
+    BadAcceptance(String),
 }
 
 impl fmt::Display for LimitError {
@@ -258,6 +339,7 @@ impl fmt::Display for LimitError {
                 write!(f, "no joint limits for model '{name}' in the table")
             }
             LimitError::BadCoupling(msg) => write!(f, "bad coupling limit: {msg}"),
+            LimitError::BadAcceptance(msg) => write!(f, "bad acceptance surface: {msg}"),
         }
     }
 }
@@ -274,6 +356,7 @@ impl LimitTable {
             .ok_or_else(|| LimitError::BadShape("top level must be an object".into()))?;
         let mut models = BTreeMap::new();
         let mut couplings: BTreeMap<String, Vec<CouplingLimit>> = BTreeMap::new();
+        let mut acceptances: BTreeMap<String, AcceptanceSurface> = BTreeMap::new();
         for (name, entry) in obj {
             let joints = entry
                 .get("joints")
@@ -324,11 +407,21 @@ impl LimitTable {
             if !coupling_list.is_empty() {
                 couplings.insert(name.clone(), coupling_list);
             }
+            // 接受面包络（可选）：`"acceptance": {min_j2_plus_j3?, max_wrist_x_mm?, source?}`
+            if let Some(v) = entry.get("acceptance")
+                && !v.is_null()
+            {
+                acceptances.insert(name.clone(), AcceptanceSurface::from_json_value(v)?);
+            }
         }
         if models.is_empty() {
             return Err(LimitError::BadShape("table has no models".into()));
         }
-        Ok(LimitTable { models, couplings })
+        Ok(LimitTable {
+            models,
+            couplings,
+            acceptances,
+        })
     }
 
     /// 按机型名查**耦合限位条目**（无条目 ⇒ 空切片，不是错误）。
@@ -345,6 +438,24 @@ impl LimitTable {
         match hits.as_slice() {
             [] => Ok(&[]),
             [one] => Ok(one.as_slice()),
+            _ => Err(LimitError::UnknownModel(model.to_string())),
+        }
+    }
+
+    /// 按机型名查**接受面包络**（无条目 ⇒ `None`，不是错误）。
+    ///
+    /// 归一化口径与 [`Self::get`] / [`Self::couplings`] 一致；归一撞名仍报错。
+    pub fn acceptance(&self, model: &str) -> Result<Option<&AcceptanceSurface>, LimitError> {
+        let want = normalize(model);
+        let mut hits: Vec<&AcceptanceSurface> = Vec::new();
+        for (name, surface) in &self.acceptances {
+            if normalize(name) == want {
+                hits.push(surface);
+            }
+        }
+        match hits.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(*one)),
             _ => Err(LimitError::UnknownModel(model.to_string())),
         }
     }
@@ -557,6 +668,41 @@ mod tests {
         assert!(matches!(
             CouplingLimit::from_json_value(&inverted),
             Err(LimitError::BadCoupling(_))
+        ));
+    }
+
+    #[test]
+    fn acceptance_surface_is_parsed_retained_and_validated() {
+        let table = LimitTable::from_json(
+            r#"{
+              "SYNTH 6AX": {
+                "joints": [[-170,170],[-66,100],[-139.789,244],[-190,190],[-120,120],[-360,360]],
+                "acceptance": {"min_j2_plus_j3": -45.5274, "max_wrist_x_mm": 817.3631,
+                               "source": "measured acceptance edge"},
+                "source": "synthetic fixture"
+              },
+              "NO SURFACE": {"joints": [[-1,1],[-1,1],[-1,1],[-1,1],[-1,1],[-1,1]]}
+            }"#,
+        )
+        .expect("table");
+        let a = table
+            .acceptance("SYNTH 6AX-3d")
+            .expect("acceptance")
+            .expect("some");
+        assert_eq!(a.min_j2_plus_j3, Some(-45.5274));
+        assert_eq!(a.max_wrist_x_mm, Some(817.3631));
+        assert_eq!(a.source, "measured acceptance edge");
+        assert!(table.acceptance("NO SURFACE").expect("none").is_none());
+        // 两界至少一个；缺界/非对象报错
+        let empty = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(matches!(
+            AcceptanceSurface::from_json_value(&empty),
+            Err(LimitError::BadAcceptance(_))
+        ));
+        let not_obj = serde_json::from_str(r#"[]"#).unwrap();
+        assert!(matches!(
+            AcceptanceSurface::from_json_value(&not_obj),
+            Err(LimitError::BadAcceptance(_))
         ));
     }
 

@@ -16,7 +16,7 @@
 use std::fmt;
 
 use crate::ik::{IkError, IkOptions, IkSolution, solve};
-use crate::limits::CouplingLimit;
+use crate::limits::{AcceptanceSurface, CouplingLimit};
 use crate::model::RobotModel;
 use crate::pose::Pose;
 
@@ -31,6 +31,11 @@ pub struct ReachOptions {
     /// 与 `ik.limits` 的单轴限位**同时生效**：解必须全部满足；若收敛解全被
     /// 耦合窗筛掉 ⇒ `OutsideLimits`（口径同单轴限位：「位姿够得着但解都超限位」）。
     pub couplings: Vec<CouplingLimit>,
+    /// 接受面包络（folded/extended 几何边界）；`None` = 不启用。
+    ///
+    /// 与单轴限位/耦合窗一起筛解；全部解落在接受面外同样判 `OutsideLimits`。
+    /// 只改接受面判定，不改标定或单轴阈值。
+    pub acceptance: Option<AcceptanceSurface>,
 }
 
 impl Default for ReachOptions {
@@ -39,6 +44,7 @@ impl Default for ReachOptions {
             ik: IkOptions::default(),
             keep_solutions: 1,
             couplings: Vec::new(),
+            acceptance: None,
         }
     }
 }
@@ -132,9 +138,15 @@ pub fn check_points(
             Ok(mut sols) => {
                 // 耦合限位（如 J2+J3 窗口）：解必须落在全部耦合窗内。
                 // 全被筛掉 ⇒ OutsideLimits（语义同单轴限位：位姿够得着，但解都超限位）。
-                if !options.couplings.is_empty() {
+                if !options.couplings.is_empty() || options.acceptance.is_some() {
                     let converged = sols.len();
-                    sols.retain(|s| options.couplings.iter().all(|c| c.contains(&s.joints)));
+                    sols.retain(|s| {
+                        options.couplings.iter().all(|c| c.contains(&s.joints))
+                            && options
+                                .acceptance
+                                .as_ref()
+                                .is_none_or(|a| a.contains(model, &s.joints))
+                    });
                     if sols.is_empty() {
                         out.push(ReachPoint {
                             label: label.clone(),
@@ -368,6 +380,55 @@ mod tests {
             "expected OutsideLimits, got {:?}",
             report.points[0].verdict
         );
+    }
+
+    #[test]
+    fn acceptance_surface_filters_folded_and_extended_solutions() {
+        use crate::fk::KinematicModel;
+        let model = synth6();
+        let j = [5.0, 8.0, -4.0, 3.0, -6.0, 10.0]; // J2+J3 = 4
+        let wx = model
+            .geometry("wrist_x_mm", &j)
+            .expect("synth6 wrist_x geometry");
+        let inside = AcceptanceSurface {
+            min_j2_plus_j3: Some(4.0),
+            max_wrist_x_mm: Some(wx),
+            source: "test".into(),
+        };
+        assert!(inside.contains(&model, &j));
+        let folded = AcceptanceSurface {
+            min_j2_plus_j3: Some(9.0),
+            max_wrist_x_mm: None,
+            source: "test".into(),
+        };
+        assert!(!folded.contains(&model, &j));
+        let extended = AcceptanceSurface {
+            min_j2_plus_j3: None,
+            max_wrist_x_mm: Some(wx - 1.0),
+            source: "test".into(),
+        };
+        assert!(!extended.contains(&model, &j));
+
+        // check_points 接线：无接受面时可达；折叠/伸展界筛掉全部解 ⇒ OutsideLimits
+        let pose = crate::fk::forward(&model, &j).expect("fk").tcp_pose();
+        let base = check_points(
+            &model,
+            &[("base".to_string(), pose)],
+            &ReachOptions::default(),
+        );
+        assert!(base.points[0].is_reachable(), "{base:?}");
+        for acceptance in [folded, extended] {
+            let opts = ReachOptions {
+                acceptance: Some(acceptance),
+                ..ReachOptions::default()
+            };
+            let report = check_points(&model, &[("out".to_string(), pose)], &opts);
+            assert!(
+                matches!(report.points[0].verdict, ReachVerdict::OutsideLimits { .. }),
+                "expected OutsideLimits, got {:?}",
+                report.points[0].verdict
+            );
+        }
     }
 
     #[test]
