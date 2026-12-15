@@ -54,7 +54,8 @@
    - 现行 `rgx reach`（`crates/rgx-cli/src/reach.rs:48-109`）尚未接收 `--frames` 参数，默认在基座法兰坐标系（`UF=0, UT=0`）下求解；
    - 因此 **C2 首轮基线必须锁定 `uframe = [0, 0, 0, 0, 0, 0]`、`utool = [0, 0, 0, 0, 0, 0]`**（与 `scripts/rg-probe/RGPCHK4.kl:13-24` 完全一致）；后续若扩展非零 `UF/UT` 批次，须在两侧同时传入同一六元组并写入报告 `snapshot`。
 3. **构型字段（`config`）**：
-   - 点集每点显式携带 `config` 字段（如 `"N U T, 0, 0, 0"` 或 `null`），明确记录 RG 侧 `CHECK_EPOS` 传入的 `config_data` 策略（详见 §2.2 边界 2）。
+   - 点集每点显式携带 `config` 字段（如 `"N U T, 0, 0, 0"` 或 `null`），用于记录/对照口径（详见 §2.2 边界 2）；
+   - `any_standard_config` 模式下该字段**只是记录/占位**，不决定探针行为（探针对每点固定扫 8 组标准构型；当前 `rgx reach dataset` 对所有点写 `"N U T, 0, 0, 0"`，不得当作该点真实解支）；`fixed_config` 模式才需要真实构型。
 
 ### 1.3 点集文件 JSON Schema 与可复现 `seed` 规则
 
@@ -218,8 +219,9 @@
    - ⑥ 跑完恢复 `$RMT_MASTER = 2`（`$KAREL_ENB` 现状见 `docs/rg-check-probe-plan.md:1005-1009`，移交工位时置回 `0`）。
 4. **RG 侧四条语义边界（对拍前必对齐）**：
    - **边界 ①（`config_data` 构型约束 — 最关键差异）**：KAREL `XYZWPR` 结构体自带 `config_data`（`N/F, U/D, T/B, turn1, turn2, turn3`）。直接从 `CURPOS(0, 1)` 复制改坐标时（如 `RGPCHK4.kl:25`），`CHECK_EPOS` 检查的是「**在当前构型 `config_data` 下**是否可达」，而 `rgx reach` 检查的是「**是否存在任意构型**可达」。为防止构型口径错位，协议定义两种显式模式（写入报告 `snapshot.rg_config_mode`）：
-     - `any_standard_config`（**C2 推荐主口径**）：对每个笛卡尔点，在 KAREL 循环内对 8 组标准非多圈构型（`{N,F} × {U,D} × {T,B}`, `turns = (0,0,0)`）依次调 `CHECK_EPOS`，任一返回 `0` 即判 `REACHABLE`，并记录命中的首组构型与其余状态码；从而与 `rgx reach` 的「存在任意限位内解即可达」保持语义同构；
+     - `any_standard_config`（**C2 主口径 / 唯一可过门口径**）：对每个笛卡尔点，在 KAREL 循环内对 8 组标准非多圈构型（`{N,F} × {U,D} × {T,B}`, `turns = (0,0,0)`）依次调 `CHECK_EPOS`，任一返回 `0` 即判 `REACHABLE`，并记录命中的首组构型与其余状态码；从而与 `rgx reach` 的「存在任意限位内解即可达」保持语义同构。现行生成器见 `scripts/c2_probe_any_config.py`（模板 `scripts/rg-probe/C2CHK.kl`，用 KAREL `CNV_STR_CONF` + `POS(..., cfg)` 直接构造 8 组标准构型）；
      - `fixed_config`（**对照口径**）：按点集里指定的单一 `config`（或继承 `CURPOS` 构型）单次调用 `CHECK_EPOS`；使用此模式时，若出现 `rgx=REACHABLE` 而 `RG=UNREACHABLE` 且切换构型后 RG 变为 `0`，按 §3.2 归入 `sample_side`（不得冤枉 `rgx`）。
+     - **禁用口径 `candidate_set_scan`**：历史上扫 `base,0,256,512,1024,2048,4096,8192` 的产物只有 3 个值曾命中（后 5 个在 559 点里 0 命中），既不是 8 组标准构型，也不能作为 G2.2 过门依据；已有 `snapshot.rg_config_mode=candidate_set_scan` 的报告只算探索读数（见 `docs/c2-fp-triage-2026-12-15.md`）。
    - **边界 ②（不含 3D 碰撞）**：`CHECK_EPOS` 运行于虚拟控制器 `frvirtual.exe`，完全不检查连杆自碰撞或障碍物碰撞（`docs/rg-check-probe-plan.md:973-975`）。
    - **边界 ③（单精度浮点）**：KAREL `REAL` 为 32 位 IEEE-754 单精度（约 7 位有效数字），点集坐标须按 §1.3 控在 3 位小数内，贴近毫米/度级边界的点按 §3.2 归类核验。
    - **边界 ④（分批大小）**：单份 KAREL 程序源码/变量数组受控制器内存与编译限制，≥150 点可拆成多个 50 点子批（如 `C2B01..C2B04`，唯一程序名防 `COPY OVERWRITE` 幽灵缓存，`scripts/kin_calib_sample.py:254-258`）或由 KAREL 读取 `FR:` 点集文本逐行校验后汇总。
@@ -326,7 +328,7 @@
 | 归因类（`category`） | 含义 | 典型触发场景 | 必备核验证据（缺证据不许归入此类） | 处置去向 |
 |---|---|---|---|---|
 | `sample_side` | **样本 / 口径侧差异**（非算法错，是输入或对照口径未对齐） | ① RG 用 `fixed_config` 单构型拒收，但切换另一标准构型后 `CHECK_EPOS == 0`；② 点集未锁小数位致单精度截断跳变；③ 两侧 `uframe`/`utool` 配置不一致 | 给出对比复测记录（例如切换构型后的 `CHECK_EPOS` 状态码或帧快照差分） | 修正采样/口径后重跑；不计为 `rgx` 内核缺陷 |
-| `model_side` | **模型 / 限位侧差异**（`rgx` 侧真实缺口或 bug） | ① **`FP`（J2/J3 耦合缺失）**：`rgx` 仅查单轴限位判 `OK`，RG 因 J2/J3 耦合报非 0；② **FK 未校准偏移**：`rgx` `calibrated == false` 导致工作空间错位；③ **`FN`（IK 种子漏支）**：RG 判 `0`，`rgx` 76 种子均未收敛；④ 单轴限位表数值与 `$MRR_GRP[1]` 不一致 | 列出 `rgx` 解的关节角（如 `J2+J3` 值）、`best_pos_mm`/`best_ori_deg`、或与 G3.1① FK 残差对照 | 记入缺陷/待办修复（如把 `CouplingLimit` 接入 `rgx reach`、校准 FK、加密 IK 种子），修后重跑 |
+| `model_side` | **模型 / 限位侧差异**（`rgx` 侧真实缺口或 bug） | ① **`FP`（限位/耦合/包络未建模）**：`rgx` 判可达但控制器因 J2/J3 耦合/关节干扰或包络报非 0；② **FK 偏移**：必须拿真机样本实测 FK 误差，**不得仅凭 `rgx_calibrated=false` 推断**（该字段在 `reach --json` 里是固定写死的）；③ **`FN`（IK 种子漏支）**：RG 判 `0`，`rgx` 76 种子均未收敛；④ 单轴限位表数值与 `$MRR_GRP[1]` 不一致或 config_data 口径错位（后者应归 `sample_side`） | 列出 `rgx` 解的关节角（如 `J2+J3` 值）、`best_pos_mm`/`best_ori_deg`、或与 G3.1① FK 残差对照 | 记入缺陷/待办修复（如把 `CouplingLimit` 接入 `rgx reach`、校准 FK、加密 IK 种子），修后重跑 |
 | `boundary_tolerance` | **两边都对但阈值边界差异**（物理贴边 + 数值容差差异） | 点落在臂展极限、单轴/耦合限位紧贴边或奇异面（`J5 ≈ 0°`），两侧因收敛容差（`1e-4 mm / 1e-4°` vs 控制器内部容差）或浮点舍入一松一紧 | **必须满足至少一条硬数值门**：① `rgx` 最好解距任意轴限位 `<0.5°`；② `|J5| < 1.0°`（腕部奇异贴边）；③ 不可达侧 `best_pos_mm < 2.0 mm` 且 `best_ori_deg < 0.5°`；④ 距臂展边界 `<2.0 mm`（不满足硬数值门禁止归入此类） | 允许在 `2%` 容忍余量内归档豁免，但须明确记录贴边量 |
 | `rg_side_anomaly` | **RG 探针 / 环境异常** | `$KAREL_ENB` 关闭、输出文件截断、状态码解析失败、工位端口漂移 | 附 `FR:` 文件原文、`logfile.txt` 增量或 `CURPOS.DG` 身份核验日志 | **整批作废重跑**，不允许作为单点豁免 |
 

@@ -29,8 +29,8 @@ def pt(**kw):
 
 
 class TestPointMapping(unittest.TestCase):
-    def test_hit_in_non_primary_candidate_is_reachable(self):
-        # 主候选 = 15018（不可达），第 2 个候选 = 0 ⇒ 必须判可达（这是本脚本存在的理由）。
+    def test_hit_in_non_primary_standard_config_is_reachable(self):
+        # 首组构型 = 15018（不可达），第 2 组标准构型 = 0 ⇒ 必须判可达（any_standard_config 口径）。
         p = pt(status=15018, ok=True,
                statuses_by_config=[15018, 0, None, None, None, None, None, None], hit_config=2)
         self.assertEqual(C.convert_point(p, "rg_probe_not_executed"),
@@ -102,6 +102,8 @@ class TestContractAndErrors(unittest.TestCase):
 
     def test_output_satisfies_parse_rg_points_contract(self):
         doc = {"dataset_id": "d1", "points_sha256": "ab",
+               "rg_config_mode": "any_standard_config",
+               "rg_config_labels": ["N U T, 0, 0, 0"],
                "per_point": [
                    pt(id="R001", statuses_by_config=[0]),
                    pt(id="R002", status=15018, statuses_by_config=[15018]),
@@ -109,6 +111,8 @@ class TestContractAndErrors(unittest.TestCase):
                ]}
         out = C.convert(doc, "rg_probe_not_executed")
         self.assertEqual(out["dataset_id"], "d1")
+        self.assertEqual(out["rg_config_mode"], "any_standard_config")
+        self.assertEqual(out["rg_config_labels"], ["N U T, 0, 0, 0"])
         self.assertEqual(len(out["points"]), 3)
         for p in out["points"]:
             self.assertIsInstance(p["id"], str)
