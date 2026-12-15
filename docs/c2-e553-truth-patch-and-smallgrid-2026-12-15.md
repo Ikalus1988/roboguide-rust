@@ -2,6 +2,8 @@
 
 > 本轮仅执行已批的静态探针（零运动）；其余全离线。未覆盖旧 RG 真值、未改数据/`$SOFT_LIM`/`limits_cr14.json`/标定/阈值。
 
+> **APPLIED & VERIFIED（2026-12-15，经监工批准后 apply）**：实际 `c2_rg_859.json` sha `fc38e904...` → **`49518bdd...`**；`rg_859_for_report.json` 已由 applied truth 重生成；`report_859_final.json` 重跑 **gate_g22_pass=true / fail=[] / TP143 FP3 FN3 TN710 / random99.25% / coverage_ok=true**，与 proposed 一致；verify `e553_truth_patch_verify.json` 已标 `applied=true`；备份/旁车保留，旧冻结 dataset 与 `limits_cr14.json` 未动。
+
 ## 1. E553 受控静态探针（C2ST553，已执行）
 
 - 批准边界执行情况：
@@ -26,7 +28,7 @@
   `turns=(0,0,0)` 时低 24 位为0。
 - 结论：E553 的 standard-turns0 15018 是 **RG truth 采样口径缺口**（config turn 位），不是包络/不可达；保持 rgx reachable。
 
-## 2. RG 真值旁车 + 数据补丁（proposed，未 apply）
+## 2. RG 真值旁车 + 数据补丁（已 APPLIED & VERIFIED）
 
 - 新 RG 真值旁车（带来源/标签）：`analysis_20261215\merged_859_20261215\rg_truth_e553_turngrid_sidecar.json`；
   记录 probe FR/manifest/results/guard、E553/E557/E558/E559 的 turn hits & config_data，label=`extreme_turn_config_coverage_gap`、来源 `C2ST553 2026-12-15`。
@@ -41,7 +43,13 @@
   - TP **143** / FP **3**（R151,R288,R721）/ FN **3**（R356,R428,R662）/ TN 710；
   - **gate_g22_pass=true**；random 794/800=99.25%、全批 **99.302%**、excluded0、coverage_ok=true；fail reasons=[]；
     mismatches 6 条全 model_side（R151/R288/R721/R356/R428/R662）。
-- **状态**：proposed 已生成/验证，**旧 `c2_rg_859.json` 未覆盖**；等本 PR/监工复核批准后再 apply。apply 后旧 truth 备份/旁车保留，旧冻结 dataset 文件仍不改。
+- **已 apply（2026-12-15，经监工批准）**：
+  - apply 前核对 `c2_rg_859.json` sha=`fc38e904...` 且与 `backup_c2_rg_859.json` 一致；proposed sha=`49518bdd...`；
+  - 将 proposed 落为实际 `c2_rg_859.json`，新 sha=`49518bdd...`；diff 核对仅 E553 + summary 变更；
+  - 由 applied truth 重新生成 `rg_859_for_report.json` 并重跑 `report_859_final.json`：**gate_g22_pass=true / fail=[] / TP143 FP3 FN3 TN710 / random99.25% / 全批99.302% / coverage_ok=true**，与 proposed report 逐点一致；
+  - applied 前旧 `rg_859_for_report.json` / `report_859_final.json` 备份在 `review/e553_truth_patch/pre_apply_derived/`；旧 RG truth 备份与旁车保留；
+  - `e553_truth_patch_verify.json` 已更新 `applied=true`、applied sha、applied report 路径/summary 与 `applied_report_matches_proposed=true`；
+  - **旧冻结 dataset 文件、`limits_cr14.json`（sha 3ea2a806...）、其他数据/`$SOFT_LIM`/标定/阈值均未动。**
 
 ## 3. R151/R288/R721 离线小网格分析（无控制器）
 
