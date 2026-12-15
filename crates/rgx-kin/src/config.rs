@@ -122,6 +122,64 @@ impl RobotConfig {
         })
     }
 
+    /// 从控制器打包的 `config_data` 整数解码构型（2026-12-15 E553/E2a 实测位域）。
+    ///
+    /// 位域口径（与 KAREL `CONFIG` / `POS(...).config_data` 实测一致）：
+    ///
+    /// - 高字节：`bit31 = F/N`（F=1、N=0）、`bit29 = U/D`（U=1、D=0）、`bit28 = T/B`（T=1、B=0）；
+    /// - turn 槽：J1/J4/J6 各占 8 位有符号补码槽 `bits0..7`、`bits8..15`、`bits16..23`
+    ///   （+1 = `0x0000_0001/0x0000_0100/0x0001_0000`，−1 = `0x0000_00ff/0x0000_ff00/0x00ff_0000`）；
+    /// - 其余位（bit30、bits24..27）当前实测恒 0，按保留位 fail-closed 报错。
+    ///
+    /// 文本 `parse` 行为不变；本方法只负责整数打包表示 ↔ [`RobotConfig`]。
+    pub fn from_config_data(data: i32) -> Result<RobotConfig, ConfigError> {
+        let bits = data as u32;
+        const KNOWN_MASK: u32 = 0xB0FF_FFFF;
+        let reserved = bits & !KNOWN_MASK;
+        if reserved != 0 {
+            return Err(ConfigError::BadConfigData(format!(
+                "config_data 0x{data:08X} has reserved/unexpected bits 0x{reserved:08X}"
+            )));
+        }
+        let turn = |shift: u32| -> i32 { (((bits >> shift) & 0xFF) as u8 as i8) as i32 };
+        Ok(RobotConfig {
+            front: bits & (1 << 31) != 0,
+            up: bits & (1 << 29) != 0,
+            top: bits & (1 << 28) != 0,
+            turn_j1: turn(0),
+            turn_j4: turn(8),
+            turn_j6: turn(16),
+        })
+    }
+
+    /// 打包成控制器 `config_data` 整数（与 [`RobotConfig::from_config_data`] 互逆）。
+    ///
+    /// turn 超出有符号 8 位槽范围 `-128..=127` ⇒ `BadConfigData`（不截断/不回绕）。
+    pub fn to_config_data(&self) -> Result<i32, ConfigError> {
+        let enc = |value: i32, name: &str| -> Result<u32, ConfigError> {
+            let signed = i8::try_from(value).map_err(|_| {
+                ConfigError::BadConfigData(format!(
+                    "{name} turn {value} out of signed 8-bit range (-128..=127)"
+                ))
+            })?;
+            Ok((signed as u8) as u32)
+        };
+        let mut bits: u32 = 0;
+        if self.front {
+            bits |= 1 << 31;
+        }
+        if self.up {
+            bits |= 1 << 29;
+        }
+        if self.top {
+            bits |= 1 << 28;
+        }
+        bits |= enc(self.turn_j1, "J1")?;
+        bits |= enc(self.turn_j4, "J4")? << 8;
+        bits |= enc(self.turn_j6, "J6")? << 16;
+        Ok(bits as i32)
+    }
+
     /// 规范化输出（与 FANUC 一致的大写形态）。
     pub fn to_string_canonical(&self) -> String {
         format!(
@@ -174,6 +232,8 @@ pub enum ConfigError {
     MissingConvention,
     /// 约定文件（JSON）不合法或缺字段。
     BadConvention(String),
+    /// `config_data` 整数位域不合法（保留位非 0 / turn 超出有符号 8 位槽）。
+    BadConfigData(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -190,6 +250,7 @@ impl fmt::Display for ConfigError {
             ConfigError::BadConvention(msg) => {
                 write!(f, "bad config convention: {msg}")
             }
+            ConfigError::BadConfigData(msg) => write!(f, "bad config_data: {msg}"),
         }
     }
 }
@@ -1521,6 +1582,88 @@ mod tests {
                 assert!(msg.contains("'top'"), "报错要点名缺哪个字段：{msg}")
             }
             other => panic!("expected BadConvention, got {other:?}"),
+        }
+    }
+    #[test]
+    fn config_data_standard_eight_roundtrip() {
+        let cases = [
+            ("N U T, 0, 0, 0", 0x3000_0000u32),
+            ("N U B, 0, 0, 0", 0x2000_0000u32),
+            ("N D T, 0, 0, 0", 0x1000_0000u32),
+            ("N D B, 0, 0, 0", 0x0000_0000u32),
+            ("F U T, 0, 0, 0", 0xB000_0000u32),
+            ("F U B, 0, 0, 0", 0xA000_0000u32),
+            ("F D T, 0, 0, 0", 0x9000_0000u32),
+            ("F D B, 0, 0, 0", 0x8000_0000u32),
+        ];
+        for (text, want_bits) in cases {
+            let cfg = RobotConfig::parse(text).expect("parse");
+            assert_eq!(
+                cfg.to_config_data().expect("encode") as u32,
+                want_bits,
+                "{text}"
+            );
+            let decoded = RobotConfig::from_config_data(want_bits as i32).expect("decode");
+            assert_eq!(decoded, cfg, "{text}");
+            assert_eq!(decoded.to_string_canonical(), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn config_data_signed_turn_slots_roundtrip_and_boundaries() {
+        // J1=+1, J4=-1, J6=127 → bits0/8/16 三个有符号 8 位槽
+        let c = RobotConfig::parse("N U T, 1, -1, 127").unwrap();
+        let bits = c.to_config_data().unwrap();
+        assert_eq!(bits as u32, 0x307F_FF01);
+        assert_eq!(RobotConfig::from_config_data(bits).unwrap(), c);
+
+        // 负号/上界向量：F D B, -1, -128, 127
+        let c = RobotConfig::parse("F D B, -1, -128, 127").unwrap();
+        let bits = c.to_config_data().unwrap();
+        assert_eq!(bits as u32, 0x807F_80FF);
+        assert_eq!(RobotConfig::from_config_data(bits).unwrap(), c);
+        // 下界向量：N D B, -128, 127, -128
+        let c = RobotConfig::parse("N D B, -128, 127, -128").unwrap();
+        let bits = c.to_config_data().unwrap();
+        assert_eq!(bits as u32, 0x0080_7F80);
+        assert_eq!(RobotConfig::from_config_data(bits).unwrap(), c);
+    }
+
+    #[test]
+    fn config_data_rejects_turn_out_of_range_and_reserved_bits() {
+        // 文本 parse 仍旧行为不变（允许任意 i32）；写 config_data 才按 8 位槽 fail-closed
+        let c = RobotConfig::parse("N U T, 128, -129, 2").unwrap();
+        assert_eq!(c.to_string_canonical(), "N U T, 128, -129, 2");
+        for (j1, j4, j6) in [
+            (128, 0, 0),
+            (-129, 0, 0),
+            (0, 128, 0),
+            (0, -129, 0),
+            (0, 0, 128),
+            (0, 0, -129),
+        ] {
+            let bad = RobotConfig {
+                front: true,
+                up: true,
+                top: true,
+                turn_j1: j1,
+                turn_j4: j4,
+                turn_j6: j6,
+            };
+            assert!(
+                matches!(bad.to_config_data(), Err(ConfigError::BadConfigData(_))),
+                "turns=({j1},{j4},{j6}) 应拒绝"
+            );
+        }
+        // 保留位（bit30、bits24..27）非 0 ⇒ 解码报错
+        for raw in [0x4000_0000u32, 0x0100_0000u32, 0x0F00_0000u32] {
+            assert!(
+                matches!(
+                    RobotConfig::from_config_data(raw as i32),
+                    Err(ConfigError::BadConfigData(_))
+                ),
+                "raw=0x{raw:08X} 应拒绝"
+            );
         }
     }
 }

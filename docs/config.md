@@ -30,6 +30,7 @@ rgx kin cfg "N U T,0,0,0" --compare "N U T,1,0,0"    # 比较
 | `same_branch` | 只比三个字母（turn 不同仍算同一支） |
 | `turn_deltas` | J1/J4/J6 的 turn 差 |
 | `same_all` | 字母 + turn 全同 |
+| `RobotConfig::from_config_data` / `to_config_data` | 控制器 `config_data` 整数位域映射（2026-12-15 实测）：bit31=F/N、bit29=U/D、bit28=T/B；J1/J4/J6 turn 为 bits0/8/16 的有符号 8 位槽（−128..=127）；保留位非 0 / turn 越界 fail-closed；文本 `parse` 行为不变 |
 
 ## 3. 未确定的部分：推导（**必须显式给约定**）
 
