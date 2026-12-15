@@ -1,6 +1,6 @@
 # 数据补丁：`limits_cr14.json` 加 `acceptance`（2026-12-15，**待复核/未 apply**）
 
-> 状态：**PENDING APPLY**。本 PR 只提交数据补丁记录/精确 diff；**未修改**实际
+> 状态：**APPLIED & VERIFIED（2026-12-15，经批准后 apply；见 `docs/c2-apply-verify-plan-a-e2a-2026-12-15.md`）**。
 > `D:\roboguide-rust-data\c2-reach\limits_cr14.json`（sha256 仍 `a5e83ee8a416679e482c6fcfc09361ca0a6e3eaf6d5835e8051b57ca5144c23b`）。
 > 按 planner：补丁合入/复核后才可 apply，再按 559 点确认 25 条 FP 转 outside_limits、101 TP 全保持。
 
