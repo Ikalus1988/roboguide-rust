@@ -34,6 +34,13 @@ pub(crate) fn apply_limits(
     match table.get(&model.name) {
         Ok(limits) => {
             options.ik.limits = Some(limits.as_ik_limits());
+            // 耦合限位（如 J2+J3 窗口）：与单轴限位同源同表，一并进了 ReachOptions。
+            // 无条目 ⇒ 空切片（不是错误）；归一撞名 ⇒ 硬失败。
+            let couplings = table
+                .couplings(&model.name)
+                .map_err(|e| format!("{e}\n  表内机型：{:?}", table.model_names()))?
+                .to_vec();
+            options.couplings = couplings;
             let src = if limits.source.is_empty() {
                 "无出处注记".to_string()
             } else {
@@ -222,6 +229,7 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
             "ratio": report.ratio(),
             "calibrated": false,
             "limits_applied": options.ik.limits.is_some(),
+            "couplings_applied": !options.couplings.is_empty(),
         });
         println!("{out}");
     } else {
