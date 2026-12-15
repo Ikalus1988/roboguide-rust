@@ -1,0 +1,134 @@
+# C2 静态探针计划（config / R356 / CR-14 耦合窗）— 待 planner 拍板
+
+> **状态：计划稿。未碰 `RGXCRX02HandlingPRO1` / 未起控制器 / 未 power-cycle。**
+> 所有控制器动作须先经 planner 批准；本文件列出要问的问题、判据、止损与收尾动作。
+> 背景：[`docs/c2-fp-triage-2026-12-15.md`](c2-fp-triage-2026-12-15.md)、
+> [`docs/c2-reach-protocol.md`](c2-reach-protocol.md)。
+
+## 0. 三个待定问题（一次静态时段解决）
+
+1. **config 口径**：确认 `any_standard_config` 的 8 组标准构型能在控制器上被正确构造
+   （`CNV_STR_CONF` 对 8 条 config 串均 `status==0`，`POS(...).config_data` 8 值互异），
+   并把 `config_data` 整数表落盘备查；
+2. **R356 / R428 为什么是 FN**：同一位姿在 8 组标准构型下的 `CHECK_EPOS` 状态；
+   `CHECK_EPOS(JOINTPOS)` 与 `J_IN_RANGE` 对 J1=-172.9/-178.1 及替代支的判定；
+3. **CR-14 真实 J2/J3 耦合/干扰边界**：用静态 `CHECK_EPOS` 只算点位有效性，扫出
+   `(J2,J3)` 合法区域；确认 G13X 的 `J2+J3 ∈ [-61.8, 65.82]` 不适用于 CR-14 并撤掉
+   provisional 耦合条目。
+
+## 1. 离线已具备（本 PR，不需要控制器）
+
+- `scripts/c2_probe_any_config.py` + `scripts/rg-probe/C2CHK.kl` 模板：把点集展开成
+  `any_standard_config` 批次；KAREL 直接用 **config 字符串**（`{N,F}×{U,D}×{T,B}`，
+  turns=0）经 `CNV_STR_CONF` + `POS(..., cfg)` 调 `CHECK_EPOS`，不再猜 `config_data`
+  整数、不再出现旧 `base,0,256,512,...` 候选。
+- 已离线用本地 `ktrans.exe` 编译通过生成的样本（`KTrans completed`）；这只证明语法/类型，
+  **不代表控制器上的 `CNV_STR_CONF`/`POS` 运行语义已验证**，故仍需 §2 Probe A。
+- 离线已知事实：T03 34 个真机样本 FK 最大差 0.0083mm / 0.00029°；
+  `rgx kin ik` 对 R356/R428 各 8 解，无任何解同时满足 6 轴单轴限位；G13X 和窗对 4 条 FN
+  （B539/R133/R297/R415）不成立（J2+J3 = 65.82 / 77.75 / 93.35 / 102.49 仍被 RG 判 0）。
+
+## 2. 探针程序与判据（全部静态、零运动）
+
+**通用护栏**（动控制器前必须核）：
+
+- planner 明确批准本次时段；`scripts/rg_lease.py status` 空闲并认领租约（按 SOP）；
+- 用 `services.txt` + `MD:CURPOS.DG` Hostname 双确认当前在线是 `RGXCRX02HandlingPRO1`
+  （不要按端口猜；不要顺带切别的工位）；只读记录 `$VERSION`、当前 `CURPOS(0,1)` /
+  `config_data`、`$MRR_GRP[1].$LOWERLIMS/UPPERLIMS`（与 12-14 读数核对）、`$KAREL_ENB`、
+  `$RMT_MASTER` 原值；
+- 只用本文件列出的静态 KAREL 程序（`CHECK_EPOS` / `J_IN_RANGE` / `CNV_STR_CONF` /
+  `CNV_REL_JPOS` / `POS` / `JOINT2POS`），**不写 MOVE/TO 等运动指令**、不 power-cycle、
+  不 relaunch、不删 MD/UD1 既有文件；程序名用独立前缀 `C2ST*`（防 `COPY OVERWRITE`
+  幽灵缓存）；`FR:` 追加写、FTP 取回；
+- 运行前后成对恢复 `[HTTPKCL]CMDS[]`（`unprotect`/`restore`）、`$RMT_MASTER`（1→原值）、
+  `$KAREL_ENB`（按原值恢复）；出现意外报警/移动立即停手并回传。
+
+### Probe A — config 口径封板（先做，最短）
+
+目的：确认 `CNV_STR_CONF` / `POS` 在 V9.40179 上的运行语义，产出 8 组标准构型的
+`config_data` 整数值供审计/报告。
+
+- 程序 `C2STCFG`：声明 `cfgstr : ARRAY[8] OF STRING[32]`，依次赋值
+  `'N U T, 0, 0, 0'`、`'N U B, 0, 0, 0'`、`'N D T, 0, 0, 0'`、`'N D B, 0, 0, 0'`、
+  `'F U T, 0, 0, 0'`、`'F U B, 0, 0, 0'`、`'F D T, 0, 0, 0'`、`'F D B, 0, 0, 0'`；
+  对每个 `j` 调 `CNV_STR_CONF(cfgstr[j], cfg[j], cst)`，再
+  `ep = POS(0,0,0,0,0,0,cfg[j])`，写 `cfg j cnv= <cst> config_data= <ep.config_data>`；
+  另用 `CNV_CONF_STR(cfg[j], s)` 写回字符串核对。
+- **判据 PASS**：8 条 `cnv == 0`；写回的 config 串与输入规范一致（大小写/空格按 KAREL
+  实际回显归档，不猜）；8 个 `config_data` 互异（落盘 `config_data` 表）；
+  `config_data` 还能喂 `CHECK_EPOS` 验证：用一个已知可达的中间位姿，8 组 cfg 中至少
+  一组返回 0。
+- **止损**：若 `CNV_STR_CONF` 拒绝规范串或 `POS` 结果为空，先记下 `cst` 与程序原文，
+  只读调试 1 轮（不超过 30 分钟）；仍不行则把本分支记为「需破 config_data 编码」，
+  由 planner 决定是否改用手工 32 位位域标定（不再猜 pow2）。
+- 产出：更新/确认 `any_standard_config` 模板实跑可用；`config_data` 表写进数据目录
+  旁车（不进仓；报告只留来源/标签）。
+
+### Probe B — R356 / R428（J1 软限 vs 构型/解支）
+
+目标：回答「RG CHECK_EPOS 是否执行 J1 ±170 软限」与「同目标换 config_data 从 15017
+变 0 是什么行为」，不预设答案。
+
+- 输入：R356/R428 两个目标位姿（3 位小数，已冻结）+ 8 组标准构型（Probe A 已确认）。
+- 程序 `C2STRB`：
+  1. 对每个位姿、每组标准构型 `POS(pose, cfg[j])` → `CHECK_EPOS(ep, uf, ut, st, 1)`，
+     写 `rb p id c j s st`；记录命中构型。
+  2. 对 J1 软限单独取证：用 `CNV_REL_JPOS` 构造关节向量
+     `[-165,20,20,0,30,0]`、`[-169,20,20,0,30,0]`、`[-171,20,20,0,30,0]`、
+     `[-175,20,20,0,30,0]`、`[-180,20,20,0,30,0]`（其余轴固定可控）：
+     - `ib = J_IN_RANGE(jp, 1)` 记布尔（看控制器自己的单轴限位判定）；
+     - `CHECK_EPOS(jp, uf, ut, st, 1)` 记状态（看 JOINTPOS 入口是否执行软限）；
+  3. 对 R356/R428 的 `rgx` 主解（J1=-172.9 / -178.1）和替代支（J1=+7.06 / +1.87，
+     J2=-107.23 或 J3=-166.17）用 `JOINTPOS` 各调一次 `CHECK_EPOS`，看返回码。
+- **判据/分支**：
+  - 若 `J_IN_RANGE(J1=-171)` 为 FALSE 而 `CHECK_EPOS(JOINTPOS, J1=-171)` 为 0
+    ⇒ `CHECK_EPOS` 的 JOINTPOS 路径不执行 J1 软限（或软限表不是 $MRR_GRP 这组）；
+  - 若 `CHECK_EPOS(XYZWPR, 8 标准构型)` 对 R356/R428 某构型返回 0
+    ⇒ 之前 `config_data=0` 的 0 是真实可达，需要查与该构型对应的模型解是否被我们的 IK 漏了；
+  - 若两者都非 0 ⇒ 旧 `[15017, 0, ...]` 的 0 来自旧 candidate_set 的特殊 config 值，按
+    旧探测噪声归档；`outside_limits` 维持。
+- **止损**：只读静态调用；若 JOINTPOS 版 `CHECK_EPOS` 编译失败（本机 ktrans 已编译通过
+  仅验证语法，控制器侧可能不同），不反复试错，记「该入口不可用」改用 `JOINT2POS` 把
+  关节转成 XYZWPR 再走 Probe A 构型循环。
+
+### Probe C — CR-14 真实 J2/J3 耦合/干扰窗
+
+目标：撤掉 G13X provisional `J2+J3 ∈ [-61.8, 65.82]`，给出 CR-14iA/L 自己可复现的
+J2/J3 合法边界（可能不是简单和窗，可能是弯边界/干扰）。**不靠运动，只靠静态
+`CHECK_EPOS` 的点位有效性**。
+
+- 先做 3 条控制点验证 `CHECK_EPOS(JOINTPOS)`（或回退 `JOINT2POS` + XYZWPR）：
+  - 已知好：`[0,20,20,0,30,0]`（T03 真机到位）预期 0；若这里非 0，停止本探针。
+  - 已知坏：`[0,-60,-20,0,30,0]`（12-12 实测 MOTN-017 `A:2,3`）预期非 0；
+    另加单轴超限 `[171,20,20,0,30,0]`（或 J1=-171）预期非 0（若为 0 说明该入口不查限位，
+    则回退 XYZWPR 路径并在报告里写明）。
+- 粗扫：固定 J1/J4/J5/J6 为 `[0,0,0,30,0]`（避开腕奇异），J2 取 `[-66,100]` 步进 4°、
+  J3 取 `[-139.79,244]` 步进 4° 全组合（约 42×96 ≈ 4032 次静态 `CHECK_EPOS`，纯计算，
+  不动机器人）；KAREL 只写非零/边界摘要或压缩行（避免 `FR:` 文件过大；按批拆成
+  `C2STJC01..` 唯一程序名）。若单次不是毫秒级则改每 J2 二分找最大/最小合法 J3
+  （≈42×2×8 ≈ 672 次），先粗后细。
+- 细扫：在粗扫 0/非 0 边界附近以 1° 步长补扫，拟合法/分段表核对 J2/J3 边界；
+  同时打印少数已知 C2 点的 `(J2,J3)` 判据复核（如 R277、B544、B547、R058、R105 附近的
+  已采样解）。
+- **判据/产出**：
+  - 画出/导出 `(J2,J3)` 合法区域表 + 边界点；确认是否能被现有 `CouplingLimit` 线性
+    `min ≤ Σ coeff·J ≤ max` 表达；
+    - 若是线性窗：更新 `D:\roboguide-rust-data\c2-reach\limits_cr14.json` 的 `couplings`
+      并写实测来源；
+    - 若是否线性/多条件/干扰：**不要硬塞进单一 `CouplingLimit`**，记录为 `model_side`
+      未建模限制或新增限位表达需求（交 planner 拍是否改 Rust 模型），同时先把 G13X
+      provisional 条目撤下（留备份）避免继续误拒合法点；
+  - `limits_cr14.json` 改前备份（如 `limits_cr14.nocoupling.json` 已存在，再另存
+    `limits_cr14.pre_c2st.bak.json`），`source` 写明工作位/工位/日期，不入库。
+- **止损**：若控制点验证不过或 `CHECK_EPOS` 对 JOINTPOS/XYZWPR 都不可靠，停手回传，
+  不以运动探针替代（运动需另交 planner 且风险更高）。最多一次粗扫 + 一次细扫。
+
+## 3. 执行顺序与回传
+
+1. 先把本 PR 的离线脚本/文档合入（无控制器动作）；确认 `preflight` ⑦ 已清（Py 预算登记）。
+2. 向 planner 交本计划（含三段探针代码草稿/程序名/预计 20–40 min 静态时段）→ **等拍板**。
+3. 批准后按 A → B → C 顺序跑，每段结束先回传原始 FR 文本与本表判据；全部结束后恢复
+   `[HTTPKCL]CMDS[]` / `$RMT_MASTER=2` / `$KAREL_ENB` 原值，回传最终程序名/结果路径。
+4. 之后才做第四件事：按 `any_standard_config` + CR-14 实测限位/耦合表重跑 G2.2 第二轮
+   （先离线准备，需控制器时段另批）；重跑前不要宣称 gate 闭合。

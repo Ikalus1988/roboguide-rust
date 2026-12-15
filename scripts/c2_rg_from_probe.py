@@ -7,10 +7,11 @@
 （`crates/rgx-cli/src/c2_report.rs::parse_rg_points`），status 语义：`0`=可达、
 `!=0`=不可达、**缺省=没答（必须带 `no_status_reason`，枚举见协议 §3.0.2）**。
 
-C2 探针产物（`run_cr14.py` / `c2_run.py` 写的 `c2_rg.json`）是 `per_point[]` 结构，
-且每点扫 8 个 `config_data` 候选：`statuses_by_config=[s1..s8]`、`hit_config`、`ok`。
-**不能直接把 `status`（=主候选 s1）当结论** —— 语义是「任意候选 ==0 即可达」
-（对齐 `rgx reach` 的「存在任一构型可达」）。本脚本就是这个语义的唯一落点：
+C2 探针产物（`run_cr14.py` / `c2_run.py` 写的 `c2_rg.json`）是 `per_point[]` 结构；
+`any_standard_config` 口径下每点扫 8 组标准构型，`statuses_by_config=[s1..s8]`、
+`hit_config`、`ok`（旧 `candidate_set_scan` 产物结构相同，但只能算探索读数，不能当
+G2.2 过门依据）。**不能直接把 `status`（=首组 s1）当结论** —— 语义是「任一构型
+==0 即可达」（对齐 `rgx reach` 的「存在任一构型可达」）。本脚本就是这个语义的唯一落点：
 
 - `statuses_by_config` 里**任一 ==0** ⇒ `status = 0`（可达）；
 - 有返回但无 0 ⇒ `status` = 代表性非零码（优先 `statuses_by_config[0]`，否则首个非空）；
@@ -89,7 +90,8 @@ def convert(doc: dict, missing_reason: str = "rg_probe_not_executed") -> dict:
     points = [convert_point(pt, missing_reason) for pt in per]
     # 可选元数据：c2 report 只读 points，其余键无害，留着便于追溯。
     out = {"points": points}
-    for k in ("dataset_id", "points_sha256", "workcell", "robot_model"):
+    for k in ("dataset_id", "points_sha256", "workcell", "robot_model",
+              "rg_config_mode", "rg_config_labels", "rg_config_values", "rg_config_note"):
         if k in doc:
             out[k] = doc[k]
     return out

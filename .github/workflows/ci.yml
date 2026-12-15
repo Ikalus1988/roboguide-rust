@@ -223,6 +223,7 @@ jobs:
           # 纯离线映射逻辑，不碰控制器也不跑 c2 report。
           echo "--- c2 probe -> c2 report --rg mapping ---"
           python scripts/test_c2_rg_from_probe.py
+          python scripts/test_c2_probe_any_config.py
 
           echo "gate scripts smoke OK"
 
