@@ -1,6 +1,7 @@
 # C2 静态探针计划（config / R356 / CR-14 耦合窗）— 待 planner 拍板
 
-> **状态：计划稿。未碰 `RGXCRX02HandlingPRO1` / 未起控制器 / 未 power-cycle。**
+> **状态（2026-12-15 更新）：Probe A / Probe B 已获 planner 批准并执行完毕（结果见 §4）；
+> Probe C 暂缓，待离线复核后再批准。未跑 Probe C；未 power-cycle/relaunch。**
 > 所有控制器动作须先经 planner 批准；本文件列出要问的问题、判据、止损与收尾动作。
 > 背景：[`docs/c2-fp-triage-2026-12-15.md`](c2-fp-triage-2026-12-15.md)、
 > [`docs/c2-reach-protocol.md`](c2-reach-protocol.md)。
@@ -132,3 +133,48 @@ J2/J3 合法边界（可能不是简单和窗，可能是弯边界/干扰）。*
    `[HTTPKCL]CMDS[]` / `$RMT_MASTER=2` / `$KAREL_ENB` 原值，回传最终程序名/结果路径。
 4. 之后才做第四件事：按 `any_standard_config` + CR-14 实测限位/耦合表重跑 G2.2 第二轮
    （先离线准备，需控制器时段另批）；重跑前不要宣称 gate 闭合。
+
+
+## 4. Probe A / Probe B 已完成（2026-12-15）与 Planner 限制
+
+> 原始 FR：`D:\roboguide-rust-data\rg-probes\2026-12-15\c2_static\raw\C2STCG2.txt`（A）、
+> `raw\C2STRB2.txt`（B）；快照 `snapshot_pre.json` / `snapshot_post.json`。
+
+### 4.1 已接受事实（带边界）
+
+- **Probe A（config 封板）**：8 条 `CNV_STR_CONF` 均 `cnv=0`，`CNV_CONF_STR` 逐字回环；
+  config_data 八值互异：NUT=805306368、NUB=536870912、NDT=268435456、NDB=0、
+  FUT=−1342177280、FUB=−1610612736、FDT=−1879048192、FDB=−2147483648。
+  **只证明编码/构造/互异**；B540 已知可达位姿上 NUT/NDT/FUT=0、其余=15018，只用来说明至少一组可喂通
+  CHECK_EPOS，不外推全包络。
+- **Probe B（R356/R428 + J1）**：
+  - R356/R428 两姿态在标准 8 构型下：NDB=0、FDB=0，其余 6 组=15017；旧 base=NUT=15017、zero=0=NDB=0。
+    **只证明这两个位姿在 NDB/FDB 落 status 0，不外推全包络**。
+  - J1 sweep（J2=20,J3=20,J4=0,J5=30,J6=0，JOINTPOS）：
+    `-169.0/-169.5/-169.9/-170.0` ⇒ J_IN_RANGE=1 & CHECK_EPOS=0；
+    `-170.1/-170.5/-171.0` ⇒ J_IN_RANGE=0 & CHECK_EPOS=15017。
+  - R356/R428 主解 J1=−172.94/−178.13 为 15017；FDB 支 J3=−166.17/−170.31 为 CHECK_EPOS=0
+    但 `J_IN_RANGE=0`（见 §4.2）。
+- 初跑 INTP-322（`ra: ARRAY[6]` 应 `ARRAY[9]`）已记噪声：RESET 后以 `C2STRB2/C2STRBT2` 重跑通过，
+  不进结论。
+
+### 4.2 J3 口径分歧（暂定，未对齐前不得当有效解入库）
+
+- `$MRR_GRP[1].$LOWERLIMS[3]` 与 `$PARAM_GROUP[1].$LOWERLIMS[3]` 实读都为 −2.439795 rad
+  = −139.79°（J1 ±170 / J2 −66..100 / J3 −139.79..244 / J4 ±190 / J5 ±120 / J6 ±360）。
+- `J_IN_RANGE` 与这组单轴软限一致（J3=−166.17/−170.31 时 inr=0）；CHECK_EPOS(JOINTPOS) 却判 0
+  ⇒ 两者真相源不同。离线只查到：本机 `sysvar_catalog.json`（840 变量）没有 `$SOFT_LIM`；
+  `$LOWERLIMSDF/$UPPERLIMSDF` 仅见 UI JS 引用无释义；CHECK_EPOS/J_IN_RANGE 无本地描述。
+- **决定**：R356/R428 的 NDB/FDB 解在限位口径对齐前**不作有效模型解入库、不用于包络外推**；
+  归因改写为旧 candidate_set 覆盖/前处理漏解（`sample_side`），修正 any_standard_config 覆盖 8 构型。
+  Probe C 需顺带输出被 CHECK_EPOS 接受的支各自读到的限位值（含上述变量组与 `$SOFT_LIM` 存在性）。
+
+### 4.3 Probe C 修订（等离线复核后再跑）
+
+- **不先跑 4032 网格**：先 3 条控制点（已知好/已知坏/单轴超限）验证 `CHECK_EPOS(JOINTPOS)`；
+  再做单次计时试点，最后按离线候选窗表做控制点 + 二分边界。
+- 离线候选窗/preimage 表见 [`docs/c2-offline-envelope-2026-12-15.md`](c2-offline-envelope-2026-12-15.md)：
+  W0 G13X 和窗撤（4/4 耦合 FN 误拒）；W1 elbow≥t（⇔ J2+J3≥t+85.236，t∈(−131.740,−130.764)）；
+  W2 wrist_x≤t（t∈(817.363,826.135)）；W3 组合（仍漏 R027 + A组4）。
+- 撤 G13X provisional 的 proposed diff 与归因 proposed diff 已在离线目录 review/ 待审，
+  **本轮不改 limits_cr14.json / attributions_*.json**；planner 复核后再 apply + 重跑 report。
