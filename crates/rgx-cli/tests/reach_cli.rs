@@ -74,3 +74,69 @@ fn far_point_is_unreachable_not_null() {
         "不可达点应给出残差：{p}"
     );
 }
+
+// ---- 耦合限位（J2+J3 窗口）接进 `rgx reach`（2026-12-15）----
+// 位姿 `500,0,400,0,0,180` 在 synth6 上可达，解 J2+J3 = 9.83 + (-29.26) = -19.43。
+
+fn write_coupling_limits(min: f64, max: f64) -> String {
+    let path = std::env::temp_dir().join(format!(
+        "rgx_coupling_limits_{}_{}.json",
+        min as i64, max as i64
+    ));
+    let body = format!(
+        r#"{{"SYNTH 6AX":{{"joints":[[-180,180],[-180,180],[-180,180],[-180,180],[-180,180],[-180,180]],"couplings":[{{"coeffs":{{"j2":1.0,"j3":1.0}},"min":{min},"max":{max},"source":"test fixture"}}],"source":"test fixture"}}}}"#
+    );
+    std::fs::write(&path, body).expect("write temp limits");
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn reach_json_with_limits(poses: &str, limits: &str) -> (i32, serde_json::Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args([
+            "reach",
+            "--model",
+            &fx("synth6-3d.def"),
+            "--poses",
+            poses,
+            "--limits-file",
+            limits,
+            "--json",
+        ])
+        .output()
+        .expect("rgx binary must run");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let v = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("bad --json: {e}\nstdout={stdout}\nstderr={stderr}"));
+    (code, v, stderr)
+}
+
+#[test]
+fn coupling_window_inside_keeps_point_reachable() {
+    // 旧实现（不接耦合）也会返回 reachable —— 这条钉住「接上以后窗内仍可达」。
+    let limits = write_coupling_limits(-30.0, 10.0); // 含 -19.43
+    let (code, v, stderr) = reach_json_with_limits("500,0,400,0,0,180", &limits);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(v["couplings_applied"], serde_json::json!(true));
+    assert_eq!(v["limits_applied"], serde_json::json!(true));
+    assert_eq!(v["points"][0]["verdict"], serde_json::json!("reachable"));
+}
+
+#[test]
+fn coupling_window_outside_is_not_reachable() {
+    // 未带耦合的基线：同一点旧行为=reachable（证「旧实现必红」）。
+    let limits = fx("limits_synth6.json");
+    let (code, v, _) = reach_json_with_limits("500,0,400,0,0,180", &limits);
+    assert_eq!(code, 0);
+    assert_eq!(v["points"][0]["verdict"], serde_json::json!("reachable"));
+
+    // 把 J2+J3 窗口锁在 [0,10]（不含 -19.43）⇒ 解全被筛掉 ⇒ 非可达。
+    let limits = write_coupling_limits(0.0, 10.0);
+    let (code, v, stderr) = reach_json_with_limits("500,0,400,0,0,180", &limits);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert_eq!(v["couplings_applied"], serde_json::json!(true));
+    let p = &v["points"][0];
+    assert_eq!(p["reachable"], serde_json::json!(false));
+    assert_eq!(p["verdict"], serde_json::json!("outside_limits"));
+}

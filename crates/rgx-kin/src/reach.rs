@@ -16,6 +16,7 @@
 use std::fmt;
 
 use crate::ik::{IkError, IkOptions, IkSolution, solve};
+use crate::limits::CouplingLimit;
 use crate::model::RobotModel;
 use crate::pose::Pose;
 
@@ -25,6 +26,11 @@ pub struct ReachOptions {
     pub ik: IkOptions,
     /// 最多保留几个解（1 = 只要残差最小的那个，省时间）。
     pub keep_solutions: usize,
+    /// 耦合限位（如 `J2+J3 ∈ [-61.8, 65.82]`）；空 = 未设/该机型无耦合条目。
+    ///
+    /// 与 `ik.limits` 的单轴限位**同时生效**：解必须全部满足；若收敛解全被
+    /// 耦合窗筛掉 ⇒ `OutsideLimits`（口径同单轴限位：「位姿够得着但解都超限位」）。
+    pub couplings: Vec<CouplingLimit>,
 }
 
 impl Default for ReachOptions {
@@ -32,6 +38,7 @@ impl Default for ReachOptions {
         ReachOptions {
             ik: IkOptions::default(),
             keep_solutions: 1,
+            couplings: Vec::new(),
         }
     }
 }
@@ -123,6 +130,22 @@ pub fn check_points(
     for (label, target) in points {
         let verdict = match solve(model, target, &options.ik) {
             Ok(mut sols) => {
+                // 耦合限位（如 J2+J3 窗口）：解必须落在全部耦合窗内。
+                // 全被筛掉 ⇒ OutsideLimits（语义同单轴限位：位姿够得着，但解都超限位）。
+                if !options.couplings.is_empty() {
+                    let converged = sols.len();
+                    sols.retain(|s| options.couplings.iter().all(|c| c.contains(&s.joints)));
+                    if sols.is_empty() {
+                        out.push(ReachPoint {
+                            label: label.clone(),
+                            target: *target,
+                            verdict: ReachVerdict::OutsideLimits {
+                                solutions_found: converged,
+                            },
+                        });
+                        continue;
+                    }
+                }
                 if options.keep_solutions > 0 {
                     sols.truncate(options.keep_solutions);
                 }
@@ -285,6 +308,64 @@ mod tests {
                 ReachVerdict::OutsideLimits { .. } | ReachVerdict::Unreachable { .. }
             ),
             "{:?}",
+            report.points[0].verdict
+        );
+    }
+
+    #[test]
+    fn coupling_window_inside_is_reachable() {
+        let model = synth6();
+        // 该位姿的解 J2=8, J3=-4 ⇒ J2+J3=4
+        let j = [5.0, 8.0, -4.0, 3.0, -6.0, 10.0];
+        let pose = crate::fk::forward(&model, &j).expect("fk").tcp_pose();
+        let opts = ReachOptions {
+            couplings: vec![CouplingLimit {
+                coeffs: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                min: Some(-10.0),
+                max: Some(10.0),
+                source: "test".into(),
+            }],
+            ..ReachOptions::default()
+        };
+        let report = check_points(&model, &[("in".to_string(), pose)], &opts);
+        assert!(
+            report.points[0].is_reachable(),
+            "{:?}",
+            report.points[0].verdict
+        );
+    }
+
+    #[test]
+    fn coupling_window_outside_is_outside_limits_not_reachable() {
+        let model = synth6();
+        let j = [5.0, 8.0, -4.0, 3.0, -6.0, 10.0]; // J2+J3=4
+        let pose = crate::fk::forward(&model, &j).expect("fk").tcp_pose();
+        // 先坐实：不接耦合窗的旧行为 = reachable
+        let base = check_points(
+            &model,
+            &[("in".to_string(), pose)],
+            &ReachOptions::default(),
+        );
+        assert!(base.points[0].is_reachable(), "{base:?}");
+        // 把窗口锁在 [10,20]（不含 4）⇒ 解全被筛掉 ⇒ OutsideLimits
+        let opts = ReachOptions {
+            couplings: vec![CouplingLimit {
+                coeffs: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                min: Some(10.0),
+                max: Some(20.0),
+                source: "test".into(),
+            }],
+            ..ReachOptions::default()
+        };
+        let report = check_points(&model, &[("out".to_string(), pose)], &opts);
+        assert!(
+            !report.points[0].is_reachable(),
+            "{:?}",
+            report.points[0].verdict
+        );
+        assert!(
+            matches!(report.points[0].verdict, ReachVerdict::OutsideLimits { .. }),
+            "expected OutsideLimits, got {:?}",
             report.points[0].verdict
         );
     }
