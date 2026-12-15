@@ -225,3 +225,17 @@ J2/J3 合法边界（可能不是简单和窗，可能是弯边界/干扰）。*
   限位变量 pre/post 逐字相等；lease `cindy-c2-probec` 已 release；控制器进程 pid 12008 保持运行。
 - 动作边界：仅上传/运行 `C2STPC`（静态 KAREL `CHECK_EPOS`/`J_IN_RANGE`/计时循环），**无运动、无二分、
   无 4032 网格、无 `$SOFT_LIM` 写操作**。
+
+
+## 6. Probe ①：17 条新 FP 静态双判表（2026-12-15 晚，完成）
+
+- FR：`D:\roboguide-rust-data\rg-probes\2026-12-15\c2_static\raw\C2FP17.txt`；完整表与判读见
+  [`docs/c2-fp17-attribution-2026-12-15.md`](c2-fp17-attribution-2026-12-15.md)。
+- 17/17 `J_IN_RANGE` 与 `CHECK_EPOS(JOINTPOS)` 同判（`CNV_REL_JPOS` 全 0）：
+  - **7 条真可达**（显式 accepted 关节向量 `J_IN_RANGE=1` + `CHECK_EPOS=0`）：
+    `B529,R041,R071,R183,R251,R291,R371`；accepted 构型均标准单圈（turns=0），旧 RG 状态非 0
+    属旧 `candidate_set` 配置覆盖假阴性；预期 `any_standard_config` 真值重测后为 AGREE/TP。
+  - **10 条 accepted 支被拒**（`J_IN_RANGE=0` + `CHECK_EPOS=15017`）：
+    `B530,B531,B533,B534,B538,R018,R151,R203,R288,R441`；保留为真 FP，不用 W1/W2 压。
+- R356/R428 的 `J_IN_RANGE=0 / CHECK_EPOS=0` 分歧在本表 17 条中未出现，仍留 FN 待 ③ 复现。
+- 本轮仅静态 17 点双判 + 计时（前一 Probe C）；**未跑 ② 小网格 / ③ FDB 复现**，也未改数据或限位变量。
