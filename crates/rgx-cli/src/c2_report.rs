@@ -413,7 +413,7 @@ pub fn check_coverage(
         notes.push("random 桶没有可解点 ⇒ J 组合覆盖无法评估".into());
         return (false, notes);
     }
-    // J1 覆盖 ≥80% 的 [-180,180] 区间（按 10° 分箱，命中 ≥20 个箱）
+    // J1 覆盖 ≥80% 的 [-180,180] 区间（按 10° 分箱，36 箱，命中 ≥29 箱）
     let mut j1_bins = [false; 36];
     let mut j2_neg = 0usize;
     let mut j2_pos = 0usize;
@@ -427,10 +427,11 @@ pub fn check_coverage(
             continue;
         }
         let j1 = joints[0].rem_euclid(360.0);
-        if j1 <= 180.0 {
-            let bin = ((j1 / 10.0) as usize).min(35);
-            j1_bins[bin] = true;
-        }
+        // 全圆 36 箱（[-180,180] 每 10° 一箱）：rem_euclid 把负角映到 [180,360]，
+        // 若不限 <=180 就能覆盖整个圆（旧实现写 `if j1 <= 180.0` 把半球丢掉，
+        // 导致最多 19/36 箱、≥80% 永远过不了）。
+        let bin = ((j1 / 10.0) as usize).min(35);
+        j1_bins[bin] = true;
         if joints[1] < 0.0 {
             j2_neg += 1;
         } else {
@@ -1389,5 +1390,28 @@ mod tests {
         let (ok, notes) = check_coverage(&pts, &poses);
         assert!(!ok);
         assert!(notes.iter().any(|n| n.contains("J1 覆盖不足")), "{notes:?}");
+    }
+
+    #[test]
+    fn coverage_check_accepts_full_circle_j1_bins() {
+        // 36 个 random 可达点、J1 均匀铺满 [-180,180] 的 36 个 10° 箱；
+        // J2 正负各半、J5 近零/大角都有、姿态 |P|>80 / |R|>135 / W 四象限齐。
+        // 旧实现（`if j1 <= 180` 只分半球）最多命中 18 箱 ⇒ 必挂；新实现应过。
+        let mut pts = Vec::new();
+        let mut poses = BTreeMap::new();
+        for i in 0..36 {
+            let j1 = -175.0 + 10.0 * i as f64;
+            let j2 = if i % 2 == 0 { 10.0 } else { -10.0 };
+            let j5 = if i % 2 == 0 { 5.0 } else { 70.0 };
+            let mut p = rgx(&format!("R{i:03}"), "random", RgxVerdict::Reachable);
+            p.joints_deg = Some(vec![j1, j2, 0.0, 0.0, j5, 0.0]);
+            pts.push(p);
+            poses.insert(
+                format!("R{i:03}"),
+                [100.0, 0.0, 100.0, (i as f64 * 90.0) % 360.0, 85.0, 140.0],
+            );
+        }
+        let (ok, notes) = check_coverage(&pts, &poses);
+        assert!(ok, "full-circle coverage should pass, notes={notes:?}");
     }
 }
