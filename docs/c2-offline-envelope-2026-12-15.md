@@ -1,8 +1,10 @@
 # C2 离线包络 / 候选窗表 / 待审数据 diff（2026-12-15）
 
-> 状态：**离线分析完成，数据未改动**。`D:\roboguide-rust-data\c2-reach\limits_cr14.json` 与
-> `attributions_cr14_20261215_r2.json` 原样未动；`review/` 下只有 proposed 文件与 diff，
-> 等 planner 复核后才 apply。Probe C 待离线复核通过后再跑（控制点/计时试点/二分，不先跑 4032 网格）。
+> 状态（2026-12-15 晚更新）：**Planner 已批准，两份 proposed diff 已 apply**（备份在
+> `analysis_20261215/review/pre_apply/`；apply 后复算见 §5；原分析中的「待审」字样按当时状态保留）。
+> Probe C 已按限定只读范围执行（仅控制点 R147/R315/R193/R402 + 计时，无二分/无网格/无运动），
+> 结果见 [`docs/c2-static-probe-plan-2026-12-15.md`](c2-static-probe-plan-2026-12-15.md) §5。
+> 门仍未闭：17 条新 FP 未归因、R356/R428 的 J3 口径未对齐。
 
 ## 0. 产物路径
 
@@ -125,8 +127,31 @@
      25.025,
 ```
 
-## 4. 下一步（等复核后）
+## 4. 下一步（原计划；复核与执行结果见 §5）
 
 1. planner 复核 §3.1 的 G13X 移除 diff 与 §3.2 归因 diff；批准后 apply 到数据目录并重跑
    `rgx c2 report` 归档（当前不动原文件）。
 2. Probe C 按 §2 控制点/计时试点/二分跑，顺带输出接受支限位值；随后才重跑 G2.2 第二轮。
+
+
+## 5. Planner 批准后 apply 与复算（2026-12-15 晚）
+
+### 5.1 已 apply 的数据文件（原文件备份在 `review/pre_apply/`）
+
+- `limits_cr14.json`：删除 CR-14iA/L 的 G13X provisional `couplings` 块；其余 joints/source 未动；
+  与既有 `limits_cr14_nocoupling.json` 的 joints 语义一致。sha256 = `a5e83ee8a416679e482c6fcfc09361ca0a6e3eaf6d5835e8051b57ca5144c23b`。
+- `attributions_cr14_20261215_r2.json`：R356/R428 由 `model_side` 改为 `sample_side`（保留 J3 口径
+  分歧附注、旧首解 joints 仍只作记录）。sha256 = `74bf79fc548d0d425aff06530a79f21c7955e5e27c165b1ccfc35552ab64154c`。
+- 原文件备份：`analysis_20261215/review/pre_apply/{limits_cr14.json,attributions_cr14_20261215_r2.json}`。
+
+### 5.2 apply 后复算（559 点，`rgx` release @2dc06eb）
+
+- 输入：冻结集 559 点 + apply 后 `limits_cr14.json`（`limits_applied=true`, `couplings_applied=false`）。
+- 计数变化：
+  - 旧（带 G13X 耦合）：TP 86 / FP 22 / FN 6 / TN 445；
+  - 新（无耦合窗）：TP 90 / FP 39 / FN 2 / TN 428。
+- **零新增误拒 / 耦合误拒清零**：86 个原一致可达点全部仍 `reachable`；
+  原 4 条耦合误拒（B539/R133/R297/R415）转为 TP；剩 2 条 FN 仅 R356/R428（J3 口径未对齐，未决）。
+- 负向变化：FP 22→39 —— 17 条原 `outside_limits` 且 RG 非 0 的点在无耦合窗后变成 `reachable`；
+  它们是待归因的新 FP，不是误拒。`rgx c2 report` 因此仍 gate-fail（并缺 17 条归因），
+  报告仅作复算记录：`reports/c2_cr14_20261215_nocoupling_after_apply.json`；不得宣称门已闭。

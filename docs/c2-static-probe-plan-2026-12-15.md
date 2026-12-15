@@ -162,14 +162,15 @@ J2/J3 合法边界（可能不是简单和窗，可能是弯边界/干扰）。*
 
 - `$MRR_GRP[1].$LOWERLIMS[3]` 与 `$PARAM_GROUP[1].$LOWERLIMS[3]` 实读都为 −2.439795 rad
   = −139.79°（J1 ±170 / J2 −66..100 / J3 −139.79..244 / J4 ±190 / J5 ±120 / J6 ±360）。
-- `J_IN_RANGE` 与这组单轴软限一致（J3=−166.17/−170.31 时 inr=0）；CHECK_EPOS(JOINTPOS) 却判 0
-  ⇒ 两者真相源不同。离线只查到：本机 `sysvar_catalog.json`（840 变量）没有 `$SOFT_LIM`；
-  `$LOWERLIMSDF/$UPPERLIMSDF` 仅见 UI JS 引用无释义；CHECK_EPOS/J_IN_RANGE 无本地描述。
+- ⚠ **2026-12-15 晚 Probe C 修正**：`J_IN_RANGE` **不只按这组单轴限位判断**——R315/R402 六轴都在
+  显示限位内却 `J_IN_RANGE=0`（见 §5）；J1 sweep 的 ±170 边界一致只是单轴场景的观察。
+  R356/R428 的 FDB 支 J3=−166.17/−170.31 则是 `J_IN_RANGE=0` 而 `CHECK_EPOS(JOINTPOS)=0`
+  ⇒ CHECK_EPOS 与 J_IN_RANGE 口径分歧仍未解释（这两个点仍不作有效模型解入库）。
 - **决定**：R356/R428 的 NDB/FDB 解在限位口径对齐前**不作有效模型解入库、不用于包络外推**；
   归因改写为旧 candidate_set 覆盖/前处理漏解（`sample_side`），修正 any_standard_config 覆盖 8 构型。
   Probe C 需顺带输出被 CHECK_EPOS 接受的支各自读到的限位值（含上述变量组与 `$SOFT_LIM` 存在性）。
 
-### 4.3 Probe C 修订（等离线复核后再跑）
+### 4.3 Probe C 修订（原计划；实际执行见 §5）
 
 - **不先跑 4032 网格**：先 3 条控制点（已知好/已知坏/单轴超限）验证 `CHECK_EPOS(JOINTPOS)`；
   再做单次计时试点，最后按离线候选窗表做控制点 + 二分边界。
@@ -178,3 +179,49 @@ J2/J3 合法边界（可能不是简单和窗，可能是弯边界/干扰）。*
   W2 wrist_x≤t（t∈(817.363,826.135)）；W3 组合（仍漏 R027 + A组4）。
 - 撤 G13X provisional 的 proposed diff 与归因 proposed diff 已在离线目录 review/ 待审，
   **本轮不改 limits_cr14.json / attributions_*.json**；planner 复核后再 apply + 重跑 report。
+
+
+## 5. Probe C 已执行（2026-12-15 晚，限定只读）
+
+> 授权范围：只跑控制点 R147/R315/R193/R402 + 计时；**二分暂缓**；不跑 4032 网格；不改 `$SOFT_LIM`；
+> 零运动。FR：`D:\roboguide-rust-data\rg-probes\2026-12-15\c2_static\raw\C2STPC.txt`；
+> 运行日志 `probeC_run.log`；限位快照 `raw\C2STPC_pre_limits.json` / `raw\C2STPC_post_limits.json`。
+
+### 5.1 控制点结果（`CHECK_EPOS(JOINTPOS)` + `J_IN_RANGE`）
+
+| 控制点 | 角色（离线候选窗） | J_IN_RANGE | CHECK_EPOS | 单次 dt_us |
+|---|---|---|---:|---:|
+| R147 | accepted lower boundary（elbow −130.764, wrist_x 403.348） | 1 | 0 | 109 |
+| R315 | rejected folded nearest（elbow −131.740, wrist_x 388.976） | 0 | 15017 | 23 |
+| R193 | accepted wrist boundary（elbow −50.659, wrist_x 817.363） | 1 | 0 | 22 |
+| R402 | rejected extended nearest（elbow −33.702, wrist_x 874.403） | 0 | 15017 | 20 |
+
+- 计时循环（R147 × 1000 次）：`dt_us=28003`（t1=108320846, t2=108348849）⇒ 约 **28.0 µs/次**
+  （含 KAREL 循环开销；单次 109/23/22/20 µs，首条含冷启动）。
+- 判读：
+  - W1 下界两侧 R147(0) vs R315(15017)、W2 上界两侧 R193(0) vs R402(15017) 与旧 RG 标签及候选窗
+    方向一致；仍只是控制点验证，**不是全包络**。
+  - **重要修正**：R315/R402 的六个关节角都落在 `$PARAM_GROUP/$MRR_GRP` 显示单轴限位内
+    （R315: −116.52, 42.85, −89.35, −146.31, −69.12, 15.99；R402: 99.81, 74.32, −22.79, 51.78,
+    112.38, −169.98），却 `J_IN_RANGE=0` 且 `CHECK_EPOS=15017` ⇒ `J_IN_RANGE` 不只读六轴显示限位
+    （存在额外约束/隐藏来源，具体公式未知，未猜）；这 4 个控制点上 `J_IN_RANGE` 与
+    `CHECK_EPOS` 同判（接受/拒绝一致）。
+  - R356/R428 的 J3 口径异常（CHECK_EPOS=0 但 J_IN_RANGE=0）未在这 4 个点复现/解释；仍不作有效解。
+
+### 5.2 限位变量只读快照（pre == post 全等；没有任何写入）
+
+- `$MRR_GRP[1].$LOWERLIMS`（rad）：−2.967060, −1.151917, −2.439795, −3.316125, −2.094395, −6.283185
+- `$MRR_GRP[1].$UPPERLIMS`（rad）：2.967060, 1.745329, 4.258603, 3.316125, 2.094395, 6.283185
+- `$MRR_GRP[1].$LOWERLIMSDF/$UPPERLIMSDF`、`$PARAM_GROUP[1].$LOWERLIMSDF/$UPPERLIMSDF`、
+  `$PARAM_GROUP[1].$LOWERLIMS/$UPPERLIMS`：均为 degrees
+  `[-170, -66, -139.79, -190, -120, -360]` / `[170, 100, 244, 190, 120, 360]`（前 6 轴，后 3 项 0）。
+- `$SOFT_LIM` 未定义：`$SOFT_LIM` / `$SOFT_LIM[1]` → `Variable not defined`；
+  `$PARAM_GROUP[1].$SOFT_LIM` / `$MRR_GRP[1].$SOFT_LIM` → `Id type is not a field in a STRUCTURE`。
+  **未修改任何变量/限位**。
+
+### 5.3 状态恢复与边界
+
+- `$RMT_MASTER`：快照 2 → 运行设 1 → 恢复并读回 **2**；`$KAREL_ENB`=1；review table 恢复；
+  限位变量 pre/post 逐字相等；lease `cindy-c2-probec` 已 release；控制器进程 pid 12008 保持运行。
+- 动作边界：仅上传/运行 `C2STPC`（静态 KAREL `CHECK_EPOS`/`J_IN_RANGE`/计时循环），**无运动、无二分、
+  无 4032 网格、无 `$SOFT_LIM` 写操作**。
