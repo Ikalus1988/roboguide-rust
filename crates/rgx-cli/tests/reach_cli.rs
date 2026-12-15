@@ -140,3 +140,53 @@ fn coupling_window_outside_is_not_reachable() {
     assert_eq!(p["reachable"], serde_json::json!(false));
     assert_eq!(p["verdict"], serde_json::json!("outside_limits"));
 }
+
+// ---- 接受面包络（folded/extended 边界）接进 `rgx reach`（2026-12-15）----
+// 边界值由已测接受面端点提供；代码只做可选筛选，不改标定/单轴阈值。
+
+fn write_acceptance_limits(surface: &str) -> String {
+    let path = std::env::temp_dir().join(format!(
+        "rgx_acceptance_limits_{}_{}.json",
+        std::process::id(),
+        surface.len()
+    ));
+    let body = format!(
+        r#"{{"SYNTH 6AX":{{"joints":[[-180,180],[-180,180],[-180,180],[-180,180],[-180,180],[-180,180]],"acceptance":{surface},"source":"test fixture"}}}}"#
+    );
+    std::fs::write(&path, body).expect("write temp limits");
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn acceptance_surface_inside_keeps_point_reachable() {
+    let limits = write_acceptance_limits(
+        r#"{"min_j2_plus_j3": -100.0, "max_wrist_x_mm": 100000.0, "source": "test fixture"}"#,
+    );
+    let (code, v, stderr) = reach_json_with_limits("500,0,400,0,0,180", &limits);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(v["acceptance_applied"], serde_json::json!(true));
+    assert_eq!(v["points"][0]["verdict"], serde_json::json!("reachable"));
+}
+
+#[test]
+fn acceptance_surface_outside_is_outside_limits_not_reachable() {
+    // folded 下界锁到 1e6（全部解被筛掉）⇒ outside_limits
+    let limits =
+        write_acceptance_limits(r#"{"min_j2_plus_j3": 1000000.0, "source": "test fixture"}"#);
+    let (code, v, stderr) = reach_json_with_limits("500,0,400,0,0,180", &limits);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert_eq!(v["acceptance_applied"], serde_json::json!(true));
+    let p = &v["points"][0];
+    assert_eq!(p["reachable"], serde_json::json!(false));
+    assert_eq!(p["verdict"], serde_json::json!("outside_limits"));
+
+    // extended 上界锁到 -1e9（全部解被筛掉）⇒ outside_limits
+    let limits =
+        write_acceptance_limits(r#"{"max_wrist_x_mm": -1000000000.0, "source": "test fixture"}"#);
+    let (code, v, stderr) = reach_json_with_limits("500,0,400,0,0,180", &limits);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert_eq!(
+        v["points"][0]["verdict"],
+        serde_json::json!("outside_limits")
+    );
+}
