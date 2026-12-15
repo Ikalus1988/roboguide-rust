@@ -49,7 +49,7 @@
 
 | 入口 | 平台 | 产物集合 | 门禁 |
 |---|---|---|---|
-| `pwsh scripts/package-release.ps1` | Windows | `rgx.exe` + **`rgx-gui.exe`** + `rgx-v<ver>-win-x64.zip` + `SHA256SUMS` | 默认跑 `release-gate.ps1`（同 `gate_core.py`） |
+| `pwsh scripts/package-release.ps1` | Windows | `rgx.exe` + **`rgx-gui.exe`** + `ktrans.exe`（默认，`-NoKtrans` 可关）+ `BUNDLED.txt` + `rgx-v<ver>-win-x64.zip` + `SHA256SUMS` | 默认跑 `release-gate.ps1`（同 `gate_core.py`） |
 | `bash scripts/package-release.sh` | Linux / macOS / WSL | `rgx` + `rgx-v<ver>-<os>-<arch>.tar.gz` + `SHA256SUMS`（**默认不含 `rgx-gui`**，`--with-gui` 才含） | 默认跑 `gate.sh`（同一份判据） |
 
 **产物集合不一致是已知未对齐，不是 bug**：ps1 侧无条件构建 `rgx-gui`（`--features workbench`，

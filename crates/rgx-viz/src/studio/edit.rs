@@ -18,9 +18,8 @@
 //! ⇒ 调用失败时把 CLI 原话报回去，不吞。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use super::traj::{Traj, rgx_path};
+use super::traj::{Traj, rgx_command, rgx_path};
 
 /// 一个可编辑点位。
 #[derive(Debug, Clone, PartialEq)]
@@ -170,7 +169,7 @@ impl PointTable {
         let tmp = temp_moves_path(&self.program_name);
         self.export_moves(&tmp, seconds_per_hop)?;
         let bin = rgx_path(rgx_bin);
-        let output = Command::new(&bin)
+        let output = rgx_command(&bin)
             .arg("emit")
             .arg("ls")
             .arg(&tmp)

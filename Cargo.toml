@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-dev.20261124"
+version = "0.2.0"
 edition = "2024"
 # MSRV 单一真源：由 rust-toolchain.toml 的 channel 决定（下限来自 rgx-viz 锁的
 # rerun 0.43.2 = 1.98）。两者必须同时改，见 rust-toolchain.toml 头注释。

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use super::edit::PointTable;
+use super::health::{self, HealthReport};
 use super::model::{StudioModel, import_mesh};
 use super::playback::Playback;
 use super::scene::{Frame, frame_of};
@@ -22,6 +23,10 @@ pub struct Studio {
     /// 是否用轨迹的关节角驱动。
     pub follow_traj: bool,
     pub rgx_bin: Option<PathBuf>,
+    /// 最近一次载入的程序路径（`.ls` / `moves.json`）；体检在无点位表时退回复用它。
+    pub program_path: Option<PathBuf>,
+    /// 最近一次「一键体检」结果（换模型/轨迹时清空）。
+    pub health: Option<HealthReport>,
     /// 采样步长（毫秒，传给 `rgx kin traj --dt`）。
     pub dt_ms: f64,
     /// 线框预算（最多画多少个三角面的边）。
@@ -48,6 +53,8 @@ impl Studio {
             joints: vec![0.0; 6],
             follow_traj: false,
             rgx_bin: std::env::var_os("RGX_BIN").map(PathBuf::from),
+            program_path: None,
+            health: None,
             dt_ms: DEFAULT_DT_MS,
             wire_budget: 240,
             log: Vec::new(),
@@ -75,6 +82,8 @@ impl Studio {
         self.joints = vec![0.0; m.model.joint_count()];
         self.traj = None;
         self.points = None;
+        self.program_path = None;
+        self.health = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -140,12 +149,66 @@ impl Studio {
         };
         let out = self.traj_path();
         let (traj, cli_log) = Traj::via_cli(bin.as_deref(), program, &def, self.dt_ms, &out)?;
+        self.program_path = Some(program.to_path_buf());
         for line in cli_log.lines() {
             if !line.trim().is_empty() {
                 self.note(format!("rgx: {}", line.trim()));
             }
         }
         self.complete_and_adopt(traj)
+    }
+
+    /// 一键体检：把当前点位表（含未导出的改动）写成临时 moves.json，调 `rgx check --json`。
+    ///
+    /// 口径与 CLI 完全同源（本函数不自己判可达/碰撞，只读 CLI 输出）。
+    pub fn health_check(&mut self) -> Result<(), String> {
+        let def = self
+            .model
+            .as_ref()
+            .and_then(|m| m.def_path.clone())
+            .ok_or_else(|| "先载入 .def 模型（体检需要 FK/IK）".to_string())?;
+        let program = if let Some(points) = &self.points {
+            let tmp = std::env::temp_dir().join("rgx-studio-health.moves.json");
+            points.export_moves(&tmp, 1.0)?;
+            tmp
+        } else if let Some(p) = &self.program_path {
+            p.clone()
+        } else {
+            return Err("没有可体检的程序：先载入程序（.ls / moves.json）或内置演示".to_string());
+        };
+        let bin = self.rgx_bin.clone();
+        let rep = match health::run_check(bin.as_deref(), &program, &def) {
+            Ok(rep) => rep,
+            Err(e) => {
+                self.health = Some(HealthReport::error(e.clone()));
+                return Err(e);
+            }
+        };
+        self.note(format!("体检：{}", rep.verdict.label()));
+        self.health = Some(rep);
+        Ok(())
+    }
+
+    /// 导出点位表为 `.ls`（先写 moves.json 再调 `rgx emit ls`），成功后清 dirty。
+    pub fn export_points_ls(&mut self, out: &Path) -> Result<String, String> {
+        let rgx_bin = self.rgx_bin.clone();
+        let points = self
+            .points
+            .as_mut()
+            .ok_or("没有点位表：先载入轨迹再导出 .ls")?;
+        let msg = points.export_ls_via_cli(rgx_bin.as_deref(), out, 1.0)?;
+        points.dirty = false;
+        self.note(format!("{msg} → {}", out.display()));
+        Ok(msg)
+    }
+
+    /// 导出点位表为 moves.json，成功后清 dirty。
+    pub fn export_points_moves(&mut self, out: &Path) -> Result<(), String> {
+        let points = self.points.as_mut().ok_or("没有点位表：先载入轨迹再导出")?;
+        points.export_moves(out, 1.0)?;
+        points.dirty = false;
+        self.note(format!("已写 {}", out.display()));
+        Ok(())
     }
 
     /// 直接载入一份 `traj.jsonl`。
@@ -196,8 +259,9 @@ impl Studio {
             }
         }
         self.playback.t_s = 0.0;
-        self.playback.playing = false;
+        self.playback.playing = true;
         self.playback.looping = true;
+        self.health = None;
         self.follow_traj = true;
         let first_joints = traj.points.first().and_then(|p| p.joints);
         if let Some(j) = first_joints {
@@ -274,16 +338,37 @@ impl Studio {
     }
 }
 
-/// 从数据源路径推程序名：`PROG.LS` → `PROG`，`<内置演示：J 段>` → `RGXDEMO`。
+/// 从数据源路径推程序名，并归一成 FANUC 可写面合法的名字。
+///
+/// 规则与 `rgx-fmt::emit` 同源：ASCII 字母+数字、≤12 字符、不含下划线、必须含序号
+/// （「RGXDEMO」这类纯字母名会被 `rgx emit ls` 拒绝，实测 2026-12-16）。
+/// `<内置演示：J 段>` 没有合法 stem ⇒ 回落成 `RGXDEMO01`。
 fn derive_program_name(source: &str) -> String {
-    let Some(stem) = Path::new(source).file_stem() else {
-        return "RGXDEMO".to_string();
-    };
-    let name = stem.to_string_lossy().to_string();
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return "RGXDEMO".to_string();
+    if source.starts_with('<') {
+        return "RGXDEMO01".to_string();
     }
-    name.to_uppercase()
+    let stem = Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let mut name: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if name.is_empty() {
+        return "RGXDEMO01".to_string();
+    }
+    if name.len() > 12 {
+        name.truncate(12);
+    }
+    if !name.chars().any(|c| c.is_ascii_digit()) {
+        if name.len() > 10 {
+            name.truncate(10);
+        }
+        name.push_str("01");
+    }
+    name
 }
 
 #[cfg(test)]
@@ -329,6 +414,15 @@ mod tests {
         assert!(s.points.is_none());
         assert_eq!(s.playback.t_s, 0.0);
         assert!(s.joints.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn derive_program_name_is_fanuc_valid() {
+        assert_eq!(derive_program_name("<内置演示：J 段>"), "RGXDEMO01");
+        assert_eq!(derive_program_name("PROG.LS"), "PROG01");
+        assert_eq!(derive_program_name("RGXDEMO04.ls"), "RGXDEMO04");
+        assert_eq!(derive_program_name("FA_M1.ls"), "FAM1");
+        assert_eq!(derive_program_name("abcdefghijklmnop1.ls"), "ABCDEFGHIJ01");
     }
 
     #[test]

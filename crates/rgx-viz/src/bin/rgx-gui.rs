@@ -14,7 +14,7 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use egui::{LayerId, Ui, UiBuilder};
 use rgx_drive::golden::GoldenReport;
-use rgx_viz::studio::Studio;
+use rgx_viz::studio::{HealthVerdict, QuickModelEntry, Studio, library_dir, scan_library};
 
 #[derive(Resource)]
 struct Project {
@@ -101,6 +101,63 @@ struct StudioPaths {
     traj: String,
     mesh: String,
     rig: String,
+}
+
+/// 常用机型扫描缓存（启动首帧扫一次 Robot Library，不在每帧刷盘）。
+#[derive(Default)]
+struct QuickScan {
+    done: bool,
+    dir: std::path::PathBuf,
+    entries: Vec<QuickModelEntry>,
+}
+
+/// 导出保存弹窗状态（`.ls` / `moves.json` 共用）。
+#[derive(Default)]
+struct ExportDialog {
+    open: bool,
+    is_ls: bool,
+    path: String,
+    error: Option<String>,
+}
+
+fn verdict_color(v: HealthVerdict) -> egui::Color32 {
+    match v {
+        HealthVerdict::Pass => egui::Color32::from_rgb(90, 200, 120),
+        HealthVerdict::Incomplete => egui::Color32::from_rgb(230, 190, 70),
+        HealthVerdict::Fail | HealthVerdict::Error => egui::Color32::from_rgb(230, 80, 80),
+    }
+}
+
+fn health_section_color(status: &str) -> egui::Color32 {
+    match status {
+        "PASS" => egui::Color32::from_rgb(90, 200, 120),
+        "SKIPPED" => egui::Color32::from_rgb(230, 190, 70),
+        _ => egui::Color32::from_rgb(230, 80, 80),
+    }
+}
+
+fn default_export_path(program_name: &str, ext: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Documents"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let safe: String = program_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "RGXDEMO01".to_owned()
+    } else {
+        safe
+    };
+    base.join(format!("{name}.{ext}"))
 }
 
 /// 零参数启动时的占位轨迹：Bevy 的旧面板按 `tracks[active]` 索引，
@@ -215,6 +272,17 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("rgx-gui {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "usage: rgx-gui [--version] [--model <def>] [--program <ls|moves.json>] \
+             [--traj <jsonl>] [--track N] [--t MS] [report.json|dir]..."
+        );
+        return;
+    }
     // 可选开关（G2.3 确定性出图用）：--track <i> 初始选中第 i 报告；--t <ms> 定格在该时刻启动
     let mut paths: Vec<String> = Vec::new();
     let mut track_idx: usize = 0;
@@ -290,20 +358,20 @@ fn main() {
 
     // 先把工作台状态建好（载入失败不阻断窗口：打 WARN、窗口中可再选路径重试）
     let mut studio = Studio::new();
-    if let Some(def) = model_arg {
-        if let Err(e) = studio.load_model(std::path::Path::new(&def)) {
-            eprintln!("WARN 模型未载入：{e}");
-        }
+    if let Some(def) = model_arg
+        && let Err(e) = studio.load_model(std::path::Path::new(&def))
+    {
+        eprintln!("WARN 模型未载入：{e}");
     }
-    if let Some(traj) = traj_arg {
-        if let Err(e) = studio.load_traj(std::path::Path::new(&traj)) {
-            eprintln!("WARN traj 未载入：{e}");
-        }
+    if let Some(traj) = traj_arg
+        && let Err(e) = studio.load_traj(std::path::Path::new(&traj))
+    {
+        eprintln!("WARN traj 未载入：{e}");
     }
-    if let Some(prog) = program_arg {
-        if let Err(e) = studio.prepare_program(std::path::Path::new(&prog)) {
-            eprintln!("WARN 程序未载入：{e}");
-        }
+    if let Some(prog) = program_arg
+        && let Err(e) = studio.prepare_program(std::path::Path::new(&prog))
+    {
+        eprintln!("WARN 程序未载入：{e}");
     }
 
     App::new()
@@ -348,7 +416,13 @@ fn setup(
 ) {
     let track = &project.tracks[project.active];
     let (center, radius) = framing(track);
-    commands.spawn((Camera3d::default(), camera_transform(center, radius)));
+    // 不用默认的 TonyMcMapFace（需要 `tonemapping_luts` feature，否则每帧报 ERROR）：
+    // 占位线框场景用 Reinhard 足够，也避免为此多拉一套 LUT 依赖。
+    commands.spawn((
+        Camera3d::default(),
+        bevy::render::view::Tonemapping::Reinhard,
+        camera_transform(center, radius),
+    ));
     commands.spawn((PointLight::default(), Transform::from_xyz(4.0, 8.0, 4.0)));
     // 游标球基础半径 0.25，随取景半径 scale（固定尺寸会把小轨迹整屏吞掉，实测）
     commands.spawn((
@@ -433,6 +507,7 @@ fn setup_cjk_font(mut contexts: EguiContexts, mut done: Local<bool>) {
 
 /// 面板化布局（egui 0.36 Panel 只作用于 Ui ⇒ 先铺根 Ui 再挂面板，顺序=外→内）：
 /// 左栏=工程树+报告信息+中文备注，顶栏=播放控制，底栏=J 读数；中央留空给 3D。
+#[allow(clippy::too_many_arguments)]
 fn ui_layout(
     mut contexts: EguiContexts,
     mut project: ResMut<Project>,
@@ -442,8 +517,15 @@ fn ui_layout(
     mut sel: Local<usize>,
     mut link_sel: Local<usize>,
     mut focus_note: Local<bool>,
+    mut quick: Local<QuickScan>,
+    mut export_dialog: Local<ExportDialog>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    if !quick.done {
+        quick.dir = library_dir();
+        quick.entries = scan_library(&quick.dir);
+        quick.done = true;
+    }
     let mut viewport_ui = Ui::new(
         ctx.clone(),
         "viewport".into(),
@@ -503,209 +585,340 @@ fn ui_layout(
         .resizable(true)
         .default_size(330.0)
         .show(&mut viewport_ui, |ui| {
-            ui.heading("机器人 / 程序");
-            ui.label("模型 .def：");
-            ui.add(
-                egui::TextEdit::singleline(&mut paths.def)
-                    .hint_text("…-3d.def")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("载入模型").clicked() {
-                    if let Err(e) = st.load_model(std::path::Path::new(paths.def.trim())) {
-                        st.note(format!("模型载入失败：{e}"));
-                    }
-                }
-                if ui.button("载入示例（合成）").clicked() {
-                    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../tests/fixtures/synth6-3d.def");
-                    paths.def = p.display().to_string();
-                    if let Err(e) = st.load_model(&p) {
-                        st.note(format!("示例模型载入失败：{e}"));
-                    }
-                }
-            });
-            ui.label("程序 .ls / moves.json（走 rgx 子进程）：");
-            ui.add(
-                egui::TextEdit::singleline(&mut paths.program)
-                    .hint_text("PROG.LS")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("生成并回放").clicked() {
-                    let p = std::path::PathBuf::from(paths.program.trim());
-                    if let Err(e) = st.prepare_program(&p) {
-                        st.note(format!("回放失败：{e}"));
-                    }
-                }
-                if ui.button("内置演示（J 段）").clicked() {
-                    if let Err(e) = st.load_demo() {
-                        st.note(format!("演示失败：{e}"));
-                    }
-                }
-            });
-            ui.label("或直接载入 traj.jsonl：");
-            ui.add(
-                egui::TextEdit::singleline(&mut paths.traj)
-                    .hint_text("traj.jsonl")
-                    .desired_width(f32::INFINITY),
-            );
-            if ui.button("载入 traj.jsonl").clicked() {
-                let p = std::path::PathBuf::from(paths.traj.trim());
-                if let Err(e) = st.load_traj(&p) {
-                    st.note(format!("载入 traj 失败：{e}"));
-                }
-            }
-
-            ui.separator();
-            ui.label("连杆网格（本地 STL/OBJ；厂商 CAD 不入库）：");
-            let links = st.model.as_ref().map(|m| m.model.links.len()).unwrap_or(0);
-            if links > 0 {
-                if *link_sel >= links {
-                    *link_sel = 0;
-                }
-                ui.add(egui::Slider::new(&mut *link_sel, 0..=links - 1).text("节号"));
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut paths.mesh)
-                    .hint_text("link1.stl / link1.obj")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("导入到该节").clicked() {
-                    let p = std::path::PathBuf::from(paths.mesh.trim());
-                    if let Err(e) = st.import_link_mesh(*link_sel, &p) {
-                        st.note(format!("导入失败：{e}"));
-                    }
-                }
-                if ui.button("恢复占位几何").clicked() {
-                    if let Err(e) = st.reset_placeholder() {
-                        st.note(format!("恢复失败：{e}"));
-                    }
-                }
-            });
-            ui.add(
-                egui::TextEdit::singleline(&mut paths.rig)
-                    .hint_text("rig.json（多节 triangle_soup）")
-                    .desired_width(f32::INFINITY),
-            );
-            if ui.button("载入 rig.json").clicked() {
-                let p = std::path::PathBuf::from(paths.rig.trim());
-                if let Err(e) = st.load_rig(&p) {
-                    st.note(format!("载入 rig 失败：{e}"));
-                }
-            }
-
-            ui.separator();
-            let dur = st.traj.as_ref().map(|t| t.duration_s).unwrap_or(0.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut st.playback.playing, "播放");
-                ui.add(egui::Slider::new(&mut st.playback.speed, 0.1..=3.0).text("倍速"));
-                ui.label(format!("t = {:.2}s / {:.2}s", st.playback.t_s, dur));
-            });
-            if dur > 0.0 {
-                ui.add(egui::Slider::new(&mut st.playback.t_s, 0.0..=dur).text("时间轴 t (s)"));
-            }
-
-            ui.separator();
-            match st.model.as_ref() {
-                Some(m) => {
-                    ui.label(format!(
-                        "机型：{} · {} 节 · {} 轴",
-                        m.model.name,
-                        m.model.links.len(),
-                        m.model.joint_count()
-                    ));
-                }
-                None => {
-                    ui.label("还没有模型（占位几何 = 程序生成，非厂商 CAD）");
-                }
-            }
-            if let Some(t) = st.traj.as_ref() {
-                ui.label(format!(
-                    "轨迹：{} 段 · {} 采样 · {:.2}s",
-                    t.move_count,
-                    t.points.len(),
-                    t.duration_s
-                ));
-            }
-            if let Some(tcp) = st.tcp() {
-                ui.label(format!(
-                    "TCP：X {:.1} Y {:.1} Z {:.1} mm（FK 未与 ROBOGUIDE 标定）",
-                    tcp[0], tcp[1], tcp[2]
-                ));
-            }
-
-            ui.separator();
-            ui.label("点位表（每段的目标点）：");
-            match st.points.as_mut() {
-                Some(p) => {
-                    ui.label(p.summary());
-                    egui::ScrollArea::vertical()
-                        .id_salt("studio_points")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            for (i, row) in p.rows.iter().enumerate() {
-                                let line = format!(
-                                    "{} · t={:.2}s · J1={:.1}°",
-                                    row.name, row.t_s, row.joints[0]
-                                );
-                                if ui.selectable_label(*sel == i, line).clicked() {
-                                    *sel = i;
-                                }
-                            }
-                        });
-                    if *sel < p.rows.len() {
-                        let mut j = p.rows[*sel].joints;
-                        let mut changed = false;
-                        for (k, v) in j.iter_mut().enumerate() {
-                            let s =
-                                egui::Slider::new(v, -180.0..=180.0).text(format!("J{}", k + 1));
-                            if ui.add(s).changed() {
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            p.rows[*sel].joints = j;
-                            p.dirty = true;
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("在 3D 预览该点位").clicked() {
-                            if *sel < p.rows.len() {
-                                st.joints = p.rows[*sel].joints.to_vec();
-                                st.follow_traj = false;
-                            }
-                        }
-                        if ui.button("导出 moves.json").clicked() {
-                            let out =
-                                std::env::temp_dir().join(format!("{}.moves.json", p.program_name));
-                            match p.export_moves(&out, 1.0) {
-                                Ok(()) => p.notes.push(format!("已写 {}", out.display())),
-                                Err(e) => p.notes.push(format!("导出失败：{e}")),
+            egui::ScrollArea::vertical()
+                .id_salt("studio_panel_scroll")
+                .show(ui, |ui| {
+                    ui.heading("机器人 / 程序");
+                    ui.label("常用机型（自动扫描本地 Robot Library）：");
+                    let mut load_def: Option<std::path::PathBuf> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for entry in &quick.entries {
+                            let hint = match &entry.path {
+                                Some(p) => p.display().to_string(),
+                                None => format!(
+                                    "未在 {} 找到 {}-3d.def",
+                                    quick.dir.display(),
+                                    entry.stem
+                                ),
+                            };
+                            if ui
+                                .add_enabled(entry.path.is_some(), egui::Button::new(entry.label))
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                load_def = entry.path.clone();
                             }
                         }
                     });
-                    if ui.button("导出 .ls（rgx emit）").clicked() {
-                        let out = std::env::temp_dir().join(format!("{}.ls", p.program_name));
-                        match p.export_ls_via_cli(st.rgx_bin.as_deref(), &out, 1.0) {
-                            Ok(msg) => p.notes.push(format!("{msg} → {}", out.display())),
-                            Err(e) => p.notes.push(format!("导出 .ls 失败：{e}")),
+                    if let Some(p) = load_def {
+                        paths.def = p.display().to_string();
+                        if let Err(e) = st.load_model(&p) {
+                            st.note(format!("模型载入失败：{e}"));
                         }
                     }
-                }
-                None => {
-                    ui.label("（没有点位表：先载入轨迹）");
-                }
-            }
+                    ui.label("模型 .def：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut paths.def)
+                            .hint_text("…-3d.def")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("载入模型").clicked()
+                            && let Err(e) = st.load_model(std::path::Path::new(paths.def.trim()))
+                        {
+                            st.note(format!("模型载入失败：{e}"));
+                        }
+                        if ui.button("载入示例（合成）").clicked() {
+                            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("../../tests/fixtures/synth6-3d.def");
+                            paths.def = p.display().to_string();
+                            if let Err(e) = st.load_model(&p) {
+                                st.note(format!("示例模型载入失败：{e}"));
+                            }
+                        }
+                    });
+                    ui.label("程序 .ls / moves.json（走 rgx 子进程）：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut paths.program)
+                            .hint_text("PROG.LS")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("生成并回放").clicked() {
+                            let p = std::path::PathBuf::from(paths.program.trim());
+                            if let Err(e) = st.prepare_program(&p) {
+                                st.note(format!("回放失败：{e}"));
+                            }
+                        }
+                        if ui.button("内置演示（J 段）").clicked()
+                            && let Err(e) = st.load_demo()
+                        {
+                            st.note(format!("演示失败：{e}"));
+                        }
+                    });
+                    ui.label("或直接载入 traj.jsonl：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut paths.traj)
+                            .hint_text("traj.jsonl")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("载入 traj.jsonl").clicked() {
+                        let p = std::path::PathBuf::from(paths.traj.trim());
+                        if let Err(e) = st.load_traj(&p) {
+                            st.note(format!("载入 traj 失败：{e}"));
+                        }
+                    }
 
-            ui.separator();
-            ui.label("日志：");
-            let start = st.log.len().saturating_sub(6);
-            for line in &st.log[start..] {
-                ui.label(line.as_str());
-            }
+                    ui.separator();
+                    ui.label("程序体检（调 rgx check 同源）：");
+                    if ui.button("一键体检").clicked() {
+                        let _ = st.health_check();
+                    }
+                    if let Some(rep) = &st.health {
+                        ui.colored_label(
+                            verdict_color(rep.verdict),
+                            format!("● {}", rep.verdict.label()),
+                        );
+                        if let Some(err) = &rep.error {
+                            ui.colored_label(egui::Color32::from_rgb(230, 80, 80), err.as_str());
+                        }
+                        if !rep.reach_summary.is_empty() {
+                            ui.label(format!("{} · 机型 {}", rep.reach_summary, rep.model));
+                        }
+                        for sec in &rep.sections {
+                            let text = match &sec.reason {
+                                Some(r) => format!("{}：{} — {}", sec.name, sec.status, r),
+                                None => format!("{}：{}", sec.name, sec.status),
+                            };
+                            ui.colored_label(health_section_color(&sec.status), text);
+                        }
+                        if st.points.as_ref().is_some_and(|p| p.dirty) {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(230, 190, 70),
+                                "点位表已修改：体检结果可能过期，请重新一键体检",
+                            );
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label("连杆网格（本地 STL/OBJ；厂商 CAD 不入库）：");
+                    let links = st.model.as_ref().map(|m| m.model.links.len()).unwrap_or(0);
+                    if links > 0 {
+                        if *link_sel >= links {
+                            *link_sel = 0;
+                        }
+                        ui.add(egui::Slider::new(&mut *link_sel, 0..=links - 1).text("节号"));
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut paths.mesh)
+                            .hint_text("link1.stl / link1.obj")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("导入到该节").clicked() {
+                            let p = std::path::PathBuf::from(paths.mesh.trim());
+                            if let Err(e) = st.import_link_mesh(*link_sel, &p) {
+                                st.note(format!("导入失败：{e}"));
+                            }
+                        }
+                        if ui.button("恢复占位几何").clicked()
+                            && let Err(e) = st.reset_placeholder()
+                        {
+                            st.note(format!("恢复失败：{e}"));
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut paths.rig)
+                            .hint_text("rig.json（多节 triangle_soup）")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("载入 rig.json").clicked() {
+                        let p = std::path::PathBuf::from(paths.rig.trim());
+                        if let Err(e) = st.load_rig(&p) {
+                            st.note(format!("载入 rig 失败：{e}"));
+                        }
+                    }
+
+                    ui.separator();
+                    let dur = st.traj.as_ref().map(|t| t.duration_s).unwrap_or(0.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut st.playback.playing, "播放");
+                        ui.add(egui::Slider::new(&mut st.playback.speed, 0.1..=3.0).text("倍速"));
+                        ui.label(format!("t = {:.2}s / {:.2}s", st.playback.t_s, dur));
+                    });
+                    if dur > 0.0 {
+                        ui.add(
+                            egui::Slider::new(&mut st.playback.t_s, 0.0..=dur).text("时间轴 t (s)"),
+                        );
+                    }
+
+                    ui.separator();
+                    match st.model.as_ref() {
+                        Some(m) => {
+                            ui.label(format!(
+                                "机型：{} · {} 节 · {} 轴",
+                                m.model.name,
+                                m.model.links.len(),
+                                m.model.joint_count()
+                            ));
+                        }
+                        None => {
+                            ui.label("还没有模型（占位几何 = 程序生成，非厂商 CAD）");
+                        }
+                    }
+                    if let Some(t) = st.traj.as_ref() {
+                        ui.label(format!(
+                            "轨迹：{} 段 · {} 采样 · {:.2}s",
+                            t.move_count,
+                            t.points.len(),
+                            t.duration_s
+                        ));
+                    }
+                    if let Some(tcp) = st.tcp() {
+                        ui.label(format!(
+                            "TCP：X {:.1} Y {:.1} Z {:.1} mm（FK 未与 ROBOGUIDE 标定）",
+                            tcp[0], tcp[1], tcp[2]
+                        ));
+                    }
+
+                    ui.separator();
+                    ui.label("点位表（每段的目标点）：");
+                    match st.points.as_mut() {
+                        Some(p) => {
+                            ui.label(p.summary());
+                            egui::ScrollArea::vertical()
+                                .id_salt("studio_points")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    for (i, row) in p.rows.iter().enumerate() {
+                                        let line = format!(
+                                            "{} · t={:.2}s · J1={:.1}°",
+                                            row.name, row.t_s, row.joints[0]
+                                        );
+                                        if ui.selectable_label(*sel == i, line).clicked() {
+                                            *sel = i;
+                                        }
+                                    }
+                                });
+                            if *sel < p.rows.len() {
+                                let mut j = p.rows[*sel].joints;
+                                let mut changed = false;
+                                for (k, v) in j.iter_mut().enumerate() {
+                                    let s = egui::Slider::new(v, -180.0..=180.0)
+                                        .text(format!("J{}", k + 1));
+                                    if ui.add(s).changed() {
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    p.rows[*sel].joints = j;
+                                    p.dirty = true;
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("在 3D 预览该点位").clicked() && *sel < p.rows.len()
+                                {
+                                    st.joints = p.rows[*sel].joints.to_vec();
+                                    st.follow_traj = false;
+                                }
+                                if ui.button("导出 moves.json").clicked() {
+                                    let out = default_export_path(&p.program_name, "moves.json");
+                                    export_dialog.open = true;
+                                    export_dialog.is_ls = false;
+                                    export_dialog.path = out.display().to_string();
+                                    export_dialog.error = None;
+                                }
+                            });
+                            if ui.button("导出 .ls（rgx emit）").clicked() {
+                                let out = default_export_path(&p.program_name, "ls");
+                                export_dialog.open = true;
+                                export_dialog.is_ls = true;
+                                export_dialog.path = out.display().to_string();
+                                export_dialog.error = None;
+                            }
+                        }
+                        None => {
+                            ui.label("（没有点位表：先载入轨迹）");
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label("日志：");
+                    let start = st.log.len().saturating_sub(6);
+                    for line in &st.log[start..] {
+                        ui.label(line.as_str());
+                    }
+                });
         });
+
+    // 保存弹窗：导出前让用户确认/修改路径，错误留在弹窗里不吞
+    if export_dialog.open {
+        let mut keep_open = true;
+        let ls_name = st
+            .points
+            .as_ref()
+            .map(|p| p.program_name.clone())
+            .unwrap_or_default();
+        let title = if export_dialog.is_ls {
+            "保存 .ls"
+        } else {
+            "保存 moves.json"
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.label("导出路径：");
+                ui.add(egui::TextEdit::singleline(&mut export_dialog.path).desired_width(460.0));
+                if export_dialog.is_ls && !ls_name.is_empty() {
+                    ui.small(format!(
+                        "提示：FANUC 要求 /PROG 名 = 文件名，.ls 文件名须为 {ls_name}.ls"
+                    ));
+                }
+                if let Some(err) = &export_dialog.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 80, 80), err);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        let raw = export_dialog.path.trim().to_string();
+                        if raw.is_empty() {
+                            export_dialog.error = Some("导出路径不能为空".to_owned());
+                        } else {
+                            let mut p = std::path::PathBuf::from(&raw);
+                            if export_dialog.is_ls && p.extension().is_none() {
+                                p.set_extension("ls");
+                                export_dialog.path = p.display().to_string();
+                            }
+                            let res: Result<(), String> = if export_dialog.is_ls {
+                                st.export_points_ls(&p).map(|_| ())
+                            } else {
+                                st.export_points_moves(&p)
+                            };
+                            match res {
+                                Ok(_) => {
+                                    export_dialog.open = false;
+                                    export_dialog.error = None;
+                                }
+                                Err(e) => {
+                                    eprintln!("导出失败：{e}");
+                                    export_dialog.error = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("取消").clicked() {
+                        export_dialog.open = false;
+                        export_dialog.error = None;
+                    }
+                });
+            });
+        if !keep_open {
+            export_dialog.open = false;
+            export_dialog.error = None;
+        }
+    }
 
     // 顶栏：播放控制
     egui::Panel::top("top_panel").show(&mut viewport_ui, |ui| {
@@ -836,12 +1049,21 @@ fn studio_reframe(
     studio: Res<StudioRes>,
     mut frame: ResMut<Framing>,
     mut q_cam: Query<&mut Transform, (With<Camera3d>, Without<CursorMarker>)>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
 ) {
     let ver = studio.0.version;
     if *last == Some(ver) {
         return;
     }
     *last = Some(ver);
+    if let Some(m) = &studio.0.model {
+        window.title = format!(
+            "rgx workbench (M1) — {} · {} 节 / {} 轴",
+            m.model.name,
+            m.model.links.len(),
+            m.model.joint_count()
+        );
+    }
     let Ok(f) = studio.0.frame() else {
         return;
     };

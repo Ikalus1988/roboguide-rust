@@ -177,7 +177,7 @@ impl Traj {
         let bin = rgx_path(rgx_bin);
         // 先删旧文件：否则 CLI 失败时会读回上一次的残留（假成功）
         let _ = std::fs::remove_file(out);
-        let output = Command::new(&bin)
+        let output = rgx_command(&bin)
             .arg("kin")
             .arg("traj")
             .arg(program)
@@ -503,13 +503,40 @@ pub fn demo_moves() -> Vec<Move> {
     ]
 }
 
-/// 找 `rgx` 可执行文件：显式参数 > `RGX_BIN` > PATH 里的 `rgx`。
+/// 起 `rgx` 子进程的统一入口（Windows 上隐藏控制台黑窗，双击 GUI 时不留闪屏）。
+pub(crate) fn rgx_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// 与 `rgx-gui.exe` 同目录的 `rgx`（发布 zip 里两件并排放，双击即可用）。
+fn sibling_rgx_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for name in ["rgx.exe", "rgx"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 找 `rgx` 可执行文件：显式参数 > `RGX_BIN` > 同目录兄弟 `rgx` > PATH 里的 `rgx`。
 pub fn rgx_path(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
     }
     if let Some(p) = std::env::var_os("RGX_BIN") {
         return PathBuf::from(p);
+    }
+    if let Some(p) = sibling_rgx_path() {
+        return p;
     }
     PathBuf::from("rgx")
 }
@@ -521,6 +548,9 @@ pub fn rgx_available(explicit: Option<&Path>) -> bool {
     }
     if let Some(p) = std::env::var_os("RGX_BIN") {
         return Path::new(&p).is_file();
+    }
+    if sibling_rgx_path().is_some() {
+        return true;
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {

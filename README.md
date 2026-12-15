@@ -68,8 +68,22 @@ pwsh scripts/release-gate.ps1         # Windows
 bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAIL
 ```
 
-发包：Windows 用 `pwsh scripts/package-release.ps1`；Unix/WSL 用 `bash scripts/package-release.sh`
+发包：Windows 用 `pwsh scripts/package-release.ps1`（默认打入本机 `ktrans.exe` + `BUNDLED.txt`；
+公网/无 ktrans 用 `-NoKtrans`）；Unix/WSL 用 `bash scripts/package-release.sh`
 （产物集合差异是**已知未对齐**，见发包流程）。
+
+## Windows 桌面版（v0.2.0）
+
+解压 `rgx-v0.2.0-win-x64.zip` 后双击 **`rgx-gui.exe`**（与 `rgx.exe` 同目录即可）：
+
+- 常用四机型 **210F / 280 / 360 / 400L** 快捷选机（自动扫本机 `Robot Library`）；
+- 载入 `.def` / `.ls` / moves.json 或内置演示，占位线框 3D 播放；
+- 点位滑杆改点 → 保存弹窗导出 `.ls` / `moves.json`；
+- 一键体检（调 `rgx check` 同源，红/黄/绿 = FAIL/INCOMPLETE/PASS）；
+- `rgx-gui.exe --version` / `--help` 可用于无头冒烟。
+
+> 本版范围冻结：占位线框（不做真模型着色渲染）；C2 残留 6 点 / C1 / C3 / C6 /
+> Rerun 嵌入 / Mac 发版均后置。内网包随包带 `ktrans.exe`（许可提醒见包内 `BUNDLED.txt`）。
 发包流程与检查单：[docs/release-process.md](docs/release-process.md)
 
 ⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`
