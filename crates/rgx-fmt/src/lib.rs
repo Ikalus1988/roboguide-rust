@@ -6,10 +6,13 @@
 
 pub mod coverage;
 pub mod emit;
+pub mod error;
 pub mod ls;
 pub mod sv;
 pub mod tp;
 pub mod va;
+
+pub use error::{ParseError, ParseErrorKind};
 
 /// `.ls` 文本的顶层段标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
