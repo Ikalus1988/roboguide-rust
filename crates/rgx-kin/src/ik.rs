@@ -445,8 +445,9 @@ pub fn solve_from_with_residual(
 ) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
     let mut q = *seed;
     let mut last = (f64::INFINITY, f64::INFINITY);
+    let target_mat = target.to_mat4();
     for iteration in 0..options.max_iterations {
-        let (r, pos_err, ori_err) = residual(model, target, &q, options)?;
+        let (r, pos_err, ori_err) = residual(model, target, &target_mat, &q, options)?;
         last = (pos_err, ori_err);
         if pos_err <= options.pos_tol_mm && ori_err <= options.ori_tol_deg {
             // 收敛后先归一化到 (-180, 180]：多圈解（±360k）在真机上与单圈解等价，
@@ -471,7 +472,7 @@ pub fn solve_from_with_residual(
         for col in 0..6 {
             let mut probe = q;
             probe[col] += h;
-            let (r_probe, _, _) = residual(model, target, &probe, options)?;
+            let (r_probe, _, _) = residual(model, target, &target_mat, &probe, options)?;
             for row in 0..6 {
                 jac[row][col] = (r_probe[row] - r[row]) / h;
             }
@@ -521,9 +522,13 @@ pub fn solve_from_with_residual(
 }
 
 /// 残差向量 `[dx, dy, dz, ωx, ωy, ωz]`（位置 mm；姿态 = 轴角 × `ori_weight_mm`）。
+///
+/// `target_mat` 由调用方每次目标预计算一次（避免每轮迭代重复 `target.to_mat4()`）；
+/// `current.to_mat4()` 只算一次并复用于 ori_err 与轴角残差（旧版重复算 3 次）。
 fn residual(
     model: &dyn KinematicModel,
     target: &Pose,
+    target_mat: &pose::Mat4,
     q: &[f64; 6],
     options: &IkOptions,
 ) -> Result<([f64; 6], f64, f64), IkError> {
@@ -532,11 +537,11 @@ fn residual(
         + (current.y - target.y).powi(2)
         + (current.z - target.z).powi(2))
     .sqrt();
-    let ori_err = pose::rotation_angle_deg(&current, target);
-    // 世界系姿态误差的轴角表示
     let rc = current.to_mat4();
-    let rt = target.to_mat4();
-    let rel = pose::mat4_mul(pose::inverse_rigid(&rc), rt);
+    let ori_err = pose::rotation_angle_deg_mat(&rc, target_mat);
+    // 世界系姿态误差的轴角表示
+    let rt = target_mat;
+    let rel = pose::mat4_mul(pose::inverse_rigid(&rc), *rt);
     let ax = [
         rel[2][1] - rel[1][2],
         rel[0][2] - rel[2][0],
