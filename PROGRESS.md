@@ -250,6 +250,9 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 
 - 2026-12-16 12:05: R1 #77 解析健壮性硬化（ParseError typed error + 32 畸形夹具 0-panic + 4 panic 修复 + CLI malformed 回归，无 repro_gate.py）；R2 #78 C2 方法学口径降级（acceptance 同批样本端点 + E553 有界探索）写入 handoff/requirements；门禁 6 绿+4 SKIP；只开 PR
 
+EAD
 - 2026-12-16 22:xx: #89 网格导入单位启发式（cindy/issue89-mesh-units）：rgx-geom normalize_suspected_metre（最长边 <5 判米制 ×1000）+ viz import_mesh/load_rig_json 接入并给 note；单测 STL/rig.json/边界全绿；需求 v64、self-collision §4 注记；PR #91 OPEN 待复核
+EAD
 
 - 2026-12-17 10:xx: T5 rgx-viz Studio（cindy/t5-studio-templates）：3 套零依赖教学场景（绿 PASS/红 FAIL/黄 WARN+FAIL；INCOMPLETE != PASS）；.ls 进程内直读→FK 回放（3 段/83 帧/端点 465→565，复杂特性 CLI 回退）；点位 Undo/Redo + 导出前 .ls diff + 程序名规范拦并建议 RGXDEMO01；selftest 12 步全绿；需求 v65，handoff-2026-12-17；PR #92 OPEN 待复核
+- 2026-12-16 16:58: 推进 #87 IK 性能第一刀 PR #88（cindy/ik-perf-p1 @ ba28496）：zero_placement 零分配 + forward_tcp + residual 去重复矩阵往返；170 kin tests pass，门禁 6 绿+4 SKIP；handoff/memory 更新，P1 解析雅可比/早停 + P2 并行待续
