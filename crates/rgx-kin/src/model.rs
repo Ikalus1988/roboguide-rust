@@ -52,13 +52,6 @@ impl PxyzRxyz {
     pub fn to_mat4(&self) -> Mat4 {
         Pose::new(self.px, self.py, self.pz, self.rx, self.ry, self.rz).to_mat4()
     }
-
-    /// 一串 `PxyzRxyz` 按文档顺序左到右相乘。
-    pub(crate) fn compose(items: &[PxyzRxyz]) -> Mat4 {
-        items.iter().fold(crate::pose::IDENTITY, |acc, item| {
-            crate::pose::mat4_mul(acc, item.to_mat4())
-        })
-    }
 }
 
 /// 平行连杆耦合（M-10iA 系列 J3 与 J2 的机械耦合）。
@@ -100,7 +93,14 @@ impl Link {
     /// 真机 def 每节只会填 `ToZeroMul` / `PreMul` / `PostMul` 中的一个（FacePlate
     /// 用 `PostMul`），这里是三者的通用合成（合成夹具可能同时填）。
     pub fn zero_placement(&self) -> Mat4 {
-        PxyzRxyz::compose(&[&self.to_zero[..], &self.pre_mul[..], &self.post_mul[..]].concat())
+        // 零分配等价写法（与 `PxyzRxyz::compose` 相同的左→右乘法顺序；IK 残差热路径每轮调多次）。
+        self.to_zero
+            .iter()
+            .chain(self.pre_mul.iter())
+            .chain(self.post_mul.iter())
+            .fold(crate::pose::IDENTITY, |acc, item| {
+                crate::pose::mat4_mul(acc, item.to_mat4())
+            })
     }
 }
 

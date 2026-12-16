@@ -140,7 +140,8 @@ impl KinematicModel for RobotModel {
     }
 
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
-        Ok(forward(self, joints)?.tcp_pose())
+        // IK 残差热路径只需 TCP 位姿，不需要逐节 frames / geometry 堆分配。
+        Ok(Pose::from_mat4(&forward_tcp(self, joints)?))
     }
 
     /// def 链的机构量（`elbow_angle_deg` / `wrist_x_mm`）：直接复用 [`forward`] 算出的
@@ -285,7 +286,13 @@ fn joint_rotation(link: &Link, joints_deg: &[f64]) -> Result<Mat4, FkError> {
 /// **基座偏置**：def 的坐标系原点 = 机器人底座安装面，而**控制器基座系**把 J1 轴放在原点
 /// ⇒ 整条链左乘 `Translate(−J1 轴在 def 系里的位置)` ⇒ 输出的 TCP 落在控制器口径
 /// （实测本机 330L：零位 TCP `(2435, 0, 1250)`，def 链给 `(2435, 0, 2100)`，差 `(0,0,850)`）。
-pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError> {
+/// 链式正运动学公共实现：`keep_frames=false` 时跳过逐节 `frames` 收集（TCP-only
+/// 热路径）；数学顺序与 `keep_frames=true` 逐位相同。
+fn forward_impl(
+    model: &RobotModel,
+    joints_deg: &[f64],
+    keep_frames: bool,
+) -> Result<(Mat4, Vec<Mat4>), FkError> {
     let need = model.joint_count();
     if joints_deg.len() != need {
         return Err(FkError::JointCountMismatch {
@@ -296,8 +303,11 @@ pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError>
 
     let mut acc = pose::IDENTITY;
     let mut prev_zero = pose::IDENTITY;
-    let mut frames = Vec::with_capacity(model.links.len());
-    let unmodeled: Vec<String> = Vec::new();
+    let mut frames = if keep_frames {
+        Vec::with_capacity(model.links.len())
+    } else {
+        Vec::new()
+    };
 
     // 基座偏置：J1 轴在 def 系里的位置（控制器基座系把 J1 轴放在原点）。
     let j1_zero = model
@@ -359,15 +369,26 @@ pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError>
         }
         prev_zero = zero;
 
-        frames.push(acc);
+        if keep_frames {
+            frames.push(acc);
+        }
     }
 
-    let geometry = geometry_map(model, &frames, joints_deg);
+    Ok((acc, frames))
+}
 
+/// TCP-only 正运动学（无 frames / geometry 堆分配；供 IK 残差等热路径用）。
+pub fn forward_tcp(model: &RobotModel, joints_deg: &[f64]) -> Result<Mat4, FkError> {
+    Ok(forward_impl(model, joints_deg, false)?.0)
+}
+
+pub fn forward(model: &RobotModel, joints_deg: &[f64]) -> Result<Chain, FkError> {
+    let (tcp, frames) = forward_impl(model, joints_deg, true)?;
+    let geometry = geometry_map(model, &frames, joints_deg);
     Ok(Chain {
         frames,
-        tcp: acc,
-        unmodeled,
+        tcp,
+        unmodeled: Vec::new(),
         geometry,
     })
 }
@@ -743,6 +764,34 @@ mod tests {
             ));
         }
         m
+    }
+
+    #[test]
+    fn forward_tcp_matches_full_forward_exactly() {
+        let fixtures = [
+            include_str!("../../../tests/fixtures/synth6-3d.def"),
+            include_str!("../../../tests/fixtures/wrist_offset-3d.def"),
+            include_str!("../../../tests/fixtures/wrist_spherical-3d.def"),
+        ];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as f64 / u64::MAX as f64) * 360.0 - 180.0
+        };
+        for xml in fixtures {
+            let model = crate::model::parse_robot_def(xml).expect("fixture def");
+            let n = model.joint_count();
+            for _ in 0..300 {
+                let q: Vec<f64> = (0..n).map(|_| next()).collect();
+                let full = forward(&model, &q).expect("forward").tcp;
+                let fast = forward_tcp(&model, &q).expect("forward_tcp");
+                assert_eq!(fast, full, "forward_tcp 必须与 forward.tcp 逐位相同");
+            }
+            let bad = forward_tcp(&model, &[0.0; 1]).unwrap_err();
+            assert!(matches!(bad, FkError::JointCountMismatch { .. }));
+        }
     }
 
     #[test]
