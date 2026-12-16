@@ -245,3 +245,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-14 11:0x: 离线件 **[issue #7] `validate-chunk` 判据 1 补齐** —— `tests/validate_chunk_cli.rs` 新增两条注入测试：`rig_synth_hit.json` ⇒ 自碰 FAIL/首帧 0/kind=self_collision（同时证 FAIL 压过缺输入的 INCOMPLETE）、`obstacle_box_synth.json` + IK 箱内位姿 ⇒ 刀尖碰撞 FAIL/kind=tool_collision；整套 9/9 绿、fmt/clippy 0。裁判实现早于 PR #21 落地并已接 CLI/MCP、文档（mcp-guide）已同步，本轮只补「注入必 FAIL」的留出样本。⚠ **G2.2 前置 3 仍等控制器**：小爱同学控制器运行时设备内存/spool 耗尽需整机重启（非 ESET，ESET 在 hp 机）；RG 已由主人关闭，待其重启后接（c2-reach-protocol §6）
 
 - 2026-12-16 01:40: v0.2.0 Windows EXE+UI 冲刺：四机型快捷选机+保存弹窗+一键体检红黄绿+占位线框3D；ktrans/BUNDLED/SHA256 打包；本地门禁 6 绿+4 语料门 SKIP；四机型真屏烟雾 PASS；产出 dist/rgx-v0.2.0-win-x64.zip 待监工复核
+
+- 2026-12-16 10:13: v0.2.0 首测 UX 硬短板 PR：P0 OrbitCam 纯函数+rgx-gui 相机交互（仅 !wants_pointer_input，重置视角）真屏 PASS；P1 导出 .ls 自动 rgx compat ls 校验绿/红+错因码（正/负控单测）+ ci.yml 仅 workflow_dispatch；门禁 6 绿+4 SKIP

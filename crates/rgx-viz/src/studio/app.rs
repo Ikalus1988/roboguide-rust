@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::compat::{self, LsCompatReport};
 use super::edit::PointTable;
 use super::health::{self, HealthReport};
 use super::model::{StudioModel, import_mesh};
@@ -27,6 +28,8 @@ pub struct Studio {
     pub program_path: Option<PathBuf>,
     /// 最近一次「一键体检」结果（换模型/轨迹时清空）。
     pub health: Option<HealthReport>,
+    /// 最近一次导出 `.ls` 后的 `rgx compat ls` 校验结果。
+    pub ls_compat: Option<LsCompatReport>,
     /// 采样步长（毫秒，传给 `rgx kin traj --dt`）。
     pub dt_ms: f64,
     /// 线框预算（最多画多少个三角面的边）。
@@ -55,6 +58,7 @@ impl Studio {
             rgx_bin: std::env::var_os("RGX_BIN").map(PathBuf::from),
             program_path: None,
             health: None,
+            ls_compat: None,
             dt_ms: DEFAULT_DT_MS,
             wire_budget: 240,
             log: Vec::new(),
@@ -84,6 +88,7 @@ impl Studio {
         self.points = None;
         self.program_path = None;
         self.health = None;
+        self.ls_compat = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -189,16 +194,30 @@ impl Studio {
         Ok(())
     }
 
-    /// 导出点位表为 `.ls`（先写 moves.json 再调 `rgx emit ls`），成功后清 dirty。
+    /// 导出点位表为 `.ls`（先写 moves.json 再调 `rgx emit ls`），成功后清 dirty，
+    /// 并自动调 `rgx compat ls` 校验装载器可接受性（写进 `ls_compat` 供 UI 绿/红显示）。
     pub fn export_points_ls(&mut self, out: &Path) -> Result<String, String> {
         let rgx_bin = self.rgx_bin.clone();
-        let points = self
-            .points
-            .as_mut()
-            .ok_or("没有点位表：先载入轨迹再导出 .ls")?;
-        let msg = points.export_ls_via_cli(rgx_bin.as_deref(), out, 1.0)?;
-        points.dirty = false;
+        let msg = {
+            let points = self
+                .points
+                .as_mut()
+                .ok_or("没有点位表：先载入轨迹再导出 .ls")?;
+            let msg = points.export_ls_via_cli(rgx_bin.as_deref(), out, 1.0)?;
+            points.dirty = false;
+            msg
+        };
         self.note(format!("{msg} → {}", out.display()));
+        let rep = match compat::check_ls_compat(rgx_bin.as_deref(), out) {
+            Ok(rep) => rep,
+            Err(e) => LsCompatReport::error(e),
+        };
+        self.note(format!(
+            "rg_loadable = {}（{}）",
+            rep.loadable,
+            if rep.loadable { "绿" } else { "红" }
+        ));
+        self.ls_compat = Some(rep);
         Ok(msg)
     }
 
@@ -262,6 +281,7 @@ impl Studio {
         self.playback.playing = true;
         self.playback.looping = true;
         self.health = None;
+        self.ls_compat = None;
         self.follow_traj = true;
         let first_joints = traj.points.first().and_then(|p| p.joints);
         if let Some(j) = first_joints {

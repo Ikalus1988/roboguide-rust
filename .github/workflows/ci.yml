@@ -5,10 +5,10 @@ name: CI
 #   cargo clippy --workspace --all-targets -- -D warnings
 #   cargo test --workspace
 # 外加一条 `rgx mcp` stdio 冒烟（解析层能否对外说话）。
+# 仅手动触发（2026-12-16 Planner：GitHub Release 已发 v0.2.0，
+# push/PR 自动跑改为本地门禁；需要时在 Actions 页手动 workflow_dispatch）。
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
