@@ -144,6 +144,64 @@ fn health_section_color(status: &str) -> egui::Color32 {
     }
 }
 
+/// 从输入框现有路径推断原生文件框的起始目录（文件取父目录、目录直接用；
+/// 空/不存在则不指定，交给系统默认目录）。
+fn dialog_dir(current: &str) -> Option<std::path::PathBuf> {
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_dir() {
+        return Some(p.to_path_buf());
+    }
+    p.parent()
+        .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+        .map(|d| d.to_path_buf())
+}
+
+/// 原生「打开文件」弹窗（保留手填框兜底；取消返回 None）。
+fn open_file_dialog(
+    current: &str,
+    title: &str,
+    filters: &[(&str, &[&str])],
+) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    for (name, exts) in filters {
+        dialog = dialog.add_filter(*name, exts);
+    }
+    if let Some(dir) = dialog_dir(current) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_file()
+}
+
+/// 原生「保存文件」弹窗：从导出框当前路径带出目录与文件名（取消返回 None）。
+fn save_file_dialog(
+    current: &str,
+    title: &str,
+    filter_name: &str,
+    ext: &str,
+) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter(filter_name, &[ext]);
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        let p = std::path::Path::new(trimmed);
+        if let Some(dir) = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(name) = p.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy().into_owned());
+        }
+    }
+    dialog.save_file()
+}
+
 fn default_export_path(program_name: &str, ext: &str) -> std::path::PathBuf {
     let base = std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
@@ -645,6 +703,18 @@ fn ui_layout(
                             .desired_width(f32::INFINITY),
                     );
                     ui.horizontal(|ui| {
+                        if ui.button("浏览…").clicked()
+                            && let Some(p) = open_file_dialog(
+                                &paths.def,
+                                "选择机器人模型 .def",
+                                &[("FANUC 模型 (*.def)", &["def"]), ("所有文件 (*.*)", &["*"])],
+                            )
+                        {
+                            paths.def = p.display().to_string();
+                            if let Err(e) = st.load_model(&p) {
+                                st.note(format!("模型载入失败：{e}"));
+                            }
+                        }
                         if ui.button("载入模型").clicked()
                             && let Err(e) = st.load_model(std::path::Path::new(paths.def.trim()))
                         {
@@ -666,6 +736,22 @@ fn ui_layout(
                             .desired_width(f32::INFINITY),
                     );
                     ui.horizontal(|ui| {
+                        if ui.button("浏览…").clicked()
+                            && let Some(p) = open_file_dialog(
+                                &paths.program,
+                                "选择程序 .ls / moves.json",
+                                &[
+                                    ("FANUC 程序 (*.ls)", &["ls"]),
+                                    ("轨迹 JSON (*.json)", &["json"]),
+                                    ("所有文件 (*.*)", &["*"]),
+                                ],
+                            )
+                        {
+                            paths.program = p.display().to_string();
+                            if let Err(e) = st.prepare_program(&p) {
+                                st.note(format!("回放失败：{e}"));
+                            }
+                        }
                         if ui.button("生成并回放").clicked() {
                             let p = std::path::PathBuf::from(paths.program.trim());
                             if let Err(e) = st.prepare_program(&p) {
@@ -684,12 +770,29 @@ fn ui_layout(
                             .hint_text("traj.jsonl")
                             .desired_width(f32::INFINITY),
                     );
-                    if ui.button("载入 traj.jsonl").clicked() {
-                        let p = std::path::PathBuf::from(paths.traj.trim());
-                        if let Err(e) = st.load_traj(&p) {
-                            st.note(format!("载入 traj 失败：{e}"));
+                    ui.horizontal(|ui| {
+                        if ui.button("浏览…").clicked()
+                            && let Some(p) = open_file_dialog(
+                                &paths.traj,
+                                "选择 traj.jsonl",
+                                &[
+                                    ("轨迹 JSONL (*.jsonl)", &["jsonl"]),
+                                    ("所有文件 (*.*)", &["*"]),
+                                ],
+                            )
+                        {
+                            paths.traj = p.display().to_string();
+                            if let Err(e) = st.load_traj(&p) {
+                                st.note(format!("载入 traj 失败：{e}"));
+                            }
                         }
-                    }
+                        if ui.button("载入 traj.jsonl").clicked() {
+                            let p = std::path::PathBuf::from(paths.traj.trim());
+                            if let Err(e) = st.load_traj(&p) {
+                                st.note(format!("载入 traj 失败：{e}"));
+                            }
+                        }
+                    });
 
                     ui.separator();
                     ui.label("程序体检（调 rgx check 同源）：");
@@ -737,6 +840,21 @@ fn ui_layout(
                             .desired_width(f32::INFINITY),
                     );
                     ui.horizontal(|ui| {
+                        if ui.button("浏览…").clicked()
+                            && let Some(p) = open_file_dialog(
+                                &paths.mesh,
+                                "选择连杆网格 STL/OBJ",
+                                &[
+                                    ("网格 (*.stl;*.obj)", &["stl", "obj"]),
+                                    ("所有文件 (*.*)", &["*"]),
+                                ],
+                            )
+                        {
+                            paths.mesh = p.display().to_string();
+                            if let Err(e) = st.import_link_mesh(*link_sel, &p) {
+                                st.note(format!("导入失败：{e}"));
+                            }
+                        }
                         if ui.button("导入到该节").clicked() {
                             let p = std::path::PathBuf::from(paths.mesh.trim());
                             if let Err(e) = st.import_link_mesh(*link_sel, &p) {
@@ -754,12 +872,26 @@ fn ui_layout(
                             .hint_text("rig.json（多节 triangle_soup）")
                             .desired_width(f32::INFINITY),
                     );
-                    if ui.button("载入 rig.json").clicked() {
-                        let p = std::path::PathBuf::from(paths.rig.trim());
-                        if let Err(e) = st.load_rig(&p) {
-                            st.note(format!("载入 rig 失败：{e}"));
+                    ui.horizontal(|ui| {
+                        if ui.button("浏览…").clicked()
+                            && let Some(p) = open_file_dialog(
+                                &paths.rig,
+                                "选择 rig.json",
+                                &[("rig JSON (*.json)", &["json"]), ("所有文件 (*.*)", &["*"])],
+                            )
+                        {
+                            paths.rig = p.display().to_string();
+                            if let Err(e) = st.load_rig(&p) {
+                                st.note(format!("载入 rig 失败：{e}"));
+                            }
                         }
-                    }
+                        if ui.button("载入 rig.json").clicked() {
+                            let p = std::path::PathBuf::from(paths.rig.trim());
+                            if let Err(e) = st.load_rig(&p) {
+                                st.note(format!("载入 rig 失败：{e}"));
+                            }
+                        }
+                    });
 
                     ui.separator();
                     let dur = st.traj.as_ref().map(|t| t.duration_s).unwrap_or(0.0);
@@ -929,7 +1061,24 @@ fn ui_layout(
             .open(&mut keep_open)
             .show(ctx, |ui| {
                 ui.label("导出路径：");
-                ui.add(egui::TextEdit::singleline(&mut export_dialog.path).desired_width(460.0));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut export_dialog.path).desired_width(380.0),
+                    );
+                    if ui.button("选择位置…").clicked() {
+                        let (title, filter_name, ext) = if export_dialog.is_ls {
+                            ("选择 .ls 保存位置", "FANUC 程序 (*.ls)", "ls")
+                        } else {
+                            ("选择 moves.json 保存位置", "moves.json (*.json)", "json")
+                        };
+                        if let Some(p) =
+                            save_file_dialog(&export_dialog.path, title, filter_name, ext)
+                        {
+                            export_dialog.path = p.display().to_string();
+                            export_dialog.error = None;
+                        }
+                    }
+                });
                 if export_dialog.is_ls && !ls_name.is_empty() {
                     ui.small(format!(
                         "提示：FANUC 要求 /PROG 名 = 文件名，.ls 文件名须为 {ls_name}.ls"

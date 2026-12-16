@@ -12,7 +12,7 @@ description = "Visualization: wgpu viewport, trajectory ghost trail, collision h
 # 门禁快层 cargo build/test --workspace 不拉 Bevy（章程 CI 预算条款）。
 default = ["replay"]
 replay = ["dep:rerun"]
-workbench = ["dep:bevy", "dep:bevy_egui"]
+workbench = ["dep:bevy", "dep:bevy_egui", "dep:rfd"]
 
 [dependencies]
 rerun = { version = "=0.43.2", optional = true }
@@ -109,6 +109,9 @@ bevy = { version = "=0.20.1", optional = true, default-features = false, feature
 # bevy_egui 保持默认 features：它自己的 `render`/`bevy_ui`/`picking`/`manage_clipboard`
 # 都只是 egui 的绘制与粘贴板（arboard/x11rb 纯 Rust），**不带音频**。
 bevy_egui = { version = "=0.43.1", optional = true }
+# 原生文件选择/保存弹窗（Windows/macOS/Linux 统一 API，仅工作台 feature 启用；
+# 离线内核默认 feature 不拉它，见 rgx-gui 的「浏览…」「选择位置…」）。
+rfd = { version = "0.17", optional = true }
 
 [[bin]]
 name = "rgx-replay"

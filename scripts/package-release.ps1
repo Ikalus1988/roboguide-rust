@@ -96,6 +96,13 @@ Copy-Item $guiBin (Join-Path $stage "rgx-gui.exe")
 if ($ktransSrc) {
     Copy-Item $ktransSrc (Join-Path $dist "ktrans.exe")
     Copy-Item $ktransSrc (Join-Path $stage "ktrans.exe")
+    $ktransSrcHash = (Get-FileHash -LiteralPath $ktransSrc -Algorithm SHA256).Hash
+    $ktransDistHash = (Get-FileHash -LiteralPath (Join-Path $dist "ktrans.exe") -Algorithm SHA256).Hash
+    $ktransStageHash = (Get-FileHash -LiteralPath (Join-Path $stage "ktrans.exe") -Algorithm SHA256).Hash
+    if ($ktransSrcHash -ne $ktransDistHash -or $ktransSrcHash -ne $ktransStageHash) {
+        Write-Host "package: ktrans.exe hash mismatch after staging"
+        exit 1
+    }
 }
 Copy-Item "README.md" $stage
 Copy-Item "LICENSE-APACHE" $stage
@@ -169,6 +176,27 @@ if ($ktransSrc) {
 $bundledText = ($bundled -join "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $stage "BUNDLED.txt"), $bundledText, [System.Text.Encoding]::UTF8)
 Copy-Item (Join-Path $stage "BUNDLED.txt") (Join-Path $dist "BUNDLED.txt")
+# BUNDLED.txt 自检：两件 exe 的 sha256/字节必须与清单一致；ktrans 入包则必须有哈希行，
+# 未入包（-NoKtrans）则必须明确写 NOT BUNDLED。
+$bundledCheck = Get-Content (Join-Path $dist "BUNDLED.txt") -Raw
+if ($bundledCheck -notmatch [regex]::Escape("rgx.exe") -or $bundledCheck -notmatch [regex]::Escape($exeHash)) {
+    Write-Host "package: BUNDLED.txt missing rgx.exe hash"
+    exit 1
+}
+if ($bundledCheck -notmatch [regex]::Escape("rgx-gui.exe") -or $bundledCheck -notmatch [regex]::Escape($guiHash)) {
+    Write-Host "package: BUNDLED.txt missing rgx-gui.exe hash"
+    exit 1
+}
+if ($ktransSrc) {
+    if ($bundledCheck -notmatch [regex]::Escape("ktrans.exe") -or $bundledCheck -notmatch [regex]::Escape($ktransHash)) {
+        Write-Host "package: BUNDLED.txt missing ktrans.exe hash"
+        exit 1
+    }
+} elseif ($bundledCheck -notmatch "NOT BUNDLED") {
+    Write-Host "package: BUNDLED.txt missing -NoKtrans marker"
+    exit 1
+}
+Write-Host "BUNDLED.txt self-check: OK"
 
 $zipName = "rgx-v$ver-win-x64.zip"
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $dist $zipName) -Force
@@ -177,19 +205,43 @@ Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $dist 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $dist $zipName))
 try {
-    $names = @($zip.Entries | ForEach-Object { $_.FullName })
+    $entries = @{}
+    foreach ($e in $zip.Entries) { $entries[$e.FullName] = $e.Length }
+    $names = @($entries.Keys)
+    $required = @("rgx.exe", "rgx-gui.exe", "BUNDLED.txt", "README.md", "LICENSE-APACHE", "LICENSE-MIT")
+    if ($ktransSrc) { $required += "ktrans.exe" }
+    foreach ($name in $required) {
+        if (-not $entries.ContainsKey($name)) {
+            Write-Host "package: zip missing entry '$name' (entries: $($names -join ', '))"
+            exit 1
+        }
+        if ($entries[$name] -le 0) {
+            Write-Host "package: zip entry '$name' is empty"
+            exit 1
+        }
+    }
+    if ($entries["rgx-gui.exe"] -ne $guiBytes) {
+        Write-Host "package: zip rgx-gui.exe size mismatch ($($entries['rgx-gui.exe']) != $guiBytes)"
+        exit 1
+    }
+    if ($ktransSrc) {
+        $ktBytesExpected = (Get-Item (Join-Path $dist "ktrans.exe")).Length
+        if ($entries["ktrans.exe"] -ne $ktBytesExpected) {
+            Write-Host "package: zip ktrans.exe size mismatch ($($entries['ktrans.exe']) != $ktBytesExpected)"
+            exit 1
+        }
+    }
+    $bundledEntry = $zip.GetEntry("BUNDLED.txt")
+    $reader = New-Object System.IO.StreamReader($bundledEntry.Open(), [System.Text.Encoding]::UTF8)
+    try { $zipBundled = $reader.ReadToEnd() } finally { $reader.Close() }
+    if ($zipBundled -ne $bundledText) {
+        Write-Host "package: zip BUNDLED.txt differs from staged copy"
+        exit 1
+    }
 } finally {
     $zip.Dispose()
 }
-$required = @("rgx.exe", "rgx-gui.exe", "BUNDLED.txt", "README.md", "LICENSE-APACHE", "LICENSE-MIT")
-if ($ktransSrc) { $required += "ktrans.exe" }
-foreach ($name in $required) {
-    if ($names -notcontains $name) {
-        Write-Host "package: zip missing entry '$name' (entries: $($names -join ', '))"
-        exit 1
-    }
-}
-Write-Host "zip contents: OK ($($names.Count) entries)"
+Write-Host "zip contents: OK ($($names.Count) entries, BUNDLED.txt verified)"
 
 $zipHash = (Get-FileHash (Join-Path $dist $zipName) -Algorithm SHA256).Hash.ToLower()
 # LF 行尾：SHA256SUMS 要能在 Unix 侧 sha256sum -c 直接校验（CRLF 会噎住）
