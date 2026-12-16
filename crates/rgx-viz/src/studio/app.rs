@@ -109,7 +109,7 @@ impl Studio {
     /// 从本地路径导入某一节的 STL/OBJ。
     pub fn import_link_mesh(&mut self, link_index: usize, path: &Path) -> Result<(), String> {
         let model = self.model.as_mut().ok_or("先载入模型（.def）")?;
-        let (mesh, dropped) = import_mesh(path)?;
+        let (mesh, dropped, unit_note) = import_mesh(path)?;
         let tris = mesh.triangle_count();
         model.set_link_mesh(link_index, mesh)?;
         let dropped_note = if dropped > 0 {
@@ -121,14 +121,20 @@ impl Studio {
             "第 {link_index} 节 ← {}（{tris} 个三角面{dropped_note}）",
             path.display()
         ));
+        if let Some(note) = unit_note {
+            self.note(note);
+        }
         Ok(())
     }
 
     /// 一次载入多节网格（rig JSON）。
     pub fn load_rig(&mut self, path: &Path) -> Result<(), String> {
         let model = self.model.as_mut().ok_or("先载入模型（.def）")?;
-        let n = model.load_rig_json(path)?;
+        let (n, unit_notes) = model.load_rig_json(path)?;
         self.note(format!("从 {} 载入 {n} 节网格", path.display()));
+        for note in unit_notes {
+            self.note(note);
+        }
         Ok(())
     }
 
@@ -454,5 +460,44 @@ mod tests {
             .prepare_program(&fixtures().join("moves_synth.json"))
             .expect_err("没有 rgx 必须失败");
         assert!(err.contains("调不起 rgx"), "错误要能指导用户：{err}");
+    }
+
+    #[test]
+    fn metre_mesh_import_note_is_visible_in_studio_log() {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        let stl = std::env::temp_dir().join(format!("rgx-issue89-app-{}.stl", std::process::id()));
+        std::fs::write(
+            &stl,
+            "solid synth\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 0.4 0 0\n  vertex 0 0.5 0\n endloop\nendfacet\nendsolid synth\n",
+        )
+        .unwrap();
+        s.import_link_mesh(1, &stl).expect("metre STL import");
+        let _ = std::fs::remove_file(&stl);
+        assert!(
+            s.log
+                .iter()
+                .any(|n| n.contains("疑似米制") && n.contains("×1000")),
+            "unit note must be in Studio log: {:?}",
+            s.log
+        );
+
+        let rig = std::env::temp_dir().join(format!("rgx-issue89-app-{}.json", std::process::id()));
+        std::fs::write(
+            &rig,
+            r#"{"links":[{"link_index":1,"mesh":{"triangle_soup":[[[0,0,0],[0.4,0,0],[0,0.5,0]]]}}]}"#,
+        )
+        .unwrap();
+        s.load_rig(&rig).expect("metre rig load");
+        let _ = std::fs::remove_file(&rig);
+        assert!(
+            s.log
+                .iter()
+                .filter(|n| n.contains("疑似米制") && n.contains("×1000"))
+                .count()
+                >= 2,
+            "rig unit note must be in Studio log: {:?}",
+            s.log
+        );
     }
 }

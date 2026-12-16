@@ -33,7 +33,8 @@
 //! 真实工位数据是 STL/OBJ（ROBOGUIDE 能直接导出连杆实体），见 [`import`]：
 //! 二进制/ASCII STL 自动判别 + 长度交叉校验，OBJ 支持 `v`/`f`（含 `v/vt/vn` 与多边形扇形
 //! 三角化）。退化三角形默认报错、显式 `drop_degenerate` 才丢并**如实报告丢弃数量**；
-//! 单位不做任何换算（调用方负责缩放）。
+//! 单位不做任何换算（调用方负责缩放）；`mesh::normalize_suspected_metre` 是给
+//! 毫米制调用方（GUI 工作台）的显式可选启发式（仅包围盒最长边 < 5 时 ×1000）。
 //!
 //! 「机器人动起来」需要的**节点图**走 [`gltf`]（glTF 2.0 / GLB，最小解析器、零新增依赖）：
 //! 节点层级 + 每节点网格 + `matrix`/TRS 变换，另加两层绑定：
@@ -80,7 +81,10 @@ pub use gltf::{
     import_gltf_path,
 };
 pub use import::{ImportError, ImportOptions, Imported, import_obj, import_path, import_stl};
-pub use mesh::TriMesh;
+pub use mesh::{
+    METRE_TO_MM, SUSPECTED_METRE_MAX_EXTENT, TriMesh, mesh_bbox_max_extent,
+    normalize_suspected_metre,
+};
 pub use rig::{
     LinkMesh, PlacedLink, Placement, RobotMesh, SelfCollisionOptions, SelfCollisionReport,
     frame_to_transform, link_from_soup, place_links,

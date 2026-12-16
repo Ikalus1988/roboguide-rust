@@ -249,3 +249,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-16 10:13: v0.2.0 首测 UX 硬短板 PR：P0 OrbitCam 纯函数+rgx-gui 相机交互（仅 !wants_pointer_input，重置视角）真屏 PASS；P1 导出 .ls 自动 rgx compat ls 校验绿/红+错因码（正/负控单测）+ ci.yml 仅 workflow_dispatch；门禁 6 绿+4 SKIP
 
 - 2026-12-16 12:05: R1 #77 解析健壮性硬化（ParseError typed error + 32 畸形夹具 0-panic + 4 panic 修复 + CLI malformed 回归，无 repro_gate.py）；R2 #78 C2 方法学口径降级（acceptance 同批样本端点 + E553 有界探索）写入 handoff/requirements；门禁 6 绿+4 SKIP；只开 PR
+
+- 2026-12-16 22:xx: #89 网格导入单位启发式（cindy/issue89-mesh-units）：rgx-geom normalize_suspected_metre（最长边 <5 判米制 ×1000）+ viz import_mesh/load_rig_json 接入并给 note；单测 STL/rig.json/边界全绿；需求 v64、self-collision §4 注记；PR #91 OPEN 待复核
