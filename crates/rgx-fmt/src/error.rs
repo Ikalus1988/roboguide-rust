@@ -28,8 +28,6 @@ pub enum ParseErrorKind {
 pub struct ParseError {
     pub kind: ParseErrorKind,
     pub message: String,
-    /// 出错位置（字节偏移；解析器未提供时为 `None`）。
-    pub offset: Option<usize>,
 }
 
 impl ParseError {
@@ -37,15 +35,6 @@ impl ParseError {
         Self {
             kind,
             message: message.into(),
-            offset: None,
-        }
-    }
-
-    pub fn at(kind: ParseErrorKind, offset: usize, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            offset: Some(offset),
         }
     }
 
@@ -68,7 +57,6 @@ impl Default for ParseError {
         Self {
             kind: ParseErrorKind::Other,
             message: String::new(),
-            offset: None,
         }
     }
 }
@@ -92,11 +80,7 @@ impl std::error::Error for ParseError {}
 impl From<String> for ParseError {
     fn from(message: String) -> Self {
         let kind = classify(&message);
-        Self {
-            kind,
-            message,
-            offset: None,
-        }
+        Self { kind, message }
     }
 }
 

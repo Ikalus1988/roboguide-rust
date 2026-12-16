@@ -505,13 +505,17 @@ pub fn demo_moves() -> Vec<Move> {
 
 /// 起 `rgx` 子进程的统一入口（Windows 上隐藏控制台黑窗，双击 GUI 时不留闪屏）。
 pub(crate) fn rgx_command(bin: &Path) -> Command {
-    let mut cmd = Command::new(bin);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(bin);
         cmd.creation_flags(0x0800_0000);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(bin)
+    }
 }
 
 /// 与 `rgx-gui.exe` 同目录的 `rgx`（发布 zip 里两件并排放，双击即可用）。
