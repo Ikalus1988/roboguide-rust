@@ -256,3 +256,5 @@ EAD
 
 - 2026-12-17 10:xx: T5 rgx-viz Studio（cindy/t5-studio-templates）：3 套零依赖教学场景（绿 PASS/红 FAIL/黄 WARN+FAIL；INCOMPLETE != PASS）；.ls 进程内直读→FK 回放（3 段/83 帧/端点 465→565，复杂特性 CLI 回退）；点位 Undo/Redo + 导出前 .ls diff + 程序名规范拦并建议 RGXDEMO01；selftest 12 步全绿；需求 v65，handoff-2026-12-17；PR #92 OPEN 待复核
 - 2026-12-16 16:58: 推进 #87 IK 性能第一刀 PR #88（cindy/ik-perf-p1 @ ba28496）：zero_placement 零分配 + forward_tcp + residual 去重复矩阵往返；170 kin tests pass，门禁 6 绿+4 SKIP；handoff/memory 更新，P1 解析雅可比/早停 + P2 并行待续
+
+- 2026-12-16 17:1x: #87 P2 跨核批量并行（PR #88 续推）：check_points + selrate 动态分片并行按原序归位；等价门 4 组 JSON 逐字节相同；20 核 Release 中位数 reach100 1.546→0.224s、selrate 18.834→2.467s；需求 v65，P1 解析雅可比/早停/PreparedModel 待续

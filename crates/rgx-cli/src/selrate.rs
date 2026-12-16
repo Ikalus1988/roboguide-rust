@@ -546,10 +546,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut rows: Vec<Row> = Vec::with_capacity(samples.len());
-    for s in &samples {
-        rows.push(evaluate(&model, &conv, s, &opts));
-    }
+    let rows: Vec<Row> = evaluate_all(&model, &conv, &samples, &opts);
     let found = rows.iter().filter(|r| r.found).count();
     // **机器歧义行**：支里有「位姿不可分辨、关节向量不同」的候选 ⇒ 这一行的
     // 严格关节值是约定、不是事实 ⇒ 拿它当判据就是在测「老师拧的是哪根轴」。
@@ -1204,6 +1201,53 @@ fn triage(base: &'static str, branch_alias: bool, domain_out: bool) -> &'static 
     } else {
         base
     }
+}
+
+/// 批量评估：样本间无共享状态 ⇒ 按连续分片用 `std::thread::scope` 并行，
+/// 再按原顺序拼回（输出顺序/内容与串行逐位一致；#87 P2，不引 rayon）。
+fn evaluate_all(
+    model: &KinModel,
+    conv: &ConfigConvention,
+    samples: &[Sample],
+    opts: &Opts,
+) -> Vec<Row> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(samples.len());
+    if workers <= 1 || samples.len() < 8 {
+        return samples
+            .iter()
+            .map(|s| evaluate(model, conv, s, opts))
+            .collect();
+    }
+    // 动态领任务（原子计数）+ 按原索引归位：负载均衡且输出顺序与串行一致。
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, Row)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= samples.len() {
+                            break;
+                        }
+                        local.push((i, evaluate(model, conv, &samples[i], opts)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("selrate worker panicked"))
+            .collect()
+    });
+    let mut all: Vec<(usize, Row)> = parts.into_iter().flatten().collect();
+    all.sort_unstable_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
 }
 
 fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
