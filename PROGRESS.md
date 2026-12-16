@@ -251,3 +251,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-16 12:05: R1 #77 解析健壮性硬化（ParseError typed error + 32 畸形夹具 0-panic + 4 panic 修复 + CLI malformed 回归，无 repro_gate.py）；R2 #78 C2 方法学口径降级（acceptance 同批样本端点 + E553 有界探索）写入 handoff/requirements；门禁 6 绿+4 SKIP；只开 PR
 
 - 2026-12-16 16:58: 推进 #87 IK 性能第一刀 PR #88（cindy/ik-perf-p1 @ ba28496）：zero_placement 零分配 + forward_tcp + residual 去重复矩阵往返；170 kin tests pass，门禁 6 绿+4 SKIP；handoff/memory 更新，P1 解析雅可比/早停 + P2 并行待续
+
+- 2026-12-16 17:1x: #87 P2 跨核批量并行（PR #88 续推）：check_points + selrate 动态分片并行按原序归位；等价门 4 组 JSON 逐字节相同；20 核 Release 中位数 reach100 1.546→0.224s、selrate 18.834→2.467s；需求 v65，P1 解析雅可比/早停/PreparedModel 待续
