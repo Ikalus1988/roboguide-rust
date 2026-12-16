@@ -247,3 +247,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-16 01:40: v0.2.0 Windows EXE+UI 冲刺：四机型快捷选机+保存弹窗+一键体检红黄绿+占位线框3D；ktrans/BUNDLED/SHA256 打包；本地门禁 6 绿+4 语料门 SKIP；四机型真屏烟雾 PASS；产出 dist/rgx-v0.2.0-win-x64.zip 待监工复核
 
 - 2026-12-16 10:13: v0.2.0 首测 UX 硬短板 PR：P0 OrbitCam 纯函数+rgx-gui 相机交互（仅 !wants_pointer_input，重置视角）真屏 PASS；P1 导出 .ls 自动 rgx compat ls 校验绿/红+错因码（正/负控单测）+ ci.yml 仅 workflow_dispatch；门禁 6 绿+4 SKIP
+
+- 2026-12-16 12:05: R1 #77 解析健壮性硬化（ParseError typed error + 32 畸形夹具 0-panic + 4 panic 修复 + CLI malformed 回归，无 repro_gate.py）；R2 #78 C2 方法学口径降级（acceptance 同批样本端点 + E553 有界探索）写入 handoff/requirements；门禁 6 绿+4 SKIP；只开 PR

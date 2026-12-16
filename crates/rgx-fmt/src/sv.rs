@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::error::ParseError;
 use crate::tp::decompress_lzss;
 
 /// 解析后的叶子值（数组/结构体已展平）。
@@ -83,6 +84,9 @@ fn read_f32be(b: &[u8], off: usize) -> f32 {
 }
 
 fn cstr_at(buf: &[u8], off: usize) -> Option<(String, usize)> {
+    if off >= buf.len() {
+        return None;
+    }
     let end = buf[off..].iter().position(|&b| b == 0)? + off;
     let s = String::from_utf8_lossy(&buf[off..end]).into_owned();
     Some((s, end + 1))
@@ -209,6 +213,9 @@ fn parse_instance(
     out: &mut BTreeMap<String, SvValue>,
 ) -> Option<usize> {
     let start_len = out.len();
+    if p > buf.len() {
+        return None;
+    }
     let result = (|| {
         for f in &t.fields {
             let key = format!("{prefix}.{}", f.name);
@@ -223,6 +230,9 @@ fn parse_instance(
                     p += w;
                 }
                 0x1f => {
+                    if p >= buf.len() {
+                        return None;
+                    }
                     let (v, np) = decode_string(buf, p, f.elem);
                     out.insert(key, v);
                     p = np;
@@ -426,7 +436,7 @@ fn pick_type_verified<'a>(
         scratch.clear();
         if let Some(np) =
             parse_instance(buf, inst_off, t, types_by_id, types, "$probe", &mut scratch)
-            && (size == 0 || np - inst_off == size)
+            && (size == 0 || np.saturating_sub(inst_off) == size)
         {
             return Some(t);
         }
@@ -526,7 +536,7 @@ fn is_record_name(name: &str) -> bool {
 
 impl SvFile {
     /// 解析 `.sv` 原始文件字节（FE EF 00 01 压缩的先解压）。
-    pub fn parse(buf: &[u8]) -> Result<Self, String> {
+    pub fn parse(buf: &[u8]) -> Result<Self, ParseError> {
         let body: Vec<u8> = if buf.len() >= 8 && buf[..4] == [0xfe, 0xef, 0x00, 0x01] {
             let declared = read_u32be_local(buf, 4) as usize;
             decompress_lzss(&buf[8..], declared)?
@@ -537,7 +547,7 @@ impl SvFile {
     }
 
     /// 解析已解压的容器体。
-    pub fn parse_body(body: &[u8]) -> Result<Self, String> {
+    pub fn parse_body(body: &[u8]) -> Result<Self, ParseError> {
         let types = parse_schema(body);
         let mut types_by_id: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
         for (i, t) in types.iter().enumerate() {
@@ -547,7 +557,9 @@ impl SvFile {
         let mut records = Vec::new();
         // 数据段记录：0xFC + 名字（自带 $ 前缀）
         let mut off = 0usize;
-        while let Some(rel) = body[off..].iter().position(|&b| b == 0xFC) {
+        while off < body.len()
+            && let Some(rel) = body[off..].iter().position(|&b| b == 0xFC)
+        {
             let fc = off + rel;
             let Some((name, mut p)) = cstr_at(body, fc + 1) else {
                 off = fc + 1;
@@ -610,13 +622,17 @@ impl SvFile {
                     }
                     if ok {
                         records.push(name.clone());
-                        off = p.max(fc + 1);
+                        off = p.min(body.len()).max(fc + 1);
                     } else {
                         off = fc + 1;
                     }
                 }
                 // 单结构体：5B 前缀 + 实例（键无下标）
                 0x11..=0x13 => {
+                    if p + 5 > body.len() {
+                        off = fc + 1;
+                        continue;
+                    }
                     p += 5;
                     let stem = name.trim_start_matches('$');
                     let cands: Vec<usize> = types_by_id.get(&c).cloned().unwrap_or_default();
@@ -671,7 +687,7 @@ impl SvFile {
                             &mut leaves,
                         ) {
                             records.push(name.clone());
-                            off = np.max(fc + 1);
+                            off = np.min(body.len()).max(fc + 1);
                             done = true;
                             break;
                         }
@@ -705,7 +721,7 @@ impl SvFile {
                         p = end;
                     }
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = p.min(body.len()).max(fc + 1);
                 }
                 // 二维结构体数组（PGTRACEDT）：5B 前缀 + dim1 u16 + slice_size u16
                 // + dim1 × <cnt u16 + width u16 + cnt×元素体>。键 [i,j]。
@@ -766,7 +782,7 @@ impl SvFile {
                     }
                     if ok {
                         records.push(name.clone());
-                        off = p.max(fc + 1);
+                        off = p.min(body.len()).max(fc + 1);
                     } else {
                         off = fc + 1;
                     }
@@ -812,7 +828,7 @@ impl SvFile {
                     }
                     p += cnt * elsize;
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = p.min(body.len()).max(fc + 1);
                 }
                 // 字符串数组：5B 前缀 + cnt u16 + elsize u16 + cnt×字符串
                 0x3f => {
@@ -848,15 +864,19 @@ impl SvFile {
                     }
                     p += cnt * elsize;
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = p.min(body.len()).max(fc + 1);
                 }
                 // 单字符串：5B 前缀 + <maxlen:u8><len:u8><内容>
                 0x1f => {
+                    if p + 5 > body.len() {
+                        off = fc + 1;
+                        continue;
+                    }
                     p += 5;
                     let (v, np) = decode_string(body, p, c);
                     leaves.insert(name.clone(), v);
                     records.push(name.clone());
-                    off = np.max(fc + 1);
+                    off = np.min(body.len()).max(fc + 1);
                 }
                 // 标量：5B 前缀 + 4B 值
                 0x00 => {
@@ -867,7 +887,7 @@ impl SvFile {
                     leaves.insert(name.clone(), decode_scalar(c, &body[p..p + 4]));
                     p += 4;
                     records.push(name.clone());
-                    off = p.max(fc + 1);
+                    off = p.min(body.len()).max(fc + 1);
                 }
                 _ => {
                     off = fc + 1;

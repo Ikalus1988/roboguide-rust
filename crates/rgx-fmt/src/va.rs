@@ -37,6 +37,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::error::ParseError;
+
 /// 一条位置寄存器的值。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrEntry {
@@ -127,7 +129,11 @@ impl PrTable {
 ///
 /// 容忍 `vars_watch` 那种**压成一行**的形态（`Group: 1 | J1 = 0.000 deg …`），
 /// 也容忍控制器原样的多行块。
-pub fn parse_table_text(text: &str) -> Result<PrTable, String> {
+pub fn parse_table_text(text: &str) -> Result<PrTable, ParseError> {
+    parse_table_text_inner(text).map_err(ParseError::from)
+}
+
+fn parse_table_text_inner(text: &str) -> Result<PrTable, String> {
     let mut table = PrTable::new();
     let mut cur: Option<(u32, String)> = None;
     let mut pending_header: Option<u32> = None;
@@ -138,7 +144,7 @@ pub fn parse_table_text(text: &str) -> Result<PrTable, String> {
         }
         if let Some((idx, inline)) = pr_header(t) {
             if let Some((i, body)) = cur.take() {
-                table.insert(parse_va_block(i, &body)?);
+                table.insert(parse_va_block_inner(i, &body)?);
             }
             // `PR[10]` 单独一行 ⇒ 下一行起才是块；后面还有内容 ⇒ 同行就是块的开头
             if inline.trim().is_empty() {
@@ -162,7 +168,7 @@ pub fn parse_table_text(text: &str) -> Result<PrTable, String> {
         }
     }
     if let Some((i, body)) = cur.take() {
-        table.insert(parse_va_block(i, &body)?);
+        table.insert(parse_va_block_inner(i, &body)?);
     }
     if table.is_empty() {
         return Err("没找到任何 `PR[<n>]` 条目".to_string());
@@ -193,7 +199,11 @@ fn pr_header(t: &str) -> Option<(u32, &str)> {
 /// - 空：`'' Uninitialized`（可能带前导空格、可能只有 `Uninitialized`）
 /// - 直角：`'名字'  Group: 1  Config: N D B, 0, 0, 0` + `X: … Y: … Z: …` + `W: … P: … R: …`
 /// - 关节：`'名字'  Group: 1  J1 = 0.000 deg  J2 = -30.001 deg …`
-pub fn parse_va_block(index: u32, body: &str) -> Result<PrEntry, String> {
+pub fn parse_va_block(index: u32, body: &str) -> Result<PrEntry, ParseError> {
+    parse_va_block_inner(index, body).map_err(ParseError::from)
+}
+
+fn parse_va_block_inner(index: u32, body: &str) -> Result<PrEntry, String> {
     let mut e = PrEntry::empty(index);
     let body = body.trim();
     if body.is_empty() {

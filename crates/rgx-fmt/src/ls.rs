@@ -1154,7 +1154,11 @@ fn parse_leading_f64(s: &str) -> Option<f64> {
 fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     // 字段提取只在 {} 花括号体内做——头部注释可含 "UF"/"X =" 等字样，会毒化字段查找
     let brace = raw.find('{')?;
-    let body = &raw[brace..raw.rfind('}')? + 1];
+    let close_brace = raw.rfind('}')?;
+    if close_brace < brace {
+        return None;
+    }
+    let body = &raw[brace..=close_brace];
     if !(body.contains("GP1") || body.contains("UF") || body.contains("CONFIG")) {
         return None; // 坏块交给 seen!=parsed 防护报警
     }
@@ -1255,7 +1259,7 @@ fn quoted_double(s: &str) -> Option<String> {
 
 impl LsFile {
     /// 解析 `.ls` 原始字节（GBK/UTF-8 通吃）。
-    pub fn parse_bytes(raw: &[u8]) -> Result<Self, String> {
+    pub fn parse_bytes(raw: &[u8]) -> Result<Self, crate::error::ParseError> {
         let text = String::from_utf8_lossy(raw);
         let text = text.as_ref();
         let mut out = Self::parse(text)?;
@@ -1264,7 +1268,11 @@ impl LsFile {
     }
 
     /// 解析 `.ls` 文本（测试便利入口）。
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, crate::error::ParseError> {
+        Self::parse_text(text).map_err(crate::error::ParseError::from)
+    }
+
+    fn parse_text(text: &str) -> Result<Self, String> {
         let first = text.trim_start();
         if !first.starts_with("/PROG") {
             return Err("not an LS program (no /PROG header)".to_string());

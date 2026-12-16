@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::error::ParseError;
+
 /// 空白/擦除残留（全 0xFF）：真实备份里存在，不是程序也不是解析失败。
 pub fn is_blank_tp(buf: &[u8]) -> bool {
     buf.iter().all(|&b| b == 0xff)
@@ -234,7 +236,11 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
 
 impl TpFile {
     /// 解析 `.tp` 原始文件字节（压缩的先解压）。
-    pub fn parse(buf: &[u8]) -> Result<Self, String> {
+    pub fn parse(buf: &[u8]) -> Result<Self, ParseError> {
+        Self::parse_inner(buf).map_err(ParseError::from)
+    }
+
+    fn parse_inner(buf: &[u8]) -> Result<Self, String> {
         if is_blank_tp(buf) {
             return Err("blank tp (all 0xFF)".to_string());
         }
@@ -254,15 +260,27 @@ impl TpFile {
         let revision = b[2];
         let program_type = b[3];
         let name_area = if revision == 1 { 14 } else { 38 };
+        if 4 + name_area > b.len() {
+            return Err("tp: name area truncated".to_string());
+        }
         let name = cstr(&b[4..4 + name_area]);
         let mut pos = 4 + name_area;
-        // 段1：属性区
+        // 段1：属性区（所有读取前先验长度，畸形长度不得 panic）
+        if pos + 5 > b.len() {
+            return Err("tp: segment 1 marker truncated".to_string());
+        }
         if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x01 {
             return Err("tp: segment 1 marker missing".to_string());
         }
         let seg1_len = read_u16be(b, pos + 3) as usize;
         let attr_start = pos + 5;
-        let attr = &b[attr_start..attr_start + seg1_len.min(b.len() - attr_start)];
+        let Some(attr_end) = attr_start.checked_add(seg1_len) else {
+            return Err("tp: attr length overflow".to_string());
+        };
+        if attr_end > b.len() {
+            return Err("tp: attr area truncated".to_string());
+        }
+        let attr = &b[attr_start..attr_end];
         if attr.len() < 52 {
             return Err("tp: attr area too short".to_string());
         }
@@ -275,8 +293,11 @@ impl TpFile {
         let created = read_u32be(attr, 32);
         let modified = read_u32be(attr, 36);
         let instruction_count_attr = read_u16be(attr, 46);
-        pos = attr_start + seg1_len;
+        pos = attr_end;
         // 段2：指令区（条数 = 属性区偏移 46）
+        if pos + 3 > b.len() {
+            return Err("tp: segment 2 marker truncated".to_string());
+        }
         if read_u16be(b, pos) != 0xffff || b[pos + 2] != 0x02 {
             return Err("tp: segment 2 marker missing".to_string());
         }
@@ -288,7 +309,7 @@ impl TpFile {
             }
             let len = read_u16be(b, pos) as usize;
             pos += 2;
-            if pos + len > b.len() {
+            if len > b.len().saturating_sub(pos) {
                 return Err("tp: instruction body truncated".to_string());
             }
             instructions.push(b[pos..pos + len].to_vec());
@@ -303,7 +324,7 @@ impl TpFile {
         while pos + 2 <= b.len() && read_u16be(b, pos) != 0xffff {
             let len = read_u16be(b, pos) as usize;
             pos += 2;
-            if pos + len > b.len() {
+            if len > b.len().saturating_sub(pos) {
                 return Err("tp: position body truncated".to_string());
             }
             if let Some(p) = parse_pos_body(&b[pos..pos + len]) {
