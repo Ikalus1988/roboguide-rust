@@ -40,6 +40,7 @@
 
 pub mod app;
 pub mod camera;
+pub mod compat;
 pub mod edit;
 pub mod health;
 pub mod math;
@@ -52,7 +53,8 @@ pub mod selftest;
 pub mod traj;
 
 pub use app::Studio;
-pub use camera::Camera;
+pub use camera::{Camera, OrbitCam};
+pub use compat::LsCompatReport;
 pub use edit::{PointRow, PointTable};
 pub use health::{HealthReport, HealthSection, HealthVerdict};
 pub use math::{M4, V3};

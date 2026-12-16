@@ -103,6 +103,112 @@ impl Camera {
     }
 }
 
+/// 窗口交互用轨道相机（Y 向上，与 `rgx-gui` 的 Bevy `looking_at(..., Vec3::Y)` 一致）。
+///
+/// 状态是 `(target, radius, yaw, pitch, dist_scale)`，全部方法与 Bevy 无关、可纯函数单测：
+/// - [`orbit`](Self::orbit)：左/右键拖拽，俯仰限幅 ±89°；
+/// - [`zoom_by`](Self::zoom_by)：滚轮，距离倍率有下限/上限；
+/// - [`pan`](Self::pan)：中键拖拽，沿相机屏幕平面平移 target；
+/// - [`reset`](Self::reset)：一键回到当前场景的原生取景（与旧 `camera_transform` 同视角）。
+pub const ORBIT_PITCH_LIMIT_DEG: f32 = 89.0;
+pub const ORBIT_MIN_ZOOM: f32 = 0.15;
+pub const ORBIT_MAX_ZOOM: f32 = 6.0;
+const ORBIT_BASE_DIST_FACTOR: f32 = 2.529_822; // hypot(0.8, 2.4)
+const ORBIT_DEFAULT_PITCH_DEG: f32 = 18.434_948; // atan2(0.8, 2.4)
+const ORBIT_FOV_Y_DEG: f32 = 45.0; // Bevy Camera3d 默认垂直视场角
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitCam {
+    /// 取景中心（场景 base，reset 回到这里）。
+    pub home: V3,
+    /// 当前看向的点（中键平移后偏离 home）。
+    pub target: V3,
+    /// 取景基准半径（决定初始距离与缩放尺度）。
+    pub radius: f32,
+    /// 水平角（度）。
+    pub yaw_deg: f32,
+    /// 仰角（度），钳在 ±`ORBIT_PITCH_LIMIT_DEG`。
+    pub pitch_deg: f32,
+    /// 距离倍率（1.0 = 原生取景；越小越近）。
+    pub dist_scale: f32,
+}
+
+impl Default for OrbitCam {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrbitCam {
+    pub fn new() -> Self {
+        OrbitCam {
+            home: V3::ZERO,
+            target: V3::ZERO,
+            radius: 1.0,
+            yaw_deg: 0.0,
+            pitch_deg: ORBIT_DEFAULT_PITCH_DEG,
+            dist_scale: 1.0,
+        }
+    }
+
+    /// 换场景取景：记录 home 并重置到原生视角（模型/报告切换时调用）。
+    pub fn set_frame(&mut self, center: V3, radius: f32) {
+        self.home = center;
+        self.radius = radius.max(1e-4);
+        self.reset();
+    }
+
+    /// 一键重置视角：target/yaw/pitch/dist_scale 全回到原生取景。
+    pub fn reset(&mut self) {
+        self.target = self.home;
+        self.yaw_deg = 0.0;
+        self.pitch_deg = ORBIT_DEFAULT_PITCH_DEG;
+        self.dist_scale = 1.0;
+    }
+
+    /// 当前相机到 target 的距离（世界单位）。
+    pub fn dist(&self) -> f32 {
+        self.radius * ORBIT_BASE_DIST_FACTOR * self.dist_scale
+    }
+
+    /// target → eye 的单位方向（Y 向上球面：yaw 绕 Y，pitch 抬升）。
+    pub fn offset_dir(&self) -> V3 {
+        let y = self.yaw_deg.to_radians();
+        let p = self.pitch_deg.to_radians();
+        V3::new(p.cos() * y.sin(), p.sin(), p.cos() * y.cos())
+    }
+
+    /// 眼睛位置（世界坐标）。
+    pub fn eye(&self) -> V3 {
+        self.target + self.offset_dir() * self.dist()
+    }
+
+    /// 左/右键拖拽：绕 target 轨道旋转。
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw_deg = (self.yaw_deg - dx * 0.35).rem_euclid(360.0);
+        self.pitch_deg =
+            (self.pitch_deg + dy * 0.35).clamp(-ORBIT_PITCH_LIMIT_DEG, ORBIT_PITCH_LIMIT_DEG);
+    }
+
+    /// 滚轮：正数拉近；距离倍率限幅 [ORBIT_MIN_ZOOM, ORBIT_MAX_ZOOM]。
+    pub fn zoom_by(&mut self, scroll_y: f32) {
+        // Bevy 的滚轮单位是「行」：一格 ≈ 1.0 ⇒ 每格约 8% 缩放（trackpad 像素单位由
+        // GUI 先折算成行）。
+        let k = (1.0 - scroll_y * 0.08).clamp(0.5, 2.0);
+        self.dist_scale = (self.dist_scale * k).clamp(ORBIT_MIN_ZOOM, ORBIT_MAX_ZOOM);
+    }
+
+    /// 中键拖拽平移：按相机屏幕平面移动 target，像素换算用当前距离与垂直 FOV。
+    pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
+        let h = viewport_height.max(1.0);
+        let wpp = 2.0 * self.dist() * (ORBIT_FOV_Y_DEG.to_radians() * 0.5).tan() / h;
+        let forward = self.offset_dir() * -1.0;
+        let right = forward.cross(V3::new(0.0, 1.0, 0.0)).normalize();
+        let up = right.cross(forward).normalize();
+        self.target = self.target - right * (dx * wpp) + up * (dy * wpp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +245,71 @@ mod tests {
             c.zoom(-10_000.0);
         }
         assert!(c.dist <= 30_000.0);
+    }
+
+    #[test]
+    fn orbit_cam_pitch_is_clamped() {
+        let mut c = OrbitCam::new();
+        c.set_frame(V3::ZERO, 500.0);
+        for _ in 0..100 {
+            c.orbit(0.0, 1000.0);
+        }
+        assert!((c.pitch_deg - ORBIT_PITCH_LIMIT_DEG).abs() < 1e-4);
+        for _ in 0..200 {
+            c.orbit(0.0, -1000.0);
+        }
+        assert!((c.pitch_deg + ORBIT_PITCH_LIMIT_DEG).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orbit_cam_zoom_has_lower_and_upper_bounds() {
+        let mut c = OrbitCam::new();
+        c.set_frame(V3::ZERO, 100.0);
+        let base = c.dist();
+        for _ in 0..500 {
+            c.zoom_by(10_000.0);
+        }
+        assert!((c.dist_scale - ORBIT_MIN_ZOOM).abs() < 1e-6);
+        assert!((c.dist() - base * ORBIT_MIN_ZOOM).abs() < 1e-3);
+        for _ in 0..500 {
+            c.zoom_by(-10_000.0);
+        }
+        assert!((c.dist_scale - ORBIT_MAX_ZOOM).abs() < 1e-6);
+    }
+
+    #[test]
+    fn orbit_cam_reset_restores_native_view_and_matches_legacy_offset() {
+        let mut c = OrbitCam::new();
+        let center = V3::new(100.0, -50.0, 200.0);
+        c.set_frame(center, 300.0);
+        let eye0 = c.eye();
+        // reset 后的视角等于旧 rgx-gui camera_transform: center + radius*(0, 0.8, 2.4)
+        assert!((eye0.x - center.x).abs() < 1e-2);
+        assert!((eye0.y - (center.y + 240.0)).abs() < 1e-2);
+        assert!((eye0.z - (center.z + 720.0)).abs() < 1e-2);
+        c.orbit(120.0, -45.0);
+        c.zoom_by(300.0);
+        c.pan(20.0, -10.0, 700.0);
+        assert_ne!(c.eye(), eye0);
+        c.reset();
+        assert_eq!(c.target, center);
+        assert_eq!(c.yaw_deg, 0.0);
+        assert!((c.dist_scale - 1.0).abs() < 1e-6);
+        let eye1 = c.eye();
+        assert!((eye1 - eye0).length() < 1e-3);
+    }
+
+    #[test]
+    fn orbit_cam_pan_moves_target_in_view_plane_and_reset_undoes() {
+        let mut c = OrbitCam::new();
+        c.set_frame(V3::new(0.0, 0.0, 100.0), 500.0);
+        let home = c.target;
+        c.pan(100.0, 50.0, 700.0);
+        assert!((c.target - home).length() > 1.0, "pan 必须移动 target");
+        // 平移后 eye 与 target 的距离不变（只平移，不改变朝向/缩放）
+        assert!((c.dist() - (c.eye() - c.target).length()).abs() < 1e-2);
+        c.reset();
+        assert_eq!(c.target, home);
     }
 
     #[test]

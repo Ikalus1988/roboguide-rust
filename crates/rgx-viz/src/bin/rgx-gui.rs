@@ -9,12 +9,16 @@
 //! 构建：`cargo run -p rgx-viz --features workbench --bin rgx-gui -- <path>...`
 //! （workbench feature 显式启用，门禁快层不拉 Bevy）。
 
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use egui::{LayerId, Ui, UiBuilder};
 use rgx_drive::golden::GoldenReport;
-use rgx_viz::studio::{HealthVerdict, QuickModelEntry, Studio, library_dir, scan_library};
+use rgx_viz::studio::{
+    HealthVerdict, OrbitCam, QuickModelEntry, Studio, library_dir, scan_library,
+};
 
 #[derive(Resource)]
 struct Project {
@@ -82,6 +86,10 @@ struct Play {
 struct Framing {
     radius: f32,
 }
+
+/// 3D 轨道相机（鼠标左/右键旋转、中键平移、滚轮缩放、一键重置）。
+#[derive(Resource)]
+struct OrbitRes(OrbitCam);
 
 #[derive(Component)]
 struct CursorMarker;
@@ -192,9 +200,14 @@ fn framing(track: &Track) -> (Vec3, f32) {
     (center, radius)
 }
 
-fn camera_transform(center: Vec3, radius: f32) -> Transform {
-    Transform::from_xyz(center.x, center.y + radius * 0.8, center.z + radius * 2.4)
-        .looking_at(center, Vec3::Y)
+fn orbit_transform(cam: &OrbitCam) -> Transform {
+    let eye = cam.eye();
+    let t = cam.target;
+    Transform::from_xyz(eye.x, eye.y, eye.z).looking_at(Vec3::new(t.x, t.y, t.z), Vec3::Y)
+}
+
+fn studio_v3(p: Vec3) -> rgx_viz::studio::V3 {
+    rgx_viz::studio::V3::new(p.x, p.y, p.z)
 }
 
 /// 游标球 scale（基础球半径 0.25，目标半径 ≈ 取景半径 5%）。
@@ -354,7 +367,9 @@ fn main() {
     let label0 = tracks[track_idx].label.clone();
     let notes = vec![String::new(); n];
     let t0 = freeze_t.unwrap_or_else(|| tracks[track_idx].t_first());
-    let radius0 = framing(&tracks[track_idx]).1;
+    let (center0, radius0) = framing(&tracks[track_idx]);
+    let mut orbit0 = OrbitCam::new();
+    orbit0.set_frame(studio_v3(center0), radius0);
 
     // 先把工作台状态建好（载入失败不阻断窗口：打 WARN、窗口中可再选路径重试）
     let mut studio = Studio::new();
@@ -397,10 +412,14 @@ fn main() {
             speed: 1.0,
         })
         .insert_resource(Framing { radius: radius0 })
+        .insert_resource(OrbitRes(orbit0))
         .insert_resource(StudioRes(studio))
         .add_systems(Startup, setup)
         .add_systems(Update, (animate, draw_track_gizmos))
-        .add_systems(Update, (studio_tick, studio_gizmos, studio_reframe))
+        .add_systems(
+            Update,
+            (studio_tick, studio_gizmos, studio_reframe, camera_controls).chain(),
+        )
         .add_systems(
             EguiPrimaryContextPass,
             (setup_cjk_font, ui_layout, reframe_on_switch).chain(),
@@ -411,6 +430,7 @@ fn main() {
 fn setup(
     mut commands: Commands,
     project: Res<Project>,
+    orbit: Res<OrbitRes>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -421,7 +441,7 @@ fn setup(
     commands.spawn((
         Camera3d::default(),
         bevy::render::view::Tonemapping::Reinhard,
-        camera_transform(center, radius),
+        orbit_transform(&orbit.0),
     ));
     commands.spawn((PointLight::default(), Transform::from_xyz(4.0, 8.0, 4.0)));
     // 游标球基础半径 0.25，随取景半径 scale（固定尺寸会把小轨迹整屏吞掉，实测）
@@ -519,6 +539,8 @@ fn ui_layout(
     mut focus_note: Local<bool>,
     mut quick: Local<QuickScan>,
     mut export_dialog: Local<ExportDialog>,
+    mut orbit: ResMut<OrbitRes>,
+    mut q_cam: Query<&mut Transform, (With<Camera3d>, Without<CursorMarker>)>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     if !quick.done {
@@ -841,6 +863,42 @@ fn ui_layout(
                             ui.label("（没有点位表：先载入轨迹）");
                         }
                     }
+                    if let Some(c) = &st.ls_compat {
+                        let color = if c.loadable {
+                            egui::Color32::from_rgb(90, 200, 120)
+                        } else {
+                            egui::Color32::from_rgb(230, 80, 80)
+                        };
+                        ui.colored_label(
+                            color,
+                            format!(
+                                "rg_loadable = {}（{}）",
+                                c.loadable,
+                                if c.loadable { "绿" } else { "红" }
+                            ),
+                        );
+                        if let Some(err) = &c.error {
+                            ui.colored_label(egui::Color32::from_rgb(230, 80, 80), err.as_str());
+                        }
+                        if !c.codes.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(230, 80, 80),
+                                format!("错因码：{}", c.codes.join(", ")),
+                            );
+                        }
+                        for r in &c.reasons {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(230, 80, 80),
+                                format!("  - {r}"),
+                            );
+                        }
+                        if st.points.as_ref().is_some_and(|p| p.dirty) {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(230, 190, 70),
+                                "点位已改：rg_loadable 结果可能过期",
+                            );
+                        }
+                    }
 
                     ui.separator();
                     ui.label("日志：");
@@ -930,7 +988,17 @@ fn ui_layout(
             ui.label(format!("/ {} ms", track.t_max));
         });
         let track = &project.tracks[project.active];
-        ui.add(egui::Slider::new(&mut play.t, track.t_first()..=track.t_max).text("时间轴 t (ms)"));
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(&mut play.t, track.t_first()..=track.t_max).text("时间轴 t (ms)"),
+            );
+            if ui.button("重置视角").clicked() {
+                orbit.0.reset();
+                for mut tf in &mut q_cam {
+                    *tf = orbit_transform(&orbit.0);
+                }
+            }
+        });
     });
 
     // 底栏：J 读数
@@ -973,6 +1041,7 @@ fn reframe_on_switch(
     mut last: Local<Option<usize>>,
     project: Res<Project>,
     mut frame: ResMut<Framing>,
+    mut orbit: ResMut<OrbitRes>,
     mut q_cam: Query<&mut Transform, (With<Camera3d>, Without<CursorMarker>)>,
     mut q_cursor: Query<&mut Transform, With<CursorMarker>>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
@@ -984,8 +1053,9 @@ fn reframe_on_switch(
     let track = &project.tracks[project.active];
     let (center, radius) = framing(track);
     frame.radius = radius;
+    orbit.0.set_frame(studio_v3(center), radius);
     for mut tf in &mut q_cam {
-        *tf = camera_transform(center, radius);
+        *tf = orbit_transform(&orbit.0);
     }
     for mut tf in &mut q_cursor {
         tf.scale = Vec3::splat(cursor_scale(radius));
@@ -1048,6 +1118,7 @@ fn studio_reframe(
     mut last: Local<Option<u64>>,
     studio: Res<StudioRes>,
     mut frame: ResMut<Framing>,
+    mut orbit: ResMut<OrbitRes>,
     mut q_cam: Query<&mut Transform, (With<Camera3d>, Without<CursorMarker>)>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
 ) {
@@ -1080,8 +1151,53 @@ fn studio_reframe(
     );
     let radius = (d.length() * 0.5 * FRAMING_MARGIN).max(1.0);
     frame.radius = radius;
+    orbit.0.set_frame(studio_v3(center), radius);
     for mut tf in &mut q_cam {
-        *tf = camera_transform(center, radius);
+        *tf = orbit_transform(&orbit.0);
+    }
+}
+
+/// 3D 相机鼠标交互：左/右键轨道旋转、中键平移、滚轮缩放；
+/// 只在 egui **不需要指针输入**（`!wants_pointer_input()`）时响应，
+/// 拖左侧关节滑杆 / 面板控件时不会带偏视角。
+fn camera_controls(
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    egui_wants: Res<EguiWantsInput>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut orbit: ResMut<OrbitRes>,
+    mut q_cam: Query<&mut Transform, (With<Camera3d>, Without<CursorMarker>)>,
+) {
+    if egui_wants.wants_pointer_input() {
+        return;
+    }
+    let height = windows
+        .single()
+        .map(|w| w.resolution.height())
+        .unwrap_or(700.0);
+    let mut changed = false;
+    if motion.delta != Vec2::ZERO {
+        if mouse_buttons.pressed(MouseButton::Left) || mouse_buttons.pressed(MouseButton::Right) {
+            orbit.0.orbit(motion.delta.x, motion.delta.y);
+            changed = true;
+        } else if mouse_buttons.pressed(MouseButton::Middle) {
+            orbit.0.pan(motion.delta.x, motion.delta.y, height);
+            changed = true;
+        }
+    }
+    if scroll.delta.y != 0.0 {
+        let sy = match scroll.unit {
+            MouseScrollUnit::Line => scroll.delta.y,
+            MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
+        };
+        orbit.0.zoom_by(sy);
+        changed = true;
+    }
+    if changed {
+        for mut tf in &mut q_cam {
+            *tf = orbit_transform(&orbit.0);
+        }
     }
 }
 
