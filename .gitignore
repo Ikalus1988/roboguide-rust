@@ -15,6 +15,11 @@ golden/
 *.wcp
 *.frw
 
+# 例外：畸形输入合成夹具（tests/fixtures/malformed/ 下手造字节，非产线样本）
+# 不豁免：*.tp / *.sv 曾在 #80 把 09–25 共 17 份夹具静默挡在提交外（#83）。
+!tests/fixtures/malformed/*.tp
+!tests/fixtures/malformed/*.sv
+
 __pycache__/
 # FANUC 机器人定义/实体（ROBOGUIDE Robot Library，真源在安装目录，永不入库）
 *-3d.def

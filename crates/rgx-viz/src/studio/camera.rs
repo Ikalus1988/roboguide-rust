@@ -59,7 +59,7 @@ impl Camera {
 
     /// 观察 × 投影（列向量约定：先观察，再投影）。
     pub fn view_proj(&self, aspect: f32) -> M4 {
-        // 重要顺序：核心统为 `p' = M·p`来，先 view 后 proj 必须合成 `proj·view`，冒后 proj 会把解析直排顺宊光的选掩权光频遍。
+        // 列向量约定 `p' = M·p`：必须先 view 再 proj，合成 `proj·view`；反序会让投影/观察顺序颠倒。
         self.proj(aspect) * self.view()
     }
 
