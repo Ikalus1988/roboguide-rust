@@ -48,6 +48,10 @@ rgx selfcheck <program.ls|moves.json> --model <M> --robot-mesh <rig.json> \
 
 - `mesh.file` 相对 rig.json 所在目录（STL/OBJ，见 `rgx-geom::import` 的判据）。
 - `mesh.triangle_soup` 直接给三角形（合成夹具/快速试）。
+- **单位约定**：网格按**毫米**口径。ROS/URDF/ROS-Industrial 的 STL/URDF 惯例是**米**，
+  `rgx-gui` 的 STL/OBJ 导入与 rig.json 载入会做单位启发式：仅当包围盒最长边 **< 5
+  （mm 口径）** 判疑似米制并自动 ×1000，同时在面板日志给出一条说明 note；正常 mm
+  网格零改动。CLI 的 `rig.json` 路径仍按原样读取（需要换算时用 `local.scale`）。
 - `local` 支持三种（按 `T · R · S` 复合：先缩放、再翻轴系、最后偏移）：
 
   | 字段 | 含义 |

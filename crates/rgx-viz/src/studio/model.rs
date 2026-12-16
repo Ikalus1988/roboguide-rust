@@ -105,7 +105,12 @@ impl StudioModel {
     /// `{"links":[{"link_index":N,"mesh":{"triangle_soup":[[[x,y,z],…],…]}}]}`。
     ///
     /// 这个格式就是仓内夹具 `tests/fixtures/rig_synth_*.json` 的格式（不另造一套）。
-    pub fn load_rig_json(&mut self, path: &Path) -> Result<usize, String> {
+    ///
+    /// **单位**：逐节走 [`rgx_geom::normalize_suspected_metre`] 启发式（仅包围盒
+    /// 最长边 < 5 mm 判疑似米制并 ×1000，正常 mm 网格零改动）；每节换算说明随
+    /// 返回值第二项带出，调用方必须让用户看见。
+    /// 返回 `(应用节数, 单位换算说明列表)`。
+    pub fn load_rig_json(&mut self, path: &Path) -> Result<(usize, Vec<String>), String> {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("读不到 {}: {e}", path.display()))?;
         let doc: serde_json::Value = serde_json::from_str(&text)
@@ -116,6 +121,7 @@ impl StudioModel {
             .ok_or_else(|| format!("{} 缺 'links' 数组", path.display()))?;
         let mut applied = 0usize;
         let mut skipped = 0usize;
+        let mut unit_notes: Vec<String> = Vec::new();
         for item in list {
             let link_index = item
                 .get("link_index")
@@ -127,6 +133,18 @@ impl StudioModel {
                 .ok_or_else(|| format!("{}: links[{link_index}] 缺 'mesh'", path.display()))?;
             let (mesh, dropped) = soup_to_mesh(mesh_obj)?;
             skipped += dropped;
+            let (mesh, converted_extent) =
+                rgx_geom::normalize_suspected_metre(mesh).map_err(|e| {
+                    format!(
+                        "{}: links[{link_index}] 单位换算后网格非法：{e}",
+                        path.display()
+                    )
+                })?;
+            if let Some(extent) = converted_extent {
+                unit_notes.push(format!(
+                    "第 {link_index} 节：检测到疑似米制网格（包围盒最长边 {extent} < 5，mm 口径），已 ×1000 转毫米"
+                ));
+            }
             self.set_link_mesh(link_index, mesh)?;
             applied += 1;
         }
@@ -137,21 +155,32 @@ impl StudioModel {
             self.notes
                 .push(format!("rig JSON 里丢弃了 {skipped} 个零面积三角形"));
         }
-        Ok(applied)
+        for n in &unit_notes {
+            self.notes.push(n.clone());
+        }
+        Ok((applied, unit_notes))
     }
 }
 
-/// 导入 STL / OBJ（`rgx-geom` 的导入器；单位不换算 —— 导出件就当 mm 用）。
+/// 导入 STL / OBJ（mm 约定；疑似米制的网格按 `rgx-geom` 启发式 ×1000 并给出说明）。
 ///
-/// 返回 `(网格, 被丢掉的退化三角形数)`：丢弃数量必须让调用方看见。
-pub fn import_mesh(path: &Path) -> Result<(TriMesh, usize), String> {
+/// - 单位启发式：仅当包围盒最长边 < 5（mm 口径）判疑似米制并 ×1000；正常 mm 网格
+///   零改动（ROS/URDF/ROS-Industrial STL 顶点惯例是米，而本仓几何约定是毫米）。
+/// - 返回 `(网格, 被丢掉的退化三角形数, 单位换算说明)`：丢弃数量必须让调用方看见；
+///   换算说明非空时调用方也必须让用户看见。
+pub fn import_mesh(path: &Path) -> Result<(TriMesh, usize, Option<String>), String> {
     let opts = ImportOptions {
         weld_tolerance: Some(1e-6),
         drop_degenerate: true,
     };
     let imported =
         import_path(path, &opts).map_err(|e| format!("{} 导入失败：{e}", path.display()))?;
-    Ok((imported.mesh, imported.dropped_degenerate))
+    let (mesh, converted_extent) = rgx_geom::normalize_suspected_metre(imported.mesh)
+        .map_err(|e| format!("{} 单位换算后网格非法：{e}", path.display()))?;
+    let unit_note = converted_extent.map(|extent| {
+        format!("检测到疑似米制网格（包围盒最长边 {extent} < 5，mm 口径），已 ×1000 转毫米")
+    });
+    Ok((mesh, imported.dropped_degenerate, unit_note))
 }
 
 /// `{"triangle_soup":[[[x,y,z],[x,y,z],[x,y,z]], …]}` → `TriMesh`。
@@ -366,10 +395,14 @@ mod tests {
     fn rig_json_overrides_one_link_and_rejects_bad_index() {
         let mut m = StudioModel::from_def(&fixtures().join("synth6-3d.def")).unwrap();
         let before = m.mesh_triangle_count(1);
-        let applied = m
+        let (applied, unit_notes) = m
             .load_rig_json(&fixtures().join("rig_synth_clear.json"))
             .expect("rig 夹具必须能读");
         assert!(applied >= 2, "夹具里有两节网格，实得 {applied}");
+        assert!(
+            unit_notes.is_empty(),
+            "40mm 网格是正常毫米制，不该触发换算：{unit_notes:?}"
+        );
         assert_eq!(
             m.mesh_triangle_count(1),
             12,
@@ -380,5 +413,71 @@ mod tests {
             m.set_link_mesh(999, tetra_mesh([0.0, 0.0, 10.0])).is_err(),
             "不存在的节必须报错"
         );
+    }
+
+    fn temp_file(name: &str, content: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("rgx-issue89-{}-{name}", std::process::id()));
+        std::fs::write(&p, content).expect("write temp test file");
+        p
+    }
+
+    fn ascii_stl_triangle(extent: f64) -> String {
+        format!(
+            "solid synth\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex {extent} 0 0\n  vertex 0 {extent} 0\n endloop\nendfacet\nendsolid synth\n"
+        )
+    }
+
+    #[test]
+    fn import_mesh_scales_suspected_metre_stl_and_keeps_mm_untouched() {
+        let m_path = temp_file("metre.stl", &ascii_stl_triangle(0.4));
+        let mm_path = temp_file("mm.stl", &ascii_stl_triangle(400.0));
+        let (m_mesh, m_dropped, m_note) = import_mesh(&m_path).expect("metre stl");
+        let (mm_mesh, mm_dropped, mm_note) = import_mesh(&mm_path).expect("mm stl");
+        let _ = std::fs::remove_file(&m_path);
+        let _ = std::fs::remove_file(&mm_path);
+        assert_eq!(m_dropped, 0);
+        assert_eq!(mm_dropped, 0);
+        let m_extent = rgx_geom::mesh_bbox_max_extent(&m_mesh);
+        assert!(
+            (m_extent - 400.0).abs() < 1e-6,
+            "0.4m must become 400mm: {m_extent}"
+        );
+        let note = m_note.expect("metre STL must emit unit note");
+        assert!(
+            note.contains("疑似米制") && note.contains("×1000"),
+            "{note}"
+        );
+        let mm_extent = rgx_geom::mesh_bbox_max_extent(&mm_mesh);
+        assert!((mm_extent - 400.0).abs() < 1e-6);
+        assert!(
+            mm_note.is_none(),
+            "mm STL must not be converted: {mm_note:?}"
+        );
+    }
+
+    #[test]
+    fn load_rig_json_scales_only_suspected_metre_links_and_reports_note() {
+        let mut m = StudioModel::from_def(&fixtures().join("synth6-3d.def")).unwrap();
+        let metre_soup = r#"{"links":[
+            {"link_index":1,"mesh":{"triangle_soup":[[[0,0,0],[0.4,0,0],[0,0.5,0]]]}},
+            {"link_index":2,"mesh":{"triangle_soup":[[[0,0,0],[40,0,0],[0,60,0]]]}}
+        ]}"#;
+        let p = temp_file("rig_mixed.json", metre_soup);
+        let (applied, notes) = m.load_rig_json(&p).expect("mixed rig");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(applied, 2);
+        assert_eq!(
+            notes.len(),
+            1,
+            "only metre link should report a note: {notes:?}"
+        );
+        assert!(
+            notes[0].contains("第 1 节") && notes[0].contains("×1000"),
+            "{notes:?}"
+        );
+        let l1 = m.links.iter().find(|l| l.link_index == 1).unwrap();
+        let l2 = m.links.iter().find(|l| l.link_index == 2).unwrap();
+        assert!((rgx_geom::mesh_bbox_max_extent(&l1.mesh) - 500.0).abs() < 1e-6);
+        assert!((rgx_geom::mesh_bbox_max_extent(&l2.mesh) - 60.0).abs() < 1e-6);
     }
 }
