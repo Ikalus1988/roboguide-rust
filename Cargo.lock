@@ -12346,6 +12346,9 @@ dependencies = [
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]
@@ -12361,7 +12364,7 @@ dependencies = [
 
 [[package]]
 name = "rgx-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rgx-drive",
  "rgx-fmt",
@@ -12372,7 +12375,7 @@ dependencies = [
 
 [[package]]
 name = "rgx-drive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -12380,29 +12383,30 @@ dependencies = [
 
 [[package]]
 name = "rgx-fmt"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "rgx-geom"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "parry3d",
 ]
 
 [[package]]
 name = "rgx-kin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rgx-viz"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bevy",
  "bevy_egui",
  "rerun",
+ "rfd",
  "rgx-drive",
  "rgx-geom",
  "rgx-kin",
