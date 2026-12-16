@@ -61,7 +61,7 @@ impl Evidence {
     }
 }
 
-/// 一条样本的构型信��。
+/// 一条样本的构型信息。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub id: String,

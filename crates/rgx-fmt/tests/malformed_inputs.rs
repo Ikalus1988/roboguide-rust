@@ -49,6 +49,38 @@ fn thirty_two_malformed_fixtures_exist() {
     );
 }
 
+/// 防漏交：`git ls-files` 必须正好 32 份（checkout 内文件齐全但被 .gitignore
+/// 挡在提交外 = 别机/CI 必红；#83 实测 15/32）。断言名单与磁盘 32 份逐名一致。
+#[test]
+fn git_tracks_all_32_malformed_fixtures() {
+    let out = std::process::Command::new("git")
+        .current_dir(malformed_dir().join("../../.."))
+        .args(["ls-files", "--", "tests/fixtures/malformed"])
+        .output()
+        .expect("run git ls-files");
+    assert!(
+        out.status.success(),
+        "git ls-files 失败（需要 git checkout）: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut tracked: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| l.rsplit('/').next().map(str::to_string))
+        .collect();
+    tracked.sort();
+    let mut disk: Vec<String> = fixtures().into_iter().map(|(n, _)| n).collect();
+    disk.sort();
+    assert_eq!(
+        tracked.len(),
+        32,
+        "git ls-files 只跟踪了 {}/32 份畸形夹具（#83：.tp/.sv 被 .gitignore 挡住？）: {:?}",
+        tracked.len(),
+        tracked
+    );
+    assert_eq!(tracked, disk, "git 跟踪名单与磁盘夹具名单不一致");
+}
+
 #[test]
 fn all_malformed_inputs_never_panic_any_parser() {
     for (name, bytes) in fixtures() {
