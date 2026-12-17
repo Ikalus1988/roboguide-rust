@@ -7,14 +7,16 @@
 ## 1. 命令
 
 ```
-rgx check <program.ls|moves.json> --model <label|def>
+rgx check <program.ls|moves.json|dir|files...> --model <label|def>
         [--robot-mesh <rig.json>]        # 连杆网格 ↔ 关节绑定（本体自碰撞）
         [--obstacle <mesh.json|stl|obj>]  # 工位障碍物网格（刀尖碰撞）
         [--tcp-radius mm] [--gap mm] [--dt ms]
-        [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--json]
+        [--check-adjacent] [--limits-file <json>] [--assume-seconds d]
+        [--pr-table <file>] [--frames <file>]
+        [--jobs <N|auto>] [--json]
 ```
 
-三个检查项各自对应一条老命令，`check` 只是把它们并到一页：
+三个检查项各自对应一条老命令，`check` 只是把它们并到一页；单文件/目录批量两种输入见 §2.1：
 
 | 检查项 | 缺什么输入 | 老命令 |
 |---|---|---|
@@ -33,6 +35,17 @@ rgx check <program.ls|moves.json> --model <label|def>
 
 **没查 ≠ 查过了没事**：缺输入的检查项标 `SKIPPED`，整体结论最多 `INCOMPLETE`，
 不会因为「没撞」就报 PASS。这是本命令与「跑一次看有没有报错」的根本区别。
+
+### 2.1 批量入口（PR #100，schema `rgx/check-batch/v0.1`）
+
+- **单文件兼容门**：恰好一个非目录路径仍走旧单文件入口（报告结构与退出码 0/1/2/3 不变，与 `rgx mcp check_program` 同源）。
+- **批量形态**：目录或 `files...` 走批量入口，递归发现目录内 `.ls` / `moves.json`（非候选/大写扩展名按候选规则处理并去重），按规范化路径字典序固定索引与输出顺序。
+- **共享选项/资源预检**：模型、PR 表（`--pr-table`）、帧表（`--frames`）、限位文件、rig、障碍+BVH、`--dt` / `--assume-seconds` 在启动 worker 前预校验并只加载一次；共享选项错误沿用单文件契约 **exit 2 且无 stdout**，不再被逐文件吞成 `ERROR`。
+- **逐文件错误隔离**：单份程序读/解析失败只把该条记为 `ERROR`（`report: null` + `error` 文本），不 panic、不中断整批；全部 `ERROR` 的批次汇总结论为 `FAIL`、退出码 1。
+- **并发**：`--jobs N|auto`（默认 auto）只控制外层 worker；内层可达检查按 `max_threads=1` 串行（避免嵌套线程爆炸），`--jobs 1` 真单线程；结果按 `program` 排序且 JSON 不含并发度/耗时字段，故 `--jobs 1` 与 `--jobs auto` 输出逐字节一致。
+- **汇总退出码优先级**：`FAIL`（含 `ERROR`）→ `1` > `INCOMPLETE` → `3` > `PASS` → `0`；`INCOMPLETE` 绝不计入 `pass_count`；无匹配/用法或共享输入错 → `2`。
+- **JSON schema**：`schema: "rgx/check-batch/v0.1"`；顶层含 `model` / `dt_ms` / `verdict` / `exit_code` / `summary{total,pass_count,incomplete_count,fail_count,error_count}` / `notes` / `results[]`；每条 `results[]` 含 `program` / `verdict` / `exit_code` / `error` / `failed_sections` / `skipped_sections` / `report`（成功条目的 `report` 与单文件报告同一契约；路径字段统一 `/`）。
+- **输入扩展**：`--pr-table <file>` 支持 `.va` 文本或 JSON（让 `J PR[n]` 可解算）；`--frames <file>` 应用用户/工具帧表（非零 `UF/UT` 才生效）；未提供时沿用原有 note/跳过口径。
 
 ## 3. 判定细则
 
@@ -73,8 +86,13 @@ cargo run -p rgx-cli -- check tests/fixtures/program_synth.ls \
 cargo run -p rgx-cli -- check tests/fixtures/program_synth.ls \
   --model tests/fixtures/synth6-3d.def
 
-# 门禁（退出码断言 + 与 plan 的碰撞数对拍）
+# 目录/多文件批量（确定性 JSON；--jobs 1 与 auto 逐字节一致）
+cargo run -p rgx-cli -- check <dir|files...> --model <label|def> \
+  --robot-mesh <rig.json> --obstacle <mesh.json> --jobs auto --json
+
+# 门禁（退出码断言 + 与 plan 的碰撞数对拍 + 批量入口）
 cargo test -p rgx-cli --test check_cli
+cargo test -p rgx-cli --test check_batch_cli
 ```
 
 ## 6. 已知边界

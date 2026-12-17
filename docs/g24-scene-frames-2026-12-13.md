@@ -129,7 +129,7 @@ merged frames=7 filled=6 overlap_checked=30 worst_delta=0.000000000 tol=0.000001
 ## 五、复跑命令（本机，WSL 里跑 Rust）
 
 ```bash
-# 仓内合成夹具（CI 也在跑这条）
+# 仓内合成夹具（本地一键门可复跑；GitHub Actions CI 已按 #95 移除）
 bash scripts/g24_scene_gate.sh --selftest
 
 # 真实工位（数据在数据区，不入库）
@@ -168,11 +168,11 @@ bash scripts/g24_scene_gate.sh \
 | 产品 | `crates/rgx-geom/src/gltf.rs` | 新增 `import_gltf_nodes_path/bytes`：**只读节点层级**（没网格的场景不再被 `Empty` 判死） |
 | 产品 | `crates/rgx-cli/src/scene.rs` | 自研场景 → 帧表（`UF:` 命名、层级合成、刚体校验、FANUC 口径） |
 | 产品 | `crates/rgx-cli/src/g24.rs` | 判定器（Rust）+ 两层合并器；三态结论 |
-| 夹具 | `tests/fixtures/g24/scene_synthetic.gltf`、`rg_frames_synthetic.json` | 合成场景与 RG 侧参考（CI 可跑） |
+| 夹具 | `tests/fixtures/g24/scene_synthetic.gltf`、`rg_frames_synthetic.json` | 合成场景与 RG 侧参考（离线可跑） |
 | 判据 | `crates/rgx-cli/tests/scene_cli.rs` | 层级合成 / 口径 / 门内 PASS / 超门 FAIL / 半值 INCOMPLETE |
 | 判据 | `scripts/g24_scene_gate.sh` | 一键门（两套实现对拍 + 负控） |
 | 判据 | `scripts/g24_interop.py` | 三态结论 + 口径区分力用例（32.710931°，与 Rust 侧同数） |
-| CI | `.github/workflows/ci.yml` | 新增「G2.4 scene frame table gate」job（合成夹具，自足） |
+| 判据 | `scripts/g24_scene_gate.sh` | 合成夹具自测 `--selftest`（GitHub Actions CI 已按 #95 移除） |
 
 **数据政策**：真实工位坐标、`.frw`、控制器读数一律留在 `D:\roboguide-rust-data\`；
 入库的只有**合成夹具**与工具代码。
