@@ -307,18 +307,42 @@ fn joint_distance_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
         .sqrt()
 }
 
-/// 单次 TCP 实时检查（不修改任何状态）。
+/// Studio 模型装载期缓存的 `PreparedModel`（借用 `Box<RobotModel>` 的稳定堆地址）。
 ///
-/// `current_joints` 作为最近邻选支的种子；`obstacle` 为 `None` 时碰撞项
-/// 是 `MissingModel`（黄灯 INCOMPLETE），绝不当成 PASS。
-pub fn evaluate_live_ik(
-    model: &RobotModel,
-    obstacle: Option<&ObstacleModel>,
-    target: &Pose,
-    current_joints: [f64; 6],
-    options: &LiveIkOptions,
-) -> Result<LiveIkReport, String> {
-    let started = Instant::now();
+/// 字段声明顺序即析构顺序：`prepared` 先于 `model` 析构，保证借用引用不悬空。
+/// 模型 clone 一份专供快 IK 使用（热路径 20 帧拖拽复用同一份预编译链）。
+pub struct LivePreparedModel {
+    prepared: PreparedModel<'static>,
+    model: Box<RobotModel>,
+}
+
+impl LivePreparedModel {
+    /// 从 Studio 模型构造一次预编译链（只调用一次 `PreparedModel::new`）。
+    pub fn new(model: &RobotModel) -> LivePreparedModel {
+        let model = Box::new(model.clone());
+        let borrowed: &RobotModel = &model;
+        let prepared = PreparedModel::new(borrowed);
+        // SAFETY: `model` lives in a `Box`, so its heap address never changes while
+        // `LivePreparedModel` is alive (even if the struct itself moves). `prepared`
+        // is declared before `model` so it is dropped first; it never outlives the
+        // borrowed model.
+        let prepared =
+            unsafe { std::mem::transmute::<PreparedModel<'_>, PreparedModel<'static>>(prepared) };
+        LivePreparedModel { prepared, model }
+    }
+
+    /// 缓存对应的模型（与 `prepared()` 同一份）。
+    pub fn model(&self) -> &RobotModel {
+        &self.model
+    }
+
+    /// 预编译链（热路径直接复用，不再调用 `PreparedModel::new`）。
+    pub fn prepared(&self) -> &PreparedModel<'_> {
+        &self.prepared
+    }
+}
+
+fn validate_live_inputs(model: &RobotModel, target: &Pose) -> Result<(), String> {
     if model.joint_count() != 6 {
         return Err(format!(
             "快 IK 实时反馈只支持 6 轴模型（该模型 {} 轴）",
@@ -331,8 +355,40 @@ pub fn evaluate_live_ik(
     {
         return Err(format!("目标位姿必须是有限值：{target:?}"));
     }
+    Ok(())
+}
 
+/// 单次 TCP 实时检查（不修改任何状态）。
+///
+/// `current_joints` 作为最近邻选支的种子；`obstacle` 为 `None` 时碰撞项
+/// 是 `MissingModel`（黄灯 INCOMPLETE），绝不当成 PASS。
+///
+/// 本入口兼容旧调用：每次调用构造一次 `PreparedModel`。Studio 热路径用
+/// [`LivePreparedModel`] + [`evaluate_live_ik_with_prepared`] 在装载模型时缓存一次。
+pub fn evaluate_live_ik(
+    model: &RobotModel,
+    obstacle: Option<&ObstacleModel>,
+    target: &Pose,
+    current_joints: [f64; 6],
+    options: &LiveIkOptions,
+) -> Result<LiveIkReport, String> {
+    validate_live_inputs(model, target)?;
     let prepared = PreparedModel::new(model);
+    evaluate_live_ik_with_prepared(model, &prepared, obstacle, target, current_joints, options)
+}
+
+/// 与 [`evaluate_live_ik`] 同判据，但复用调用方预构造的 [`PreparedModel`]
+/// （Studio 模型装载期缓存 ⇒ 连续拖拽 0 次 `PreparedModel::new`）。
+pub fn evaluate_live_ik_with_prepared(
+    model: &RobotModel,
+    prepared: &PreparedModel<'_>,
+    obstacle: Option<&ObstacleModel>,
+    target: &Pose,
+    current_joints: [f64; 6],
+    options: &LiveIkOptions,
+) -> Result<LiveIkReport, String> {
+    let started = Instant::now();
+    validate_live_inputs(model, target)?;
     let outer_radius_mm = prepared.outer_radius_mm();
     let ik_options = IkOptions {
         limits: options.limits,
@@ -373,7 +429,7 @@ pub fn evaluate_live_ik(
         });
     }
 
-    let solved = ik::solve_early_with_prepared(model, &prepared, target, &ik_options, 1, &|_| true);
+    let solved = ik::solve_early_with_prepared(model, prepared, target, &ik_options, 1, &|_| true);
     let (sol, mut notes) = match solved {
         Ok(mut sols) => {
             // 若早停前拿到多个（理论上 1 个），仍按距当前关节角的关节空间距离就近选。

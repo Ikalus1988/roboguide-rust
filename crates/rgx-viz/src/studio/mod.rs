@@ -63,7 +63,8 @@ pub use edit::{
 };
 pub use health::{HealthReport, HealthSection, HealthVerdict};
 pub use ik_live::{
-    CollisionState, LiveIkOptions, LiveIkReport, LiveIkVerdict, ObstacleModel, evaluate_live_ik,
+    CollisionState, LiveIkOptions, LiveIkReport, LiveIkVerdict, LivePreparedModel, ObstacleModel,
+    evaluate_live_ik, evaluate_live_ik_with_prepared,
 };
 pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};

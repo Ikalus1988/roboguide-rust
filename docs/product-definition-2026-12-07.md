@@ -16,7 +16,7 @@
 
 ## 一、ROBOGUIDE（RGCore）到底是干什么的？（先把「被替代对象」说透）
 
-**一句人话**：ROBOGUIDE 是 FANUC 官方的**工业机器人离线编程与仿真桌面软件**（Windows 程序，[roboguide-mcp/README.md](file:///C:/Users/Eric%20Jia/roboguide-mcp/README.md#L18)），平时工程师靠它不用碰真机器人，在电脑上建虚拟车间、写/改程序、检查会不会撞、算大概节拍，最后把程序下发给产线真机。
+**一句人话**：ROBOGUIDE 是 FANUC 官方的**工业机器人离线编程与仿真桌面软件**（Windows 程序，[roboguide-mcp/README.md](https://github.com/Ikalus1988/roboguide-mcp/blob/main/README.md#L18)），平时工程师靠它不用碰真机器人，在电脑上建虚拟车间、写/改程序、检查会不会撞、算大概节拍，最后把程序下发给产线真机。
 
 ### 1.1 ROBOGUIDE 实际上包含 6 块能力
 
@@ -36,9 +36,9 @@
   - 人类用户**不能也不该**被逼着只靠自然语言跟 Agent 盲聊来改机器人程序；
   - 新软件**必须给人类一个看得见、打得开的界面**：能打开备份或 `.LS` 程序、像编辑器一样查看/修改点位与指令、点按钮做体检与碰撞检查、直观看到 3D 轨迹；
   - **自然语言（Agent）是副驾驶，不是唯一驾驶舱**——人既可以自己点界面改，也可以让 Agent 在旁边帮忙起草程序、批量修改、跑校验，然后人直接在界面里复核结果。
-- **仓内已有边界事实**（[docs/architecture-decisions.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L6-L21) ADR-001）：
+- **仓内已有边界事实**（[docs/architecture-decisions.md](../docs/architecture-decisions.md#L6-L21) ADR-001）：
   - `rgx`（本仓 Rust）负责**离线、确定性、毫秒级**的计算引擎（解析 `.ls/.tp/.sv`、生成 `.ls`、FK/IK 运动学、碰撞检测、轨迹采样、差分对拍、节拍估算）；
-  - `roboguide-mcp`（邻仓 Python，实查已有 5 条通道、57 个 MCP 工具、329+ 提交，[roboguide-mcp/docs/prd.md](file:///C:/Users/Eric%20Jia/roboguide-mcp/docs/prd.md#L3-L48)）负责**与本机 ROBOGUIDE 虚拟控制器通信**（真跑程序、编译/灌入、读 `$PR`/帧表/报警、采 125 Hz 伺服与 Profiler 遥测）。
+  - `roboguide-mcp`（邻仓 Python，实查已有 5 条通道、57 个 MCP 工具、329+ 提交，[roboguide-mcp/docs/prd.md](https://github.com/Ikalus1988/roboguide-mcp/blob/main/docs/prd.md#L3-L48)）负责**与本机 ROBOGUIDE 虚拟控制器通信**（真跑程序、编译/灌入、读 `$PR`/帧表/报警、采 125 Hz 伺服与 Profiler 遥测）。
 
 ---
 
@@ -59,7 +59,7 @@
 ### 2.2 与现有 ADR-002 的核对（是否仍成立、要不要修订）
 
 - **结论**：ADR-002 的**内核纪律成立**（人类界面、CLI、MCP **必须共享同一套 Rust 纯函数内核**，禁止写两套解析/计算逻辑），但**定位表述必须修订**。
-- **为什么必须修订**：原 [ADR-002](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L23-L38) 标题写「`rgx mcp` 是一等公民入口」，在本会话执行中直接导致团队把「扩充 MCP 工具」当成了产品主体、而把人类软件实体边缘化。
+- **为什么必须修订**：原 [ADR-002](../docs/architecture-decisions.md#L23-L38) 标题写「`rgx mcp` 是一等公民入口」，在本会话执行中直接导致团队把「扩充 MCP 工具」当成了产品主体、而把人类软件实体边缘化。
 - **修订建议**：改为 **「Rust 内核为唯一真源；桌面软件界面是人类的主实体，CLI/MCP 是 Agent 与脚本的同源接口——无实体的接口不构成完整产品交付」**。
 
 ### 2.3 正面回答「软件界面怎么做？」（Q1 已拍板 = C：纯 Rust 原生窗口 + ALSA 订正）
@@ -74,14 +74,14 @@
 
 | 子路线 | 技术栈 | 优势 | 已知代价 / 短板 | 决策状态 |
 |---|---|---|---|---|
-| **C1（首站）** | **`egui 0.36.2` / `eframe 0.37.0` + `wgpu 30.0.2`** | 依赖已在本机依赖树里；**零音频税**；**零 Bevy 大版本升级税**；编译与包体显著轻于 Bevy | 3D 场景管线需自建；egui 的 Windows 中文 IME 是已知短板（见 [p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md) §六） | **Lead 裁定：先走 C1**（依赖已在树里、零音频税、无 Bevy 升级税） |
-| **C2（备选）** | **`Bevy 0.20.1`（`default-features = false`，关掉 `audio`）** | 3D 渲染与场景管线上限最高（大场景高帧率） | 每次大版本升级代价 **2–4 人周**（见 [p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md) §六） | **备选**：仅当 C1 后续 3D 场景管线代价过高时再评估切入 C2 |
+| **C1（首站）** | **`egui 0.36.2` / `eframe 0.37.0` + `wgpu 30.0.2`** | 依赖已在本机依赖树里；**零音频税**；**零 Bevy 大版本升级税**；编译与包体显著轻于 Bevy | 3D 场景管线需自建；egui 的 Windows 中文 IME 是已知短板（见 [p2-workbench-charter.md](../docs/p2-workbench-charter.md) §六） | **Lead 裁定：先走 C1**（依赖已在树里、零音频税、无 Bevy 升级税） |
+| **C2（备选）** | **`Bevy 0.20.1`（`default-features = false`，关掉 `audio`）** | 3D 渲染与场景管线上限最高（大场景高帧率） | 每次大版本升级代价 **2–4 人周**（见 [p2-workbench-charter.md](../docs/p2-workbench-charter.md) §六） | **备选**：仅当 C1 后续 3D 场景管线代价过高时再评估切入 C2 |
 
 *(原候选 A Tauri、B 单文件内嵌本地 Web 未选用；D 纯 CLI+`.rrd`+MCP 已被用户否决。深度时序回放仍可一键导出 `.rrd` 借用 `rgx-replay` / Rerun Viewer，13.45s 已编通。)*
 
 #### ⚠ 与现有 ADR-003 的关系（由「直接封死」改为「需修订措辞」）
 
-1. **仓内历史打架**：[docs/p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)（11-24）立项了纯 Rust 桌面工作台，而 2 天后的 [ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)（11-26）把 `rgx-viz` 冻结为只读预览并禁做表单/IME/报表。
+1. **仓内历史打架**：[docs/p2-workbench-charter.md](../docs/p2-workbench-charter.md)（11-24）立项了纯 Rust 桌面工作台，而 2 天后的 [ADR-003](../docs/architecture-decisions.md#L40-L54)（11-26）把 `rgx-viz` 冻结为只读预览并禁做表单/IME/报表。
 2. **ADR-003 修订口径（需修订措辞）**：
    - **放开**：允许**纯 Rust 原生桌面窗口作为人类主实体**（承载工程浏览、`.LS` 查看/编辑、体检/碰撞报告与 3D 预览，先走 C1 `egui/eframe`）；
    - **继续禁止**：继续禁止在纯 Rust 里**手搓中文 IME**（正视 egui 历史短板，不在 Rust 里造输入法轮子）与**禁止再开报表工作站**。
@@ -126,7 +126,7 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 | **6. 备份管理与漂移审计** | **🟡 暂不重复造轮子（复用 checker / `roboguide-mcp`）** | 按 `repo-boundaries.md` 归 `ai-robot-backup-checker`（管理型 UI）与 `roboguide-mcp` | 邻仓已成熟 |
 | **7. 控制器编译（`.ls → .tp/.pc`）与可执行运行** | **🔗 暂借 RG（经 `roboguide-mcp`）** | 送入虚拟控制器 `COPY`/`LOAD` 编译并在 `PRGSTATE.DG` 验真动（注：F90③ 实证只有原生 `.TP` 能跑运动） | 邻仓已打通通道（本机需装 RG） |
 | **8. 备份建虚拟工位 / 示教器 TP 屏 / 模拟 DI 信号 / 录屏** | **🔗 暂借 RG（经 `roboguide-mcp`）** | 仅在装有 ROBOGUIDE 的 Windows 机上作为可选「在线联动」能力调用；离线机明确置灰不可用 | 邻仓部分可用（缺镜像样本/SNPX 未验/无录屏） |
-| **9. 真机直连控制与安全配置（DCS/Mastering）** | **⛔ 暂不碰** | 安全红线：不做 DCS/Mastering 写、不绕过授权、无物理安全护栏不直控真机 | 明确红线（[roboguide-mcp/README.md](file:///C:/Users/Eric%20Jia/roboguide-mcp/README.md#L254)） |
+| **9. 真机直连控制与安全配置（DCS/Mastering）** | **⛔ 暂不碰** | 安全红线：不做 DCS/Mastering 写、不绕过授权、无物理安全护栏不直控真机 | 明确红线（[roboguide-mcp/README.md](https://github.com/Ikalus1988/roboguide-mcp/blob/main/README.md#L254)） |
 
 ### 3.4 「有一小部分核心依赖还是用 RG」——具体是哪 5 块，为什么不自己写？
 
@@ -218,7 +218,7 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 
 ## 七、ADR-003 修订稿（待用户签字）
 
-> **说明**：本节为可直接替换 [docs/architecture-decisions.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54) 中原 ADR-003 正文的完整修订草案；**当前不直接修改 `docs/architecture-decisions.md`**，待用户签字后由 Lead 统一落卷提交。
+> **说明**：本节为可直接替换 [docs/architecture-decisions.md](../docs/architecture-decisions.md#L40-L54) 中原 ADR-003 正文的完整修订草案；**当前不直接修改 `docs/architecture-decisions.md`**，待用户签字后由 Lead 统一落卷提交。
 
 ```markdown
 ## ADR-003：原生桌面窗口作为**人类主实体**（2026-12-07 修订：用户拍板 Q1=C 纯 Rust 原生窗口、Q2=A Windows 优先）
@@ -277,15 +277,15 @@ RGX-Studio/                          # 软件交付目录（或安装包）
 
 | 现有文档 / 条款 | 与用户新定义的关系与处置 | 关联拍板题（见 `requirements.md` §1.6） |
 |---|---|---|
-| **[ADR-003](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L40-L54)**（`rgx-viz` 冻结为只读预览，禁做表单/IME/报表） | **需修订措辞**（不再是直接封死）：允许**原生桌面窗口作为人类主实体**（Windows 优先、三端同源）；**继续禁止**在纯 Rust 里手搓 IME 与禁止再开报表工作站；**完整修订稿见本文 §七（待用户签字）** | **Q1 已答 = C、Q2 已答 = A** |
-| **[p2-workbench-charter.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 方向与 Q1=C 一致；ALSA 已证非障碍（`bevy` 关 `audio` 即可），但首站栈按 **Lead 裁定**切为先走 **C1（`egui/eframe + wgpu`）**，C2（Bevy 关 `audio`）作 3D 管线代价过高时的备选 | **Q1 已答 = C**（§1.8 已订正 ALSA 代价） |
+| **[ADR-003](../docs/architecture-decisions.md#L40-L54)**（`rgx-viz` 冻结为只读预览，禁做表单/IME/报表） | **需修订措辞**（不再是直接封死）：允许**原生桌面窗口作为人类主实体**（Windows 优先、三端同源）；**继续禁止**在纯 Rust 里手搓 IME 与禁止再开报表工作站；**完整修订稿见本文 §七（待用户签字）** | **Q1 已答 = C、Q2 已答 = A** |
+| **[p2-workbench-charter.md](../docs/p2-workbench-charter.md)**（11-24，押注 Bevy+egui M1–M4） | 方向与 Q1=C 一致；ALSA 已证非障碍（`bevy` 关 `audio` 即可），但首站栈按 **Lead 裁定**切为先走 **C1（`egui/eframe + wgpu`）**，C2（Bevy 关 `audio`）作 3D 管线代价过高时的备选 | **Q1 已答 = C**（§1.8 已订正 ALSA 代价） |
 | **GitHub issue #18**（Mac 独立发版 7 条细项） | **已降级为后续阶段**：Q2 拍板 Windows 优先，PR #17 已合并的跨平台地基保留且硬守 Mac 编译不坏；离线 `.pc` 边界仍待 Q3 | **Q2 已答 = A**（见 `requirements.md` §1.9）+ **Q3**（待答：离线交 `.ls` 还是也要编 `.pc`） |
-| **[ADR-001](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L6-L21)** 的软件内联动形态 | 原则不冲突（仍不重写控制器通信）；Windows 优先使就近调本机 `roboguide-mcp` 成为可行选项，具体联动形态待 Q4 拍定 | **Q4**（待答：软件内一键联动 RG vs 两套工具文件接力） |
+| **[ADR-001](../docs/architecture-decisions.md#L6-L21)** 的软件内联动形态 | 原则不冲突（仍不重写控制器通信）；Windows 优先使就近调本机 `roboguide-mcp` 成为可行选项，具体联动形态待 Q4 拍定 | **Q4**（待答：软件内一键联动 RG vs 两套工具文件接力） |
 
 ### B. 仓内纠偏裁定（不阻塞用户，可立即执行）
 
 | 现有文档 / 排期项 | 问题 | **裁定 / 状态** |
 |---|---|---|
-| **[ADR-002](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/architecture-decisions.md#L23-L38)**（`rgx mcp` 是一等公民入口） | 措辞易误导团队把 MCP 当产品本身，淡化软件实体 | 修订措辞为「Rust 内核为唯一真源；原生桌面软件界面是人类主实体，CLI/MCP 是 Agent 侧门，三端同源」——**措辞修订已随 Q1 落地** |
-| **[prd-2026-12-07.md](file:///C:/Users/Eric%20Jia/roboguide-rust/.cindy-worktrees/keen-hawking/docs/prd-2026-12-07.md)** 本会话排期 | 按旧口径把主力排给 B 轨大扩 MCP 工具与 A4 纯 CLI 跨平台打包 | **建议 Lead 裁定**：保留该文档作技术资产参考（不覆写）；本会话立即暂停 B 轨大扩 MCP、A4 纯 CLI 发包与硬修 Bevy ALSA，仅收口 A0 `gate_core.py`（及可选 `rgx-fmt::emit` 纯库） |
+| **[ADR-002](../docs/architecture-decisions.md#L23-L38)**（`rgx mcp` 是一等公民入口） | 措辞易误导团队把 MCP 当产品本身，淡化软件实体 | 修订措辞为「Rust 内核为唯一真源；原生桌面软件界面是人类主实体，CLI/MCP 是 Agent 侧门，三端同源」——**措辞修订已随 Q1 落地** |
+| **[prd-2026-12-07.md](../docs/prd-2026-12-07.md)** 本会话排期 | 按旧口径把主力排给 B 轨大扩 MCP 工具与 A4 纯 CLI 跨平台打包 | **建议 Lead 裁定**：保留该文档作技术资产参考（不覆写）；本会话立即暂停 B 轨大扩 MCP、A4 纯 CLI 发包与硬修 Bevy ALSA，仅收口 A0 `gate_core.py`（及可选 `rgx-fmt::emit` 纯库） |
 | **ADR-001 补注**（若 Q4 选软件内联动） | 需明确「桌面壳可调 `roboguide-mcp`，但 Rust 离线内核仍零 COM」 | **建议 Lead 裁定**：待 Q4 拍定后在 ADR-001 补一句话，不破离线内核零依赖红线 |
