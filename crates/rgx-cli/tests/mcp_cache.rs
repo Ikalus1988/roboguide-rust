@@ -274,6 +274,55 @@ fn mcp_cache_reuses_prepared_model_and_mtime_invalidates() {
 }
 
 #[test]
+fn mcp_cache_invalidates_when_only_len_changes() {
+    let dir = tmpdir("len");
+    let model = dir.join("synth6.def");
+    copy_def(&model);
+    let stats_path = dir.join("stats.json");
+    let mut mcp = McpChild::spawn(&stats_path);
+
+    let v = payload(&mcp.call("validate_chunk", validate_chunk_args(&model)));
+    assert_eq!(v["model"], json!("SYNTH 6AX"), "first: {v}");
+
+    let old_mtime = std::fs::metadata(&model)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let text = std::fs::read_to_string(&model).expect("read def");
+    let mut changed = text.replace("SYNTH 6AX", "SYNTH 6BX");
+    assert_ne!(text, changed, "夹具应含合成机型名");
+    changed.push('\n'); // 仅改变长度，内容仍是合法 def。
+    assert_ne!(changed.len(), text.len());
+    std::fs::write(&model, changed).expect("rewrite def");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&model)
+        .expect("open def")
+        .set_modified(old_mtime)
+        .expect("reset mtime");
+
+    let v = payload(&mcp.call("validate_chunk", validate_chunk_args(&model)));
+    assert_eq!(
+        v["model"],
+        json!("SYNTH 6BX"),
+        "仅 len 变化也必须缓存失效并重建：{v}"
+    );
+    let v = payload(&mcp.call("validate_chunk", validate_chunk_args(&model)));
+    assert_eq!(v["model"], json!("SYNTH 6BX"), "reloaded cache hit: {v}");
+
+    let stats = mcp.close(&stats_path);
+    assert_eq!(stats["cache_misses"], json!(2), "{stats}");
+    assert_eq!(stats["cache_builds"], json!(2), "{stats}");
+    assert_eq!(stats["cache_entries"], json!(1), "{stats}");
+    assert_eq!(stats["prepared_model_constructions"], json!(2), "{stats}");
+    assert!(
+        stats["cache_hits"].as_u64().unwrap_or(0) >= 1,
+        "重建后再次访问应命中：{stats}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn mcp_cache_is_bounded_lru_and_evicts_oldest() {
     let dir = tmpdir("lru");
     let mut models = Vec::new();
