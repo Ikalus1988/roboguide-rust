@@ -13,7 +13,12 @@
 //! FK 未校准（issue #2 S4）时输出里带 `calibrated: false`。
 
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
+use rgx_kin::fk::PreparedModel;
+use rgx_kin::model::RobotModel;
 use serde_json::{Value, json};
 
 /// 服务名与协议版本（MCP 客户端在 initialize 阶段协商）。
@@ -22,6 +27,139 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// 运动学对拍的当前顶部（与 `rgx check` 共用一句，**不许谎报 `true`**）。
 const CALIBRATION_NOTE: &str = crate::check::CALIBRATION_NOTE;
+
+/// 常驻进程内模型缓存的有界容量（最近最少使用淘汰）。
+const MODEL_CACHE_CAPACITY: usize = 8;
+
+/// 缓存条目：模型 + 预编译链（`PreparedModel` 借用 `Box<RobotModel>` 的稳定堆地址）。
+///
+/// 字段声明顺序即析构顺序：`prepared` 先于 `model` 析构，保证借用引用不悬空。
+pub(crate) struct ModelEntry {
+    prepared: PreparedModel<'static>,
+    model: Box<RobotModel>,
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+}
+
+impl ModelEntry {
+    pub(crate) fn model(&self) -> &RobotModel {
+        &self.model
+    }
+
+    pub(crate) fn prepared(&self) -> &PreparedModel<'static> {
+        &self.prepared
+    }
+}
+
+#[derive(Default)]
+struct ModelCache {
+    /// 从最久未用到最近使用。
+    entries: Vec<Arc<ModelEntry>>,
+    hits: u64,
+    misses: u64,
+    builds: u64,
+}
+
+static MODEL_CACHE: OnceLock<Mutex<ModelCache>> = OnceLock::new();
+
+fn cache_mutex() -> &'static Mutex<ModelCache> {
+    MODEL_CACHE.get_or_init(|| Mutex::new(ModelCache::default()))
+}
+
+fn lock_cache() -> std::sync::MutexGuard<'static, ModelCache> {
+    cache_mutex().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 把 `<label|def-path>` 解析为实际磁盘路径（与 `kin_resolve_model` 同口径）。
+fn resolve_model_path(spec: &str) -> PathBuf {
+    if spec.ends_with(".def") || Path::new(spec).is_file() {
+        PathBuf::from(spec)
+    } else {
+        rgx_kin::model::robot_library_dir().join(format!("{spec}-3d.def"))
+    }
+}
+
+/// 进程内有界 LRU 缓存：键 `(path, mtime, len)`，命中复用 `RobotModel` + `PreparedModel`；
+/// 文件改动（mtime 或长度变化）自动失效并在下一次调用时重建。
+pub(crate) fn cached_model(spec: &str) -> Result<Arc<ModelEntry>, String> {
+    let path = resolve_model_path(spec);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            // 保持旧解析入口的错误文案（缺文件/缺库等）。
+            return match crate::kin_resolve_model(spec) {
+                Ok(_) => Err(format!("cannot stat {}: {e}", path.display())),
+                Err(msg) => Err(msg),
+            };
+        }
+    };
+    let mtime = meta
+        .modified()
+        .map_err(|e| format!("cannot read mtime {}: {e}", path.display()))?;
+    let len = meta.len();
+    let key_path = std::fs::canonicalize(&path).unwrap_or(path);
+
+    {
+        let mut cache = lock_cache();
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|e| e.path == key_path && e.mtime == mtime && e.len == len)
+        {
+            let entry = cache.entries.remove(pos);
+            cache.entries.push(entry.clone());
+            cache.hits += 1;
+            return Ok(entry);
+        }
+        cache.misses += 1;
+    }
+
+    let model = crate::kin_resolve_model(spec)?;
+    let model = Box::new(model);
+    let prepared = {
+        let borrowed: &RobotModel = &model;
+        let prepared = PreparedModel::new(borrowed);
+        // SAFETY: `model` lives in a `Box`, so its heap address never changes while
+        // `ModelEntry` is alive (even if the entry itself moves). `prepared` is declared
+        // before `model` so it is dropped first; it never outlives the borrowed model.
+        unsafe { std::mem::transmute::<PreparedModel<'_>, PreparedModel<'static>>(prepared) }
+    };
+    let entry = Arc::new(ModelEntry {
+        prepared,
+        model,
+        path: key_path,
+        mtime,
+        len,
+    });
+    {
+        let mut cache = lock_cache();
+        cache.builds += 1;
+        cache.entries.push(entry.clone());
+        while cache.entries.len() > MODEL_CACHE_CAPACITY {
+            cache.entries.remove(0);
+        }
+    }
+    Ok(entry)
+}
+
+/// 测试/诊断用缓存统计（由 `RGX_MCP_CACHE_STATS` 路径触发，不影响正常协议输出）。
+fn emit_cache_stats_if_requested() {
+    let Some(path) = std::env::var_os("RGX_MCP_CACHE_STATS") else {
+        return;
+    };
+    let cache = lock_cache();
+    let (constructions, probe_fk) = rgx_kin::fk::prepared_model_test_counters();
+    let stats = json!({
+        "cache_hits": cache.hits,
+        "cache_misses": cache.misses,
+        "cache_builds": cache.builds,
+        "cache_entries": cache.entries.len(),
+        "prepared_model_constructions": constructions,
+        "prepared_model_probe_fk_calls": probe_fk,
+    });
+    let _ = std::fs::write(Path::new(&path), stats.to_string());
+}
 
 /// 处理一行请求：返回 `Some(response_json)`，通知（无 id）返回 `None`。
 pub fn handle(line: &str) -> Option<String> {
@@ -990,6 +1128,12 @@ fn diff_rg_payload(
 
 /// stdio 主循环：逐行读请求、逐行回响应。
 pub fn serve() -> i32 {
+    let code = serve_loop();
+    emit_cache_stats_if_requested();
+    code
+}
+
+fn serve_loop() -> i32 {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {

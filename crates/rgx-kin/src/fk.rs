@@ -36,8 +36,8 @@
 //! - **平行连杆**：J3↔J2 机械耦合按未建模处理，在 [`Chain::unmodeled`] 逐条点名，
 //!   调用方无法视而不见。
 
+use std::cell::Cell;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::model::{Link, RobotModel};
 use crate::pose::{self, Mat4, Pose};
@@ -243,26 +243,31 @@ fn indistinguishable_joint_groups_probe(model: &RobotModel) -> (Vec<Vec<usize>>,
     (groups, fk_calls)
 }
 
-static PREPARED_MODEL_CONSTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
-static PREPARED_MODEL_PROBE_FK_CALLS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static PREPARED_MODEL_CONSTRUCTIONS: Cell<usize> = const { Cell::new(0) };
+    static PREPARED_MODEL_PROBE_FK_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// 测试/基准用计数器：(PreparedModel::new 构造次数, 构造期 FK 调用次数)。
 ///
-/// 生产路径只做两次 `Relaxed` 原子加（不按 FK 逐次加），不改变求解语义；
+/// 计数按线程隔离（`thread_local`）：`cargo test` 会并行跑同一测试二进制里的其它
+/// 单元测试，全局原子计数会被并发用例污染（2026-12-18 实测 selrate 基线 1→3 假失败）；
+/// 构造方与断言方都在同一调用线程（批量热路径在起 worker 前构造一次），线程局部即真实口径。
+/// 生产路径只做两次 `Cell` 加（不按 FK 逐次加），不改变求解语义；
 /// 供防回归测试断言热路径复用（`reach` 批量 / `ik_live` 单帧）没有重复构造。
 #[doc(hidden)]
 pub fn prepared_model_test_counters() -> (usize, usize) {
     (
-        PREPARED_MODEL_CONSTRUCTIONS.load(Ordering::Relaxed),
-        PREPARED_MODEL_PROBE_FK_CALLS.load(Ordering::Relaxed),
+        PREPARED_MODEL_CONSTRUCTIONS.with(Cell::get),
+        PREPARED_MODEL_PROBE_FK_CALLS.with(Cell::get),
     )
 }
 
 /// 重置测试/基准计数器（仅测试使用）。
 #[doc(hidden)]
 pub fn reset_prepared_model_test_counters() {
-    PREPARED_MODEL_CONSTRUCTIONS.store(0, Ordering::Relaxed);
-    PREPARED_MODEL_PROBE_FK_CALLS.store(0, Ordering::Relaxed);
+    PREPARED_MODEL_CONSTRUCTIONS.with(|c| c.set(0));
+    PREPARED_MODEL_PROBE_FK_CALLS.with(|c| c.set(0));
 }
 
 /// 关节旋转（**待 S4 校准**：只认实测本体机型出现的 `5` = 绕该节 Z 轴）。
@@ -569,7 +574,7 @@ impl<'a> PreparedModel<'a> {
     /// Precompile a def model. Hot loops should build it once and reuse it via
     /// [`crate::ik::solve_with_prepared`] / [`crate::ik::solve_early_with_prepared`].
     pub fn new(model: &'a RobotModel) -> Self {
-        PREPARED_MODEL_CONSTRUCTIONS.fetch_add(1, Ordering::Relaxed);
+        PREPARED_MODEL_CONSTRUCTIONS.with(|c| c.set(c.get() + 1));
         let mut links = Vec::with_capacity(model.links.len());
         let mut prev_zero = pose::IDENTITY;
         let mut prev_joint: Option<usize> = None;
@@ -607,7 +612,7 @@ impl<'a> PreparedModel<'a> {
             .unwrap_or([0.0; 3]);
         let base_offset = translation_mat4([-j1_zero[0], -j1_zero[1], -j1_zero[2]]);
         let (ambiguous_groups, probe_fk_calls) = indistinguishable_joint_groups_probe(model);
-        PREPARED_MODEL_PROBE_FK_CALLS.fetch_add(probe_fk_calls, Ordering::Relaxed);
+        PREPARED_MODEL_PROBE_FK_CALLS.with(|c| c.set(c.get() + probe_fk_calls));
         let outer_radius_mm = outer_radius_bound(model, &links, base_offset);
         PreparedModel {
             model,

@@ -231,6 +231,22 @@ pub fn check_points(
     }
     // 批量复用同一份预编译模型：100 点只构造一次（不再每点重复 16×/93× FK 探测）。
     let prepared = PreparedModel::new(model);
+    check_points_with_prepared(model, &prepared, points, options)
+}
+
+/// 与 [`check_points`] 同一判据，但复用调用方已构造的 [`PreparedModel`]。
+///
+/// 常驻进程（如 `rgx mcp`）把预编译模型缓存起来，跨多次请求不再重建；
+/// 单次/批量的串行与并行调度、输出顺序与逐点结论与 [`check_points`] 逐位一致。
+pub fn check_points_with_prepared(
+    model: &RobotModel,
+    prepared: &PreparedModel<'_>,
+    points: &[(String, Pose)],
+    options: &ReachOptions,
+) -> ReachReport {
+    if points.is_empty() {
+        return ReachReport { points: Vec::new() };
+    }
     let budget = match options.max_threads {
         Some(n) => n.max(1),
         None => std::thread::available_parallelism()
@@ -244,14 +260,13 @@ pub fn check_points(
             .map(|(label, target)| ReachPoint {
                 label: label.clone(),
                 target: *target,
-                verdict: check_one(model, &prepared, target, options),
+                verdict: check_one(model, prepared, target, options),
             })
             .collect();
         return ReachReport { points: out };
     }
     // 动态领任务（原子计数）+ 按原索引归位：负载均衡且输出顺序与串行一致。
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let prepared = &prepared;
     let parts: Vec<Vec<(usize, ReachPoint)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {

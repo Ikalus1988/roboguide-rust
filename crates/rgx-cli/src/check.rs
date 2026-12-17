@@ -16,14 +16,14 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rgx_geom::{Bvh, LinkMesh, RobotMesh, SelfCollisionOptions, TriMesh};
-use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points};
+use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points_with_prepared};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: rgx check <program.ls|moves.json|dir|files...> --model <label|def> \
     [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] \
     [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] \
     [--assume-seconds d] [--pr-table <file>] [--frames <file>] \
-    [--jobs <N|auto>] [--json]";
+    [--jobs <N|auto>] [--compat] [--json]";
 
 /// 命令行选项（`pub` 是因为 `rgx mcp` 的 `check_program` 与 CLI 共用同一个 [`run_check`]）。
 pub struct CheckOpts {
@@ -41,6 +41,8 @@ pub struct CheckOpts {
     /// 控制器回读的帧表（`$MNUFRAME`/`$MNUTOOL`）；有它非零 UF/UT 才会被应用。
     pub frames: Option<String>,
     pub json: bool,
+    /// 批量模式：额外联跑 `rgx compat ls` 级别的 RG 装载器兼容性判据（默认关）。
+    pub compat: bool,
 }
 
 impl Default for CheckOpts {
@@ -58,6 +60,7 @@ impl Default for CheckOpts {
             pr_table: None,
             frames: None,
             json: false,
+            compat: false,
         }
     }
 }
@@ -302,6 +305,11 @@ pub fn run(args: &[&str]) -> ExitCode {
     }
     // 兼容门：恰好一个非目录路径 ⇒ 旧单文件入口，报告结构与退出码不变。
     if cli.positionals.len() == 1 && !Path::new(&cli.positionals[0]).is_dir() {
+        if cli.opts.compat {
+            eprintln!("--compat 仅用于批量模式（目录或多个文件）；单文件契约保持不变");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
         let spec = Path::new(&cli.positionals[0]);
         let threads = match cli.jobs {
             Jobs::Fixed(n) => Some(n.max(1)),
@@ -332,7 +340,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 /// 批量目录体检只加载一次，各文件复用；共享选项的解析错误在启动 worker 前就报给调用方
 /// （CLI 落 exit 2 且不产半份报告），不再被逐文件吞成 `ERROR`。
 struct SharedCheckResources {
-    model: rgx_kin::model::RobotModel,
+    entry: std::sync::Arc<crate::mcp::ModelEntry>,
     prs: Option<rgx_fmt::va::PrTable>,
     frames: Option<crate::frames::FrameSet>,
     pr_table_fp: Option<FileFingerprint>,
@@ -351,7 +359,11 @@ struct SharedObstacle {
 }
 
 impl SharedCheckResources {
-    fn load(opts: &CheckOpts, model: rgx_kin::model::RobotModel) -> Result<Self, String> {
+    fn load(
+        opts: &CheckOpts,
+        entry: std::sync::Arc<crate::mcp::ModelEntry>,
+    ) -> Result<Self, String> {
+        let model = entry.model();
         let dt_s = opts.dt_ms / 1000.0;
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return Err("--dt must be a positive number of milliseconds".to_string());
@@ -387,7 +399,7 @@ impl SharedCheckResources {
             ..ReachOptions::default()
         };
         let limits_source =
-            crate::reach::apply_limits(&mut reach_base, &model, opts.limits_file.as_deref())?;
+            crate::reach::apply_limits(&mut reach_base, model, opts.limits_file.as_deref())?;
         let robot_mesh = match opts.robot_mesh.as_deref() {
             None => None,
             Some(rig_path) => {
@@ -419,7 +431,7 @@ impl SharedCheckResources {
             }
         };
         Ok(Self {
-            model,
+            entry,
             prs,
             frames,
             pr_table_fp,
@@ -429,6 +441,14 @@ impl SharedCheckResources {
             robot_mesh,
             obstacle,
         })
+    }
+
+    fn model(&self) -> &rgx_kin::model::RobotModel {
+        self.entry.model()
+    }
+
+    fn prepared(&self) -> &rgx_kin::fk::PreparedModel<'static> {
+        self.entry.prepared()
     }
 }
 
@@ -449,8 +469,8 @@ fn run_check_with_threads(
             "rgx check 需要 --model（要用 FK/IK 把程序算成位姿）\n{USAGE}"
         ));
     };
-    let model = crate::kin_resolve_model(&model_spec)?;
-    let resources = SharedCheckResources::load(opts, model)?;
+    let entry = crate::mcp::cached_model(&model_spec)?;
+    let resources = SharedCheckResources::load(opts, entry)?;
     run_check_with_resources(spec, opts, &resources, reach_threads)
 }
 
@@ -461,7 +481,7 @@ fn run_check_with_resources(
     resources: &SharedCheckResources,
     reach_threads: Option<usize>,
 ) -> Result<CheckReport, String> {
-    let model = &resources.model;
+    let model = resources.model();
     let prs = resources.prs.as_ref();
     let frames = resources.frames.as_ref();
     let pr_table_fp = resources.pr_table_fp.clone();
@@ -500,7 +520,7 @@ fn run_check_with_resources(
             skip_reason: Some("程序里没有笛卡尔点位（全是关节表示）".to_string()),
         }
     } else {
-        let report = check_points(model, &targets, &reach_opts);
+        let report = check_points_with_prepared(model, resources.prepared(), &targets, &reach_opts);
         let mut details = Vec::new();
         let mut ok = 0usize;
         let mut limit = 0usize;
@@ -1144,6 +1164,7 @@ fn parse_cli(args: &[&str]) -> Result<CliArgs, String> {
                 jobs = parse_jobs(raw)?;
             }
             "--check-adjacent" => opts.check_adjacent = true,
+            "--compat" => opts.compat = true,
             "--json" => opts.json = true,
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             other => positionals.push(other.to_string()),
@@ -1185,6 +1206,34 @@ struct BatchItem {
     exit_code: u8,
     report: Option<CheckReport>,
     error: Option<String>,
+    /// `--compat` 开启且输入是 `.ls` 时的 RG 装载器兼容性判据。
+    compat: Option<CompatInfo>,
+}
+
+/// 批量 `--compat` 联跑的装载器兼容结果（判据唯一来源：`rgx_fmt::emit::rg_compat_bytes_named`）。
+struct CompatInfo {
+    loadable: bool,
+    program: String,
+    codes: Vec<String>,
+    reasons: Vec<String>,
+}
+
+fn compute_batch_compat(path: &Path) -> Option<CompatInfo> {
+    if !is_ls(path) {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let program = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let compat = rgx_fmt::emit::rg_compat_bytes_named(&bytes, Some(&program));
+    Some(CompatInfo {
+        loadable: compat.loadable,
+        program,
+        codes: compat.codes.into_iter().map(str::to_string).collect(),
+        reasons: compat.reasons,
+    })
 }
 
 /// 批量体检汇总（纯数据，无 stdout/退出码；CLI 只负责打印）。
@@ -1198,6 +1247,10 @@ struct BatchReport {
     incomplete_count: usize,
     fail_count: usize,
     error_count: usize,
+    compat_enabled: bool,
+    compat_checked: usize,
+    compat_loadable: usize,
+    compat_not_loadable: usize,
     items: Vec<BatchItem>,
     /// 遍历期显式说明（如跳过的坏符号链接/已访问目录），不静默吞掉。
     notes: Vec<String>,
@@ -1379,9 +1432,9 @@ fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, 
     if entries.is_empty() {
         return Err("没有匹配的程序文件（目录内需包含 .ls 或 moves.json）".to_string());
     }
-    let model = crate::kin_resolve_model(&model_spec)?;
+    let entry = crate::mcp::cached_model(&model_spec)?;
     // 共享选项/资源在启动 worker 前预校验并只加载一次：错误按单文件口径 exit 2 且无 stdout。
-    let resources = SharedCheckResources::load(opts, model)?;
+    let resources = SharedCheckResources::load(opts, entry)?;
     let report = run_batch_check(&entries, opts, &resources, jobs, notes);
     if opts.json {
         let value = batch_report_json(&report);
@@ -1466,8 +1519,24 @@ fn run_batch_check(
     let mut incomplete_count = 0usize;
     let mut fail_count = 0usize;
     let mut error_count = 0usize;
+    let mut compat_checked = 0usize;
+    let mut compat_loadable = 0usize;
+    let mut compat_not_loadable = 0usize;
     for (idx, result) in results.drain(..) {
         let entry = &entries[idx];
+        let compat = if opts.compat {
+            compute_batch_compat(&entry.actual)
+        } else {
+            None
+        };
+        if let Some(c) = &compat {
+            compat_checked += 1;
+            if c.loadable {
+                compat_loadable += 1;
+            } else {
+                compat_not_loadable += 1;
+            }
+        }
         match result {
             Ok(mut report) => {
                 report.program = entry.display.clone();
@@ -1482,6 +1551,7 @@ fn run_batch_check(
                     exit_code: report.exit_code,
                     report: Some(report),
                     error: None,
+                    compat,
                 });
             }
             Err(msg) => {
@@ -1492,12 +1562,14 @@ fn run_batch_check(
                     exit_code: 2,
                     report: None,
                     error: Some(msg),
+                    compat,
                 });
             }
         }
     }
-    // 汇总退出码优先级：FAIL/ERROR(1) > INCOMPLETE(3) > PASS(0)；INCOMPLETE 绝不计入 PASS。
-    let (verdict, exit_code) = if fail_count > 0 || error_count > 0 {
+    // 汇总退出码优先级：FAIL/ERROR/装载兼容不通过(1) > INCOMPLETE(3) > PASS(0)；
+    // INCOMPLETE 绝不计入 PASS。
+    let (verdict, exit_code) = if fail_count > 0 || error_count > 0 || compat_not_loadable > 0 {
         ("FAIL", 1)
     } else if incomplete_count > 0 {
         ("INCOMPLETE", 3)
@@ -1505,7 +1577,7 @@ fn run_batch_check(
         ("PASS", 0)
     };
     BatchReport {
-        model: resources.model.name.clone(),
+        model: resources.model().name.clone(),
         dt_ms: opts.dt_ms,
         verdict,
         exit_code,
@@ -1514,6 +1586,10 @@ fn run_batch_check(
         incomplete_count,
         fail_count,
         error_count,
+        compat_enabled: opts.compat,
+        compat_checked,
+        compat_loadable,
+        compat_not_loadable,
         items,
         notes,
     }
@@ -1569,6 +1645,16 @@ fn print_batch_report(r: &BatchReport) {
                     println!("  ERROR       {}  {msg}", it.display);
                 }
             }
+            if let Some(c) = &it.compat {
+                if c.loadable {
+                    println!("              compat: loadable");
+                } else {
+                    println!(
+                        "              compat: NOT-LOADABLE codes={}",
+                        c.codes.join(", ")
+                    );
+                }
+            }
         }
     }
     println!("──────── 汇总 ─────────────────────────────");
@@ -1576,7 +1662,16 @@ fn print_batch_report(r: &BatchReport) {
         "total={} pass_count={} incomplete_count={} fail_count={} error_count={}",
         r.total, r.pass_count, r.incomplete_count, r.fail_count, r.error_count
     );
+    if r.compat_enabled {
+        println!(
+            "compat: checked={} loadable={} not_loadable={}",
+            r.compat_checked, r.compat_loadable, r.compat_not_loadable
+        );
+    }
     match r.verdict {
+        "FAIL" if r.compat_enabled => {
+            println!("结论      FAIL（存在 FAIL/ERROR/装载兼容失败，优先级最高）")
+        }
         "FAIL" => println!("结论      FAIL（存在 FAIL/ERROR，优先级最高）"),
         "INCOMPLETE" => {
             println!("结论      INCOMPLETE（无 FAIL/ERROR，但有检查项没跑；没查≠没事）")
@@ -1618,37 +1713,54 @@ fn normalize_embedded_report_paths(rep: &mut Value) {
     }
 }
 
+fn compat_json(c: &CompatInfo) -> Value {
+    json!({
+        "loadable": c.loadable,
+        "exit_code": if c.loadable { 0 } else { 1 },
+        "program": c.program,
+        "codes": c.codes,
+        "reasons": c.reasons,
+    })
+}
+
 /// 批量 JSON（确定性：结果按 program 路径升序；不含并发度/耗时字段，jobs 1 与 auto 逐字节一致）。
 fn batch_report_json(r: &BatchReport) -> Value {
     let results: Vec<Value> = r
         .items
         .iter()
-        .map(|it| match &it.report {
-            Some(rep) => {
-                let mut embedded = report_json(rep);
-                normalize_embedded_report_paths(&mut embedded);
-                json!({
+        .map(|it| {
+            let mut value = match &it.report {
+                Some(rep) => {
+                    let mut embedded = report_json(rep);
+                    normalize_embedded_report_paths(&mut embedded);
+                    json!({
+                        "program": &it.display,
+                        "verdict": it.verdict,
+                        "exit_code": it.exit_code,
+                        "error": Value::Null,
+                        "failed_sections": &rep.failed_sections,
+                        "skipped_sections": &rep.skipped_sections,
+                        "report": embedded,
+                    })
+                }
+                None => json!({
                     "program": &it.display,
                     "verdict": it.verdict,
                     "exit_code": it.exit_code,
-                    "error": Value::Null,
-                    "failed_sections": &rep.failed_sections,
-                    "skipped_sections": &rep.skipped_sections,
-                    "report": embedded,
-                })
+                    "error": &it.error,
+                    "failed_sections": Vec::<&str>::new(),
+                    "skipped_sections": Vec::<&str>::new(),
+                    "report": Value::Null,
+                }),
+            };
+            if r.compat_enabled {
+                let c = it.compat.as_ref().map(compat_json).unwrap_or(Value::Null);
+                value["compat"] = c;
             }
-            None => json!({
-                "program": &it.display,
-                "verdict": it.verdict,
-                "exit_code": it.exit_code,
-                "error": &it.error,
-                "failed_sections": Vec::<&str>::new(),
-                "skipped_sections": Vec::<&str>::new(),
-                "report": Value::Null,
-            }),
+            value
         })
         .collect();
-    json!({
+    let mut report = json!({
         "schema": "rgx/check-batch/v0.1",
         "model": r.model,
         "dt_ms": r.dt_ms,
@@ -1663,5 +1775,13 @@ fn batch_report_json(r: &BatchReport) -> Value {
         },
         "notes": &r.notes,
         "results": results,
-    })
+    });
+    if r.compat_enabled {
+        report["compat"] = json!({
+            "checked": r.compat_checked,
+            "loadable": r.compat_loadable,
+            "not_loadable": r.compat_not_loadable,
+        });
+    }
+    report
 }
