@@ -88,8 +88,9 @@
 
 **怎么判（可机器判）**：
 - **内核零 Win-only 污染**：离线内核 crate 不得出现 Windows-only API（Win32/COM/注册表/盘符路径）；
-  跨平台编译检查（CI / `cargo check` 与 PR 审查清单）必须保持通过，
-  且以 `ci.yml` 的 **`macos-portability`**（`runs-on: macos-latest`）当机器判据。
+  跨平台编译检查（本地 `cargo check` / workspace 编译检查与 PR 审查清单）必须保持通过。
+  **GitHub Actions CI 已按主人决定移除（#95 / `d5a14c2`），不再以 `ci.yml` / `macos-portability` 当机器判据**；
+  Mac 线仍只保留「代码可跨平台编译不坏」要求，以本地检查与 PR 审查为准。
 - **三端结果逐字段一致**：原生窗口与 CLI / `rgx mcp` 对同一输入产出逐字段一致的结论
   （复用既有 JSON 对拍机制；⚠ **JSON 键序不保证稳定** ⇒ 必须**解析后按字段比**，不得比原始字节）。
 - **IME 不自研**：窗口 crate 内不得引入自研输入法/候选窗/预编辑组件（PR 人工审查把关）。
