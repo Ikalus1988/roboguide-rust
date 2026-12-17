@@ -989,6 +989,11 @@ fn ui_layout(
                     ui.label("点位表（每段的目标点）：");
                     let before_edit = st.point_snapshot();
                     let mut point_edit_changed = false;
+                    let mut joints_edit: Option<(usize, [f64; 6])> = None;
+                    let mut joint_drag_started = false;
+                    let mut joint_drag_stopped = false;
+                    let mut undo_clicked = false;
+                    let mut redo_clicked = false;
                     if let Some(p) = st.points.as_mut() {
                         ui.horizontal(|ui| {
                             let can_undo = p.undo_depth() > 0;
@@ -997,15 +1002,13 @@ fn ui_layout(
                                 .add_enabled(can_undo, egui::Button::new("撤销 Ctrl+Z"))
                                 .clicked()
                             {
-                                p.undo();
-                                *sel = (*sel).min(p.rows.len().saturating_sub(1));
+                                undo_clicked = true;
                             }
                             if ui
                                 .add_enabled(can_redo, egui::Button::new("重做 Ctrl+Y"))
                                 .clicked()
                             {
-                                p.redo();
-                                *sel = (*sel).min(p.rows.len().saturating_sub(1));
+                                redo_clicked = true;
                             }
                         });
                         ui.label(p.summary());
@@ -1063,16 +1066,22 @@ fn ui_layout(
                             let mut j = before_j;
                             let mut changed = false;
                             for (k, v) in j.iter_mut().enumerate() {
-                                let s = egui::Slider::new(v, -180.0..=180.0)
-                                    .text(format!("J{}", k + 1));
-                                if ui.add(s).changed() {
+                                let resp = ui.add(
+                                    egui::Slider::new(v, -180.0..=180.0)
+                                        .text(format!("J{}", k + 1)),
+                                );
+                                if resp.drag_started() {
+                                    joint_drag_started = true;
+                                }
+                                if resp.changed() {
                                     changed = true;
+                                }
+                                if resp.drag_stopped() {
+                                    joint_drag_stopped = true;
                                 }
                             }
                             if changed && j != before_j {
-                                p.rows[*sel].joints = j;
-                                p.dirty = true;
-                                point_edit_changed = true;
+                                joints_edit = Some((*sel, j));
                             }
                         }
                         let name_ok = validate_program_name(&p.program_name).valid;
@@ -1105,6 +1114,27 @@ fn ui_layout(
                         }
                     } else {
                         ui.label("（没有点位表：先载入轨迹）");
+                    }
+                    if undo_clicked {
+                        st.undo_point_edit();
+                        let len = st.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                        *sel = (*sel).min(len.saturating_sub(1));
+                    }
+                    if redo_clicked {
+                        st.redo_point_edit();
+                        let len = st.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                        *sel = (*sel).min(len.saturating_sub(1));
+                    }
+                    if joint_drag_started {
+                        st.begin_point_drag();
+                    }
+                    if let Some((idx, j)) = joints_edit
+                        && let Err(e) = st.edit_point_joints(idx, j)
+                    {
+                        st.note(format!("关节编辑失败：{e}"));
+                    }
+                    if joint_drag_stopped {
+                        st.end_point_drag();
                     }
                     if point_edit_changed {
                         if let Some(before) = before_edit
@@ -1155,18 +1185,28 @@ fn ui_layout(
                             ];
                             let labels = ["X", "Y", "Z", "W", "P", "R"];
                             let mut tcp_changed = false;
+                            let mut tcp_drag_started = false;
+                            let mut tcp_drag_stopped = false;
                             ui.horizontal_wrapped(|ui| {
                                 for (i, label) in labels.iter().enumerate() {
                                     ui.label(*label);
                                     let speed = if i < 3 { 1.0 } else { 0.5 };
-                                    if ui
-                                        .add(egui::DragValue::new(&mut comps[i]).speed(speed))
-                                        .changed()
-                                    {
+                                    let resp =
+                                        ui.add(egui::DragValue::new(&mut comps[i]).speed(speed));
+                                    if resp.drag_started() {
+                                        tcp_drag_started = true;
+                                    }
+                                    if resp.changed() {
                                         tcp_changed = true;
+                                    }
+                                    if resp.drag_stopped() {
+                                        tcp_drag_stopped = true;
                                     }
                                 }
                             });
+                            if tcp_drag_started {
+                                st.begin_point_drag();
+                            }
                             if tcp_changed {
                                 let pose = Pose::new(
                                     comps[0], comps[1], comps[2], comps[3], comps[4], comps[5],
@@ -1174,6 +1214,9 @@ fn ui_layout(
                                 if let Err(e) = st.edit_point_tcp(idx, pose) {
                                     st.note(format!("TCP 编辑失败：{e}"));
                                 }
+                            }
+                            if tcp_drag_stopped {
+                                st.end_point_drag();
                             }
                         }
                         if let Some(rep) = &st.live_ik {

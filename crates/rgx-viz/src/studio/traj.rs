@@ -387,7 +387,9 @@ impl Traj {
             };
             match rgx_kin::fk::forward(model, &j) {
                 Ok(c) => {
-                    let fk_tcp = c.tcp_position();
+                    let pose = c.tcp_pose();
+                    let fk_tcp = [pose.x, pose.y, pose.z];
+                    let fk_wpr = [pose.w, pose.p, pose.r];
                     if let Some(t) = p.tcp {
                         let d = ((t[0] - fk_tcp[0]).powi(2)
                             + (t[1] - fk_tcp[1]).powi(2)
@@ -395,8 +397,14 @@ impl Traj {
                         .sqrt();
                         max_dev = max_dev.max(d);
                         dev_points += 1;
+                        if p.tcp_wpr.is_none() {
+                            p.tcp_wpr = Some(fk_wpr);
+                        }
                     } else {
                         p.tcp = Some(fk_tcp);
+                        if p.tcp_wpr.is_none() {
+                            p.tcp_wpr = Some(fk_wpr);
+                        }
                     }
                 }
                 Err(_) => fk_failed += 1,
@@ -965,5 +973,34 @@ mod tests {
 {positions}/END
 "
         )
+    }
+    #[test]
+    fn complete_backfills_missing_tcp_and_tcp_wpr_from_fk() {
+        let m = synth();
+        let mut t = Traj::from_moves(
+            Some(&m.model),
+            &demo_moves(),
+            DEFAULT_DT_MS / 1000.0,
+            "demo",
+        )
+        .expect("samples");
+        // 既造「有 tcp 但缺 tcp_wpr」（旧 JSONL 常见），也造「tcp 全缺」的行。
+        for (i, p) in t.points.iter_mut().enumerate() {
+            p.tcp_wpr = None;
+            if i % 3 == 0 {
+                p.tcp = None;
+            }
+        }
+        t.complete(&m.model).expect("complete");
+        for p in &t.points {
+            let j = p.joints.expect("joints filled");
+            let pose = rgx_kin::fk::forward(&m.model, &j).expect("fk").tcp_pose();
+            let tcp = p.tcp.expect("tcp filled");
+            let wpr = p.tcp_wpr.expect("tcp_wpr must also be filled");
+            assert!((tcp[0] - pose.x).abs() < 1e-6 && (tcp[2] - pose.z).abs() < 1e-6);
+            assert!((wpr[0] - pose.w).abs() < 1e-6);
+            assert!((wpr[1] - pose.p).abs() < 1e-6);
+            assert!((wpr[2] - pose.r).abs() < 1e-6);
+        }
     }
 }

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rgx_geom::{LinkMesh, RobotMesh, SelfCollisionOptions};
+use rgx_geom::{Bvh, LinkMesh, RobotMesh, SelfCollisionOptions, TriMesh};
 use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points};
 use serde_json::{Value, json};
 
@@ -237,7 +237,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 fn fingerprint_file(path: &str) -> Result<FileFingerprint, String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     Ok(FileFingerprint {
-        path: path.to_string(),
+        path: normalize_display(Path::new(path)),
         bytes: data.len() as u64,
         fnv64: format!("{:016x}", fnv1a64(&data)),
     })
@@ -303,7 +303,11 @@ pub fn run(args: &[&str]) -> ExitCode {
     // 兼容门：恰好一个非目录路径 ⇒ 旧单文件入口，报告结构与退出码不变。
     if cli.positionals.len() == 1 && !Path::new(&cli.positionals[0]).is_dir() {
         let spec = Path::new(&cli.positionals[0]);
-        return match run_check(spec, &cli.opts) {
+        let threads = match cli.jobs {
+            Jobs::Fixed(n) => Some(n.max(1)),
+            Jobs::Auto => None,
+        };
+        return match run_check_with_threads(spec, &cli.opts, threads) {
             Ok(report) => {
                 print_report(&report, cli.opts.json);
                 ExitCode::from(report.exit_code)
@@ -323,53 +327,147 @@ pub fn run(args: &[&str]) -> ExitCode {
     }
 }
 
+/// 一次体检共享的输入资源：模型 / PR 表 / 帧表 / 限位 / 连杆网格 / 障碍+BVH。
+///
+/// 批量目录体检只加载一次，各文件复用；共享选项的解析错误在启动 worker 前就报给调用方
+/// （CLI 落 exit 2 且不产半份报告），不再被逐文件吞成 `ERROR`。
+struct SharedCheckResources {
+    model: rgx_kin::model::RobotModel,
+    prs: Option<rgx_fmt::va::PrTable>,
+    frames: Option<crate::frames::FrameSet>,
+    pr_table_fp: Option<FileFingerprint>,
+    frames_fp: Option<FileFingerprint>,
+    reach_base: ReachOptions,
+    limits_source: Option<String>,
+    robot_mesh: Option<RobotMesh>,
+    obstacle: Option<SharedObstacle>,
+}
+
+struct SharedObstacle {
+    mesh: TriMesh,
+    bvh: Bvh,
+    marker_mesh: TriMesh,
+    marker_bvh: Bvh,
+}
+
+impl SharedCheckResources {
+    fn load(opts: &CheckOpts, model: rgx_kin::model::RobotModel) -> Result<Self, String> {
+        let dt_s = opts.dt_ms / 1000.0;
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err("--dt must be a positive number of milliseconds".to_string());
+        }
+        if let Some(d) = opts.assume_seconds
+            && (!d.is_finite() || d <= 0.0)
+        {
+            return Err("--assume-seconds must be a positive number".to_string());
+        }
+        // PR 表：控制器 `read_reg(n,'PR')` 的原样回读，或等价 JSON。
+        // 没有它 ⇒ `J PR[n]` 只能是 unresolved（值在控制器）；有它 ⇒ 与 `P[n]` 等价。
+        let prs = match &opts.pr_table {
+            Some(path) => Some(crate::load_pr_table(Path::new(path))?),
+            None => None,
+        };
+        // 帧表：非零 UF/UT 的位姿要换算到基座系（语义来自控制器 A/B 实测）。
+        let frames = match &opts.frames {
+            Some(path) => Some(crate::load_frames(Path::new(path))?),
+            None => None,
+        };
+        // 输入前提的指纹：先把字节读一遍（PR/帧表都已成功解析过，这里重读是为了拿**原始字节**
+        // 算指纹；文件在两步之间被改掉也是输入错，宁可报错也不产生半份结论）。
+        let pr_table_fp = match &opts.pr_table {
+            Some(path) => Some(fingerprint_file(path)?),
+            None => None,
+        };
+        let frames_fp = match &opts.frames {
+            Some(path) => Some(fingerprint_file(path)?),
+            None => None,
+        };
+        let mut reach_base = ReachOptions {
+            keep_solutions: 1,
+            ..ReachOptions::default()
+        };
+        let limits_source =
+            crate::reach::apply_limits(&mut reach_base, &model, opts.limits_file.as_deref())?;
+        let robot_mesh = match opts.robot_mesh.as_deref() {
+            None => None,
+            Some(rig_path) => {
+                let rig = crate::selfcheck::load_rig(Path::new(rig_path))?;
+                Some(RobotMesh::new(
+                    rig.iter()
+                        .map(|s| {
+                            LinkMesh::with_local(
+                                s.link_index,
+                                crate::selfcheck::clone_mesh(&s.mesh),
+                                s.local,
+                            )
+                        })
+                        .collect(),
+                ))
+            }
+        };
+        let obstacle = match opts.obstacle.as_deref() {
+            None => None,
+            Some(obs_path) => {
+                let (mesh, bvh) = crate::load_obstacle(Path::new(obs_path))?;
+                let (marker_mesh, marker_bvh) = crate::tcp_marker(opts.tcp_radius)?;
+                Some(SharedObstacle {
+                    mesh,
+                    bvh,
+                    marker_mesh,
+                    marker_bvh,
+                })
+            }
+        };
+        Ok(Self {
+            model,
+            prs,
+            frames,
+            pr_table_fp,
+            frames_fp,
+            reach_base,
+            limits_source,
+            robot_mesh,
+            obstacle,
+        })
+    }
+}
+
 /// 只算不打印：把体检结果算成 [`CheckReport`]；输入问题一律 `Err`（不产生半份结论）。
 ///
 /// 退出码语义不变：0=PASS / 1=FAIL / 2=用法或输入错 / 3=INCOMPLETE（见 [`CheckReport::exit_code`]）。
 pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
+    run_check_with_threads(spec, opts, None)
+}
+
+fn run_check_with_threads(
+    spec: &Path,
+    opts: &CheckOpts,
+    reach_threads: Option<usize>,
+) -> Result<CheckReport, String> {
     let Some(model_spec) = opts.model.clone() else {
         return Err(format!(
             "rgx check 需要 --model（要用 FK/IK 把程序算成位姿）\n{USAGE}"
         ));
     };
     let model = crate::kin_resolve_model(&model_spec)?;
-    run_check_with_model(spec, opts, &model)
+    let resources = SharedCheckResources::load(opts, model)?;
+    run_check_with_resources(spec, opts, &resources, reach_threads)
 }
 
-/// 同 [`run_check`]，但复用已解析的模型（批量目录体检只解析一次 def，且每份结果与单文件同一口径）。
-fn run_check_with_model(
+/// 同 [`run_check`]，但复用已预加载的共享资源（单文件与批量同一条判据实现）。
+fn run_check_with_resources(
     spec: &Path,
     opts: &CheckOpts,
-    model: &rgx_kin::model::RobotModel,
+    resources: &SharedCheckResources,
+    reach_threads: Option<usize>,
 ) -> Result<CheckReport, String> {
-    // PR 表：控制器 `read_reg(n,'PR')` 的原样回读，或等价 JSON。
-    // 没有它 ⇒ `J PR[n]` 只能是 unresolved（值在控制器）；有它 ⇒ 与 `P[n]` 等价。
-    let prs = match &opts.pr_table {
-        Some(path) => Some(crate::load_pr_table(std::path::Path::new(path))?),
-        None => None,
-    };
-    // 帧表：非零 UF/UT 的位姿要换算到基座系（语义来自控制器 A/B 实测）。
-    let frames = match &opts.frames {
-        Some(path) => Some(crate::load_frames(std::path::Path::new(path))?),
-        None => None,
-    };
-    // 输入前提的指纹：先把字节读一遍（PR/帧表都已成功解析过，这里重读是为了拿**原始字节**
-    // 算指纹；文件在两步之间被改掉也是输入错，宁可报错也不产生半份结论）。
-    let pr_table_fp = match &opts.pr_table {
-        Some(path) => Some(fingerprint_file(path)?),
-        None => None,
-    };
-    let frames_fp = match &opts.frames {
-        Some(path) => Some(fingerprint_file(path)?),
-        None => None,
-    };
-    let (moves, notes, unresolved) = crate::load_moves_full(
-        spec,
-        opts.assume_seconds,
-        Some(model),
-        prs.as_ref(),
-        frames.as_ref(),
-    )?;
+    let model = &resources.model;
+    let prs = resources.prs.as_ref();
+    let frames = resources.frames.as_ref();
+    let pr_table_fp = resources.pr_table_fp.clone();
+    let frames_fp = resources.frames_fp.clone();
+    let (moves, notes, unresolved) =
+        crate::load_moves_full(spec, opts.assume_seconds, Some(model), prs, frames)?;
 
     let dt_s = opts.dt_ms / 1000.0;
     if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -377,16 +475,14 @@ fn run_check_with_model(
     }
 
     // ---- 1. 可达性 ----
-    let mut reach_opts = ReachOptions {
-        keep_solutions: 1,
-        ..ReachOptions::default()
-    };
-    let limits_source =
-        crate::reach::apply_limits(&mut reach_opts, model, opts.limits_file.as_deref())?;
+    let mut reach_opts = resources.reach_base.clone();
+    reach_opts.keep_solutions = 1;
+    reach_opts.max_threads = reach_threads.map(|n| n.max(1));
+    let limits_source = resources.limits_source.clone();
     let targets = if is_ls(spec) {
         // 有 PR 表就让它也进分母：否则「12/13」的分母是 /POS 记录数，
         // 与运动语句数不对应（`J PR[n]` 没有 /POS 记录）。
-        crate::program::ls_targets_with_prs(spec, model, prs.as_ref())
+        crate::program::ls_targets_with_prs(spec, model, prs)
     } else {
         Ok(crate::program::move_targets(&moves, model))
     };
@@ -481,7 +577,7 @@ fn run_check_with_model(
     };
 
     // ---- 2. 本体自碰撞 ----
-    let self_sec = match opts.robot_mesh.as_deref() {
+    let self_sec = match resources.robot_mesh.as_ref() {
         None => SelfSection {
             status: Status::Skipped,
             samples: 0,
@@ -492,9 +588,8 @@ fn run_check_with_model(
             ik_filled: 0,
             skip_reason: Some("缺 --robot-mesh（连杆网格 ↔ 关节绑定）".to_string()),
         },
-        Some(rig_path) => {
+        Some(robot) => {
             let samples = samples.as_ref().expect("rig 存在时一定采样过");
-            let rig = crate::selfcheck::load_rig(Path::new(rig_path))?;
             let mut chains: Vec<Vec<[[f64; 4]; 4]>> = Vec::new();
             for s in &samples.samples {
                 if let Some(j) = s.joints {
@@ -503,17 +598,6 @@ fn run_check_with_model(
                     chains.push(c.frames);
                 }
             }
-            let robot = RobotMesh::new(
-                rig.iter()
-                    .map(|s| {
-                        LinkMesh::with_local(
-                            s.link_index,
-                            crate::selfcheck::clone_mesh(&s.mesh),
-                            s.local,
-                        )
-                    })
-                    .collect(),
-            );
             let report = robot
                 .check(
                     &chains,
@@ -545,24 +629,27 @@ fn run_check_with_model(
     };
 
     // ---- 3. 刀尖（工具）碰撞 ----
-    let tool_sec = match opts.obstacle.as_deref() {
+    let tool_sec = match resources.obstacle.as_ref() {
         None => ToolSection {
             status: Status::Skipped,
             samples: 0,
             violations: Vec::new(),
             skip_reason: Some("缺 --obstacle（工位障碍物网格）".to_string()),
         },
-        Some(obs_path) => {
+        Some(ob) => {
             let samples = samples.as_ref().expect("obstacle 存在时一定采样过");
-            let (obs_mesh, obs_bvh) = crate::load_obstacle(Path::new(obs_path))?;
-            let (mk_mesh, mk_bvh) = crate::tcp_marker(opts.tcp_radius)?;
             let mut violations = Vec::new();
             let mut checked = 0usize;
             for (i, s) in samples.samples.iter().enumerate() {
                 let Some(p) = s.tcp else { continue };
                 checked += 1;
                 let hit = crate::program::tcp_collision(
-                    &p, &mk_mesh, &mk_bvh, &obs_mesh, &obs_bvh, opts.gap,
+                    &p,
+                    &ob.marker_mesh,
+                    &ob.marker_bvh,
+                    &ob.mesh,
+                    &ob.bvh,
+                    opts.gap,
                 )
                 .map_err(|e| format!("collision check failed: {e}"))?;
                 if let Some(kind) = hit {
@@ -1147,6 +1234,10 @@ fn walk_program_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 /// 把目录/多文件输入展开成合成目录：目录递归收集 `.ls`/`moves.json`，显式文件原样纳入。
+///
+/// 去重按真实文件标识（`canonicalize` 后的路径字节），不按展示用的 lossy 字符串：
+/// 否则两个非 UTF-8 文件名（都映射到 `\u{FFFD}`）会被误删；`dir/a.ls` 与 `./dir/a.ls`
+/// 这类同一文件的不同写法也要合并计数。
 fn discover_batch_inputs(inputs: &[String]) -> Result<Vec<BatchInput>, String> {
     let mut out = Vec::new();
     for raw in inputs {
@@ -1174,7 +1265,11 @@ fn discover_batch_inputs(inputs: &[String]) -> Result<Vec<BatchInput>, String> {
             .cmp(&b.display)
             .then_with(|| a.actual.cmp(&b.actual))
     });
-    out.dedup_by(|a, b| a.display == b.display);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|item| {
+        let key = std::fs::canonicalize(&item.actual).unwrap_or_else(|_| item.actual.clone());
+        seen.insert(key)
+    });
     Ok(out)
 }
 
@@ -1189,7 +1284,9 @@ fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, 
         return Err("没有匹配的程序文件（目录内需包含 .ls 或 moves.json）".to_string());
     }
     let model = crate::kin_resolve_model(&model_spec)?;
-    let report = run_batch_check(&entries, opts, &model, jobs);
+    // 共享选项/资源在启动 worker 前预校验并只加载一次：错误按单文件口径 exit 2 且无 stdout。
+    let resources = SharedCheckResources::load(opts, model)?;
+    let report = run_batch_check(&entries, opts, &resources, jobs);
     if opts.json {
         let value = batch_report_json(&report);
         println!(
@@ -1207,7 +1304,7 @@ fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, 
 fn run_batch_check(
     entries: &[BatchInput],
     opts: &CheckOpts,
-    model: &rgx_kin::model::RobotModel,
+    resources: &SharedCheckResources,
     jobs: Jobs,
 ) -> BatchReport {
     let requested = match jobs {
@@ -1223,7 +1320,12 @@ fn run_batch_check(
         entries
             .iter()
             .enumerate()
-            .map(|(i, e)| (i, run_check_with_model(&e.actual, opts, model)))
+            .map(|(i, e)| {
+                (
+                    i,
+                    run_check_with_resources(&e.actual, opts, resources, Some(1)),
+                )
+            })
             .collect()
     } else {
         let next = AtomicUsize::new(0);
@@ -1238,7 +1340,15 @@ fn run_batch_check(
                             if i >= entries.len() {
                                 break;
                             }
-                            local.push((i, run_check_with_model(&entries[i].actual, opts, model)));
+                            local.push((
+                                i,
+                                run_check_with_resources(
+                                    &entries[i].actual,
+                                    opts,
+                                    resources,
+                                    Some(1),
+                                ),
+                            ));
                         }
                         local
                     })
@@ -1298,7 +1408,7 @@ fn run_batch_check(
         ("PASS", 0)
     };
     BatchReport {
-        model: model.name.clone(),
+        model: resources.model.name.clone(),
         dt_ms: opts.dt_ms,
         verdict,
         exit_code,

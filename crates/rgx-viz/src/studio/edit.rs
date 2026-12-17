@@ -238,6 +238,22 @@ impl PointTable {
         true
     }
 
+    /// 已校验过索引且要合并进当前拖拽事务时直接改字段（不压新快照）。
+    /// 先由调用方 `record_edit` 压首帧快照，后续帧只更新最终值。
+    pub fn overwrite_row_pose_without_undo(
+        &mut self,
+        index: usize,
+        joints: [f64; 6],
+        tcp: [f64; 3],
+        tcp_wpr: [f64; 3],
+    ) {
+        let row = &mut self.rows[index];
+        row.joints = joints;
+        row.tcp = tcp;
+        row.tcp_wpr = tcp_wpr;
+        self.dirty = true;
+    }
+
     /// 设某个点位的关节角（可撤销；越界索引报错）。
     pub fn set_row_joints(&mut self, index: usize, joints: [f64; 6]) -> Result<bool, String> {
         if index >= self.rows.len() {
@@ -251,6 +267,36 @@ impl PointTable {
         }
         let before = self.snapshot();
         self.rows[index].joints = joints;
+        self.record_edit(before);
+        Ok(true)
+    }
+
+    /// 一次性写回点位关节角与由 FK 推出的 TCP/WPR（可撤销；任一字段有变才算改动）。
+    ///
+    /// 为什么必须原子写：滑杆改关节后若只改 `joints`，文件里 `tcp/tcp_wpr` 仍是旧值，
+    /// 下一次微调 TCP 就会拿陈旧位姿求解 ⇒ 姿态大跳或假不可达。
+    pub fn set_row_joints_pose(
+        &mut self,
+        index: usize,
+        joints: [f64; 6],
+        tcp: [f64; 3],
+        tcp_wpr: [f64; 3],
+    ) -> Result<bool, String> {
+        if index >= self.rows.len() {
+            return Err(format!(
+                "没有第 {index} 个点位（共 {} 行）",
+                self.rows.len()
+            ));
+        }
+        let row = &self.rows[index];
+        if row.joints == joints && row.tcp == tcp && row.tcp_wpr == tcp_wpr {
+            return Ok(false);
+        }
+        let before = self.snapshot();
+        let row = &mut self.rows[index];
+        row.joints = joints;
+        row.tcp = tcp;
+        row.tcp_wpr = tcp_wpr;
         self.record_edit(before);
         Ok(true)
     }

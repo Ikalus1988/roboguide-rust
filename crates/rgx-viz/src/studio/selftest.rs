@@ -656,10 +656,13 @@ pub fn run(
         let mut details: Vec<String> = Vec::new();
         let mut bads: Vec<String> = Vec::new();
         let mut green_ok = false;
+        let mut sync_ok = false;
         let mut undo_ok = false;
         let mut incomplete_ok = false;
         let mut hit_ok = false;
         let mut far_ok = false;
+        let mut drag_ok = false;
+        let mut joint_sync_ok = false;
         let mut med_reach = f64::INFINITY;
         let mut med_shell = f64::INFINITY;
         let mut perf_gate_ok = false;
@@ -703,16 +706,29 @@ pub fn run(
                                 }
                                 _ => false,
                             };
+                            sync_ok = rep.joints.is_some_and(|j| {
+                                ts.joints == j.to_vec()
+                                    && !ts.follow_traj
+                                    && ts.tcp().is_some_and(|t| {
+                                        ((t[0] - tgt.x).powi(2)
+                                            + (t[1] - tgt.y).powi(2)
+                                            + (t[2] - tgt.z).powi(2))
+                                        .sqrt()
+                                            < 0.1
+                                    })
+                            });
                             green_ok = rep.verdict == super::LiveIkVerdict::Pass
                                 && rep.is_pass()
                                 && rep.verdict.label().starts_with("绿")
                                 && fk_res < 0.1
-                                && row_ok;
+                                && row_ok
+                                && sync_ok;
                             details.push(format!(
-                                "可达编辑：{} FK残差 {:.4}mm 行更新={} ({})",
+                                "可达编辑：{} FK残差 {:.4}mm 行更新={} 3D同步={} ({})",
                                 rep.verdict.label(),
                                 fk_res,
                                 row_ok,
+                                sync_ok,
                                 green_ok
                             ));
                         }
@@ -723,8 +739,10 @@ pub fn run(
                         .undo_point_edit()
                         .then(|| ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned())
                         .flatten();
-                    undo_ok = restored.as_ref() == Some(&orig);
-                    details.push(format!("TCP编辑→Undo逐字段复原：{}", undo_ok));
+                    undo_ok = restored.as_ref() == Some(&orig)
+                        && ts.joints == orig.joints.to_vec()
+                        && ts.export_diff_lines().is_empty();
+                    details.push(format!("TCP编辑→Undo逐字段复原+3D回旧：{}", undo_ok));
 
                     // ④ 缺障碍模型 → 黄 INCOMPLETE 且 !is_pass()
                     ts.clear_obstacle();
@@ -758,18 +776,27 @@ pub fn run(
                     }
                     let _ = ts.undo_point_edit();
 
-                    // ② 球壳外远点 (5000,0,0) → 红 FAIL 且（Release）单次 ≤1ms
+                    // ② 球壳外远点 (5000,0,0) → 红 FAIL 且（Release）单次 ≤1ms；不得写入/污染 Undo/diff
+                    let far_row_before = ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned();
+                    let far_depth_before = ts.points.as_ref().map(|p| p.undo_depth()).unwrap_or(0);
                     let far = rgx_kin::pose::Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                     match ts.edit_point_tcp(1, far) {
                         Ok(rep) => {
+                            let far_clean = ts.points.as_ref().and_then(|p| p.rows.get(1))
+                                == far_row_before.as_ref()
+                                && ts.points.as_ref().map(|p| p.undo_depth()).unwrap_or(0)
+                                    == far_depth_before
+                                && ts.export_diff_lines().is_empty();
                             far_ok = rep.verdict == super::LiveIkVerdict::Fail
                                 && rep.outside_shell
                                 && !rep.is_pass()
-                                && rep.joints.is_none();
+                                && rep.joints.is_none()
+                                && far_clean;
                             details.push(format!(
-                                "球壳外远点：{} 球壳外={} 单次 {:.3}ms ({})",
+                                "球壳外远点：{} 球壳外={} 不写入={} 单次 {:.3}ms ({})",
                                 rep.verdict.label(),
                                 rep.outside_shell,
+                                far_clean,
                                 rep.elapsed_ms,
                                 far_ok
                             ));
@@ -777,6 +804,101 @@ pub fn run(
                         Err(e) => bads.push(format!("球壳外检查失败：{e}")),
                     }
                     let _ = ts.undo_point_edit();
+
+                    // ⑥ 线性 TCP 拖动 60 帧 → 合并 1 步 Undo、保留最终值、撤销回旧
+                    let drag_start_row = ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned();
+                    ts.begin_point_drag();
+                    let mut drag_all_reachable = true;
+                    let mut drag_last = tgt;
+                    let mut drag_last_j = None;
+                    for k in 1..=60 {
+                        let t = rgx_kin::pose::Pose::new(
+                            tgt.x + k as f64 * 0.02,
+                            tgt.y,
+                            tgt.z,
+                            tgt.w,
+                            tgt.p,
+                            tgt.r,
+                        );
+                        match ts.edit_point_tcp(1, t) {
+                            Ok(rep) => {
+                                if rep.joints.is_none() {
+                                    drag_all_reachable = false;
+                                }
+                                drag_last = t;
+                                drag_last_j = rep.joints;
+                            }
+                            Err(_) => drag_all_reachable = false,
+                        }
+                    }
+                    ts.end_point_drag();
+                    let drag_depth = ts.points.as_ref().map(|p| p.undo_depth());
+                    let drag_depth_ok = drag_depth == Some(1);
+                    let drag_final_row = ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned();
+                    let drag_final_ok = drag_final_row.as_ref().is_some_and(|r| {
+                        r.tcp == [drag_last.x, drag_last.y, drag_last.z]
+                            && r.joints == drag_last_j.unwrap_or([f64::NAN; 6])
+                    });
+                    let drag_undo_ok = ts.undo_point_edit()
+                        && ts.points.as_ref().and_then(|p| p.rows.get(1))
+                            == drag_start_row.as_ref();
+                    drag_ok = drag_all_reachable && drag_depth_ok && drag_final_ok && drag_undo_ok;
+                    details.push(format!(
+                        "线性拖动60帧：可达={} undo步数={}：{} 最终值={} 撤销复原={} ({})",
+                        drag_all_reachable,
+                        drag_depth.unwrap_or(0),
+                        drag_depth_ok,
+                        drag_final_ok,
+                        drag_undo_ok,
+                        drag_ok
+                    ));
+
+                    // ⑦ 滑杆改关节 → FK 回写 tcp/tcp_wpr；紧接 TCP +1mm 微调不跳变
+                    if let Some(start_row) = drag_start_row.clone() {
+                        let edited_j = [
+                            start_row.joints[0] + 1.0,
+                            start_row.joints[1] + 0.5,
+                            start_row.joints[2] - 0.5,
+                            start_row.joints[3] + 1.0,
+                            start_row.joints[4] + 0.5,
+                            start_row.joints[5] + 1.0,
+                        ];
+                        if let Ok(true) = ts.edit_point_joints(1, edited_j) {
+                            let row = ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned();
+                            let fk_ok = row.as_ref().is_some_and(|r| {
+                                ts.model.as_ref().is_some_and(|m| {
+                                    rgx_kin::fk::forward(&m.model, &edited_j)
+                                        .ok()
+                                        .map(|c| c.tcp_pose())
+                                        .is_some_and(|pose| {
+                                            r.tcp == [pose.x, pose.y, pose.z]
+                                                && r.tcp_wpr == [pose.w, pose.p, pose.r]
+                                        })
+                                })
+                            });
+                            let nudge_ok = row.as_ref().is_some_and(|r| {
+                                let nudge = rgx_kin::pose::Pose::new(
+                                    r.tcp[0] + 1.0,
+                                    r.tcp[1],
+                                    r.tcp[2],
+                                    r.tcp_wpr[0],
+                                    r.tcp_wpr[1],
+                                    r.tcp_wpr[2],
+                                );
+                                ts.edit_point_tcp(1, nudge).is_ok_and(|rep| {
+                                    rep.joints.is_some()
+                                        && rep.fk_pos_err_mm.unwrap_or(f64::INFINITY) < 0.1
+                                })
+                            });
+                            joint_sync_ok = fk_ok && nudge_ok;
+                            let _ = ts.undo_point_edit();
+                            let _ = ts.undo_point_edit();
+                        }
+                    }
+                    details.push(format!(
+                        "滑杆关节→tcp_wpr 回写+TCP+1mm微调：{}",
+                        joint_sync_ok
+                    ));
 
                     // 性能门（Release）：≥5 次中位；单帧可达调姿 ≤2.5ms、球壳外预拒 ≤1ms
                     let _ = ts.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0);
@@ -815,10 +937,13 @@ pub fn run(
             Err(e) => bads.push(format!("教学场景载入失败：{e}")),
         }
         let ok = green_ok
+            && sync_ok
             && undo_ok
             && incomplete_ok
             && hit_ok
             && far_ok
+            && drag_ok
+            && joint_sync_ok
             && perf_gate_ok
             && med_reach.is_finite()
             && med_shell.is_finite();
