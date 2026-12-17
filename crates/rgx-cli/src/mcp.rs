@@ -12,9 +12,10 @@
 //! 口径：所有工具都**不做**机器人运动、不碰控制器（那是 roboguide-mcp 的活）；
 //! FK 未校准（issue #2 S4）时输出里带 `calibrated: false`。
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use rgx_kin::fk::PreparedModel;
@@ -57,10 +58,48 @@ impl ModelEntry {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+}
+
+/// 同一 `(path, mtime, len)` key 的并发 cold miss 去重：leader 构建，其余等待者
+/// 复用 leader 的结果（成功或失败），避免对同一 key 重复解析/构建。
+struct Flight {
+    state: Mutex<Option<Result<Arc<ModelEntry>, String>>>,
+    cv: Condvar,
+}
+
+impl Flight {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Result<Arc<ModelEntry>, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.is_none() {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.clone().expect("result set before notification")
+    }
+
+    fn complete(&self, result: Result<Arc<ModelEntry>, String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = Some(result);
+        self.cv.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct ModelCache {
     /// 从最久未用到最近使用。
     entries: Vec<Arc<ModelEntry>>,
+    in_flight: HashMap<CacheKey, Arc<Flight>>,
     hits: u64,
     misses: u64,
     builds: u64,
@@ -86,14 +125,26 @@ fn resolve_model_path(spec: &str) -> PathBuf {
 }
 
 /// 进程内有界 LRU 缓存：键 `(path, mtime, len)`，命中复用 `RobotModel` + `PreparedModel`；
-/// 文件改动（mtime 或长度变化）自动失效并在下一次调用时重建。
+/// 文件改动（mtime 或长度变化）自动失效并在下一次调用时重建；
+/// 同一 key 的并发 cold miss 由 singleflight 去重（只构建一次，失败不落缓存）。
 pub(crate) fn cached_model(spec: &str) -> Result<Arc<ModelEntry>, String> {
+    cached_model_in(cache_mutex(), spec, crate::kin_resolve_model)
+}
+
+fn cached_model_in<F>(
+    cache_mutex: &Mutex<ModelCache>,
+    spec: &str,
+    build: F,
+) -> Result<Arc<ModelEntry>, String>
+where
+    F: FnOnce(&str) -> Result<RobotModel, String>,
+{
     let path = resolve_model_path(spec);
     let meta = match std::fs::metadata(&path) {
         Ok(m) => m,
         Err(e) => {
             // 保持旧解析入口的错误文案（缺文件/缺库等）。
-            return match crate::kin_resolve_model(spec) {
+            return match build(spec) {
                 Ok(_) => Err(format!("cannot stat {}: {e}", path.display())),
                 Err(msg) => Err(msg),
             };
@@ -104,9 +155,14 @@ pub(crate) fn cached_model(spec: &str) -> Result<Arc<ModelEntry>, String> {
         .map_err(|e| format!("cannot read mtime {}: {e}", path.display()))?;
     let len = meta.len();
     let key_path = std::fs::canonicalize(&path).unwrap_or(path);
+    let key = CacheKey {
+        path: key_path.clone(),
+        mtime,
+        len,
+    };
 
-    {
-        let mut cache = lock_cache();
+    let flight = {
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache
             .entries
             .iter()
@@ -118,36 +174,54 @@ pub(crate) fn cached_model(spec: &str) -> Result<Arc<ModelEntry>, String> {
             return Ok(entry);
         }
         cache.misses += 1;
-    }
-
-    let model = crate::kin_resolve_model(spec)?;
-    let model = Box::new(model);
-    let prepared = {
-        let borrowed: &RobotModel = &model;
-        let prepared = PreparedModel::new(borrowed);
-        // SAFETY: `model` lives in a `Box`, so its heap address never changes while
-        // `ModelEntry` is alive (even if the entry itself moves). `prepared` is declared
-        // before `model` so it is dropped first; it never outlives the borrowed model.
-        unsafe { std::mem::transmute::<PreparedModel<'_>, PreparedModel<'static>>(prepared) }
-    };
-    let entry = Arc::new(ModelEntry {
-        prepared,
-        model,
-        path: key_path,
-        mtime,
-        len,
-    });
-    {
-        let mut cache = lock_cache();
-        cache.builds += 1;
-        // 失效重建时同路径旧槽一并清掉（同一文件不留旧 mtime/len 的僵尸条目）。
-        cache.entries.retain(|e| e.path != entry.path);
-        cache.entries.push(entry.clone());
-        while cache.entries.len() > MODEL_CACHE_CAPACITY {
-            cache.entries.remove(0);
+        if let Some(existing) = cache.in_flight.get(&key) {
+            // 等待者：leader 完成后直接复用同一结果，不重复构建（必须先释放 cache 锁再等）。
+            let existing = existing.clone();
+            drop(cache);
+            return existing.wait();
         }
-    }
-    Ok(entry)
+        let flight = Arc::new(Flight::new());
+        cache.in_flight.insert(key.clone(), flight.clone());
+        flight
+    };
+
+    let built = (|| -> Result<Arc<ModelEntry>, String> {
+        let model = build(spec)?;
+        let model = Box::new(model);
+        let prepared = {
+            let borrowed: &RobotModel = &model;
+            let prepared = PreparedModel::new(borrowed);
+            // SAFETY: `model` lives in a `Box`, so its heap address never changes while
+            // `ModelEntry` is alive (even if the entry itself moves). `prepared` is declared
+            // before `model` so it is dropped first; it never outlives the borrowed model.
+            unsafe { std::mem::transmute::<PreparedModel<'_>, PreparedModel<'static>>(prepared) }
+        };
+        Ok(Arc::new(ModelEntry {
+            prepared,
+            model,
+            path: key_path,
+            mtime,
+            len,
+        }))
+    })();
+
+    let result = {
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(entry) = &built {
+            cache.builds += 1;
+            // 失效重建时同路径旧槽一并清掉（同一文件不留旧 mtime/len 的僵尸条目）。
+            cache.entries.retain(|e| e.path != entry.path);
+            cache.entries.push(entry.clone());
+            while cache.entries.len() > MODEL_CACHE_CAPACITY {
+                cache.entries.remove(0);
+            }
+        }
+        // 成功或失败都清掉 in_flight（失败不落缓存，后续调用可重试）。
+        cache.in_flight.remove(&key);
+        built
+    };
+    flight.complete(result.clone());
+    result
 }
 
 /// 测试/诊断用缓存统计（由 `RGX_MCP_CACHE_STATS` 路径触发，不影响正常协议输出）。
@@ -1473,5 +1547,128 @@ mod tests {
         assert_eq!(bad["result"]["isError"], true, "{bad}");
         let text = bad["result"]["content"][0]["text"].as_str().unwrap_or("");
         assert!(text.contains("bad config"), "{text}");
+    }
+
+    #[test]
+    fn cached_model_singleflights_concurrent_cold_miss() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rgx-mcp-singleflight-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir tmp");
+        let model = dir.join("synth6.def");
+        std::fs::copy(fixture("synth6-3d.def"), &model).expect("copy def");
+        let spec = model.to_string_lossy().into_owned();
+
+        let cache = Mutex::new(ModelCache::default());
+        let barrier = Barrier::new(8);
+        let build_calls = AtomicUsize::new(0);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        cached_model_in(&cache, &spec, |s| {
+                            build_calls.fetch_add(1, Ordering::SeqCst);
+                            // 放大 cold miss 窗口，确保其它线程在 leader 构建期间并发到达。
+                            std::thread::sleep(Duration::from_millis(150));
+                            crate::kin_resolve_model(s)
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("thread must not panic"))
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            1,
+            "同一 key 只允许构建 1 次"
+        );
+        for r in &results {
+            assert!(
+                r.is_ok(),
+                "等待者必须拿到 leader 的成功结果：{:?}",
+                r.as_ref().err()
+            );
+        }
+        let first = results[0].as_ref().expect("entry");
+        for r in &results[1..] {
+            assert!(
+                Arc::ptr_eq(first, r.as_ref().expect("entry")),
+                "等待者与 leader 必须共享同一个缓存条目"
+            );
+        }
+        assert_eq!(first.model().name, "SYNTH 6AX");
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.builds, 1, "cache_builds 计数必须为 1");
+        assert_eq!(cache.misses, 8, "8 个并发请求各自都算一次 cache miss 查找");
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.in_flight.is_empty(), "完成后不得残留 in-flight 槽");
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_model_failure_does_not_pollute_cache_and_allows_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rgx-mcp-singleflight-fail-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir tmp");
+        let model = dir.join("synth6.def");
+        std::fs::copy(fixture("synth6-3d.def"), &model).expect("copy def");
+        let spec = model.to_string_lossy().into_owned();
+
+        let cache = Mutex::new(ModelCache::default());
+        let calls = AtomicUsize::new(0);
+        let first = cached_model_in(&cache, &spec, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("synthetic build failure".to_string())
+        });
+        assert!(
+            first
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("synthetic")),
+            "{:?}",
+            first.as_ref().err()
+        );
+        {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.builds, 0, "失败不得计入成功构建");
+            assert!(cache.entries.is_empty(), "失败不得污染缓存");
+            assert!(cache.in_flight.is_empty(), "失败后必须清掉 in-flight 槽");
+        }
+
+        let second = cached_model_in(&cache, &spec, |s| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            crate::kin_resolve_model(s)
+        });
+        assert!(
+            second.is_ok(),
+            "失败后下一次调用应可重试成功：{:?}",
+            second.as_ref().err()
+        );
+        assert_eq!(second.expect("entry").model().name, "SYNTH 6AX");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.builds, 1);
+        assert_eq!(cache.entries.len(), 1);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
