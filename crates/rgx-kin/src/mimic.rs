@@ -31,8 +31,8 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use crate::config::ConfigConvention;
-use crate::fk::{self, KinematicModel};
-use crate::ik::{IkError, IkOptions, IkSolution, solve_early};
+use crate::fk::{self, KinematicModel, PreparedModel};
+use crate::ik::{IkError, IkOptions, IkSolution, solve_early_with_prepared};
 use crate::limits::{AcceptanceSurface, CouplingLimit};
 use crate::model::RobotModel;
 use crate::pose::{self, Mat4, Pose, mat4_mul};
@@ -682,6 +682,8 @@ pub fn augment(
     }
     // 单轴限位不交给 IK：这里要区分「不可达」与「够得着但全超限位」两种拒绝原因。
     ik_opts.limits = None;
+    // 整个扩增循环复用同一份预编译模型（样本×变换不再逐次构造）。
+    let prepared = PreparedModel::new(model);
 
     for (s, source_pose) in samples.iter().zip(source_poses.iter()) {
         let mut sample_ik = ik_opts.clone();
@@ -706,8 +708,9 @@ pub fn augment(
             let accept = |sol: &IkSolution| {
                 candidate_rejection(model, &sol.joints, opts, self_collision).is_none()
             };
-            let solved = solve_early(
+            let solved = solve_early_with_prepared(
                 model as &dyn KinematicModel,
+                &prepared,
                 &target_pose,
                 &sample_ik,
                 1,

@@ -37,6 +37,7 @@
 //!   调用方无法视而不见。
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::model::{Link, RobotModel};
 use crate::pose::{self, Mat4, Pose};
@@ -168,70 +169,100 @@ impl KinematicModel for RobotModel {
     }
 
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
-        // **数值判据**（通用，不靠机型硬编码）：在一组参考姿态下，把 δ 从一根轴
-        // **换到**另一根轴（两种符号组合都试），若 TCP 位姿不变 ⇒ 这两根轴
-        // **可互换** ⇒ 机器自带歧义。
-        // ⇒ M-900iB 的 J4/J6 共轴 ⇒ 命中 [3,5]（实测）。
-        // ⇒ `neg_direction` 相反 / 局部 Z 反向时两根共轴轴的方向相反，抵消条件
-        //   是 `q[i]+δ, q[j]+δ`（而不是 `+δ,-δ`）；两种符号都试才不会漏。
-        // ⇒ 球腕零位若 J4/J6 不共线（例如零位下互相垂直），J5=±90° 才会让两轴
-        //   共线 ⇒ 参考姿态除了零位还要覆盖 J5=±90°。
-        // ⚠ J2/J3 虽然**轴向平行**，但不**共线** ⇒ 换 δ 会改变位姿 ⇒ 不命中 ✓。
-        let n = self.joint_count();
-        if n == 0 {
-            return Vec::new();
+        indistinguishable_joint_groups_probe(self).0
+    }
+}
+
+/// 歧义关节组的数值探测，同时返回探测中用掉的 FK 调用次数（供构造计数/回归测试）。
+fn indistinguishable_joint_groups_probe(model: &RobotModel) -> (Vec<Vec<usize>>, usize) {
+    // **数值判据**（通用，不靠机型硬编码）：在一组参考姿态下，把 δ 从一根轴
+    // **换到**另一根轴（两种符号组合都试），若 TCP 位姿不变 ⇒ 这两根轴
+    // **可互换** ⇒ 机器自带歧义。
+    // ⇒ M-900iB 的 J4/J6 共轴 ⇒ 命中 [3,5]（实测）。
+    // ⇒ `neg_direction` 相反 / 局部 Z 反向时两根共轴轴的方向相反，抵消条件
+    //   是 `q[i]+δ, q[j]+δ`（而不是 `+δ,-δ`）；两种符号都试才不会漏。
+    // ⇒ 球腕零位若 J4/J6 不共线（例如零位下互相垂直），J5=±90° 才会让两轴
+    //   共线 ⇒ 参考姿态除了零位还要覆盖 J5=±90°。
+    // ⚠ J2/J3 虽然**轴向平行**，但不**共线** ⇒ 换 δ 会改变位姿 ⇒ 不命中 ✓。
+    let n = model.joint_count();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut bases = vec![vec![0.0f64; n]];
+    if n > 4 {
+        for angle in [90.0f64, -90.0] {
+            let mut q = vec![0.0f64; n];
+            q[4] = angle;
+            bases.push(q);
         }
-        let mut bases = vec![vec![0.0f64; n]];
-        if n > 4 {
-            for angle in [90.0f64, -90.0] {
-                let mut q = vec![0.0f64; n];
-                q[4] = angle;
-                bases.push(q);
-            }
-        }
-        let mut base_poses = Vec::new();
-        for base in &bases {
-            let Ok(tcp) = forward_tcp(self, base) else {
-                continue;
-            };
-            base_poses.push((base.clone(), tcp));
-        }
-        if base_poses.is_empty() {
-            return Vec::new();
-        }
-        let delta = 1.0f64;
-        let mut groups = Vec::new();
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let mut ambiguous = false;
-                'pair: for (base, zero_tcp) in &base_poses {
-                    // (+, -) cancels same-direction axes; (+, +) cancels opposite-direction axes.
-                    for (si, sj) in [(1.0f64, -1.0f64), (1.0f64, 1.0f64)] {
-                        let mut q = base.clone();
-                        q[i] += si * delta;
-                        q[j] += sj * delta;
-                        let Ok(p) = forward_tcp(self, &q) else {
-                            continue;
-                        };
-                        let dp = pose::translation(&p)
-                            .iter()
-                            .zip(pose::translation(zero_tcp).iter())
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0.0f64, f64::max);
-                        let da = pose::rotation_angle_deg_mat(&p, zero_tcp);
-                        if dp < 1e-6 && da < 1e-6 {
-                            ambiguous = true;
-                            break 'pair;
-                        }
+    }
+    let mut base_poses = Vec::new();
+    let mut fk_calls = 0usize;
+    for base in &bases {
+        fk_calls += 1;
+        let Ok(tcp) = forward_tcp(model, base) else {
+            continue;
+        };
+        base_poses.push((base.clone(), tcp));
+    }
+    if base_poses.is_empty() {
+        return (Vec::new(), fk_calls);
+    }
+    let delta = 1.0f64;
+    let mut groups = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let mut ambiguous = false;
+            'pair: for (base, zero_tcp) in &base_poses {
+                // (+, -) cancels same-direction axes; (+, +) cancels opposite-direction axes.
+                for (si, sj) in [(1.0f64, -1.0f64), (1.0f64, 1.0f64)] {
+                    let mut q = base.clone();
+                    q[i] += si * delta;
+                    q[j] += sj * delta;
+                    fk_calls += 1;
+                    let Ok(p) = forward_tcp(model, &q) else {
+                        continue;
+                    };
+                    let dp = pose::translation(&p)
+                        .iter()
+                        .zip(pose::translation(zero_tcp).iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f64, f64::max);
+                    let da = pose::rotation_angle_deg_mat(&p, zero_tcp);
+                    if dp < 1e-6 && da < 1e-6 {
+                        ambiguous = true;
+                        break 'pair;
                     }
                 }
-                if ambiguous {
-                    groups.push(vec![i, j]);
-                }
+            }
+            if ambiguous {
+                groups.push(vec![i, j]);
             }
         }
-        groups
     }
+    (groups, fk_calls)
+}
+
+static PREPARED_MODEL_CONSTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
+static PREPARED_MODEL_PROBE_FK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// 测试/基准用计数器：(PreparedModel::new 构造次数, 构造期 FK 调用次数)。
+///
+/// 生产路径只做两次 `Relaxed` 原子加（不按 FK 逐次加），不改变求解语义；
+/// 供防回归测试断言热路径复用（`reach` 批量 / `ik_live` 单帧）没有重复构造。
+#[doc(hidden)]
+pub fn prepared_model_test_counters() -> (usize, usize) {
+    (
+        PREPARED_MODEL_CONSTRUCTIONS.load(Ordering::Relaxed),
+        PREPARED_MODEL_PROBE_FK_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+/// 重置测试/基准计数器（仅测试使用）。
+#[doc(hidden)]
+pub fn reset_prepared_model_test_counters() {
+    PREPARED_MODEL_CONSTRUCTIONS.store(0, Ordering::Relaxed);
+    PREPARED_MODEL_PROBE_FK_CALLS.store(0, Ordering::Relaxed);
 }
 
 /// 关节旋转（**待 S4 校准**：只认实测本体机型出现的 `5` = 绕该节 Z 轴）。
@@ -525,8 +556,10 @@ fn outer_radius_bound(model: &RobotModel, links: &[PreparedLink], base_offset: M
 pub type TcpJacobian = (Mat4, [[f64; 3]; 6], [[f64; 3]; 6]);
 
 impl<'a> PreparedModel<'a> {
-    /// Precompile a def model (once per solve / solve_from).
+    /// Precompile a def model. Hot loops should build it once and reuse it via
+    /// [`crate::ik::solve_with_prepared`] / [`crate::ik::solve_early_with_prepared`].
     pub fn new(model: &'a RobotModel) -> Self {
+        PREPARED_MODEL_CONSTRUCTIONS.fetch_add(1, Ordering::Relaxed);
         let mut links = Vec::with_capacity(model.links.len());
         let mut prev_zero = pose::IDENTITY;
         let mut prev_joint: Option<usize> = None;
@@ -563,7 +596,8 @@ impl<'a> PreparedModel<'a> {
             .map(|l| pose::translation(&l.zero_placement()))
             .unwrap_or([0.0; 3]);
         let base_offset = translation_mat4([-j1_zero[0], -j1_zero[1], -j1_zero[2]]);
-        let ambiguous_groups = KinematicModel::indistinguishable_joint_groups(model);
+        let (ambiguous_groups, probe_fk_calls) = indistinguishable_joint_groups_probe(model);
+        PREPARED_MODEL_PROBE_FK_CALLS.fetch_add(probe_fk_calls, Ordering::Relaxed);
         let outer_radius_mm = outer_radius_bound(model, &links, base_offset);
         PreparedModel {
             model,

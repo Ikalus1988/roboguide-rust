@@ -351,12 +351,26 @@ impl From<FkError> for IkError {
 }
 
 /// 求解并返回**全部**收敛解（按残差升序）。
+///
+/// 兼容旧公开入口：每次调用会为 def 模型构造一次 [`PreparedModel`]；
+/// 批量/逐帧热路径请构造一次后改用 [`solve_with_prepared`]。
 pub fn solve(
     model: &dyn KinematicModel,
     target: &Pose,
     options: &IkOptions,
 ) -> Result<Vec<IkSolution>, IkError> {
-    solve_impl(model, target, options, 0, None)
+    let prepared = model.prepared_robot().map(PreparedModel::new);
+    solve_impl(model, prepared.as_ref(), target, options, 0, None)
+}
+
+/// 带预构造 [`PreparedModel`] 的全解入口（热路径复用，语义与 [`solve`] 相同）。
+pub fn solve_with_prepared(
+    model: &dyn KinematicModel,
+    prepared: &PreparedModel<'_>,
+    target: &Pose,
+    options: &IkOptions,
+) -> Result<Vec<IkSolution>, IkError> {
+    solve_impl(model, Some(prepared), target, options, 0, None)
 }
 
 /// Reach-only early-stop entry: stop scanning seeds once `stop_after` distinct
@@ -368,25 +382,52 @@ pub fn solve_early(
     stop_after: usize,
     accept: &dyn Fn(&IkSolution) -> bool,
 ) -> Result<Vec<IkSolution>, IkError> {
-    solve_impl(model, target, options, stop_after, Some(accept))
+    let prepared = model.prepared_robot().map(PreparedModel::new);
+    solve_impl(
+        model,
+        prepared.as_ref(),
+        target,
+        options,
+        stop_after,
+        Some(accept),
+    )
+}
+
+/// 带预构造 [`PreparedModel`] 的早停入口（热路径复用，语义与 [`solve_early`] 相同）。
+pub fn solve_early_with_prepared(
+    model: &dyn KinematicModel,
+    prepared: &PreparedModel<'_>,
+    target: &Pose,
+    options: &IkOptions,
+    stop_after: usize,
+    accept: &dyn Fn(&IkSolution) -> bool,
+) -> Result<Vec<IkSolution>, IkError> {
+    solve_impl(
+        model,
+        Some(prepared),
+        target,
+        options,
+        stop_after,
+        Some(accept),
+    )
 }
 
 fn solve_impl(
     model: &dyn KinematicModel,
+    prepared: Option<&PreparedModel<'_>>,
     target: &Pose,
     options: &IkOptions,
     stop_after: usize,
     accept: Option<&dyn Fn(&IkSolution) -> bool>,
 ) -> Result<Vec<IkSolution>, IkError> {
     let seeds = seed_grid(options);
-    let prepared = model.prepared_robot().map(PreparedModel::new);
     // Analytic geometric Jacobian is the default for every prepared model,
     // including ambiguous J4/J6-coaxial models. Seeds that fail to converge on
     // the analytic path retry once on the numeric path in `solve_seed_with_fallback`;
     // RGX_IK_NUMERIC_JACOBIAN=1 (or `IkOptions::numeric_jacobian`) still selects
     // the legacy 7x FD path for the whole solve.
     let use_analytic = !options.numeric_jacobian;
-    let outside_shell = prepared.as_ref().is_some_and(|p| {
+    let outside_shell = prepared.is_some_and(|p| {
         let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
         d > p.outer_radius_mm() + options.pos_tol_mm
     });
@@ -399,7 +440,7 @@ fn solve_impl(
     for seed in &seeds {
         let outcome = solve_seed_with_fallback(
             model,
-            prepared.as_ref(),
+            prepared,
             target,
             &target_mat,
             seed,
@@ -486,6 +527,17 @@ pub fn solve_from(
     solve_from_with_residual(model, target, seed, options).map(|(sol, _)| sol)
 }
 
+/// 带预构造 [`PreparedModel`] 的单种子入口（语义与 [`solve_from`] 相同）。
+pub fn solve_from_with_prepared(
+    model: &dyn KinematicModel,
+    prepared: &PreparedModel<'_>,
+    target: &Pose,
+    seed: &[f64; 6],
+    options: &IkOptions,
+) -> Result<Option<IkSolution>, IkError> {
+    solve_from_with_residual_impl(model, Some(prepared), target, seed, options).map(|(sol, _)| sol)
+}
+
 /// 同 [`solve_from`]，但额外回报这次尝试达到的最好残差 `(pos_mm, ori_deg)`。
 pub fn solve_from_with_residual(
     model: &dyn KinematicModel,
@@ -494,15 +546,25 @@ pub fn solve_from_with_residual(
     options: &IkOptions,
 ) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
     let prepared = model.prepared_robot().map(PreparedModel::new);
+    solve_from_with_residual_impl(model, prepared.as_ref(), target, seed, options)
+}
+
+fn solve_from_with_residual_impl(
+    model: &dyn KinematicModel,
+    prepared: Option<&PreparedModel<'_>>,
+    target: &Pose,
+    seed: &[f64; 6],
+    options: &IkOptions,
+) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
     let target_mat = target.to_mat4();
     let use_analytic = !options.numeric_jacobian;
-    let outside_shell = prepared.as_ref().is_some_and(|p| {
+    let outside_shell = prepared.is_some_and(|p| {
         let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
         d > p.outer_radius_mm() + options.pos_tol_mm
     });
     let outcome = solve_seed_with_fallback(
         model,
-        prepared.as_ref(),
+        prepared,
         target,
         &target_mat,
         seed,

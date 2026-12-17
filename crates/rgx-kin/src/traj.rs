@@ -389,6 +389,7 @@ pub fn attach_joints(
 ) -> Result<usize, (usize, String)> {
     let mut prev = seed;
     let mut filled = 0usize;
+    let prepared = crate::fk::PreparedModel::new(model);
     for (idx, s) in samples.iter_mut().enumerate() {
         if let Some(j) = s.joints {
             prev = j;
@@ -399,34 +400,35 @@ pub fn attach_joints(
             return Err((filled, format!("sample {idx} has neither joints nor tcp")));
         };
         let opts = crate::ik::IkOptions::default();
-        let joints = match crate::ik::solve_from(model, &pose, &prev, &opts) {
-            Ok(Some(sol)) => sol.joints,
-            _ => {
-                // 上一颗种子失败 ⇒ 退到确定性多种子，取关节空间最近
-                match crate::ik::solve(model, &pose, &opts) {
-                    Ok(sols) => {
-                        let best = sols
-                            .into_iter()
-                            .min_by(|a, bb| {
-                                joint_gap(&a.joints, &prev)
-                                    .partial_cmp(&joint_gap(&bb.joints, &prev))
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|s| s.joints);
-                        match best {
-                            Some(j) => j,
-                            None => {
-                                return Err((
-                                    filled,
-                                    format!("sample {idx}: IK found no solution for this pose"),
-                                ));
+        let joints =
+            match crate::ik::solve_from_with_prepared(model, &prepared, &pose, &prev, &opts) {
+                Ok(Some(sol)) => sol.joints,
+                _ => {
+                    // 上一颗种子失败 ⇒ 退到确定性多种子，取关节空间最近
+                    match crate::ik::solve_with_prepared(model, &prepared, &pose, &opts) {
+                        Ok(sols) => {
+                            let best = sols
+                                .into_iter()
+                                .min_by(|a, bb| {
+                                    joint_gap(&a.joints, &prev)
+                                        .partial_cmp(&joint_gap(&bb.joints, &prev))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|s| s.joints);
+                            match best {
+                                Some(j) => j,
+                                None => {
+                                    return Err((
+                                        filled,
+                                        format!("sample {idx}: IK found no solution for this pose"),
+                                    ));
+                                }
                             }
                         }
+                        Err(e) => return Err((filled, format!("sample {idx}: {e}"))),
                     }
-                    Err(e) => return Err((filled, format!("sample {idx}: {e}"))),
                 }
-            }
-        };
+            };
         s.joints = Some(joints);
         prev = joints;
         filled += 1;

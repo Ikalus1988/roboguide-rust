@@ -15,7 +15,8 @@
 
 use std::fmt;
 
-use crate::ik::{IkError, IkOptions, IkSolution, solve, solve_early};
+use crate::fk::PreparedModel;
+use crate::ik::{IkError, IkOptions, IkSolution, solve_early_with_prepared, solve_with_prepared};
 use crate::limits::{AcceptanceSurface, CouplingLimit};
 use crate::model::RobotModel;
 use crate::pose::Pose;
@@ -135,7 +136,12 @@ impl fmt::Display for ReachReport {
 }
 
 /// 单点可达性检查（[`check_points`] 的单点核；串行/并行共用同一实现）。
-fn check_one(model: &RobotModel, target: &Pose, options: &ReachOptions) -> ReachVerdict {
+fn check_one(
+    model: &RobotModel,
+    prepared: &PreparedModel<'_>,
+    target: &Pose,
+    options: &ReachOptions,
+) -> ReachVerdict {
     let result = if options.early_stop && options.keep_solutions > 0 {
         let accept = |s: &IkSolution| {
             options.couplings.iter().all(|c| c.contains(&s.joints))
@@ -144,9 +150,16 @@ fn check_one(model: &RobotModel, target: &Pose, options: &ReachOptions) -> Reach
                     .as_ref()
                     .is_none_or(|a| a.contains(model, &s.joints))
         };
-        solve_early(model, target, &options.ik, options.keep_solutions, &accept)
+        solve_early_with_prepared(
+            model,
+            prepared,
+            target,
+            &options.ik,
+            options.keep_solutions,
+            &accept,
+        )
     } else {
-        solve(model, target, &options.ik)
+        solve_with_prepared(model, prepared, target, &options.ik)
     };
     match result {
         Ok(mut sols) => {
@@ -213,6 +226,11 @@ pub fn check_points(
     points: &[(String, Pose)],
     options: &ReachOptions,
 ) -> ReachReport {
+    if points.is_empty() {
+        return ReachReport { points: Vec::new() };
+    }
+    // 批量复用同一份预编译模型：100 点只构造一次（不再每点重复 16×/93× FK 探测）。
+    let prepared = PreparedModel::new(model);
     let budget = match options.max_threads {
         Some(n) => n.max(1),
         None => std::thread::available_parallelism()
@@ -226,13 +244,14 @@ pub fn check_points(
             .map(|(label, target)| ReachPoint {
                 label: label.clone(),
                 target: *target,
-                verdict: check_one(model, target, options),
+                verdict: check_one(model, &prepared, target, options),
             })
             .collect();
         return ReachReport { points: out };
     }
     // 动态领任务（原子计数）+ 按原索引归位：负载均衡且输出顺序与串行一致。
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let prepared = &prepared;
     let parts: Vec<Vec<(usize, ReachPoint)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -250,7 +269,7 @@ pub fn check_points(
                             ReachPoint {
                                 label: label.clone(),
                                 target: *target,
-                                verdict: check_one(model, target, options),
+                                verdict: check_one(model, prepared, target, options),
                             },
                         ));
                     }
@@ -553,11 +572,12 @@ mod tests {
         };
         let report = check_points(&model, &points, &opts);
         assert_eq!(report.points.len(), points.len());
+        let prepared = PreparedModel::new(&model);
         for (i, (label, target)) in points.iter().enumerate() {
             let serial = ReachPoint {
                 label: label.clone(),
                 target: *target,
-                verdict: check_one(&model, target, &opts),
+                verdict: check_one(&model, &prepared, target, &opts),
             };
             assert_eq!(report.points[i], serial, "并行结果必须与串行逐位一致");
         }
