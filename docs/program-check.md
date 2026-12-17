@@ -103,6 +103,8 @@ cargo test -p rgx-cli --test check_batch_cli
   不是「真机无干涉」。
 - **G2.2 与 RG 的一致率没有分母**：我方侧可达性结论有了，但与 ROBOGUIDE reach 检查
   的一致率需要 RG 侧数据（≥100 随机点位）才能算。
-- **UF/UT 未应用**：程序里带非零 UF/UT 的位置，当前按原始 XYZWPR 采样，输出里会
-  带 note 说明；真要用必须先拿 `$MNUFRAME` / `$MNUTOOL`。
+- **UF/UT 帧变换**：未给 `--frames` 时，程序里带非零 UF/UT 的位置按原始 XYZWPR
+  采样，输出带 note 说明（需先拿 `$MNUFRAME` / `$MNUTOOL` 回读成帧表）；给了
+  `--frames` 时按帧表应用（用户系 ⇒ 基座系 `p_base = UF ∘ p_user`；工具点 ⇒
+  法兰 `p_tcp ∘ T⁻¹`）；表里缺失的帧仍按原始 XYZWPR 采样并显式标 **未应用**。
 - **CNT 未建模**：按 FINE 采样并标 `blend_ignored`。
