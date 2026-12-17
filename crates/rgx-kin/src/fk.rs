@@ -535,17 +535,24 @@ fn outer_radius_bound(model: &RobotModel, links: &[PreparedLink], base_offset: M
         bounds[idx] = norm3(pose::translation(&acc));
     }
     for i in (fj + 1)..links.len() {
-        if let Some(prep) = links[i].parallel
-            && i >= 2
-        {
+        if let Some(prep) = links[i].parallel {
             let Some((c1, axis)) = prep.precomp else {
                 bounds[i] = f64::INFINITY;
                 continue;
             };
             let ti = pose::translation(&links[i].zero);
-            let tref = pose::translation(&links[i - 2].zero);
-            let u = [ti[0] - tref[0], ti[1] - tref[1], ti[2] - tref[2]];
-            bounds[i] = bounds[i - 2] + max_circle_shift(u, c1, axis);
+            let tp = pose::translation(&links[i - 1].zero);
+            if i >= 2 && links[i - 1].parallel.is_none() {
+                let tref = pose::translation(&links[i - 2].zero);
+                let u = [ti[0] - tref[0], ti[1] - tref[1], ti[2] - tref[2]];
+                bounds[i] = bounds[i - 2] + max_circle_shift(u, c1, axis);
+            } else {
+                // Fail closed (A-1): `i == 1` has no `i - 2` bound (first joint at
+                // index 0); consecutive parallel links must not drop `d_{i-1}` via
+                // `bounds[i-2]`. `2|c1|` is the max four-bar crank chord displacement.
+                let d = [ti[0] - tp[0], ti[1] - tp[1], ti[2] - tp[2]];
+                bounds[i] = bounds[i - 1] + norm3(d) + 2.0 * norm3(c1);
+            }
         } else {
             let ti = pose::translation(&links[i].zero);
             let tp = pose::translation(&links[i - 1].zero);
@@ -1260,6 +1267,100 @@ mod tests {
             assert!(
                 norm3(p) <= radius + 1e-9,
                 "|TCP|={} > bound {radius}",
+                norm3(p)
+            );
+        }
+    }
+
+    #[test]
+    fn outer_radius_bound_parallel_link_at_i1_includes_crank_shift() {
+        // Audit A-1a: first joint at index 0 (`fj == 0`) + parallel link at i == 1
+        // had no `i - 2` reference and silently fell into the additive branch,
+        // dropping the four-bar crank displacement (old bound = 0 for a 2000mm TCP).
+        let mut links = vec![
+            link("Axis1", 0, false, PxyzRxyz::default()),
+            link("Axis2", 1, false, PxyzRxyz::default()),
+        ];
+        links[1].parallel_link = Some(ParallelLink {
+            joint_axis_index: 0,
+            neg_direction: false,
+            offset_angle_deg: 0.0,
+        });
+        let model = RobotModel {
+            name: "I1-PARALLEL".to_string(),
+            cad_file: "i1-parallel-3d.csb".to_string(),
+            rods: vec![],
+            parallel_crank: Some([1000.0, 0.0, 0.0]),
+            links,
+        };
+        let prepared = PreparedModel::new(&model);
+        let radius = prepared.outer_radius_mm();
+        let p = pose::translation(&forward_tcp(&model, &[180.0, 0.0]).expect("fk"));
+        assert!(
+            (norm3(p) - 2000.0).abs() < 1e-6,
+            "fixture geometry: crank 2*1000 should reach 2000mm, got {:?} (|p|={})",
+            p,
+            norm3(p)
+        );
+        assert!(
+            radius >= norm3(p) - 1e-9,
+            "outer radius {radius} must cover four-bar crank shift |p|={}",
+            norm3(p)
+        );
+    }
+
+    #[test]
+    fn outer_radius_bound_consecutive_parallel_links_include_previous_bound() {
+        // Audit A-1b: a second consecutive parallel link used `bounds[i-2]`
+        // directly, dropping `d_{i-1}` from the previous parallel link
+        // (old bound = 2000mm while the two cranks reach 4000mm).
+        let mut links = vec![
+            link("Axis1", 0, false, PxyzRxyz::default()),
+            link("Axis2", 1, false, PxyzRxyz::default()),
+            link("Axis3", 2, false, PxyzRxyz::default()),
+        ];
+        links[1].parallel_link = Some(ParallelLink {
+            joint_axis_index: 0,
+            neg_direction: false,
+            offset_angle_deg: 0.0,
+        });
+        links[2].parallel_link = Some(ParallelLink {
+            joint_axis_index: 1,
+            neg_direction: false,
+            offset_angle_deg: 0.0,
+        });
+        let model = RobotModel {
+            name: "CONSECUTIVE-PARALLEL".to_string(),
+            cad_file: "consecutive-parallel-3d.csb".to_string(),
+            rods: vec![],
+            parallel_crank: Some([1000.0, 0.0, 0.0]),
+            links,
+        };
+        let prepared = PreparedModel::new(&model);
+        let radius = prepared.outer_radius_mm();
+        let p = pose::translation(&forward_tcp(&model, &[180.0, 180.0, 0.0]).expect("fk"));
+        assert!(
+            (norm3(p) - 4000.0).abs() < 1e-6,
+            "fixture geometry: two crank chords should reach 4000mm, got {:?} (|p|={})",
+            p,
+            norm3(p)
+        );
+        assert!(
+            radius >= norm3(p) - 1e-9,
+            "outer radius {radius} must include previous parallel link bound (|p|={})",
+            norm3(p)
+        );
+        for q in [
+            [0.0, 0.0, 0.0],
+            [90.0, 0.0, 0.0],
+            [-90.0, 180.0, 0.0],
+            [180.0, -180.0, 0.0],
+            [45.0, 135.0, 0.0],
+        ] {
+            let p = pose::translation(&forward_tcp(&model, &q).expect("fk"));
+            assert!(
+                norm3(p) <= radius + 1e-9,
+                "|TCP(q={q:?})|={} > bound {radius}",
                 norm3(p)
             );
         }
