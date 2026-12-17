@@ -1211,6 +1211,17 @@ fn evaluate_all(
     samples: &[Sample],
     opts: &Opts,
 ) -> Vec<Row> {
+    // 批量前只构造一次 PreparedModel（A-2）：逐点 ik::solve 每次都会重建并
+    // 重跑构造期 FK 探测；`--model-only` 不跑 IK ⇒ 不付这份构造成本。
+    let prepared = if opts.model_only {
+        None
+    } else {
+        match model {
+            KinModel::Def(m) => Some(rgx_kin::fk::PreparedModel::new(m)),
+            KinModel::Equiv(_) => None,
+        }
+    };
+    let prepared = prepared.as_ref();
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -1218,7 +1229,7 @@ fn evaluate_all(
     if workers <= 1 || samples.len() < 8 {
         return samples
             .iter()
-            .map(|s| evaluate(model, conv, s, opts))
+            .map(|s| evaluate(model, prepared, conv, s, opts))
             .collect();
     }
     // 动态领任务（原子计数）+ 按原索引归位：负载均衡且输出顺序与串行一致。
@@ -1234,7 +1245,7 @@ fn evaluate_all(
                         if i >= samples.len() {
                             break;
                         }
-                        local.push((i, evaluate(model, conv, &samples[i], opts)));
+                        local.push((i, evaluate(model, prepared, conv, &samples[i], opts)));
                     }
                     local
                 })
@@ -1250,7 +1261,13 @@ fn evaluate_all(
     all.into_iter().map(|(_, r)| r).collect()
 }
 
-fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) -> Row {
+fn evaluate(
+    model: &KinModel,
+    prepared: Option<&rgx_kin::fk::PreparedModel<'_>>,
+    conv: &ConfigConvention,
+    s: &Sample,
+    opts: &Opts,
+) -> Row {
     // ── 适用域与表示分支（2026-12-01，待裁决项 D-001 / D-002）─────────────────
     // 两者都**不是模型误差**：
     //   * `domain = out` ⇒ 这个点超出拟合样本覆盖（四杆耦合区），不参与 model_ok 分母；
@@ -1398,7 +1415,11 @@ fn evaluate(model: &KinModel, conv: &ConfigConvention, s: &Sample, opts: &Opts) 
         let (seed, _notes) = conv.seed_for_branch(&s.config);
         ik_opts.extra_seeds = vec![seed];
     }
-    let sols = match rgx_kin::ik::solve(model.as_dyn(), &target, &ik_opts) {
+    let solved = match prepared {
+        Some(p) => rgx_kin::ik::solve_with_prepared(model.as_dyn(), p, &target, &ik_opts),
+        None => rgx_kin::ik::solve(model.as_dyn(), &target, &ik_opts),
+    };
+    let sols = match solved {
         Ok(s) => s,
         Err(e) => {
             return Row {
@@ -1612,4 +1633,96 @@ fn max_axis_diff_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
     (0..6)
         .map(|i| (rgx_kin::normalize_deg(a[i]) - rgx_kin::normalize_deg(b[i])).abs())
         .fold(0.0_f64, f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgx_kin::fk::PreparedModel;
+    use rgx_kin::model::parse_robot_def;
+
+    fn test_opts() -> Opts {
+        Opts {
+            samples: None,
+            model: None,
+            equiv: None,
+            convention: None,
+            joint_tol_deg: 1.0,
+            pos_tol_mm: 1.0,
+            min_rate: 1.0,
+            max_seeds: Some(1),
+            branch_seed: false,
+            tie_break: TieBreak::MinAbsSum,
+            model_tol_mm: 0.05,
+            model_tol_deg: 0.01,
+            tool: None,
+            model_only: false,
+            require_arrived: false,
+            sample_wpr_rpw: false,
+            json: false,
+        }
+    }
+
+    fn zero_samples(model: &RobotModel, n: usize) -> Vec<Sample> {
+        let pose = rgx_kin::fk::forward(model, &[0.0; 6])
+            .expect("fk")
+            .tcp_pose();
+        let config = RobotConfig::parse("N D B, 0, 0, 0").expect("config");
+        (0..n)
+            .map(|i| Sample {
+                id: format!("S{i:02}"),
+                joints: [0.0; 6],
+                target: Some(pose),
+                config,
+                label_gap_deg: 0.0,
+                target_labelled: false,
+            })
+            .collect()
+    }
+
+    fn assert_one_prepared_construction(model: &KinModel, samples: &[Sample], label: &str) {
+        let conv = ConfigConvention::synthetic_default();
+        let opts = test_opts();
+        let mut observed = Vec::new();
+        let mut row_count = 0;
+        for _ in 0..5 {
+            rgx_kin::fk::reset_prepared_model_test_counters();
+            let rows = evaluate_all(model, &conv, samples, &opts);
+            row_count = rows.len();
+            let counts = rgx_kin::fk::prepared_model_test_counters();
+            if counts.0 == 1 {
+                observed.push(counts);
+                break;
+            }
+            observed.push(counts);
+        }
+        assert_eq!(row_count, samples.len(), "{label}: row count");
+        assert_eq!(
+            observed.last().map(|c| c.0),
+            Some(1),
+            "{label}: batch must construct PreparedModel exactly once (observed {observed:?})"
+        );
+    }
+
+    #[test]
+    fn batch_evaluates_all_points_with_one_prepared_model_construction() {
+        // Audit A-2: evaluate_all previously called ik::solve per point, constructing
+        // a fresh PreparedModel (and rerunning its FK probes) for every sample.
+        let model = parse_robot_def(include_str!("../../../tests/fixtures/wrist_offset-3d.def"))
+            .expect("synthetic offset wrist def");
+        let kin = KinModel::Def(model);
+        let KinModel::Def(ref m) = kin else {
+            unreachable!()
+        };
+        // Baseline sanity: construction itself is counted.
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let _ = PreparedModel::new(m);
+        let (one, probe_fk) = rgx_kin::fk::prepared_model_test_counters();
+        assert_eq!(one, 1);
+        assert!(probe_fk > 0, "PreparedModel::new must run FK probes");
+        // 8 samples exercises the parallel batch path (on multi-core hosts) and
+        // 2 samples forces the serial path; each batch constructs exactly once.
+        assert_one_prepared_construction(&kin, &zero_samples(m, 8), "parallel-batch");
+        assert_one_prepared_construction(&kin, &zero_samples(m, 2), "serial-batch");
+    }
 }
