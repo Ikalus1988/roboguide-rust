@@ -4,7 +4,7 @@
 >
 > **上游真源与现成通道**：
 > - 对拍协议与 C1 闭合清单：`docs/rg-diff-protocol.md`（§3 第 3–5 项、§4.1/§4.2、§6 `sections[]`）
-> - `roboguide-mcp` 已验证 API（位于 `C:\Users\Eric Jia\roboguide-mcp`）：
+> - `roboguide-mcp` 已验证 API（位于 `C:\path\to\roboguide-mcp`）：
 >   - `rg_core.find_workcell("M4_R558_TEST")`（`rg_core/__init__.py:794`）
 >   - `rg_core.HttpKcl(port=w.services.web)`：`.run(cmd, raise_on_error=...)`（`:1928`）、`.unprotect(w)`（`:2023`）、`.restore(w, saved)`（`:2036`）
 >   - `rg_core.FTP(port=w.services.ftp)`：`.download(remote, local)`（`:2173`）、`.upload(local, remote)`（`:2178`）、`.ftp.retrbinary(...)`
@@ -12,7 +12,7 @@
 >   - `rg_core.parse_curpos(report)`（`:960`）
 >   - `rg_rpc.Rpc(port=w.services.web)`（`rg_rpc.py:72`）：`.read_var(name, prog="*SYSTEM*")`（`:167`）、`.read_reg(index, kind)`（`:138`）、`.read_register(index)`（`:173`）、`.current_angle(axes=6, unit="deg")`（`:180`，V9.40179 原始值为弧度，必须显式传 `unit="deg"`）
 >   - `server.py::read_alarms(kind="all", top=20)`（`server.py:2072-2135`）：经 FTP 读 `MD:ERRMOT.LS` 与 `MD:ERRALL.LS`（禁止发 `SHOW ALARM`，那不是合法 KCL 命令）
-> - 现成 `M4_R558_TEST` 探针样板：`C:\Users\Eric Jia\roboguide-mcp\private\scratch\r2_probe.py`（`find_workcell` + `HttpKcl` + `FTP` + `Robot_1/logfile.txt` 字节偏移增量）
+> - 现成 `M4_R558_TEST` 探针样板：`C:\path\to\roboguide-mcp\private\scratch\r2_probe.py`（`find_workcell` + `HttpKcl` + `FTP` + `Robot_1/logfile.txt` 字节偏移增量）
 > - 本仓现成 KAREL 编译样板：`scripts/kin_calib_sample.py`（`_find_ktrans()` `:58-89`、`TEMPLATE` `:199-222`）
 >
 > **编写纪律**：
@@ -23,10 +23,10 @@
 
 ## 0. 执行前硬护栏（全部探针共用，跑前必核）
 
-在跑 §1 或 §2 任何探针前，先执行以下 30 秒只读预检（Windows PowerShell，把 `$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"` 配好）：
+在跑 §1 或 §2 任何探针前，先执行以下 30 秒只读预检（Windows PowerShell，把 `$env:PYTHONPATH = "C:\path\to\roboguide-mcp"` 配好）：
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"
+$env:PYTHONPATH = "C:\path\to\roboguide-mcp"
 python -c @"
 import io, rg_core as rg
 from rg_rpc import Rpc
@@ -81,7 +81,7 @@ print('rpc_model_ver:', rpc.read_var('$VERSION'))
 #### 具体命令序列
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"
+$env:PYTHONPATH = "C:\path\to\roboguide-mcp"
 python -c @"
 import json, pathlib, rg_core as rg
 from rg_rpc import Rpc
@@ -262,7 +262,7 @@ Write-Host "ktrans exit=$LASTEXITCODE"
 **步骤 2：上传 `RGP_CHK1.PC` → `COPY` → `RUN` → 回读 `R[101..106]` 与报警**
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"
+$env:PYTHONPATH = "C:\path\to\roboguide-mcp"
 python -c @"
 import json, pathlib, time, rg_core as rg
 from rg_rpc import Rpc
@@ -373,7 +373,7 @@ END RGP_MV05
 **步骤 2：编译后逐站执行（每站前强制清理任务、复位报警、置 `$RMT_MASTER=1`，站后同时读回读关节角 + `ERRMOT.LS`/`ERRALL.LS` + `logfile.txt` 增量）**
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"
+$env:PYTHONPATH = "C:\path\to\roboguide-mcp"
 python -c @"
 import io, json, pathlib, re, time, rg_core as rg
 from rg_rpc import Rpc
@@ -478,7 +478,7 @@ RGP_MV06 moved= 0.0    alarms= ['MOTN-018 Position not reachable (G:1)']
 **步骤 1：KCL 命令表枚举（只读，1 分钟）**
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"
+$env:PYTHONPATH = "C:\path\to\roboguide-mcp"
 python -c @"
 import rg_core as rg
 w = rg.find_workcell('M4_R558_TEST')
@@ -492,7 +492,7 @@ for cmd in ('HELP', 'HELP CHECK', 'HELP TEACH', 'HELP PROG', 'HELP SIM'):
 **步骤 2：工位目录落盘差分（在 RG GUI 手工跑 1 次 Program Check / Teach 校验的前后快照比对，5 分钟）**
 
 ```powershell
-$wcRoot = Split-Path (python -c "import sys; sys.path.insert(0, r'C:\Users\Eric Jia\roboguide-mcp'); import rg_core as rg; print(rg.find_workcell('M4_R558_TEST').robot_dir)") -Parent
+$wcRoot = Split-Path (python -c "import sys; sys.path.insert(0, r'C:\path\to\roboguide-mcp'); import rg_core as rg; print(rg.find_workcell('M4_R558_TEST').robot_dir)") -Parent
 $snapDir = 'D:\roboguide-rust-data\rg-probes\2026-12-08'
 New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
 
@@ -538,7 +538,7 @@ Import-Csv "$snapDir\p1d_after.csv" | Where-Object {
 ### 先亮明架构前提（防盲目摸索）
 
 1. **进程隔离现实**：虚拟机器人控制器 `frvirtual.exe` **不持有 3D CAD 网格**——连杆 `.csb` 网格与工位障碍物模型全部运行在 PC 侧 ROBOGUIDE 壳程序的 3D 引擎（CHUIWorld）里。控制器内部能查到的只有运动学/伺服报警（如 Collision Guard 力矩保护）或 DCS 安全区域，均**不是** 3D CAD 网格碰撞检测。
-2. **既有盘点证据**：`C:\Users\Eric Jia\roboguide-mcp\docs\coverage-gaps.md:127-135,162,168` 已明确将 `SimPRO-3d-CHUIworld.chm`（含 `about_collision_detection_in_3d_chuiworld` 10 个单元）与 `SimPRO-Obstacles.chm`（3 个单元）全部划入 `no_3d_tool`（78 个无非 GUI 能力单元），确认当前 `roboguide-mcp` **零非 GUI 碰撞工具**。
+2. **既有盘点证据**：`C:\path\to\roboguide-mcp\docs\coverage-gaps.md:127-135,162,168` 已明确将 `SimPRO-3d-CHUIworld.chm`（含 `about_collision_detection_in_3d_chuiworld` 10 个单元）与 `SimPRO-Obstacles.chm`（3 个单元）全部划入 `no_3d_tool`（78 个无非 GUI 能力单元），确认当前 `roboguide-mcp` **零非 GUI 碰撞工具**。
 3. **因此 §2 的目标不是「假定一定拿得到」，而是用三条独立路径（P2-B / P2-A / P2-C）在 1 小时内彻底查清 ROBOGUIDE PC 侧是否留有任何非 GUI 导出面**：
    - **P2-B**：COM / TypeLib 接口有没有暴露 3D/Collision 对象？
    - **P2-A**：启用 Collision Detection 撞一次，工位目录 / `logfile.txt` / `%TEMP%` 有没有落盘碰撞日志（哪两节 + 时刻）？
@@ -638,7 +638,7 @@ for p in cands:
 $probeDir = 'D:\roboguide-rust-data\rg-probes\2026-12-08'
 New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
 
-$robotDir = python -c "import sys; sys.path.insert(0, r'C:\Users\Eric Jia\roboguide-mcp'); import rg_core as rg; print(rg.find_workcell('M4_R558_TEST').robot_dir)"
+$robotDir = python -c "import sys; sys.path.insert(0, r'C:\path\to\roboguide-mcp'); import rg_core as rg; print(rg.find_workcell('M4_R558_TEST').robot_dir)"
 $wcRoot   = Split-Path $robotDir -Parent
 $logPath  = Join-Path $robotDir 'logfile.txt'
 $logOff   = if (Test-Path $logPath) { (Get-Item $logPath).Length } else { 0 }
@@ -730,7 +730,7 @@ foreach ($dir in @($env:TEMP, "$env:APPDATA\FANUC", "$env:LOCALAPPDATA\FANUC")) 
 **执行探针（运动前建基线 → 触发必撞程序 → 轮询控制器状态/报警/位姿）**：
 
 ```powershell
-$env:PYTHONPATH = "C:\Users\Eric Jia\roboguide-mcp"
+$env:PYTHONPATH = "C:\path\to\roboguide-mcp"
 python -c @"
 import io, json, pathlib, time, rg_core as rg
 from rg_rpc import Rpc

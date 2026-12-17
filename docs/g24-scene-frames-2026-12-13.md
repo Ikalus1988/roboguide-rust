@@ -135,7 +135,7 @@ bash scripts/g24_scene_gate.sh --selftest
 # 真实工位（数据在数据区，不入库）
 bash scripts/g24_scene_gate.sh \
   --scene  /mnt/d/roboguide-rust-data/g24-2026-12-13/few_m7_subcell.gltf \
-  --frw    "/mnt/c/Users/Eric Jia/OneDrive/Documents/My Workcells/FEW_M7/FEW_M7.frw" \
+  --frw    "$HOME/OneDrive/Documents/My Workcells/FEW_M7/FEW_M7.frw" \
   --controller /mnt/d/roboguide-rust-data/t03-2026-12-12/few_m7_mnuframe.json \
   --out-dir /mnt/d/roboguide-rust-data/g24-2026-12-13
 ```

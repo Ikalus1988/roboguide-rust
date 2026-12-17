@@ -265,7 +265,7 @@ KC01-51（M4，零位 465,0,365）尾部混入 G13X 行（`sem_arm_down`/`bulk_0
 - **GBK `⚠` 崩溃**：`print("⚠ …")` 在 cp936 控制台 `UnicodeEncodeError`，
   而**租约已经写盘** ⇒「认领成功却回执崩溃」看着像失败。修=`stdout/stderr
   reconfigure(encoding="utf-8")`。
-- **工位根写死 Eric Jia 路径**：`WORKCELLS` 默认指向另一台机器 ⇒ 恒「工位目录不存在」。
+- **工位根写死本机用户路径**：`WORKCELLS` 默认指向另一台机器 ⇒ 恒「工位目录不存在」。
   修=env 优先 + 扫已知位（与 `kin_calib_sample` 的「换机即认领失败」同款教训）。
 
 ### 4. 并行副产物（本轮另两条线）

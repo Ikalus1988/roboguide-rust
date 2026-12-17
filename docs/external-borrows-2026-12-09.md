@@ -1,6 +1,6 @@
 # 外部资料借鉴评估：让 `rgx` 少造轮子（2026-12-09）
 
-> **上游输入**：外部扫描报告 `roboguide-mcp/.cindy-worktrees/thoughtful-pasteur/docs/external-scan-2026-12-09-github100.md`（100 个 GitHub 公开对象：仓库 78 / 代码文件 6 / Issue 与讨论 16；其中 16 个强相关）。该报告面向执行后端 `roboguide-mcp`；本文按 [`docs/architecture-decisions.md`](architecture-decisions.md)（ADR-001–ADR-005）与 [`docs/repo-boundaries.md`](repo-boundaries.md) 边界，筛出**落在 `rgx` 离线确定性内核线**的对象，给出映射表、既有轮子盘点、ADR-004 红线复核（含 CRX offset-wrist 专项）、许可红线与下一轮排序建议。
+> **上游输入**：外部扫描报告 `roboguide-mcp/<worktree>/docs/external-scan-2026-12-09-github100.md`（100 个 GitHub 公开对象：仓库 78 / 代码文件 6 / Issue 与讨论 16；其中 16 个强相关）。该报告面向执行后端 `roboguide-mcp`；本文按 [`docs/architecture-decisions.md`](architecture-decisions.md)（ADR-001–ADR-005）与 [`docs/repo-boundaries.md`](repo-boundaries.md) 边界，筛出**落在 `rgx` 离线确定性内核线**的对象，给出映射表、既有轮子盘点、ADR-004 红线复核（含 CRX offset-wrist 专项）、许可红线与下一轮排序建议。
 >
 > **证据纪律**：
 > 1. 凡提及外部仓库/Issue 的功能、支持范围或验证宣称，一律标注「**外部报告，未在本仓实测**」，不把「有仓库」写成「能跑」；

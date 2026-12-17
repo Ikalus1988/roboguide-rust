@@ -10,7 +10,9 @@ use rgx_kin::pose::Pose;
 use super::compat::{self, LsCompatReport};
 use super::edit::{PointTable, PointTableSnapshot, ProgramNameCheck, validate_program_name};
 use super::health::{self, HealthReport};
-use super::ik_live::{LiveIkOptions, LiveIkReport, ObstacleModel, evaluate_live_ik};
+use super::ik_live::{
+    LiveIkOptions, LiveIkReport, LivePreparedModel, ObstacleModel, evaluate_live_ik_with_prepared,
+};
 use super::model::{StudioModel, import_mesh};
 use super::playback::Playback;
 use super::scene::{Frame, frame_of};
@@ -22,6 +24,9 @@ use super::traj::{DEFAULT_DT_MS, Traj, demo_moves, rgx_available, rgx_path};
 
 /// 工作台状态。
 pub struct Studio {
+    /// 模型装载期缓存的预编译链（与 `model` 同一份 def；连续拖拽复用，不逐帧新建）。
+    /// 字段声明在 `model` 前（虽自带独立 Box 模型，不依赖字段顺序，保持防御性顺序）。
+    prepared: Option<LivePreparedModel>,
     pub model: Option<StudioModel>,
     pub traj: Option<Traj>,
     pub playback: Playback,
@@ -70,6 +75,7 @@ impl Default for Studio {
 impl Studio {
     pub fn new() -> Studio {
         Studio {
+            prepared: None,
             model: None,
             traj: None,
             playback: Playback::default(),
@@ -108,9 +114,10 @@ impl Studio {
         self.log.last().map(|s| s.as_str()).unwrap_or("")
     }
 
-    /// 载入 `.def`。
+    /// 载入 `.def`（同时把 `PreparedModel` 缓存一次，后续快 IK 热路径复用）。
     pub fn load_model(&mut self, path: &Path) -> Result<(), String> {
         let m = StudioModel::from_def(path)?;
+        let prepared = LivePreparedModel::new(&m.model);
         self.joints = vec![0.0; m.model.joint_count()];
         self.traj = None;
         self.points = None;
@@ -135,7 +142,9 @@ impl Studio {
             m.model.links.len(),
             m.model.joint_count()
         ));
+        self.prepared = None;
         self.model = Some(m);
+        self.prepared = Some(prepared);
         self.version += 1;
         Ok(())
     }
@@ -358,7 +367,10 @@ impl Studio {
         for n in &model.notes {
             self.note(format!("模型：{n}"));
         }
+        let prepared = LivePreparedModel::new(&model.model);
+        self.prepared = None;
         self.model = Some(model);
+        self.prepared = Some(prepared);
         // Wire the scene's embedded obstacle so TCP live feedback checks it instead of
         // going yellow INCOMPLETE (the template includes the same obstacle evaluated above).
         self.set_obstacle_box(obstacle_center, TEMPLATE_OBSTACLE_HALF_MM)?;
@@ -507,9 +519,13 @@ impl Studio {
         target: Pose,
         current_joints: [f64; 6],
     ) -> Result<LiveIkReport, String> {
-        let model = self.model.as_ref().ok_or("先载入模型（.def）")?;
-        evaluate_live_ik(
-            &model.model,
+        let prepared = self
+            .prepared
+            .as_ref()
+            .ok_or("模型未缓存 PreparedModel（先 load_model/load_template）")?;
+        evaluate_live_ik_with_prepared(
+            prepared.model(),
+            prepared.prepared(),
             self.obstacle.as_ref(),
             &target,
             current_joints,
@@ -521,14 +537,18 @@ impl Studio {
     /// 可达成功才写入并记 Undo；不可达/失败不改动行与 diff。连续拖拽合并为 1 步 Undo。
     pub fn edit_point_tcp(&mut self, index: usize, target: Pose) -> Result<LiveIkReport, String> {
         let report = {
-            let model = self.model.as_ref().ok_or("先载入模型（.def）")?;
+            let prepared = self
+                .prepared
+                .as_ref()
+                .ok_or("模型未缓存 PreparedModel（先 load_model/load_template）")?;
             let points = self.points.as_ref().ok_or("没有点位表：先载入轨迹")?;
             let row = points
                 .rows
                 .get(index)
                 .ok_or_else(|| format!("没有第 {index} 个点位（共 {} 行）", points.rows.len()))?;
-            evaluate_live_ik(
-                &model.model,
+            evaluate_live_ik_with_prepared(
+                prepared.model(),
+                prepared.prepared(),
                 self.obstacle.as_ref(),
                 &target,
                 row.joints,
@@ -987,6 +1007,70 @@ mod tests {
         assert_eq!(rep2.collision, crate::studio::CollisionState::MissingModel);
         assert_eq!(rep2.verdict, crate::studio::LiveIkVerdict::Incomplete);
         assert!(!rep2.is_pass());
+    }
+
+    #[test]
+    fn studio_load_caches_prepared_model_and_twenty_drag_frames_construct_once() {
+        use rgx_kin::fk::{prepared_model_test_counters, reset_prepared_model_test_counters};
+        let mut s = Studio::new();
+        reset_prepared_model_test_counters();
+        s.load_model(&fixtures().join("synth6-3d.def"))
+            .expect("load synth model");
+        // 只装配点位表（不走 load_demo 的轨迹 complete 路径，避免轨迹补角自己的
+        // PreparedModel::new 干扰「拖拽阶段」计数）；可编辑点位与真实演示同形。
+        let traj = Traj::from_moves(
+            None,
+            &crate::studio::traj::demo_moves(),
+            0.05,
+            "synth-drag-test",
+        )
+        .expect("sample demo moves without model (no PreparedModel)");
+        let table = PointTable::from_traj(&traj, "TEST01").expect("point table");
+        s.joints = table.rows[0].joints.to_vec();
+        s.follow_traj = false;
+        s.points = Some(table);
+        s.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0)
+            .expect("far obstacle");
+        let base = near_target(&s, 1);
+        let (load_constructs, load_probe_fk) = prepared_model_test_counters();
+        assert_eq!(
+            load_constructs, 1,
+            "Studio 装载模型只应缓存/构造一次 PreparedModel（实得 {load_constructs}）"
+        );
+        assert!(load_probe_fk > 0, "构造期应做 FK 探测（计数器才有牙）");
+
+        s.begin_point_drag();
+        for k in 1..=20 {
+            let t = Pose::new(
+                base.x + k as f64 * 0.02,
+                base.y,
+                base.z,
+                base.w,
+                base.p,
+                base.r,
+            );
+            let rep = s
+                .edit_point_tcp(1, t)
+                .unwrap_or_else(|e| panic!("drag step {k}: {e}"));
+            assert!(rep.joints.is_some(), "drag step {k} must stay reachable");
+        }
+        s.end_point_drag();
+        assert_eq!(
+            prepared_model_test_counters(),
+            (load_constructs, load_probe_fk),
+            "连续 20 帧拖拽必须复用 Studio 缓存的 PreparedModel，不得再调用 PreparedModel::new"
+        );
+
+        let cur = s.points.as_ref().unwrap().rows[1].joints;
+        let rep = s
+            .live_check_tcp_pose(base, cur)
+            .expect("live check with cached prepared model");
+        assert!(rep.fk_pos_err_mm.is_some());
+        assert_eq!(
+            prepared_model_test_counters(),
+            (load_constructs, load_probe_fk),
+            "live_check_tcp_pose 也必须复用缓存，不得新建 PreparedModel"
+        );
     }
 
     fn live_studio_with_obstacle_far() -> Studio {
