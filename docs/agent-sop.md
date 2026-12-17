@@ -123,10 +123,10 @@ python scripts/rg_lease.py release --owner cindy
 - **跨平台路径 API 要有 POSIX 判据**（2026-12-02 实测踩到）：`.drive` / `.anchor` /
   `os.path.splitdrive` 这类**Windows 上有值、POSIX 上退化或换语义**的 API，要么不用，
   要么在同一行写 `# posix-ok: <为什么 POSIX 也没问题>`。
-  判据是机器跑的：`python scripts/test_path_portability.py`（CI 在 ubuntu runner 上跑，
+  判据是机器跑的：`python scripts/test_path_portability.py`（在 POSIX 环境（WSL/Linux/macOS）本地跑，
   **用 tokenize 只看代码位**——写进 docstring 不算命中，免得被人 `# noqa` 关掉）。
-  ⚠ 教训的形状是「本地 Windows 全过、CI 才红」：**改完的脚本要在 CI 那个环境亲跑**
-  （本仓 = WSL `python3`），别只在本机验。
+  ⚠ 教训的形状是「本地 Windows 全过、POSIX 才红」：**改完的脚本要在 POSIX 环境亲跑**
+  （本仓 = WSL `python3`），别只在本机验。（GitHub Actions CI 已移除（#95），不再依赖 ubuntu runner 代跑。）
 
 ## 5. 版本与打包
 
@@ -152,7 +152,7 @@ python scripts/rg_lease.py release --owner cindy
 
 | 仓 | 有无 Auto-Merge Gate | 「不勾 AC」的效果 | 怎么写「请人看一眼」 |
 |---|---|---|---|
-| **roboguide-rust（本仓）** | **没有**（`.github/` 下只有 `workflows/`，无 PR 模板、无 `pr-checks.yml`） | **没有任何效果**——不勾也照合 | PR 正文**顶部**写一行 `REVIEW-WANTED: <一句话说该看什么>`。这是**信号**，不是闸门；合之前搜这个名字 |
+| **roboguide-rust（本仓）** | **没有**（`origin/main` 已无 `.github/` 目录：无 PR 模板、无 `pr-checks.yml`、CI workflow 已移除（#95 `d5a14c2`）） | **没有任何效果**——不勾也照合 | PR 正文**顶部**写一行 `REVIEW-WANTED: <一句话说该看什么>`。这是**信号**，不是闸门；合之前搜这个名字 |
 | **MisakaNet** | 有（`pr-checks.yml` 的 `gh pr merge --squash --auto`） | 真能拦住 | 留一条不勾的 AC 即可 |
 
 ⚠ MisakaNet 那道闸的触发条件是**字面**匹配：不碰 `lessons/`、不碰 `workflows/`、
