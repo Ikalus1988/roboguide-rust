@@ -759,3 +759,258 @@ fn batch_windows_case_variants_are_deduplicated() {
         "Windows A.LS 与 a.ls 不得重复计入 total：{err}\n{v}"
     );
 }
+
+/// 一份**可被 RG 装载器接受**且体检三项全过的合成 `.ls`（全 CRLF 或故意 LF）。
+fn loadable_program(name: &str, crlf: bool) -> String {
+    let body = format!(
+        "/PROG  {name}\n\
+/ATTR\n\
+OWNER\t\t= MNEDITOR;\n\
+COMMENT\t\t= \"synthetic\";\n\
+PROG_SIZE\t= 0;\n\
+CREATE\t\t= DATE 26-12-08  TIME 00:00:00;\n\
+MODIFIED\t= DATE 26-12-08  TIME 00:00:00;\n\
+FILE_NAME\t= ;\n\
+VERSION\t\t= 0;\n\
+LINE_COUNT\t= 5;\n\
+MEMORY_SIZE\t= 0;\n\
+PROTECT\t\t= READ_WRITE;\n\
+TCD:  STACK_SIZE\t= 0,\n\
+      TASK_PRIORITY\t= 50,\n\
+      TIME_SLICE\t= 0,\n\
+      BUSY_LAMP_OFF\t= 0,\n\
+      ABORT_REQUEST\t= 0,\n\
+      PAUSE_REQUEST\t= 0;\n\
+DEFAULT_GROUP\t= 1,*,*,*,*;\n\
+CONTROL_CODE\t= 00000000 00000000;\n\
+/MN\n\
+   1:  L P[1] 200mm/sec FINE    ;\n\
+   2:  L P[2] 200mm/sec FINE    ;\n\
+   3:  L P[3] 200mm/sec FINE    ;\n\
+   4:  L P[4] 200mm/sec FINE    ;\n\
+   5:  END ;\n\
+/POS\n\
+P[1]{{\n\
+   GP1:\n\
+\tUF : 0, UT : 1,\tCONFIG : 'N U T, 0, 0, 0',\n\
+\tX =   465.000 mm,\tY =   200.000 mm,\tZ =   115.000 mm,\n\
+\tW =  -180.000 deg,\tP =   -90.000 deg,\tR =     0.000 deg\n\
+}};\n\
+P[2]{{\n\
+   GP1:\n\
+\tUF : 0, UT : 1,\tCONFIG : 'N U T, 0, 0, 0',\n\
+\tX =   665.000 mm,\tY =   200.000 mm,\tZ =   115.000 mm,\n\
+\tW =  -180.000 deg,\tP =   -90.000 deg,\tR =     0.000 deg\n\
+}};\n\
+P[3]{{\n\
+   GP1:\n\
+\tUF : 0, UT : 1,\tCONFIG : 'N U T, 0, 0, 0',\n\
+\tX =   615.000 mm,\tY =   250.000 mm,\tZ =   115.000 mm,\n\
+\tW =  -180.000 deg,\tP =   -90.000 deg,\tR =     0.000 deg\n\
+}};\n\
+P[4]{{\n\
+   GP1:\n\
+\tUF : 0, UT : 1,\tCONFIG : 'N U T, 0, 0, 0',\n\
+\tX =   565.000 mm,\tY =   200.000 mm,\tZ =   115.000 mm,\n\
+\tW =  -180.000 deg,\tP =   -90.000 deg,\tR =     0.000 deg\n\
+}};\n\
+/END\n"
+    );
+    if crlf {
+        body.replace('\n', "\r\n")
+    } else {
+        body
+    }
+}
+
+#[test]
+fn batch_compat_is_optional_and_default_off_keeps_legacy_json_contract() {
+    // 同一份体检全过但行尾为 LF 的 .ls：不带 --compat 走旧契约 exit 0；
+    // 带 --compat 兼容判据失败 ⇒ 退出码 1（FAIL 压过 PASS）。
+    let dir = temp_dir("compat_default_off");
+    std::fs::write(dir.join("BADLF.LS"), loadable_program("BADLF", false)).unwrap();
+    let dir_s = path_s(&dir);
+    let common = [
+        "check",
+        &dir_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--robot-mesh",
+        &fx("rig_synth_clear.json"),
+        "--obstacle",
+        &fx("obstacle_box_synth.json"),
+        "--jobs",
+        "1",
+        "--json",
+    ];
+    let (code, v, _out, err) = run_json(&common);
+    assert_eq!(code, 0, "{err}\n{v}");
+    assert_eq!(v["verdict"], "PASS", "{v}");
+    assert!(v.get("compat").is_none(), "默认关不得新增顶层 compat：{v}");
+    assert!(
+        v["results"][0].get("compat").is_none(),
+        "默认关不得新增结果 compat：{v}"
+    );
+    assert_eq!(v["results"][0]["verdict"], "PASS", "{v}");
+
+    let mut with_compat = common.to_vec();
+    with_compat.push("--compat");
+    let (code, v, _out, err) = run_json(&with_compat);
+    assert_eq!(code, 1, "装载兼容失败必须 exit 1：{err}\n{v}");
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["exit_code"], 1, "{v}");
+    assert_eq!(v["compat"]["checked"], 1, "{v}");
+    assert_eq!(v["compat"]["loadable"], 0, "{v}");
+    assert_eq!(v["compat"]["not_loadable"], 1, "{v}");
+    // 体检本身仍是 PASS，但 compat 明确点名失败。
+    assert_eq!(v["results"][0]["verdict"], "PASS", "{v}");
+    let c = &v["results"][0]["compat"];
+    assert_eq!(c["loadable"], false, "{v}");
+    assert_eq!(c["exit_code"], 1, "{v}");
+    assert_eq!(c["program"], "BADLF", "{v}");
+    assert!(
+        c["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "bare_lf"),
+        "应点名 bare_lf：{v}"
+    );
+    assert!(!c["reasons"].as_array().unwrap().is_empty(), "{v}");
+
+    // 单文件仍走旧契约：带 --compat 明确拒绝（exit 2 且无 stdout）。
+    let single = path_s(&dir.join("BADLF.LS"));
+    let (code, out, err) = run(&[
+        "check",
+        &single,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--compat",
+    ]);
+    assert_eq!(code, Some(2), "--compat 仅批量模式：{err}");
+    assert!(out.is_empty(), "exit 2 不得出半份输出：{out}");
+    assert!(err.contains("--compat"), "{err}");
+}
+
+#[test]
+fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic() {
+    // 1) 只有可装载程序 + 缺碰撞输入 ⇒ 体检 INCOMPLETE(3)，不得伪装 PASS。
+    let inc_dir = temp_dir("compat_incomplete");
+    std::fs::write(inc_dir.join("A_OK.LS"), loadable_program("A_OK", true)).unwrap();
+    let inc_s = path_s(&inc_dir);
+    let (code, v, _out, err) = run_json(&[
+        "check",
+        &inc_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--compat",
+        "--json",
+    ]);
+    assert_eq!(code, 3, "{err}\n{v}");
+    assert_eq!(v["verdict"], "INCOMPLETE", "{v}");
+    assert_eq!(v["summary"]["pass_count"], 0, "{v}");
+    assert_eq!(v["summary"]["incomplete_count"], 1, "{v}");
+    assert_eq!(v["compat"]["checked"], 1, "{v}");
+    assert_eq!(v["compat"]["loadable"], 1, "{v}");
+    assert_eq!(v["compat"]["not_loadable"], 0, "{v}");
+    assert_eq!(v["results"][0]["compat"]["loadable"], true, "{v}");
+    assert_eq!(
+        v["results"][0]["compat"]["codes"],
+        serde_json::json!([]),
+        "{v}"
+    );
+
+    // 2) 同一批旧 LF 文件（体检 INCOMPLETE）加 --compat ⇒ 兼容失败压过 INCOMPLETE → FAIL(1)。
+    let inc_bad = temp_dir("compat_incomplete_bad");
+    std::fs::write(inc_bad.join("A_BAD.LS"), loadable_program("A_BAD", false)).unwrap();
+    let inc_bad_s = path_s(&inc_bad);
+    let (code, v, _out, err) = run_json(&[
+        "check",
+        &inc_bad_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--compat",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "compat FAIL 必须压过 INCOMPLETE：{err}\n{v}");
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["summary"]["incomplete_count"], 1, "{v}");
+    assert_eq!(v["compat"]["not_loadable"], 1, "{v}");
+
+    // 3) 三项全过且全部可装载 ⇒ PASS(0)，且 --jobs 1 与 auto 逐字节一致。
+    let dir = temp_dir("compat_pass_deterministic");
+    std::fs::write(dir.join("A_OK.LS"), loadable_program("A_OK", true)).unwrap();
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("B_OK.ls"), loadable_program("B_OK", true)).unwrap();
+    let dir_s = path_s(&dir);
+    let common = [
+        "check",
+        &dir_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--robot-mesh",
+        &fx("rig_synth_clear.json"),
+        "--obstacle",
+        &fx("obstacle_box_synth.json"),
+        "--compat",
+        "--json",
+    ];
+    let mut a1 = common.to_vec();
+    a1.extend(["--jobs", "1"]);
+    let mut aauto = common.to_vec();
+    aauto.extend(["--jobs", "auto"]);
+    let (c1, out1, err1) = run(&a1);
+    let (ca, out_auto, erra) = run(&aauto);
+    assert_eq!(c1, Some(0), "{err1}");
+    assert_eq!(ca, Some(0), "{erra}");
+    assert_eq!(
+        out1, out_auto,
+        "--jobs 1 与 auto 的 --compat JSON 必须逐字节一致"
+    );
+    let v: serde_json::Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v["verdict"], "PASS", "{v}");
+    assert_eq!(v["summary"]["pass_count"], 2, "{v}");
+    assert_eq!(v["compat"]["checked"], 2, "{v}");
+    assert_eq!(v["compat"]["loadable"], 2, "{v}");
+    assert_eq!(v["compat"]["not_loadable"], 0, "{v}");
+    for r in v["results"].as_array().unwrap() {
+        assert_eq!(r["verdict"], "PASS", "{r}");
+        assert_eq!(r["compat"]["loadable"], true, "{r}");
+    }
+
+    // 4) 混入不可装载（LF）文件：体检仍全 PASS，但整体 FAIL(1) 且 compat 计数准确。
+    std::fs::write(dir.join("C_BAD.LS"), loadable_program("C_BAD", false)).unwrap();
+    let (code, v, _out, err) = run_json(&a1);
+    assert_eq!(code, 1, "{err}\n{v}");
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["summary"]["pass_count"], 3, "{v}");
+    assert_eq!(v["compat"]["checked"], 3, "{v}");
+    assert_eq!(v["compat"]["loadable"], 2, "{v}");
+    assert_eq!(v["compat"]["not_loadable"], 1, "{v}");
+    let bad = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["program"].as_str().unwrap_or("").ends_with("C_BAD.LS"))
+        .expect("C_BAD result");
+    assert_eq!(bad["verdict"], "PASS", "{bad}");
+    assert_eq!(bad["compat"]["loadable"], false, "{bad}");
+    assert_eq!(bad["compat"]["exit_code"], 1, "{bad}");
+
+    // 5) moves.json 不是 .ls：--compat 下 compat 为 null，不混算进 checked。
+    let moves_dir = temp_dir("compat_moves_null");
+    copy_fixture("moves_synth.json", &moves_dir.join("moves.json"));
+    let moves_s = path_s(&moves_dir);
+    let (code, v, _out, err) = run_json(&[
+        "check",
+        &moves_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--compat",
+        "--json",
+    ]);
+    assert!(code == 1 || code == 3, "{err}\n{v}");
+    assert_eq!(v["compat"]["checked"], 0, "{v}");
+    assert_eq!(v["results"][0]["compat"], serde_json::Value::Null, "{v}");
+}

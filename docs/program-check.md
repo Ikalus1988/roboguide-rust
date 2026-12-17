@@ -13,7 +13,7 @@ rgx check <program.ls|moves.json|dir|files...> --model <label|def>
         [--tcp-radius mm] [--gap mm] [--dt ms]
         [--check-adjacent] [--limits-file <json>] [--assume-seconds d]
         [--pr-table <file>] [--frames <file>]
-        [--jobs <N|auto>] [--json]
+        [--jobs <N|auto>] [--compat] [--json]
 ```
 
 三个检查项各自对应一条老命令，`check` 只是把它们并到一页；单文件/目录批量两种输入见 §2.1：
@@ -43,8 +43,9 @@ rgx check <program.ls|moves.json|dir|files...> --model <label|def>
 - **共享选项/资源预检**：模型、PR 表（`--pr-table`）、帧表（`--frames`）、限位文件、rig、障碍+BVH、`--dt` / `--assume-seconds` 在启动 worker 前预校验并只加载一次；共享选项错误沿用单文件契约 **exit 2 且无 stdout**，不再被逐文件吞成 `ERROR`。
 - **逐文件错误隔离**：单份程序读/解析失败只把该条记为 `ERROR`（`report: null` + `error` 文本），不 panic、不中断整批；全部 `ERROR` 的批次汇总结论为 `FAIL`、退出码 1。
 - **并发**：`--jobs N|auto`（默认 auto）只控制外层 worker；内层可达检查按 `max_threads=1` 串行（避免嵌套线程爆炸），`--jobs 1` 真单线程；结果按 `program` 排序且 JSON 不含并发度/耗时字段，故 `--jobs 1` 与 `--jobs auto` 输出逐字节一致。
-- **汇总退出码优先级**：`FAIL`（含 `ERROR`）→ `1` > `INCOMPLETE` → `3` > `PASS` → `0`；`INCOMPLETE` 绝不计入 `pass_count`；无匹配/用法或共享输入错 → `2`。
+- **汇总退出码优先级**：`FAIL`（含 `ERROR` / `--compat` 装载兼容不通过）→ `1` > `INCOMPLETE` → `3` > `PASS` → `0`；`INCOMPLETE` 绝不计入 `pass_count`；无匹配/用法或共享输入错 → `2`。
 - **JSON schema**：`schema: "rgx/check-batch/v0.1"`；顶层含 `model` / `dt_ms` / `verdict` / `exit_code` / `summary{total,pass_count,incomplete_count,fail_count,error_count}` / `notes` / `results[]`；每条 `results[]` 含 `program` / `verdict` / `exit_code` / `error` / `failed_sections` / `skipped_sections` / `report`（成功条目的 `report` 与单文件报告同一契约；路径字段统一 `/`）。
+- **可选 `--compat`（默认关，仅批量模式）**：对目录/多文件里的每份 `.ls` 联跑与 `rgx compat ls` 同源的 RG 装载器兼容性判据（`rgx_fmt::emit::rg_compat_bytes_named`，程序名取文件名 stem）；不改单文件契约，单文件带 `--compat` 以 exit 2 拒绝。开启后每条 `results[]` 追加 `compat{loadable,exit_code,program,codes,reasons}`（`moves.json` 为 `null`），顶层追加 `compat{checked,loadable,not_loadable}`；任一份 `loadable=false` 会把批总结论压成 `FAIL`、退出码 `1`（高过 `INCOMPLETE=3`），输出仍按路径排序、`--jobs 1` 与 `auto` 逐字节一致。默认不开时旧 JSON 逐字段不变（不含 `compat` 键）。
 - **输入扩展**：`--pr-table <file>` 支持 `.va` 文本或 JSON（让 `J PR[n]` 可解算）；`--frames <file>` 应用用户/工具帧表（非零 `UF/UT` 才生效）；未提供时沿用原有 note/跳过口径。
 
 ## 3. 判定细则

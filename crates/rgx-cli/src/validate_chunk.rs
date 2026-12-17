@@ -644,7 +644,8 @@ pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
         }
         joints.push(j);
     }
-    let model = crate::kin_resolve_model(model_spec)?;
+    let entry = crate::mcp::cached_model(model_spec)?;
+    let model = entry.model();
     let opts = ChunkOpts {
         limits_file: args
             .get("limits_file")
@@ -666,6 +667,6 @@ pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
             .unwrap_or(20.0),
         json: true,
     };
-    let report = validate(&model, &joints, &opts)?;
+    let report = validate(model, &joints, &opts)?;
     Ok(report_json(&report))
 }

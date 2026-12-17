@@ -208,6 +208,10 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 `compat_ls` / `diff_rg` 是 2026-12-09 补进来的（三端同源：`rgx check --json` / `rgx compat ls --json` /
 `rgx diff-rg --json` 与 MCP 工具逐字段一致，回归见 `crates/rgx-cli/tests/mcp_rg_tools.rs`）。
 
+常驻 `rgx mcp` 进程内有界 LRU（容量 8，键 `(path, mtime, len)`）缓存 `RobotModel` + `PreparedModel`：
+`validate_chunk` / `check_program` 复用同一条目，不再每次重解析 `-3d.def` 或重建预编译链；
+文件 mtime/len 变化自动失效重建。回归见 `crates/rgx-cli/tests/mcp_cache.rs`。
+
 ⚠ **`diff_rg` 没有退出码可看**：必须读 `overall_verdict` / `c1_closed` / `exit_code`。
 **判 C1 是否闭合只看 `overall_verdict` / `c1_closed` / `exit_code`，不许读 `fields` 层的 `verdict`** ——
 那个 `verdict` 是 **fields 层口径**（只说「两侧都有口径的字段」对不对得上），未闭合时它也可能是「一致」。
