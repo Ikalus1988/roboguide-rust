@@ -2024,12 +2024,25 @@ enum EndState {
     Pose(rgx_kin::pose::Pose),
 }
 
+#[cfg(test)]
 fn moves_from_ls(
     ls: &rgx_fmt::ls::LsFile,
     assume_seconds: Option<f64>,
     model: Option<&rgx_kin::model::RobotModel>,
     prs: Option<&rgx_fmt::va::PrTable>,
     frames: Option<&frames::FrameSet>,
+) -> Result<LsMoves, String> {
+    moves_from_ls_with_prepared(ls, assume_seconds, model, prs, frames, None)
+}
+
+/// 同上，但可复用调用方已构造的 [`PreparedModel`]（跨形态转换只构造一次，不再逐句重建）。
+fn moves_from_ls_with_prepared(
+    ls: &rgx_fmt::ls::LsFile,
+    assume_seconds: Option<f64>,
+    model: Option<&rgx_kin::model::RobotModel>,
+    prs: Option<&rgx_fmt::va::PrTable>,
+    frames: Option<&frames::FrameSet>,
+    prepared: Option<&rgx_kin::fk::PreparedModel<'_>>,
 ) -> Result<LsMoves, String> {
     use rgx_fmt::ls::{MotionType, StatementKind};
     use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
@@ -2067,6 +2080,8 @@ fn moves_from_ls(
     let mut frames_missing: Vec<(&'static str, u32)> = Vec::new();
     let mut pending_via: Option<rgx_fmt::ls::PosRef> = None;
     let mut assumed = 0usize;
+    // 未给外部 prepared 时，第一次需要 IK 才构造一份，此后整份程序复用（纯 J/纯 FK 0 构造）。
+    let mut owned_prepared: Option<rgx_kin::fk::PreparedModel<'_>> = None;
 
     for st in &ls.statements {
         let StatementKind::Motion(m) = &st.kind else {
@@ -2268,8 +2283,25 @@ fn moves_from_ls(
         macro_rules! try_ik {
             ($target:expr, $hint:expr) => {{
                 let m = require_model(model, st.raw.trim(), "IK")?;
+                let p: &rgx_kin::fk::PreparedModel<'_> = match prepared {
+                    Some(p) => {
+                        if !p.matches(m) {
+                            return Err(format!(
+                                "PreparedModel 与机型实例不匹配（{}）：必须用同一个 RobotModel 构造",
+                                st.raw.trim()
+                            ));
+                        }
+                        p
+                    }
+                    None => {
+                        if owned_prepared.is_none() {
+                            owned_prepared = Some(rgx_kin::fk::PreparedModel::new(m));
+                        }
+                        owned_prepared.as_ref().expect("prepared just built")
+                    }
+                };
                 conversions += 1;
-                match ik_joints_near(m, $target, $hint) {
+                match ik_joints_near(m, Some(p), $target, $hint) {
                     Ok(j) => j,
                     Err(e) => {
                         unresolved.push(Unresolved {
@@ -2520,14 +2552,27 @@ fn prev_hint(prev: Option<EndState>, fallback: [f64; 6]) -> [f64; 6] {
 /// 并在所有解里挑「关节空间离提示最近」的那个。
 fn ik_joints_near(
     model: &rgx_kin::model::RobotModel,
+    prepared: Option<&rgx_kin::fk::PreparedModel<'_>>,
     target: &rgx_kin::pose::Pose,
     hint: [f64; 6],
 ) -> Result<[f64; 6], String> {
     let opts = rgx_kin::ik::IkOptions::default();
-    if let Ok(Some(sol)) = rgx_kin::ik::solve_from(model, target, &hint, &opts) {
-        return Ok(sol.joints);
-    }
-    let sols = rgx_kin::ik::solve(model, target, &opts).map_err(|e| e.to_string())?;
+    let sols = match prepared {
+        Some(p) => {
+            if let Ok(Some(sol)) =
+                rgx_kin::ik::solve_from_with_prepared(model, p, target, &hint, &opts)
+            {
+                return Ok(sol.joints);
+            }
+            rgx_kin::ik::solve_with_prepared(model, p, target, &opts).map_err(|e| e.to_string())?
+        }
+        None => {
+            if let Ok(Some(sol)) = rgx_kin::ik::solve_from(model, target, &hint, &opts) {
+                return Ok(sol.joints);
+            }
+            rgx_kin::ik::solve(model, target, &opts).map_err(|e| e.to_string())?
+        }
+    };
     let best = sols
         .into_iter()
         .min_by(|a, b| {
@@ -2876,6 +2921,18 @@ fn load_moves_full(
     prs: Option<&rgx_fmt::va::PrTable>,
     frames: Option<&frames::FrameSet>,
 ) -> Result<LoadedMoves, String> {
+    load_moves_full_with_prepared(spec, assume_seconds, model, prs, frames, None)
+}
+
+/// 同 [`load_moves_full`]，可传入调用方缓存的 `PreparedModel`（跨形态 IK 复用，0 重建）。
+fn load_moves_full_with_prepared(
+    spec: &Path,
+    assume_seconds: Option<f64>,
+    model: Option<&rgx_kin::model::RobotModel>,
+    prs: Option<&rgx_fmt::va::PrTable>,
+    frames: Option<&frames::FrameSet>,
+    prepared: Option<&rgx_kin::fk::PreparedModel<'_>>,
+) -> Result<LoadedMoves, String> {
     let is_ls = spec
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
@@ -2884,7 +2941,7 @@ fn load_moves_full(
             std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
         let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
-        let conv = moves_from_ls(&ls, assume_seconds, model, prs, frames)
+        let conv = moves_from_ls_with_prepared(&ls, assume_seconds, model, prs, frames, prepared)
             .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
         return Ok((conv.moves, conv.notes, conv.unresolved));
     }
@@ -3889,6 +3946,66 @@ mod tests {
     }
 
     #[test]
+    fn ls_cross_form_loop_constructs_prepared_model_once_and_rejects_mismatch() {
+        let model = synth6_model();
+        let want_j = [5.0, 10.0, -6.0, 8.0, -4.0, 12.0];
+        let target = rgx_kin::fk::forward(&model, &want_j)
+            .expect("fk")
+            .tcp_pose();
+        let pose_line = format!(
+            "P[9]{{\n   GP1:\n   UF : 0, UT : 0,\n   X = {:.6}, Y = {:.6}, Z = {:.6},\n   W = {:.6}, P = {:.6}, R = {:.6}\n}};\n",
+            target.x, target.y, target.z, target.w, target.p, target.r
+        );
+        // 两条 J→XYZWPR（跨形态 IK）：旧路径逐句重建 PreparedModel，新路径整份程序只构 1 次。
+        let src = synth_ls(
+            &pose_line,
+            "   1:  J P[9] 0.5sec FINE    ;\n   2:  J P[9] 0.5sec FINE    ;\n",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let conv = moves_from_ls(&ls, None, Some(&model), None, None)
+            .expect("multi-statement IK conversion must work");
+        let (constructions, probe_fk) = rgx_kin::fk::prepared_model_test_counters();
+        assert_eq!(conv.moves.len(), 2);
+        assert_eq!(
+            constructions, 1,
+            "整份 .ls 跨形态循环（2 条 IK）只能构造 1 次 PreparedModel"
+        );
+        assert!(probe_fk > 0, "PreparedModel::new 的 FK 探测应计数");
+
+        // 传入外部 prepared：复用 0 构造，且输出一致。
+        let prepared = rgx_kin::fk::PreparedModel::new(&model);
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let conv2 =
+            moves_from_ls_with_prepared(&ls, None, Some(&model), None, None, Some(&prepared))
+                .expect("prepared reuse must work");
+        assert_eq!(rgx_kin::fk::prepared_model_test_counters(), (0, 0));
+        assert_eq!(conv.moves, conv2.moves, "复用预构造链不得改变结果");
+
+        // 错配 prepared（另一份 RobotModel 实例）必须报错，不静默混算。
+        let other = synth6_model();
+        assert!(!prepared.matches(&other));
+        let err = moves_from_ls_with_prepared(&ls, None, Some(&other), None, None, Some(&prepared))
+            .expect_err("mismatched PreparedModel must be rejected");
+        assert!(err.contains("PreparedModel"), "{err}");
+
+        // 纯关节程序（无需 IK）即便给了 model 也不应构造 PreparedModel。
+        let joint_src = synth_ls(
+            &format!("{JOINT_POS}{JOINT_POS2}"),
+            "   1:  J P[1] 0.5sec FINE    ;\n   2:  J P[2] 0.5sec FINE    ;\n",
+        );
+        let joint_ls = rgx_fmt::ls::LsFile::parse(&joint_src).expect("parse");
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        moves_from_ls(&joint_ls, None, Some(&model), None, None).expect("joint program");
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters(),
+            (0, 0),
+            "纯 J 程序不需要 PreparedModel"
+        );
+    }
+
+    #[test]
     fn ls_linear_move_from_joint_position_converts_via_fk() {
         let model = synth6_model();
         let src = synth_ls(
@@ -4446,6 +4563,85 @@ P[10]{{
         let err = moves_from_ls(&ls, None, None, None, None)
             .expect_err("mixed representations must error");
         assert!(err.contains("需要起点位姿") || err.contains("FK"), "{err}");
+    }
+
+    #[test]
+    fn sample_program_reuses_prepared_model_across_moves_and_rejects_mismatch() {
+        use rgx_kin::traj::{Move, Segment, Speed, Termination};
+        let model = synth6_model();
+        let p0 = rgx_kin::fk::forward(&model, &[0.0; 6]).unwrap().tcp_pose();
+        let p1 = rgx_kin::fk::forward(&model, &[5.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap()
+            .tcp_pose();
+        let p2 = rgx_kin::fk::forward(&model, &[10.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap()
+            .tcp_pose();
+        let moves = vec![
+            Move {
+                segment: Segment::Linear { from: p0, to: p1 },
+                speed: Speed::Seconds(0.05),
+                termination: Termination::Fine,
+            },
+            Move {
+                segment: Segment::Linear { from: p1, to: p2 },
+                speed: Speed::Seconds(0.05),
+                termination: Termination::Fine,
+            },
+        ];
+
+        // 旧路径逐 Move 各构造一次（2 次）；新路径整程序只构造 1 次。
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let sampled = crate::program::sample_program(&model, &moves, 0.05)
+            .expect("L segments must sample with IK fill");
+        assert!(sampled.ik_filled > 0);
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters().0,
+            1,
+            "2 个 L Move 的程序只能构造 1 次 PreparedModel"
+        );
+
+        // 传入共享 prepared：0 重建，结果一致。
+        let prepared = rgx_kin::fk::PreparedModel::new(&model);
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let sampled2 =
+            crate::program::sample_program_with_prepared(&model, &prepared, &moves, 0.05)
+                .expect("prepared reuse must work");
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters(),
+            (0, 0),
+            "sample_program_with_prepared 不得重建 PreparedModel"
+        );
+        assert_eq!(sampled.samples.len(), sampled2.samples.len());
+        for (a, b) in sampled.samples.iter().zip(sampled2.samples.iter()) {
+            assert_eq!(a.joints, b.joints);
+            assert_eq!(a.tcp, b.tcp);
+        }
+
+        // 错配 prepared 必须报错。
+        let other = synth6_model();
+        assert!(!prepared.matches(&other));
+        let err = crate::program::sample_program_with_prepared(&other, &prepared, &moves, 0.05)
+            .expect_err("mismatched PreparedModel must be rejected");
+        assert!(err.contains("PreparedModel"), "{err}");
+
+        // 纯 J 程序（无需 IK）不构造 PreparedModel。
+        let j_moves = vec![Move {
+            segment: Segment::Joint {
+                from: [0.0; 6],
+                to: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            speed: Speed::Seconds(0.05),
+            termination: Termination::Fine,
+        }];
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let j_sampled =
+            crate::program::sample_program(&model, &j_moves, 0.05).expect("J segment must sample");
+        assert_eq!(j_sampled.ik_filled, 0);
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters(),
+            (0, 0),
+            "纯 J 程序不得构造 PreparedModel"
+        );
     }
 
     #[test]

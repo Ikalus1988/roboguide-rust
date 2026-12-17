@@ -571,6 +571,14 @@ fn outer_radius_bound(model: &RobotModel, links: &[PreparedLink], base_offset: M
 pub type TcpJacobian = (Mat4, [[f64; 3]; 6], [[f64; 3]; 6]);
 
 impl<'a> PreparedModel<'a> {
+    /// 这份预编译链是否属于**同一个** `RobotModel` 实例（指针同一性，不是值相等）。
+    ///
+    /// 安全校验用：把 A 模型的 `PreparedModel` 配给 B 模型会静默混算两套几何，
+    /// 必须由带 `*_with_prepared` 的入口先核对再算。
+    pub fn matches(&self, model: &RobotModel) -> bool {
+        std::ptr::eq(self.model, model)
+    }
+
     /// Precompile a def model. Hot loops should build it once and reuse it via
     /// [`crate::ik::solve_with_prepared`] / [`crate::ik::solve_early_with_prepared`].
     pub fn new(model: &'a RobotModel) -> Self {

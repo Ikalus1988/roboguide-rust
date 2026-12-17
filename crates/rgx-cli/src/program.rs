@@ -37,6 +37,7 @@ impl ProgramSamples {
 ///
 /// - `dt_s` = 步长（秒）。
 /// - L/C 段的关节角用 IK 补（种子取上一段末端），失败即整体失败。
+/// - L/C 段程序全程只构造 1 份 `PreparedModel`（纯 J 段 0 构造）。
 pub fn sample_program(
     model: &RobotModel,
     moves: &[Move],
@@ -45,6 +46,46 @@ pub fn sample_program(
     if !dt_s.is_finite() || dt_s <= 0.0 {
         return Err("--dt must be a positive number of milliseconds".to_string());
     }
+    let needs_ik = moves.iter().any(|mv| {
+        matches!(
+            mv.segment,
+            Segment::Linear { .. } | Segment::Circular { .. }
+        )
+    });
+    if needs_ik {
+        let prepared = rgx_kin::fk::PreparedModel::new(model);
+        sample_program_with_prepared(model, &prepared, moves, dt_s)
+    } else {
+        sample_program_impl(model, None, moves, dt_s)
+    }
+}
+
+/// 与 [`sample_program`] 同一判据，但复用调用方已构造的 [`PreparedModel`]
+/// （`rgx check` 把共享资源的预编译链直接传进来，全程 0 重建）。
+pub fn sample_program_with_prepared(
+    model: &RobotModel,
+    prepared: &rgx_kin::fk::PreparedModel<'_>,
+    moves: &[Move],
+    dt_s: f64,
+) -> Result<ProgramSamples, String> {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return Err("--dt must be a positive number of milliseconds".to_string());
+    }
+    if !prepared.matches(model) {
+        return Err(
+            "PreparedModel does not belong to this model instance (rebuild it with PreparedModel::new on the same model)"
+                .to_string(),
+        );
+    }
+    sample_program_impl(model, Some(prepared), moves, dt_s)
+}
+
+fn sample_program_impl(
+    model: &RobotModel,
+    prepared: Option<&rgx_kin::fk::PreparedModel<'_>>,
+    moves: &[Move],
+    dt_s: f64,
+) -> Result<ProgramSamples, String> {
     let mut all: Vec<Sample> = Vec::new();
     let mut ik_filled = 0usize;
     let mut seed = [0.0f64; 6];
@@ -52,7 +93,11 @@ pub fn sample_program(
         let mut seg = mv
             .sample_with(Some(model), dt_s, CntPolicy::StopAtTarget)
             .map_err(|e| format!("move {idx}: {e}"))?;
-        match rgx_kin::traj::attach_joints(model, &mut seg, seed) {
+        let filled = match prepared {
+            Some(p) => rgx_kin::traj::attach_joints_with_prepared(model, p, &mut seg, seed),
+            None => rgx_kin::traj::attach_joints(model, &mut seg, seed),
+        };
+        match filled {
             Ok(n) => ik_filled += n,
             Err((done, why)) => {
                 return Err(format!(

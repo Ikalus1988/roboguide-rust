@@ -154,6 +154,69 @@ fn mcp_cache_reuses_prepared_model_and_mtime_invalidates() {
         assert_eq!(v["model"], json!("SYNTH 6AX"), "check_program {i}: {v}");
     }
 
+    // .ls 体检（跨形态/采样 IK）也走同一份缓存：再调 2 次 check_program 仍不新增构造。
+    let program_ls = fixture("program_synth.ls").to_string_lossy().into_owned();
+    let rig = fixture("rig_synth_clear.json")
+        .to_string_lossy()
+        .into_owned();
+    let far_obs = fixture("obstacle_box_far_synth.json")
+        .to_string_lossy()
+        .into_owned();
+    for i in 0..2 {
+        let v = payload(&mcp.call(
+            "check_program",
+            json!({
+                "path": program_ls,
+                "model": model.to_string_lossy(),
+                "robot_mesh": rig,
+                "obstacle": far_obs
+            }),
+        ));
+        assert_eq!(v["model"], json!("SYNTH 6AX"), "ls check_program {i}: {v}");
+        assert!(v["verdict"].is_string(), "ls check_program {i}: {v}");
+    }
+
+    // 其余四个工具（fk/ik/sample_program/diff_golden）也接入同一缓存：
+    // 不新增 cache_miss / PreparedModel 构造，且输出仍正确。
+    let model_s = model.to_string_lossy().into_owned();
+    let golden = fixture("golden_synth.json").to_string_lossy().into_owned();
+    for i in 0..2 {
+        let fk = payload(&mcp.call(
+            "fk",
+            json!({"model": model_s, "joints": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}),
+        ));
+        assert_eq!(fk["model"], json!("SYNTH 6AX"), "fk {i}: {fk}");
+        assert!(fk["tcp"]["x"].is_number(), "fk {i}: {fk}");
+
+        let ik = payload(&mcp.call(
+            "ik",
+            json!({
+                "model": model_s,
+                "pose": {"x": 465.0, "y": 0.0, "z": 115.0, "w": -180.0, "p": -90.0, "r": 0.0},
+                "seed": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }),
+        ));
+        assert_eq!(ik["model"], json!("SYNTH 6AX"), "ik {i}: {ik}");
+
+        let sampled =
+            payload(&mcp.call("sample_program", json!({"path": moves_s, "model": model_s})));
+        assert!(
+            sampled["samples"].as_u64().unwrap_or(0) > 0,
+            "sample_program {i}: {sampled}"
+        );
+
+        let diff = payload(&mcp.call(
+            "diff_golden",
+            json!({"a": golden, "b": golden, "model": model_s}),
+        ));
+        assert_eq!(diff["clean"], json!(true), "diff_golden {i}: {diff}");
+        assert_eq!(
+            diff["tcp"]["model"],
+            json!("SYNTH 6AX"),
+            "diff_golden {i}: {diff}"
+        );
+    }
+
     // 先改内容但把 mtime 精确设回原值（长度不变）：键 (path, mtime, len) 未变，仍命中；
     // 再把 mtime 改掉：即使此刻磁盘内容没再动，也必须自动失效并重读新机型名。
     let old_mtime = std::fs::metadata(&model)
@@ -193,14 +256,19 @@ fn mcp_cache_reuses_prepared_model_and_mtime_invalidates() {
     let stats = mcp.close(&stats_path);
     assert_eq!(stats["cache_misses"], json!(2), "{stats}");
     assert_eq!(stats["cache_builds"], json!(2), "{stats}");
+    assert_eq!(
+        stats["cache_entries"],
+        json!(1),
+        "同路径失效重建必须清掉旧 mtime/len 槽（不得留僵尸条目）：{stats}"
+    );
     assert!(
-        stats["cache_hits"].as_u64().unwrap_or(0) >= 50,
-        "缓存命中不足：{stats}"
+        stats["cache_hits"].as_u64().unwrap_or(0) >= 50 + 5 + 2 + 8,
+        "缓存命中不足（validate_chunk/check_program/fk/ik/sample_program/diff_golden 应全部命中）：{stats}"
     );
     assert_eq!(
         stats["prepared_model_constructions"],
         json!(2),
-        "初始 1 次 + mtime 失效后 1 次：{stats}"
+        "初始 1 次 + mtime 失效后 1 次（其余工具不得重建）：{stats}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
