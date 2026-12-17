@@ -266,3 +266,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-18 00:xx: 审计 RUST-P1-3 收口（fix/check-batch-p1-3-20261218，只开 PR）：批量 check 非UTF8路径显式转义+canonical键（含Windows小写）、冗余路径/大小写去重、batch内嵌context路径与limits_source正斜杠归一、symlink统一跟随+环/断链notes显式输出；check_batch_cli 13 条；E盘target门禁 fmt/clippy/workspace test/model_smoke --sim 7/7/preflight --closing 全 PASS；需求 v74、handoff-2026-12-18。
 
 - 2026-12-18 01:xx: 审计 RUST-P1-1 收口（fix/ik-numeric-fallback-p1-1-20261218，只开 PR）：rgx-kin ik.rs 显式 SeedResult 返回约定（迭代耗尽/solve6/球壳外平台均 NotConverged），solve_seed_with_fallback 对歧义机型非球壳外非收敛种子重试数值差分一次并择优，正常解析收敛路径原样返回；fk.rs 注释订正为 sin(姿态残差角)<1e-9 局部退化；新增球腕回归种子与收敛路径不变测试；E 盘 target fmt/clippy/workspace test（rgx-kin 184）/preflight --closing PASS；需求 v75、handoff-2026-12-18 §四。
+
+- 2026-12-18 02:xx: 审计 RUST-P1-2 收口（fix/ik-ambiguity-p1-2-20261218，只开 PR）：fk.rs 歧义检测增 J5=±90° 参考姿态与 (+δ,+δ) 反向共轴符号（覆盖 neg_direction 相反/局部 Z 反向、球腕零位垂直；J2/J3 平行不共线不误判）；ik.rs 恢复 wrist_offset 全 76 种子 solve() 逐根等价并新增 neg_direction+四杆平行+近180°/腕肘肩翻转的 J4+J6 等价类与 FK 残差断言；wrist_topology/fk 增检测边界测试；E 盘 fmt/clippy/workspace test（rgx-kin 186）全 PASS；需求 v76、handoff-2026-12-18 §五。

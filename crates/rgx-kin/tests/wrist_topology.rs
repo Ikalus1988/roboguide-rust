@@ -15,7 +15,7 @@ use rgx_kin::ik::{
     SINGULAR_TOL_DEG, SingularFace, classify_singular_faces, classify_singular_faces_for,
 };
 use rgx_kin::model::{
-    RobotModel, WRIST_OFFSET_TOL_MM, WristTopology, load_robot_def, parse_robot_def,
+    PxyzRxyz, RobotModel, WRIST_OFFSET_TOL_MM, WristTopology, load_robot_def, parse_robot_def,
 };
 
 const SPHERICAL: &str = include_str!("../../../tests/fixtures/wrist_spherical-3d.def");
@@ -114,6 +114,65 @@ fn spherical_fixture_keeps_the_wrist_pole_faces() {
             );
         }
     }
+}
+
+/// 共轴的两根轴如果 `neg_direction` 相反（局部 Z 方向相反），抵消条件从
+/// `q[i]+δ, q[j]-δ` 变成 `q[i]+δ, q[j]+δ`；检测不能只试前一种符号。
+#[test]
+fn spherical_fixture_with_opposite_axis_direction_still_reports_j4_j6() {
+    // 情形一：`neg_direction` 相反。
+    let mut flipped = load(SPHERICAL);
+    let axis6 = flipped
+        .links
+        .iter()
+        .position(|l| l.name == "Axis6")
+        .unwrap();
+    flipped.links[axis6].neg_direction = true;
+    let groups = KinematicModel::indistinguishable_joint_groups(&flipped);
+    assert_eq!(
+        groups,
+        vec![vec![3usize, 5usize]],
+        "neg_direction 相反时 J4/J6 仍是同一条线，必须报 [3,5]：{groups:?}"
+    );
+
+    // 情形二：局部 Z 方向反过来（零位姿态 Rz 90° → −90°），位置不变、轴向相反。
+    let mut reversed = load(SPHERICAL);
+    let axis6 = reversed
+        .links
+        .iter()
+        .position(|l| l.name == "Axis6")
+        .unwrap();
+    reversed.links[axis6].to_zero[0].rz = -90.0;
+    let groups = KinematicModel::indistinguishable_joint_groups(&reversed);
+    assert_eq!(
+        groups,
+        vec![vec![3usize, 5usize]],
+        "局部 Z 反向时 J4/J6 仍是同一条线，必须报 [3,5]：{groups:?}"
+    );
+}
+
+/// 球腕零位若 J4/J6 互相垂直（三条轴仍交于腕心），要到 J5=±90° 才共线；
+/// 只在零位试一次会漏判，检测必须覆盖 J5=±90° 参考姿态。
+#[test]
+fn spherical_wrist_with_perpendicular_zero_axes_is_detected_at_j5_90() {
+    let mut m = load(SPHERICAL);
+    let axis6 = m.links.iter().position(|l| l.name == "Axis6").unwrap();
+    // Axis6 零位不再带 Rx/Rz：局部 Z 指向 +Z，与 J4 的 +X 在零位互相垂直。
+    m.links[axis6].to_zero = vec![PxyzRxyz {
+        px: 600.0,
+        py: 150.0,
+        pz: 250.0,
+        ..PxyzRxyz::default()
+    }];
+    let d = m.wrist_axis_spread_mm().expect("6 轴机型必须有腕部三轴");
+    assert!(d <= WRIST_OFFSET_TOL_MM, "三轴仍交于腕心，d_wrist={d}");
+    assert_eq!(m.wrist_topology(), Some(WristTopology::SphericalWrist));
+    let groups = KinematicModel::indistinguishable_joint_groups(&m);
+    assert_eq!(
+        groups,
+        vec![vec![3usize, 5usize]],
+        "零位不共线、J5=±90° 共线的球腕必须被检出：{groups:?}"
+    );
 }
 
 /// K2 的关键断言：offset 腕上 `J5=0` **不许**报腕部极点奇异（门控有牙的那一条）。
