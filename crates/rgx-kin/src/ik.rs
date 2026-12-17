@@ -397,7 +397,7 @@ fn solve_impl(
     let mut best_faces: Vec<SingularFace> = Vec::new();
 
     for seed in &seeds {
-        let (maybe, residual) = match solve_seed_with_fallback(
+        let outcome = solve_seed_with_fallback(
             model,
             prepared.as_ref(),
             target,
@@ -408,38 +408,36 @@ fn solve_impl(
                 use_analytic,
                 outside_shell,
             },
-        ) {
-            Ok(v) => v,
-            Err(IkError::NotConverged {
-                pos_err_mm,
-                ori_err_deg,
-                faces,
-                ..
-            }) => {
-                if pos_err_mm < best.0 {
-                    best = (pos_err_mm, ori_err_deg);
+        )?;
+        match outcome {
+            SeedResult::NotConverged {
+                residual, faces, ..
+            } => {
+                if residual.0 < best.0 {
+                    best = residual;
                     best_faces = faces;
                 }
-                continue;
             }
-            Err(e) => return Err(e),
-        };
-        if residual.0 < best.0 {
-            best = residual;
-            best_faces = Vec::new();
-        }
-        if let Some(sol) = maybe {
-            let near = solutions
-                .iter()
-                .any(|s| joint_distance_deg(&s.joints, &sol.joints) < options.dedupe_deg);
-            if !near {
-                let ok = accept.is_none_or(|f| f(&sol))
-                    && options.limits.is_none_or(|l| within_limits(&sol.joints, l));
-                solutions.push(sol);
-                if ok {
-                    accepted += 1;
-                    if stop_after > 0 && accepted >= stop_after {
-                        break;
+            SeedResult::Converged {
+                solution: sol,
+                residual,
+            } => {
+                if residual.0 < best.0 {
+                    best = residual;
+                    best_faces = Vec::new();
+                }
+                let near = solutions
+                    .iter()
+                    .any(|s| joint_distance_deg(&s.joints, &sol.joints) < options.dedupe_deg);
+                if !near {
+                    let ok = accept.is_none_or(|f| f(&sol))
+                        && options.limits.is_none_or(|l| within_limits(&sol.joints, l));
+                    solutions.push(sol);
+                    if ok {
+                        accepted += 1;
+                        if stop_after > 0 && accepted >= stop_after {
+                            break;
+                        }
                     }
                 }
             }
@@ -474,10 +472,11 @@ fn solve_impl(
     Ok(solutions)
 }
 
-/// 从指定种子做一次阻尼最小二乘迭代；收敛返回解，否则 `None`。
+/// 从指定种子做一次阻尼最小二乘迭代。
 ///
-/// 不收敛时**不丢弃信息**：调用 [`solve_from_with_residual`] 可以拿到这次尝试达到的
-/// 最好残差（`Unreachable` 的「差一点 / 差很远」判断就靠它）。
+/// 返回约定：收敛返回 `Ok(Some(solution))`；未收敛返回 `Err(NotConverged)` 且带上
+/// 这次尝试达到的最好残差/奇异面；FK 本身失败返回 `Err(Kinematics)`。需要同时拿
+/// 结果与最好残差时用 [`solve_from_with_residual`]。
 pub fn solve_from(
     model: &dyn KinematicModel,
     target: &Pose,
@@ -501,7 +500,7 @@ pub fn solve_from_with_residual(
         let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
         d > p.outer_radius_mm() + options.pos_tol_mm
     });
-    solve_seed_with_fallback(
+    let outcome = solve_seed_with_fallback(
         model,
         prepared.as_ref(),
         target,
@@ -512,12 +511,27 @@ pub fn solve_from_with_residual(
             use_analytic,
             outside_shell,
         },
-    )
+    )?;
+    match outcome {
+        SeedResult::Converged { solution, residual } => Ok((Some(solution), residual)),
+        SeedResult::NotConverged {
+            iterations,
+            residual,
+            faces,
+        } => Err(IkError::NotConverged {
+            iterations,
+            pos_err_mm: residual.0,
+            ori_err_deg: residual.1,
+            faces,
+        }),
+    }
 }
 
 /// Analytic fast path with a local hybrid fallback for ambiguous models:
-/// if the analytic attempt fails to converge (usually a near-singular seed),
-/// retry the same seed once on the legacy numeric finite-difference Jacobian.
+/// any seed that finishes without converging on the analytic path retries once
+/// on the legacy numeric finite-difference Jacobian. Targets outside the
+/// provably-unreachable outer sphere (`mode.outside_shell`) skip the retry:
+/// no Jacobian can make such a target reachable.
 fn solve_seed_with_fallback(
     model: &dyn KinematicModel,
     prepared: Option<&PreparedModel<'_>>,
@@ -526,54 +540,72 @@ fn solve_seed_with_fallback(
     seed: &[f64; 6],
     options: &IkOptions,
     mode: SolveMode,
-) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
-    let first = solve_seed(model, prepared, target, target_mat, seed, options, mode);
+) -> Result<SeedResult, IkError> {
+    let first = solve_seed(model, prepared, target, target_mat, seed, options, mode)?;
     let retry_numeric = mode.use_analytic
+        && !mode.outside_shell
         && prepared.is_some_and(|p| p.has_ambiguous_joints())
-        && matches!(first, Err(IkError::NotConverged { .. }));
-    if retry_numeric {
-        let retry = solve_seed(
-            model,
-            prepared,
-            target,
-            target_mat,
-            seed,
-            options,
-            SolveMode {
-                use_analytic: false,
-                ..mode
-            },
-        );
-        match retry {
-            Ok((Some(sol), res)) => return Ok((Some(sol), res)),
-            Ok((None, res)) => {
-                if let Err(IkError::NotConverged { pos_err_mm, .. }) = &first
-                    && res.0 < *pos_err_mm
-                {
-                    return Ok((None, res));
-                }
-            }
-            Err(retry_err) => {
-                let better = match (&first, &retry_err) {
-                    (
-                        Err(IkError::NotConverged {
-                            pos_err_mm: first_pos,
-                            ..
-                        }),
-                        IkError::NotConverged {
-                            pos_err_mm: retry_pos,
-                            ..
-                        },
-                    ) => *retry_pos < *first_pos,
-                    _ => false,
-                };
-                if better {
-                    return Err(retry_err);
-                }
-            }
-        }
+        && matches!(first, SeedResult::NotConverged { .. });
+    if !retry_numeric {
+        return Ok(first);
     }
-    first
+    let retry = solve_seed(
+        model,
+        prepared,
+        target,
+        target_mat,
+        seed,
+        options,
+        SolveMode {
+            use_analytic: false,
+            ..mode
+        },
+    );
+    let Ok(retry) = retry else {
+        // Numeric retry hit a kinematics error; keep the analytic outcome.
+        return Ok(first);
+    };
+    if matches!(retry, SeedResult::Converged { .. }) {
+        return Ok(retry);
+    }
+    if let (
+        SeedResult::NotConverged {
+            residual: first_res,
+            ..
+        },
+        SeedResult::NotConverged {
+            residual: retry_res,
+            ..
+        },
+    ) = (&first, &retry)
+        && residual_is_better(*retry_res, *first_res)
+    {
+        return Ok(retry);
+    }
+    Ok(first)
+}
+
+fn residual_is_better(a: (f64, f64), b: (f64, f64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// Outcome of one seed's damped-least-squares run.
+///
+/// Convention: iteration exhaustion / singular damping system / outer-shell
+/// plateau are all explicitly `NotConverged`; only FK failures surface as
+/// `Err(IkError)` (currently `Kinematics`). The fallback layer keys off this
+/// enum rather than inspecting residual magnitude.
+#[derive(Debug, Clone, PartialEq)]
+enum SeedResult {
+    Converged {
+        solution: IkSolution,
+        residual: (f64, f64),
+    },
+    NotConverged {
+        iterations: usize,
+        residual: (f64, f64),
+        faces: Vec<SingularFace>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +613,12 @@ struct SolveMode {
     use_analytic: bool,
     outside_shell: bool,
 }
+
+/// Only used to short-circuit an outside-shell plateau: a target already proven
+/// beyond the safe outer sphere whose residual stops changing for two
+/// iterations is unreachable. This factor is **not** a convergence or fallback
+/// criterion (non-convergence is represented explicitly by [`SeedResult`]).
+const OUTSIDE_SHELL_PLATEAU_FACTOR: f64 = 10.0;
 
 fn solve_seed(
     model: &dyn KinematicModel,
@@ -590,7 +628,7 @@ fn solve_seed(
     seed: &[f64; 6],
     options: &IkOptions,
     mode: SolveMode,
-) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
+) -> Result<SeedResult, IkError> {
     let mut q = *seed;
     let mut last = (f64::INFINITY, f64::INFINITY);
     let mut prev_resid: Option<(f64, f64)> = None;
@@ -621,7 +659,7 @@ fn solve_seed(
             (info.r, info.pos_err, info.ori_err, jac)
         };
         last = (pos_err, ori_err);
-        if mode.outside_shell && pos_err > options.pos_tol_mm * 10.0 {
+        if mode.outside_shell && pos_err > options.pos_tol_mm * OUTSIDE_SHELL_PLATEAU_FACTOR {
             let same = prev_resid.is_some_and(|(pp, po)| {
                 (pos_err - pp).abs() <= 1e-12 * pos_err.abs().max(1.0)
                     && (ori_err - po).abs() <= 1e-12 * ori_err.abs().max(1.0)
@@ -629,7 +667,16 @@ fn solve_seed(
             if same {
                 plateau_count += 1;
                 if plateau_count >= 2 {
-                    return Ok((None, (pos_err, ori_err)));
+                    return Ok(SeedResult::NotConverged {
+                        iterations: iteration,
+                        residual: (pos_err, ori_err),
+                        faces: classify_singular_faces_for(
+                            model.wrist_topology(),
+                            &q,
+                            model.geometry("elbow_angle_deg", &q),
+                            SINGULAR_TOL_DEG,
+                        ),
+                    });
                 }
             } else {
                 plateau_count = 0;
@@ -643,15 +690,15 @@ fn solve_seed(
             for v in joints.iter_mut() {
                 *v = crate::normalize_deg(*v);
             }
-            return Ok((
-                Some(IkSolution {
+            return Ok(SeedResult::Converged {
+                solution: IkSolution {
                     joints,
                     pos_err_mm: pos_err,
                     ori_err_deg: ori_err,
                     iterations: iteration,
-                }),
-                (pos_err, ori_err),
-            ));
+                },
+                residual: (pos_err, ori_err),
+            });
         }
         // 阻尼最小二乘：(JᵀJ + λ²I) Δq = -Jᵀ r
         let mut a = [[0.0f64; 6]; 6];
@@ -664,10 +711,9 @@ fn solve_seed(
             b[i] = -(0..6).map(|k| jac[k][i] * r[k]).sum::<f64>();
         }
         let Some(dq) = solve6(a, b) else {
-            return Err(IkError::NotConverged {
+            return Ok(SeedResult::NotConverged {
                 iterations: iteration,
-                pos_err_mm: pos_err,
-                ori_err_deg: ori_err,
+                residual: (pos_err, ori_err),
                 faces: Vec::new(),
             });
         };
@@ -675,21 +721,16 @@ fn solve_seed(
             q[i] += dq[i];
         }
     }
-    if last.0.is_finite() && last.0 > options.pos_tol_mm * 10.0 {
-        Ok((None, last))
-    } else {
-        Err(IkError::NotConverged {
-            iterations: options.max_iterations,
-            pos_err_mm: last.0,
-            ori_err_deg: last.1,
-            faces: classify_singular_faces_for(
-                model.wrist_topology(),
-                &q,
-                model.geometry("elbow_angle_deg", &q),
-                SINGULAR_TOL_DEG,
-            ),
-        })
-    }
+    Ok(SeedResult::NotConverged {
+        iterations: options.max_iterations,
+        residual: last,
+        faces: classify_singular_faces_for(
+            model.wrist_topology(),
+            &q,
+            model.geometry("elbow_angle_deg", &q),
+            SINGULAR_TOL_DEG,
+        ),
+    })
 }
 
 /// 残差向量 `[dx, dy, dz, wx, wy, wz]` (position mm; orientation = axis-angle * ori_weight_mm).
@@ -1642,5 +1683,146 @@ mod jac_verify_tests {
             .sum::<f64>()
             .sqrt();
         assert!(d < 1e-4, "root drift {d} deg");
+    }
+    #[test]
+    fn analytic_nonconvergence_seed_retries_numeric_on_ambiguous_model() {
+        // 合成球腕夹具：J4/J6 共线（has_ambiguous_joints=true）。
+        let m = crate::model::parse_robot_def(include_str!(
+            "../../../tests/fixtures/wrist_spherical-3d.def"
+        ))
+        .expect("synthetic spherical wrist def");
+        let prep = PreparedModel::new(&m);
+        assert!(prep.has_ambiguous_joints());
+        let target_q = [
+            -153.07993476690947,
+            -31.039453679485575,
+            122.9002193423499,
+            153.93740418928977,
+            0.2,
+            115.88299400560501,
+        ];
+        let seed = [
+            -63.50332352115155,
+            28.125016714772755,
+            83.69266541426897,
+            17.129143397891802,
+            0.0,
+            69.90353798866796,
+        ];
+        let target = fk::forward(&m, &target_q).unwrap().tcp_pose();
+        let opts = IkOptions::default();
+        let radius = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
+        assert!(
+            radius < prep.outer_radius_mm() + opts.pos_tol_mm,
+            "regression target must be inside the outer shell"
+        );
+
+        // Before the fix, this analytic attempt ended with pos_err > 10*pos_tol
+        // and returned Ok((None, ...)) — bypassing solve_seed_with_fallback's
+        // `Err(NotConverged)` retry condition.
+        let direct = solve_seed(
+            &m,
+            Some(&prep),
+            &target,
+            &target.to_mat4(),
+            &seed,
+            &opts,
+            SolveMode {
+                use_analytic: true,
+                outside_shell: false,
+            },
+        )
+        .expect("analytic seed attempt must not hard-error");
+        match &direct {
+            SeedResult::NotConverged { residual, .. } => {
+                assert!(
+                    residual.0 > opts.pos_tol_mm * 10.0,
+                    "this regression seed must hit the far-exhaustion branch: {residual:?}"
+                );
+            }
+            other => panic!("regression seed must not converge analytically: {other:?}"),
+        }
+
+        // Fallback must retry numeric and produce a solution within tolerance.
+        let via = solve_seed_with_fallback(
+            &m,
+            Some(&prep),
+            &target,
+            &target.to_mat4(),
+            &seed,
+            &opts,
+            SolveMode {
+                use_analytic: true,
+                outside_shell: false,
+            },
+        )
+        .expect("fallback attempt must not hard-error");
+        let sol = match via {
+            SeedResult::Converged { solution, residual } => {
+                assert!(
+                    residual.0 <= opts.pos_tol_mm && residual.1 <= opts.ori_tol_deg,
+                    "fallback must satisfy tolerances: {residual:?}"
+                );
+                solution
+            }
+            other => panic!("numeric fallback should converge: {other:?}"),
+        };
+        assert!(sol.pos_err_mm <= opts.pos_tol_mm, "{sol:?}");
+        assert!(sol.ori_err_deg <= opts.ori_tol_deg, "{sol:?}");
+        let back = fk::forward(&m, &sol.joints).unwrap().tcp_pose();
+        let d = ((back.x - target.x).powi(2)
+            + (back.y - target.y).powi(2)
+            + (back.z - target.z).powi(2))
+        .sqrt();
+        assert!(d <= opts.pos_tol_mm, "FK roundtrip residual {d}");
+
+        // Public single-seed entry must now return a solution (was Ok(None)).
+        let (public_sol, residual) =
+            solve_from_with_residual(&m, &target, &seed, &opts).expect("public fallback");
+        let public_sol = public_sol.expect("public single-seed fallback must return a solution");
+        assert!(public_sol.pos_err_mm <= opts.pos_tol_mm, "{residual:?}");
+        assert!(public_sol.ori_err_deg <= opts.ori_tol_deg, "{residual:?}");
+    }
+
+    #[test]
+    fn converged_analytic_seed_does_not_run_numeric_fallback() {
+        let m = crate::model::parse_robot_def(include_str!(
+            "../../../tests/fixtures/wrist_spherical-3d.def"
+        ))
+        .expect("synthetic spherical wrist def");
+        let prep = PreparedModel::new(&m);
+        assert!(prep.has_ambiguous_joints());
+        let target_q = [12.0, 23.0, -14.0, 31.0, 27.0, 19.0];
+        let target = fk::forward(&m, &target_q).unwrap().tcp_pose();
+        let opts = IkOptions::default();
+        let mode = SolveMode {
+            use_analytic: true,
+            outside_shell: false,
+        };
+        let direct = solve_seed(
+            &m,
+            Some(&prep),
+            &target,
+            &target.to_mat4(),
+            &target_q,
+            &opts,
+            mode,
+        )
+        .unwrap();
+        assert!(matches!(direct, SeedResult::Converged { .. }), "{direct:?}");
+        let via = solve_seed_with_fallback(
+            &m,
+            Some(&prep),
+            &target,
+            &target.to_mat4(),
+            &target_q,
+            &opts,
+            mode,
+        )
+        .unwrap();
+        assert_eq!(
+            direct, via,
+            "converged analytic path must be returned unchanged (no numeric retry)"
+        );
     }
 }
