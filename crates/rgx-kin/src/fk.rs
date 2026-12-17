@@ -545,8 +545,12 @@ impl<'a> PreparedModel<'a> {
     }
 
     /// Model has an indistinguishable joint group (e.g. coaxial J4/J6 on 330L).
-    /// The analytic Jacobian is still used on the non-singular part of these
-    /// models; only near-singular iterations locally fall back to numeric FD.
+    /// The analytic Jacobian is still used on these models. Locally it switches
+    /// to numeric FD only when the orientation residual rotation angle is
+    /// ≈0° or ≈180° (`sin(angle) < 1e-9`, where the axis-angle log Jacobian
+    /// degenerates) — not at mechanism singularities such as J5≈0°. Separately,
+    /// a seed that exhausts its iteration budget without converging retries once
+    /// on the numeric Jacobian (`ik::solve_seed_with_fallback`).
     pub fn has_ambiguous_joints(&self) -> bool {
         !self.ambiguous_groups.is_empty()
     }

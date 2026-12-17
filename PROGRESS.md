@@ -264,3 +264,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-17 23:5x: 审计 P0-1/P0-2 修复（fix/studio-check-p0-20261217，只开 PR）：#96 Studio TCP 拖动不可达不写/可达 3D 同步/滑杆 FK 回写/拖拽 1 步 Undo；#100 批量 check 共享资源预校验一次加载 + 内层 max_threads=1（jobs1 真单线程）+ exit2 契约；check_batch 11 条、selftest 13/13、model_smoke --sim 7/7、fmt/clippy/workspace test 全绿；需求 v73、handoff §七。
 
 - 2026-12-18 00:xx: 审计 RUST-P1-3 收口（fix/check-batch-p1-3-20261218，只开 PR）：批量 check 非UTF8路径显式转义+canonical键（含Windows小写）、冗余路径/大小写去重、batch内嵌context路径与limits_source正斜杠归一、symlink统一跟随+环/断链notes显式输出；check_batch_cli 13 条；E盘target门禁 fmt/clippy/workspace test/model_smoke --sim 7/7/preflight --closing 全 PASS；需求 v74、handoff-2026-12-18。
+
+- 2026-12-18 01:xx: 审计 RUST-P1-1 收口（fix/ik-numeric-fallback-p1-1-20261218，只开 PR）：rgx-kin ik.rs 显式 SeedResult 返回约定（迭代耗尽/solve6/球壳外平台均 NotConverged），solve_seed_with_fallback 对歧义机型非球壳外非收敛种子重试数值差分一次并择优，正常解析收敛路径原样返回；fk.rs 注释订正为 sin(姿态残差角)<1e-9 局部退化；新增球腕回归种子与收敛路径不变测试；E 盘 target fmt/clippy/workspace test（rgx-kin 184）/preflight --closing PASS；需求 v75、handoff-2026-12-18 §四。
