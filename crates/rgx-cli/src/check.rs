@@ -1171,8 +1171,11 @@ fn parse_jobs(raw: &str) -> Result<Jobs, String> {
 #[derive(Debug, Clone)]
 struct BatchInput {
     actual: PathBuf,
-    /// 规范化为正斜杠路径，既用于字典序排序，也用于确定性 JSON 输出。
+    /// 规范化为正斜杠路径，既用于字典序排序，也用于确定性 JSON 输出；
+    /// 非 UTF-8 字节以 `%XX` 显式转义，避免不同路径撞成同一个 `\u{FFFD}` 串。
     display: String,
+    /// 去重键（真实文件标识）；与展示字符串无关，Windows 大小写不敏感。
+    key: PathBuf,
 }
 
 /// 批量体检中一份程序的结论（成功为 PASS/FAIL/INCOMPLETE；读/解析失败为 ERROR）。
@@ -1196,10 +1199,64 @@ struct BatchReport {
     fail_count: usize,
     error_count: usize,
     items: Vec<BatchItem>,
+    /// 遍历期显式说明（如跳过的坏符号链接/已访问目录），不静默吞掉。
+    notes: Vec<String>,
+}
+
+#[cfg(unix)]
+fn path_display_raw(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return valid.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&rest[..valid_len]).expect("valid utf8 prefix"),
+                    );
+                }
+                let bad_len = err.error_len().unwrap_or(rest.len() - valid_len);
+                for b in &rest[valid_len..valid_len + bad_len] {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+                rest = &rest[valid_len + bad_len..];
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn path_display_raw(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 fn normalize_display(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    path_display_raw(path).replace('\\', "/")
+}
+
+/// 去重键：优先真实文件标识（canonicalize，解析 symlink/`./`/`..`），
+/// 解析失败（极少数不可访问路径）退回原路径；Windows 额外统一小写做大小写不敏感去重。
+fn canonical_dedup_key(path: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        return PathBuf::from(canon.to_string_lossy().replace('/', "\\").to_lowercase());
+    }
+    #[cfg(not(windows))]
+    {
+        canon
+    }
 }
 
 fn is_batch_candidate(path: &Path) -> bool {
@@ -1212,7 +1269,24 @@ fn is_batch_candidate(path: &Path) -> bool {
     ext_ls || moves_json
 }
 
-fn walk_program_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// 递归目录遍历（统一策略：**顶层与子目录都跟随 symlink**；用 canonical 目录集合防环/防重复）。
+///
+/// 显式跳过的情况（断链/环/重复目录）写入 `notes`，批处理输出会打印/进 JSON，不静默跳过。
+fn walk_program_dir(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    notes: &mut Vec<String>,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), String> {
+    let canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("cannot resolve dir {}: {e}", dir.display()))?;
+    if !visited_dirs.insert(canon) {
+        notes.push(format!(
+            "skipped cyclic or duplicate directory: {}",
+            normalize_display(dir)
+        ));
+        return Ok(());
+    }
     let rd =
         std::fs::read_dir(dir).map_err(|e| format!("cannot read dir {}: {e}", dir.display()))?;
     let mut children: Vec<PathBuf> = Vec::new();
@@ -1222,12 +1296,26 @@ fn walk_program_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     }
     children.sort();
     for child in children {
-        let meta = std::fs::symlink_metadata(&child)
-            .map_err(|e| format!("cannot stat {}: {e}", child.display()))?;
-        if meta.is_dir() {
-            walk_program_dir(&child, out)?;
-        } else if meta.is_file() && is_batch_candidate(&child) {
-            out.push(child);
+        // metadata() 跟随 symlink：与顶层 path.is_dir()/is_file() 同策略。
+        match std::fs::metadata(&child) {
+            Ok(meta) if meta.is_dir() => {
+                walk_program_dir(&child, out, notes, visited_dirs)?;
+            }
+            Ok(meta) if meta.is_file() && is_batch_candidate(&child) => out.push(child),
+            Ok(_) => {}
+            Err(e) => {
+                let is_link = std::fs::symlink_metadata(&child)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_link {
+                    notes.push(format!(
+                        "skipped broken symlink: {} ({e})",
+                        normalize_display(&child)
+                    ));
+                } else {
+                    return Err(format!("cannot stat {}: {e}", child.display()));
+                }
+            }
         }
     }
     Ok(())
@@ -1235,25 +1323,32 @@ fn walk_program_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 /// 把目录/多文件输入展开成合成目录：目录递归收集 `.ls`/`moves.json`，显式文件原样纳入。
 ///
-/// 去重按真实文件标识（`canonicalize` 后的路径字节），不按展示用的 lossy 字符串：
-/// 否则两个非 UTF-8 文件名（都映射到 `\u{FFFD}`）会被误删；`dir/a.ls` 与 `./dir/a.ls`
-/// 这类同一文件的不同写法也要合并计数。
-fn discover_batch_inputs(inputs: &[String]) -> Result<Vec<BatchInput>, String> {
+/// 去重按真实文件标识（`canonicalize` 后的路径/规范化键），不按展示用的 lossy 字符串：
+/// 否则两个非 UTF-8 文件名（都映射到同一个 `\u{FFFD}` 串）会被误删；`dir/a.ls` 与
+/// `./dir/a.ls`、Windows `A.LS` 与 `a.ls` 这类同一文件的不同写法也要合并计数。
+/// 统一的 symlink 策略与跳过说明同伴写入 `notes`。
+fn discover_batch_inputs(
+    inputs: &[String],
+    notes: &mut Vec<String>,
+) -> Result<Vec<BatchInput>, String> {
     let mut out = Vec::new();
+    let mut visited_dirs = std::collections::HashSet::new();
     for raw in inputs {
         let path = PathBuf::from(raw);
         if path.is_dir() {
             let mut files = Vec::new();
-            walk_program_dir(&path, &mut files)?;
+            walk_program_dir(&path, &mut files, notes, &mut visited_dirs)?;
             for f in files {
                 out.push(BatchInput {
                     display: normalize_display(&f),
+                    key: canonical_dedup_key(&f),
                     actual: f,
                 });
             }
         } else if path.is_file() {
             out.push(BatchInput {
                 display: normalize_display(&path),
+                key: canonical_dedup_key(&path),
                 actual: path,
             });
         } else {
@@ -1263,13 +1358,13 @@ fn discover_batch_inputs(inputs: &[String]) -> Result<Vec<BatchInput>, String> {
     out.sort_by(|a, b| {
         a.display
             .cmp(&b.display)
+            .then_with(|| a.key.cmp(&b.key))
             .then_with(|| a.actual.cmp(&b.actual))
     });
     let mut seen = std::collections::HashSet::new();
-    out.retain(|item| {
-        let key = std::fs::canonicalize(&item.actual).unwrap_or_else(|_| item.actual.clone());
-        seen.insert(key)
-    });
+    out.retain(|item| seen.insert(item.key.clone()));
+    notes.sort();
+    notes.dedup();
     Ok(out)
 }
 
@@ -1279,14 +1374,15 @@ fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, 
             "rgx check 需要 --model（要用 FK/IK 把程序算成位姿）\n{USAGE}"
         ));
     };
-    let entries = discover_batch_inputs(inputs)?;
+    let mut notes = Vec::new();
+    let entries = discover_batch_inputs(inputs, &mut notes)?;
     if entries.is_empty() {
         return Err("没有匹配的程序文件（目录内需包含 .ls 或 moves.json）".to_string());
     }
     let model = crate::kin_resolve_model(&model_spec)?;
     // 共享选项/资源在启动 worker 前预校验并只加载一次：错误按单文件口径 exit 2 且无 stdout。
     let resources = SharedCheckResources::load(opts, model)?;
-    let report = run_batch_check(&entries, opts, &resources, jobs);
+    let report = run_batch_check(&entries, opts, &resources, jobs, notes);
     if opts.json {
         let value = batch_report_json(&report);
         println!(
@@ -1306,6 +1402,7 @@ fn run_batch_check(
     opts: &CheckOpts,
     resources: &SharedCheckResources,
     jobs: Jobs,
+    notes: Vec<String>,
 ) -> BatchReport {
     let requested = match jobs {
         Jobs::Auto => std::thread::available_parallelism()
@@ -1418,6 +1515,7 @@ fn run_batch_check(
         fail_count,
         error_count,
         items,
+        notes,
     }
 }
 
@@ -1485,10 +1583,71 @@ fn print_batch_report(r: &BatchReport) {
         }
         _ => println!("结论      PASS（全部程序三项检查都跑过且通过）"),
     }
+    for note in &r.notes {
+        println!("note: {note}");
+    }
+}
+
+fn slash_normalize_str(v: &mut Value) {
+    if let Some(s) = v.as_str() {
+        *v = Value::String(s.replace('\\', "/"));
+    }
+}
+
+/// 批量内嵌报告里的路径类字符串统一 `\` → `/`（单文件 `run_check` 的旧 JSON 契约不动）。
+fn normalize_embedded_report_paths(rep: &mut Value) {
+    slash_normalize_str(&mut rep["program"]);
+    if let Some(ctx) = rep.get_mut("context") {
+        if let Some(pr) = ctx.get_mut("pr_table").and_then(|v| v.get_mut("path")) {
+            *pr = Value::String(pr.as_str().unwrap_or_default().replace('\\', "/"));
+        }
+        if let Some(frames) = ctx.get_mut("frames").and_then(|v| v.get_mut("path")) {
+            *frames = Value::String(frames.as_str().unwrap_or_default().replace('\\', "/"));
+        }
+        slash_normalize_str(&mut ctx["limits_source"]);
+    }
+    if let Some(sections) = rep.get_mut("sections").and_then(|v| v.as_array_mut()) {
+        for sec in sections {
+            if let Some(ls) = sec
+                .get_mut("detail")
+                .and_then(|d| d.get_mut("limits_source"))
+            {
+                slash_normalize_str(ls);
+            }
+        }
+    }
 }
 
 /// 批量 JSON（确定性：结果按 program 路径升序；不含并发度/耗时字段，jobs 1 与 auto 逐字节一致）。
 fn batch_report_json(r: &BatchReport) -> Value {
+    let results: Vec<Value> = r
+        .items
+        .iter()
+        .map(|it| match &it.report {
+            Some(rep) => {
+                let mut embedded = report_json(rep);
+                normalize_embedded_report_paths(&mut embedded);
+                json!({
+                    "program": &it.display,
+                    "verdict": it.verdict,
+                    "exit_code": it.exit_code,
+                    "error": Value::Null,
+                    "failed_sections": &rep.failed_sections,
+                    "skipped_sections": &rep.skipped_sections,
+                    "report": embedded,
+                })
+            }
+            None => json!({
+                "program": &it.display,
+                "verdict": it.verdict,
+                "exit_code": it.exit_code,
+                "error": &it.error,
+                "failed_sections": Vec::<&str>::new(),
+                "skipped_sections": Vec::<&str>::new(),
+                "report": Value::Null,
+            }),
+        })
+        .collect();
     json!({
         "schema": "rgx/check-batch/v0.1",
         "model": r.model,
@@ -1502,25 +1661,7 @@ fn batch_report_json(r: &BatchReport) -> Value {
             "fail_count": r.fail_count,
             "error_count": r.error_count,
         },
-        "results": r.items.iter().map(|it| match &it.report {
-            Some(rep) => json!({
-                "program": &it.display,
-                "verdict": it.verdict,
-                "exit_code": it.exit_code,
-                "error": Value::Null,
-                "failed_sections": &rep.failed_sections,
-                "skipped_sections": &rep.skipped_sections,
-                "report": report_json(rep),
-            }),
-            None => json!({
-                "program": &it.display,
-                "verdict": it.verdict,
-                "exit_code": it.exit_code,
-                "error": &it.error,
-                "failed_sections": Vec::<&str>::new(),
-                "skipped_sections": Vec::<&str>::new(),
-                "report": Value::Null,
-            }),
-        }).collect::<Vec<_>>(),
+        "notes": &r.notes,
+        "results": results,
     })
 }
