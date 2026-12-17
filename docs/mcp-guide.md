@@ -14,7 +14,7 @@
 | 读 `.ls` / `.tp` / `.sv`、批量扫备份目录 | **rgx** | 纯离线、秒级、不需要 ROBOGUIDE |
 | FK/IK、可达性、关节限位、本体/刀尖碰撞 | **rgx** | 结果只在它自己的运动学口径下成立（`calibrated=false` 会明说） |
 | 从点/指令 JSON **生成** `.ls` | **rgx**（`emit ls`） | 生成的是「**可编译 + 可注册 + 可离线校验**」的文本，**不是「能跑」**（见 §3 的 note） |
-| 程序体检一页结论 | **rgx**（`check`） | 三态 `PASS/FAIL/INCOMPLETE` |
+| 程序体检一页结论 | **rgx**（`check`） | 单文件三态 `PASS/FAIL/INCOMPLETE`；批量逐文件 `PASS/FAIL/INCOMPLETE/ERROR` |
 | 动作块/VLA lookahead 安全裁判 | **rgx**（`validate-chunk`，随 B 轨落地） | 缺输入项就 `INCOMPLETE`，绝不谎报 `PASS` |
 | 建工位、灌程序、起停、读控制器状态、TP 屏、造 DI 信号、录屏 | **[roboguide-mcp](../../roboguide-mcp)** | 需要 Windows + ROBOGUIDE 席位；rgx **永不**碰网络/COM/控制器 |
 
@@ -139,7 +139,9 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 ⇒ 大白话：**`--assume-seconds 1.0` 就是告诉它「每段按 1 秒算」**，输出里会标明这是假设值。
 这**不是**瑕疵被绕过，而是口径：不和 FANUC 争节拍权威性（`CLAUDE.md` 红线），所以宁可用「假设值 + 显式标注」。
 
-### `rgx check` 的结论与退出码（**三态，没有 ERR**）
+### `rgx check` 的结论与退出码（单文件三态；批量另有逐文件 `ERROR`）
+
+**单文件**（恰好一个非目录文件；`rgx mcp check_program` 同源同契约）：结论仍为三态，**没有**同名 `ERROR` 结论：
 
 | 结论 | 退出码 | 含义 |
 |---|---|---|
@@ -148,7 +150,13 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `INCOMPLETE` | 3 | 跑了且通过，但**有检查项因缺输入没跑**（缺 `--robot-mesh` / `--obstacle` / 限位表…） |
 | （用法/输入错） | 2 | 参数错、文件读不了、`%` 速度没给 `--assume-seconds` 等；**不产生结论** |
 
-铁律：**没查 ≠ 没事**。缺输入项一律 `SKIPPED`，总判最高 `INCOMPLETE`。想拿 `PASS` 就把它要的输入都给它
+**批量**（目录或 `files...`；见 `docs/program-check.md` §2.1、schema `rgx/check-batch/v0.1`）：
+- 逐文件结论除 `PASS/FAIL/INCOMPLETE` 外，单份读/解析失败记为 `ERROR`（`report: null` + `error` 文本），不 panic、不中断整批；
+- 汇总退出码优先级 **`FAIL/ERROR`（1）> `INCOMPLETE`（3）> `PASS`（0）**（全部 `ERROR` ⇒ 汇总 `FAIL` / exit 1；`INCOMPLETE` 绝不计入 `pass_count`）；无匹配文件、用法错或共享输入错 ⇒ exit 2 且无 stdout；
+- `--jobs N|auto` 默认 auto（`--jobs 1` 真单线程，且与 `auto` 的 JSON 输出逐字节一致）；`--pr-table <file>` / `--frames <file>` 提供 PR 表 / 用户工具帧表输入；
+- `rgx mcp check_program` 仍只做单文件三态体检，不暴露批量入口/逐文件 `ERROR`；批量体检走 CLI `rgx check <dir|files...>`。
+
+铁律：**没查 ≠ 没事**。缺输入项一律 `SKIPPED`，总判最高 `INCOMPLETE`（批量汇总同理，除非还有 `FAIL/ERROR`）。想拿 `PASS` 就把它要的输入都给它
 （合成夹具示例：`--robot-mesh tests/fixtures/rig_synth_clear.json --obstacle tests/fixtures/obstacle_box_far_synth.json`）。
 
 ## 5. 把 `rgx mcp` 挂到宿主（Claude Code / Cursor / Cindy / 其它 MCP 客户端）

@@ -75,7 +75,7 @@ $ rgx scan _t04probe/T04PROBE.LS
 
 | 消费者 | 影响 | 依据 |
 |---|---|---|
-| **门禁 / CI** | **无影响**。`syntax-coverage` 不在 `rgx gates`，也不在 `release-gate.ps1` 的 9 门里；测试已钉「空尺子 0/0 仍 exit 0」 | `grep -rn "syntax-coverage" scripts/*.sh scripts/*.ps1` 无命中 |
+| **门禁 / CI** | **无影响**。`syntax-coverage` 不在 `rgx gates`，也不在 `release-gate.ps1` 的 10 门里；测试已钉「空尺子 0/0 仍 exit 0」 | `grep -rn "syntax-coverage" scripts/*.sh scripts/*.ps1` 无命中 |
 | **回归测试** | **不需要改**。`syntax_coverage_cli.rs` 只钉 **分母 39**、`分子 ≤ 分母`、`recognized ⊆ 尺子词根`、`NOT a gate`；**没有钉分子 34** | `crates/rgx-cli/tests/syntax_coverage_cli.rs` |
 | **ADR-004③ 原文** | **需要一句裁定**。现在写着「非门禁的进度指标 8/41 → 逐条补」+「逐条补 33 项未做」，读者会把 34/39 当未完成 | `docs/architecture-decisions.md` L128 / L163 |
 | **`docs/pending-todos.md` T-04** | 需把「剩余 5 根逐根成色」那段改成「已归档，见本文」 | `pending-todos.md` T-04 节 |
