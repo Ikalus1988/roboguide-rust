@@ -52,6 +52,12 @@ pub struct Studio {
     pub log: Vec<String>,
     /// 每次换模型/轨迹 +1（窗口据此重新取景）。
     pub version: u64,
+    /// 当前拖拽合并事务指向的点位下标（连续改动只压一次 Undo 快照）。
+    point_drag_open: Option<(u8, usize)>,
+    /// `begin_point_drag` 后强制下一次改动开启新的撤销步。
+    point_drag_force_new: bool,
+    /// 最近一次被编辑的点位下标（Undo/Redo 后把 3D 关节角同步回该行）。
+    last_edit_point: Option<usize>,
 }
 
 impl Default for Studio {
@@ -81,6 +87,9 @@ impl Studio {
             wire_budget: 240,
             log: Vec::new(),
             version: 0,
+            point_drag_open: None,
+            point_drag_force_new: false,
+            last_edit_point: None,
         }
     }
 
@@ -110,6 +119,9 @@ impl Studio {
         self.template_report = None;
         self.obstacle = None;
         self.live_ik = None;
+        self.point_drag_open = None;
+        self.point_drag_force_new = false;
+        self.last_edit_point = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -335,6 +347,9 @@ impl Studio {
         self.template_report = None;
         self.obstacle = None;
         self.live_ik = None;
+        self.point_drag_open = None;
+        self.point_drag_force_new = false;
+        self.last_edit_point = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -357,17 +372,85 @@ impl Studio {
         Ok(report)
     }
 
-    /// 点位编辑：设某行关节角（走 UndoStack）。
-    pub fn edit_point_joints(&mut self, index: usize, joints: [f64; 6]) -> Result<bool, String> {
-        let points = self.points.as_mut().ok_or("没有点位表：先载入轨迹")?;
-        points.set_row_joints(index, joints)
+    /// 开始一次点位拖拽事务：下一次编辑必开新撤销步，事务内的连续改动合并成 1 步。
+    pub fn begin_point_drag(&mut self) {
+        self.point_drag_force_new = true;
     }
 
-    /// 撤销一步点位编辑（Ctrl+Z 的 headless 入口）；撤销后旧反馈作废。
+    /// 结束点位拖拽事务；之后的下一次编辑会重新压一条撤销快照。
+    pub fn end_point_drag(&mut self) {
+        self.point_drag_open = None;
+        self.point_drag_force_new = false;
+    }
+
+    /// 把 3D 摆位同步到最近被编辑的点位（Undo/Redo 后也保持一致）。
+    fn sync_joints_to_last_edit(&mut self) {
+        let Some(idx) = self.last_edit_point else {
+            return;
+        };
+        let Some(j) = self
+            .points
+            .as_ref()
+            .and_then(|p| p.rows.get(idx))
+            .map(|r| r.joints)
+        else {
+            return;
+        };
+        self.joints = j.to_vec();
+        self.follow_traj = false;
+    }
+
+    /// 点位编辑：设某行关节角，并用 FK 同步回写 `tcp/tcp_wpr`（走 UndoStack/合并事务）。
+    pub fn edit_point_joints(&mut self, index: usize, joints: [f64; 6]) -> Result<bool, String> {
+        let pose = {
+            let model = self.model.as_ref().ok_or("先载入模型（.def）")?;
+            rgx_kin::fk::forward(&model.model, &joints)
+                .map_err(|e| format!("FK 失败（关节角或模型未校准）：{e}"))?
+                .tcp_pose()
+        };
+        let tcp = [pose.x, pose.y, pose.z];
+        let wpr = [pose.w, pose.p, pose.r];
+        let len = self
+            .points
+            .as_ref()
+            .ok_or("没有点位表：先载入轨迹")?
+            .rows
+            .len();
+        if index >= len {
+            return Err(format!("没有第 {index} 个点位（共 {len} 行）"));
+        }
+        let coalesce = !self.point_drag_force_new && self.point_drag_open == Some((1, index));
+        self.point_drag_force_new = false;
+        let points = self.points.as_mut().ok_or("没有点位表：先载入轨迹")?;
+        let changed = if coalesce {
+            let row = &points.rows[index];
+            if row.joints == joints && row.tcp == tcp && row.tcp_wpr == wpr {
+                false
+            } else {
+                points.overwrite_row_pose_without_undo(index, joints, tcp, wpr);
+                true
+            }
+        } else {
+            points.set_row_joints_pose(index, joints, tcp, wpr)?
+        };
+        if changed {
+            self.point_drag_open = Some((1, index));
+            self.last_edit_point = Some(index);
+            self.joints = joints.to_vec();
+            self.follow_traj = false;
+            self.live_ik = None;
+        }
+        Ok(changed)
+    }
+
+    /// 撤销一步点位编辑（Ctrl+Z 的 headless 入口）；撤销后旧反馈作废、3D 关节角回该点。
     pub fn undo_point_edit(&mut self) -> bool {
         let changed = self.points.as_mut().is_some_and(|p| p.undo());
         if changed {
+            self.point_drag_open = None;
+            self.point_drag_force_new = false;
             self.live_ik = None;
+            self.sync_joints_to_last_edit();
         }
         changed
     }
@@ -376,7 +459,10 @@ impl Studio {
     pub fn redo_point_edit(&mut self) -> bool {
         let changed = self.points.as_mut().is_some_and(|p| p.redo());
         if changed {
+            self.point_drag_open = None;
+            self.point_drag_force_new = false;
             self.live_ik = None;
+            self.sync_joints_to_last_edit();
         }
         changed
     }
@@ -424,7 +510,7 @@ impl Studio {
     }
 
     /// TCP 编辑：快 IK 选就近支并改写点位表（`tcp` / `tcp_wpr` / 可达时的 `joints`），
-    /// 一次改动自动记入现有 UndoStack；返回红/黄/绿反馈。
+    /// 可达成功才写入并记 Undo；不可达/失败不改动行与 diff。连续拖拽合并为 1 步 Undo。
     pub fn edit_point_tcp(&mut self, index: usize, target: Pose) -> Result<LiveIkReport, String> {
         let report = {
             let model = self.model.as_ref().ok_or("先载入模型（.def）")?;
@@ -441,20 +527,29 @@ impl Studio {
                 &self.live_options,
             )?
         };
-        let before = self
-            .points
-            .as_ref()
-            .ok_or("没有点位表：先载入轨迹")?
-            .snapshot();
-        {
+        if let Some(j) = report.joints {
+            let tcp = [target.x, target.y, target.z];
+            let wpr = [target.w, target.p, target.r];
+            let coalesce = !self.point_drag_force_new && self.point_drag_open == Some((0, index));
+            self.point_drag_force_new = false;
             let points = self.points.as_mut().ok_or("没有点位表：先载入轨迹")?;
-            let row = &mut points.rows[index];
-            row.tcp = [target.x, target.y, target.z];
-            row.tcp_wpr = [target.w, target.p, target.r];
-            if let Some(j) = report.joints {
-                row.joints = j;
+            let changed = if coalesce {
+                let row = &points.rows[index];
+                if row.joints == j && row.tcp == tcp && row.tcp_wpr == wpr {
+                    false
+                } else {
+                    points.overwrite_row_pose_without_undo(index, j, tcp, wpr);
+                    true
+                }
+            } else {
+                points.set_row_joints_pose(index, j, tcp, wpr)?
+            };
+            if changed {
+                self.point_drag_open = Some((0, index));
+                self.last_edit_point = Some(index);
+                self.joints = j.to_vec();
+                self.follow_traj = false;
             }
-            points.record_edit(before);
         }
         self.live_ik = Some(report.clone());
         self.note(format!("TCP 快 IK：{}", report.summary_line()));
@@ -468,7 +563,14 @@ impl Studio {
 
     /// 把 `before` 快照压入撤销栈（若内容已有变化）；返回是否真的记录了改动。
     pub fn commit_point_edit(&mut self, before: PointTableSnapshot) -> bool {
-        self.points.as_mut().is_some_and(|p| p.record_edit(before))
+        let recorded = self.points.as_mut().is_some_and(|p| p.record_edit(before));
+        self.point_drag_open = None;
+        self.point_drag_force_new = false;
+        if recorded {
+            self.last_edit_point = None;
+            self.live_ik = None;
+        }
+        recorded
     }
 
     /// 导出前 `.ls` diff 行（相对载入基线；无点位表返回空）。
@@ -527,6 +629,9 @@ impl Studio {
         self.ls_compat = None;
         self.template_report = None;
         self.live_ik = None;
+        self.point_drag_open = None;
+        self.point_drag_force_new = false;
+        self.last_edit_point = None;
         self.follow_traj = true;
         let first_joints = traj.points.first().and_then(|p| p.joints);
         if let Some(j) = first_joints {
@@ -975,5 +1080,190 @@ mod tests {
             med_outer <= 1.0,
             "release outer-shell pre-reject median {med_outer:.3}ms (>1ms)"
         );
+    }
+    #[test]
+    fn tcp_edit_unreachable_does_not_mutate_row_undo_or_export_diff() {
+        let mut s = live_studio_with_obstacle_far();
+        let before = s.point_snapshot().expect("snapshot");
+        let orig_row = s.points.as_ref().unwrap().rows[1].clone();
+        let joints_before = s.joints.clone();
+        let far = Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let rep = s.edit_point_tcp(1, far).expect("far edit");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Fail);
+        assert!(rep.outside_shell);
+        assert!(rep.joints.is_none());
+        assert_eq!(
+            s.points.as_ref().unwrap().rows[1],
+            orig_row,
+            "不可达拖动不得改写行字段"
+        );
+        assert_eq!(s.point_snapshot().unwrap(), before);
+        assert_eq!(
+            s.points.as_ref().unwrap().undo_depth(),
+            0,
+            "不可达拖动不得污染撤销栈"
+        );
+        assert!(
+            s.export_diff_lines().is_empty(),
+            "不可达拖动不得进入导出 diff"
+        );
+        assert_eq!(s.joints, joints_before, "3D 关节角也不得跳变");
+        assert_eq!(
+            s.live_ik.as_ref().map(|r| r.verdict),
+            Some(crate::studio::LiveIkVerdict::Fail)
+        );
+    }
+
+    #[test]
+    fn tcp_edit_reachable_syncs_3d_joints_and_undo_restores_them() {
+        let mut s = live_studio_with_obstacle_far();
+        assert!(s.follow_traj, "演示轨迹载入后默认跟随轨迹");
+        let orig_joints = s.points.as_ref().unwrap().rows[1].joints;
+        let target = near_target(&s, 1);
+        let rep = s.edit_point_tcp(1, target).expect("edit tcp");
+        let solved = rep.joints.expect("reachable solution");
+        assert_eq!(s.points.as_ref().unwrap().rows[1].joints, solved);
+        assert_eq!(s.joints, solved.to_vec(), "Studio 摆位关节角必须同步");
+        assert!(!s.follow_traj, "拖动后必须切到手动摆位，3D 才会动");
+        let frame = s.frame().expect("frame after tcp edit");
+        assert_eq!(frame.joints, solved.to_vec());
+        let fk = rgx_kin::fk::forward(&s.model.as_ref().unwrap().model, &solved)
+            .expect("fk")
+            .tcp_pose();
+        assert!(
+            ((frame.tcp[0] - target.x).powi(2)
+                + (frame.tcp[1] - target.y).powi(2)
+                + (frame.tcp[2] - target.z).powi(2))
+            .sqrt()
+                < 0.1,
+            "3D 帧 TCP 必须落到拖动目标：{:?} vs {target:?}",
+            frame.tcp
+        );
+        assert!((fk.w - frame.tcp_wpr[0]).abs() < 0.1);
+        assert!(s.undo_point_edit(), "undo must restore tcp edit");
+        assert_eq!(
+            s.joints,
+            orig_joints.to_vec(),
+            "undo 后 3D 必须回到旧关节角"
+        );
+        assert!(s.export_diff_lines().is_empty());
+    }
+
+    #[test]
+    fn joint_edit_fk_syncs_tcp_wpr_and_next_tcp_nudge_uses_fresh_pose() {
+        let mut s = live_studio_with_obstacle_far();
+        let orig = s.points.as_ref().unwrap().rows[1].joints;
+        let edited = [
+            orig[0] + 1.0,
+            orig[1] + 0.5,
+            orig[2] - 0.5,
+            orig[3] + 1.0,
+            orig[4] + 0.5,
+            orig[5] + 1.0,
+        ];
+        let fk = rgx_kin::fk::forward(&s.model.as_ref().unwrap().model, &edited)
+            .expect("fk")
+            .tcp_pose();
+        assert!(s.edit_point_joints(1, edited).unwrap());
+        let row = s.points.as_ref().unwrap().rows[1].clone();
+        assert_eq!(row.joints, edited);
+        assert_eq!(row.tcp, [fk.x, fk.y, fk.z], "滑杆改关节必须回写 TCP");
+        assert_eq!(
+            row.tcp_wpr,
+            [fk.w, fk.p, fk.r],
+            "滑杆改关节必须回写 tcp_wpr"
+        );
+        assert_eq!(s.joints, edited.to_vec());
+        assert!(!s.follow_traj);
+
+        // 紧接着微调 TCP X +1mm：必须用新 tcp_wpr 求解，残差小且构型不能大跳
+        let target = Pose::new(
+            row.tcp[0] + 1.0,
+            row.tcp[1],
+            row.tcp[2],
+            row.tcp_wpr[0],
+            row.tcp_wpr[1],
+            row.tcp_wpr[2],
+        );
+        let rep = s.edit_point_tcp(1, target).expect("nudge tcp");
+        let solved = rep.joints.expect("1mm nudge must be reachable");
+        assert!(
+            rep.fk_pos_err_mm.unwrap_or(f64::INFINITY) < 0.1,
+            "nudge FK residual {:?}",
+            rep.fk_pos_err_mm
+        );
+        let max_delta = edited
+            .iter()
+            .zip(solved.iter())
+            .map(|(a, b)| {
+                let mut d = (a - b).rem_euclid(360.0);
+                if d > 180.0 {
+                    d = 360.0 - d;
+                }
+                d
+            })
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_delta < 5.0,
+            "1mm TCP nudge must not jump joints: {max_delta}°"
+        );
+        let row2 = s.points.as_ref().unwrap().rows[1].clone();
+        assert_eq!(row2.tcp, [target.x, target.y, target.z]);
+        assert_eq!(row2.tcp_wpr, [target.w, target.p, target.r]);
+        assert!(s.undo_point_edit());
+        assert!(s.undo_point_edit());
+        assert_eq!(s.points.as_ref().unwrap().rows[1].joints, orig);
+    }
+
+    #[test]
+    fn linear_tcp_drag_coalesces_to_single_undo_and_keeps_final_value() {
+        let mut s = live_studio_with_obstacle_far();
+        let orig_snapshot = s.point_snapshot().unwrap();
+        let orig_row = s.points.as_ref().unwrap().rows[1].clone();
+        let base = near_target(&s, 1);
+        s.begin_point_drag();
+        let mut last = base;
+        let mut last_joints = None;
+        for k in 1..=120 {
+            // 60Hz × 2s 的线性拖动：每帧 +0.02mm X
+            let t = Pose::new(
+                base.x + k as f64 * 0.02,
+                base.y,
+                base.z,
+                base.w,
+                base.p,
+                base.r,
+            );
+            let rep = s
+                .edit_point_tcp(1, t)
+                .unwrap_or_else(|e| panic!("drag step {k}: {e}"));
+            assert!(
+                rep.joints.is_some(),
+                "drag step {k} unexpectedly unreachable: {}",
+                rep.summary_line()
+            );
+            last = t;
+            last_joints = rep.joints;
+        }
+        s.end_point_drag();
+        assert_eq!(
+            s.points.as_ref().unwrap().undo_depth(),
+            1,
+            "120 帧拖拽必须合并成 1 步 Undo"
+        );
+        let final_row = s.points.as_ref().unwrap().rows[1].clone();
+        assert_eq!(final_row.tcp, [last.x, last.y, last.z], "必须保留最终值");
+        assert_eq!(final_row.tcp_wpr, [last.w, last.p, last.r]);
+        assert_eq!(Some(final_row.joints), last_joints);
+        assert_eq!(s.joints, final_row.joints.to_vec());
+
+        assert!(s.undo_point_edit(), "一步撤销回到拖动前");
+        assert_eq!(s.points.as_ref().unwrap().rows[1], orig_row);
+        assert_eq!(s.point_snapshot().unwrap(), orig_snapshot);
+        assert!(s.export_diff_lines().is_empty());
+        assert_eq!(s.joints, orig_row.joints.to_vec());
+
+        assert!(s.redo_point_edit(), "重做恢复最终值");
+        assert_eq!(s.points.as_ref().unwrap().rows[1], final_row);
     }
 }

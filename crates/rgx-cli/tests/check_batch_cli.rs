@@ -300,3 +300,303 @@ fn batch_multi_file_args_and_usage_errors() {
     let (code, _out, err) = run(&["check", &path_s(&empty), "--model", &model, "--jobs", "0"]);
     assert_eq!(code, Some(2), "非法 --jobs 必须退出 2：{err}");
 }
+
+fn multi_point_moves(move_count: usize) -> String {
+    let mut moves = Vec::new();
+    let mut prev = [0.0f64; 6];
+    for i in 0..move_count {
+        let mut to = prev;
+        to[0] = if i % 2 == 0 { 12.0 } else { -12.0 };
+        to[5] = if i % 3 == 0 { 5.0 } else { -5.0 };
+        moves.push(serde_json::json!({
+            "kind": "J",
+            "from": prev,
+            "to": to,
+            "seconds": 0.5,
+            "term": "FINE",
+        }));
+        prev = to;
+    }
+    serde_json::json!({"moves": moves}).to_string()
+}
+
+#[test]
+fn batch_recurses_nested_dirs_discovers_moves_json_and_ignores_other_files() {
+    let dir = temp_dir("nested");
+    let deep = dir.join("sub").join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(dir.join("a.ls"), passing_program()).unwrap();
+    std::fs::write(deep.join("b.ls"), base_program()).unwrap();
+    copy_fixture("moves_synth.json", &deep.join("moves.json"));
+    // 非候选文件必须静默跳过，不进入总数
+    std::fs::write(dir.join("ignored.txt"), "not a program").unwrap();
+    std::fs::write(deep.join("not-moves.json"), "{}").unwrap();
+    std::fs::write(dir.join("other.ls.bak"), base_program()).unwrap();
+
+    let dir_s = path_s(&dir);
+    let model = fx("synth6-3d.def");
+    let (code, v, _out, err) = run_json(&["check", &dir_s, "--model", &model, "--json"]);
+    assert_eq!(code, 3, "可达但缺碰撞输入应为 INCOMPLETE：{err}\n{v}");
+    assert_eq!(v["summary"]["total"], 3, "递归目录+目录内 moves.json：{v}");
+    let programs: Vec<String> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["program"].as_str().unwrap().to_string())
+        .collect();
+    let mut sorted = programs.clone();
+    sorted.sort();
+    assert_eq!(programs, sorted, "{programs:?}");
+    assert!(
+        programs.iter().any(|p| p.ends_with("/a.ls")),
+        "{programs:?}"
+    );
+    assert!(
+        programs
+            .iter()
+            .any(|p| p.contains("/sub/deep/") && p.ends_with("/b.ls")),
+        "递归子目录必须覆盖：{programs:?}"
+    );
+    assert!(
+        programs
+            .iter()
+            .any(|p| p.contains("/sub/deep/") && p.ends_with("/moves.json")),
+        "目录内 moves.json 必须被发现：{programs:?}"
+    );
+    assert!(
+        programs
+            .iter()
+            .all(|p| !p.contains("ignored") && !p.contains("not-moves") && !p.ends_with(".bak")),
+        "{programs:?}"
+    );
+    assert!(
+        programs.iter().all(|p| !p.contains('\\')),
+        "JSON program 路径必须归一正斜杠：{programs:?}"
+    );
+
+    // 非 --json 的文本体检表也必须覆盖同样三份
+    let (code_text, out_text, err_text) = run(&["check", &dir_s, "--model", &model]);
+    assert_eq!(code_text, Some(3), "{err_text}");
+    assert!(
+        out_text.contains("check-batch: programs=3"),
+        "文本表头：{out_text}"
+    );
+    assert!(out_text.contains("汇总"), "文本表汇总：{out_text}");
+    assert!(
+        out_text.contains("INCOMPLETE"),
+        "文本表须显示 INCOMPLETE 分组：{out_text}"
+    );
+    assert!(!err_text.contains("panicked"), "{err_text}");
+}
+
+#[test]
+fn batch_moves_json_alias_and_duplicate_inputs_are_deduplicated() {
+    let dir = temp_dir("moves_alias");
+    let sub = dir.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    copy_fixture("moves_synth.json", &sub.join("MOVES.JSON"));
+    let dir_s = path_s(&dir);
+    let model = fx("synth6-3d.def");
+    let (code, v, _out, err) = run_json(&["check", &dir_s, "--model", &model, "--json"]);
+    assert!(
+        code == 1 || code == 3,
+        "moves.json 大小写不敏感发现：{err}\n{v}"
+    );
+    assert_eq!(v["summary"]["total"], 1, "{v}");
+    assert!(
+        v["results"][0]["program"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("/nested/MOVES.JSON")),
+        "{v}"
+    );
+
+    // 显式传同一文件的两种写法（含 ./ 冗余）不得重复计数
+    let a = dir.join("a.ls");
+    std::fs::write(&a, passing_program()).unwrap();
+    let a_s = path_s(&a);
+    let a_dot = format!("{}/./a.ls", path_s(&dir));
+    let (_, v2, _out2, err2) = run_json(&["check", &a_s, &a_dot, "--model", &model, "--json"]);
+    assert_eq!(v2["summary"]["total"], 1, "重复路径必须去重：{err2}\n{v2}");
+}
+
+#[test]
+fn batch_all_malformed_files_are_all_error_without_panic() {
+    let dir = temp_dir("all_error");
+    copy_fixture("malformed/03_ls_garbage_text.ls", &dir.join("a_bad.ls"));
+    copy_fixture("malformed/04_ls_bad_utf8.ls", &dir.join("b_bad.ls"));
+    let dir_s = path_s(&dir);
+    let (code, v, _out, err) =
+        run_json(&["check", &dir_s, "--model", &fx("synth6-3d.def"), "--json"]);
+    assert_eq!(
+        code, 1,
+        "全 ERROR 批次仍为 exit 1（逐文件错误非共享选项错误）：{err}\n{v}"
+    );
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["exit_code"], 1, "{v}");
+    assert_eq!(v["summary"]["total"], 2, "{v}");
+    assert_eq!(v["summary"]["error_count"], 2, "{v}");
+    assert_eq!(v["summary"]["pass_count"], 0, "{v}");
+    assert_eq!(v["summary"]["fail_count"], 0, "{v}");
+    assert_eq!(v["summary"]["incomplete_count"], 0, "{v}");
+    for r in v["results"].as_array().unwrap() {
+        assert_eq!(r["verdict"], "ERROR", "{r}");
+        assert_eq!(r["exit_code"], 2, "{r}");
+        assert!(r["report"].is_null(), "{r}");
+        assert!(r["error"].as_str().is_some_and(|s| !s.is_empty()), "{r}");
+    }
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn batch_bad_shared_options_exit_2_with_no_stdout() {
+    let dir = temp_dir("shared_opts");
+    std::fs::write(dir.join("a.ls"), passing_program()).unwrap();
+    let dir_s = path_s(&dir);
+    let model = fx("synth6-3d.def");
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["--obstacle", "/nonexistent/obs.json"],
+        vec!["--robot-mesh", "/nonexistent/rig.json"],
+        vec!["--limits-file", "/nonexistent/limits.json"],
+        vec!["--pr-table", "/nonexistent/pr.va"],
+        vec!["--frames", "/nonexistent/frames.va"],
+        vec!["--dt", "-1"],
+        vec!["--dt", "0"],
+        vec!["--dt", "NaN"],
+        vec!["--assume-seconds", "-2"],
+    ];
+    for case in cases {
+        let mut args: Vec<&str> = vec!["check", &dir_s, "--model", &model, "--json"];
+        args.extend(case.iter().copied());
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(
+            code,
+            Some(2),
+            "bad shared option {:?} must exit 2: stderr={stderr}",
+            case
+        );
+        assert!(
+            stdout.trim().is_empty(),
+            "exit 2 不得输出半份 JSON（{:?}）：{stdout}",
+            case
+        );
+        assert!(
+            !stderr.trim().is_empty(),
+            "exit 2 要有 stderr 说明：{:?}",
+            case
+        );
+    }
+
+    // 单文件兼容门同等口径（共享选项错也是 exit 2、无 stdout）
+    let a_s = path_s(&dir.join("a.ls"));
+    let (code, stdout, stderr) = run(&[
+        "check",
+        &a_s,
+        "--model",
+        &model,
+        "--obstacle",
+        "/nonexistent/obs.json",
+        "--json",
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stdout.trim().is_empty(), "{stdout}");
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_windows_backslash_paths_are_normalized_in_json() {
+    let dir = temp_dir("winpaths");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.ls"), passing_program()).unwrap();
+    let native_dir = dir.to_string_lossy().into_owned();
+    assert!(
+        native_dir.contains('\\'),
+        "测试前提：Windows 原生路径含反斜杠"
+    );
+    let (code, v, _out, err) = run_json(&[
+        "check",
+        &native_dir,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--json",
+    ]);
+    assert_eq!(code, 3, "{err}\n{v}");
+    let programs: Vec<String> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["program"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    assert!(!programs[0].contains('\\'), "JSON 必须用 /：{programs:?}");
+    assert!(programs[0].ends_with("/sub/a.ls"), "{programs:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_non_utf8_names_are_not_collapsed_by_lossy_display_dedup() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let dir = temp_dir("nonutf8");
+    let n1 = dir.join(OsString::from_vec(vec![b'a', 0xFF, b'.', b'l', b's']));
+    let n2 = dir.join(OsString::from_vec(vec![b'a', 0xFE, b'.', b'l', b's']));
+    std::fs::write(&n1, passing_program()).unwrap();
+    std::fs::write(&n2, passing_program()).unwrap();
+    let dir_s = path_s(&dir);
+    let (code, v, _out, err) =
+        run_json(&["check", &dir_s, "--model", &fx("synth6-3d.def"), "--json"]);
+    assert_eq!(code, 3, "{err}\n{v}");
+    assert_eq!(
+        v["summary"]["total"], 2,
+        "两个非 UTF-8 文件名不得因 lossy 显示相同被去重吞掉：{err}\n{v}"
+    );
+    assert_eq!(v["summary"]["error_count"], 0, "{v}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batch_jobs1_with_many_points_stays_truly_single_threaded() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    let dir = temp_dir("jobs1_threads");
+    let moves = multi_point_moves(8); // 每个 moves.json 产生 16 个目标点（≥8 会触发内层并行阈值）
+    for i in 0..24 {
+        let sub = dir.join(format!("p{i:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("moves.json"), &moves).unwrap();
+    }
+    let dir_s = path_s(&dir);
+    let model = fx("synth6-3d.def");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(["check", &dir_s, "--model", &model, "--jobs", "1", "--json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rgx");
+    let mut max_threads = 0usize;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{}/status", child.id()))
+            && let Some(line) = text.lines().find(|l| l.starts_with("Threads:"))
+            && let Some(n) = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<usize>().ok())
+        {
+            max_threads = max_threads.max(n);
+        }
+        match child.try_wait().expect("try_wait") {
+            Some(_) => break,
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let status = child.wait().expect("wait");
+    assert_eq!(
+        status.code(),
+        Some(3),
+        "24 份可达 moves.json 应为 INCOMPLETE(3)"
+    );
+    assert!(
+        max_threads <= 1,
+        "--jobs 1 必须真单线程（观测到最大线程数 {max_threads}；内层 check_points 不得再满核起线程）"
+    );
+}

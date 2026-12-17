@@ -39,6 +39,9 @@ pub struct ReachOptions {
     /// Reach-only early stop: stop seed scan once keep_solutions valid solutions
     /// are found. Disable via RGX_IK_NO_EARLY_STOP=1 for byte-exact legacy scans.
     pub early_stop: bool,
+    /// 并行预算：`None` = 按可用核数（默认）；`Some(1)` = 真单线程；
+    /// 批量 `rgx check` 外层已按 `--jobs` 并行时传 `Some(1)`，避免内层再各自满核起线程。
+    pub max_threads: Option<usize>,
 }
 
 impl Default for ReachOptions {
@@ -49,6 +52,7 @@ impl Default for ReachOptions {
             couplings: Vec::new(),
             acceptance: None,
             early_stop: std::env::var_os("RGX_IK_NO_EARLY_STOP").is_none(),
+            max_threads: None,
         }
     }
 }
@@ -209,10 +213,13 @@ pub fn check_points(
     points: &[(String, Pose)],
     options: &ReachOptions,
 ) -> ReachReport {
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(points.len());
+    let budget = match options.max_threads {
+        Some(n) => n.max(1),
+        None => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    };
+    let workers = budget.min(points.len());
     if workers <= 1 || points.len() < PARALLEL_MIN_POINTS {
         let out = points
             .iter()
