@@ -31,6 +31,11 @@ const CALIBRATION_NOTE: &str = crate::check::CALIBRATION_NOTE;
 /// 常驻进程内模型缓存的有界容量（最近最少使用淘汰）。
 const MODEL_CACHE_CAPACITY: usize = 8;
 
+/// MCP 入口的数值防御上限（只限制非法/爆炸输入，不改合法调用的契约）。
+const MAX_MCP_SEEDS: usize = 256;
+const MIN_MCP_DT_MS: f64 = 0.5;
+const MAX_MCP_SAMPLES: usize = 100_000;
+
 /// 缓存条目：模型 + 预编译链（`PreparedModel` 借用 `Box<RobotModel>` 的稳定堆地址）。
 ///
 /// 字段声明顺序即析构顺序：`prepared` 先于 `model` 析构，保证借用引用不悬空。
@@ -381,6 +386,52 @@ fn arg_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
     }
 }
 
+fn require_finite(key: &str, value: f64) -> Result<f64, String> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(format!("'{key}' must be a finite number"))
+    }
+}
+
+fn parse_max_seeds(args: &Value) -> Result<Option<usize>, String> {
+    match args.get("max_seeds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or("max_seeds must be a positive integer")?;
+            let n = usize::try_from(n).map_err(|_| "max_seeds is out of range")?;
+            if n == 0 || n > MAX_MCP_SEEDS {
+                return Err(format!(
+                    "max_seeds must be between 1 and {MAX_MCP_SEEDS}, got {n}"
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+/// 采样参数边界校验：dt_ms 不能过小（防 OOM），assume_seconds 必须正且有限。
+fn sample_params(args: &Value) -> Result<(f64, Option<f64>), String> {
+    let dt_ms = require_finite("dt_ms", arg_f64(args, "dt_ms", 50.0)?)?;
+    if dt_ms <= 0.0 {
+        return Err("dt_ms must be a positive number".into());
+    }
+    if dt_ms < MIN_MCP_DT_MS {
+        return Err(format!("dt_ms must be >= {MIN_MCP_DT_MS} ms, got {dt_ms}"));
+    }
+    let assume = match args.get("assume_seconds") {
+        Some(Value::Null) | None => None,
+        Some(v) => {
+            let x = v.as_f64().ok_or("assume_seconds must be a number")?;
+            if !x.is_finite() || x <= 0.0 {
+                return Err("assume_seconds must be a positive finite number".into());
+            }
+            Some(x)
+        }
+    };
+    Ok((dt_ms, assume))
+}
+
 fn tool_list_models(args: &Value) -> Result<Value, String> {
     let dir = rgx_kin::model::robot_library_dir();
     let filter = args
@@ -440,7 +491,10 @@ fn tool_fk(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_array())
         .ok_or("missing 'joints' (array of 6 numbers)")?
         .iter()
-        .map(|v| v.as_f64().ok_or("joint value must be a number"))
+        .map(|v| {
+            let x = v.as_f64().ok_or("joint value must be a number")?;
+            require_finite("joints", x)
+        })
         .collect::<Result<_, _>>()?;
     let entry = cached_model(&model_spec)?;
     let model = entry.model();
@@ -461,25 +515,36 @@ fn tool_fk(args: &Value) -> Result<Value, String> {
 
 fn tool_ik(args: &Value) -> Result<Value, String> {
     let model_spec = arg_str(args, "model")?;
+    let max_seeds = parse_max_seeds(args)?;
     let pose = args.get("pose").ok_or("missing 'pose' ({x,y,z,w,p,r})")?;
-    let get = |k: &str| pose.get(k).and_then(|v| v.as_f64());
-    let (Some(x), Some(y), Some(z)) = (get("x"), get("y"), get("z")) else {
+    let get = |k: &str| -> Result<Option<f64>, String> {
+        match pose.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let x = v
+                    .as_f64()
+                    .ok_or_else(|| format!("pose '{k}' must be a number"))?;
+                require_finite(&format!("pose.{k}"), x).map(Some)
+            }
+        }
+    };
+    let (Some(x), Some(y), Some(z)) = (get("x")?, get("y")?, get("z")?) else {
         return Err("pose needs at least x/y/z".into());
     };
     let target = rgx_kin::pose::Pose::new(
         x,
         y,
         z,
-        get("w").unwrap_or(0.0),
-        get("p").unwrap_or(0.0),
-        get("r").unwrap_or(0.0),
+        get("w")?.unwrap_or(0.0),
+        get("p")?.unwrap_or(0.0),
+        get("r")?.unwrap_or(0.0),
     );
     let entry = cached_model(&model_spec)?;
     let model = entry.model();
     let prepared = entry.prepared();
     let mut opts = rgx_kin::ik::IkOptions::default();
-    if let Some(n) = args.get("max_seeds").and_then(|v| v.as_u64()) {
-        opts.max_seeds = n.max(1) as usize;
+    if let Some(n) = max_seeds {
+        opts.max_seeds = n;
     }
     // 按构型选解（可选）：与 CLI 的 `rgx kin ik --config` 同一套口径。
     if let Some(cfg_spec) = args.get("config").and_then(|v| v.as_str()) {
@@ -535,7 +600,10 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
             .as_array()
             .ok_or("seed must be an array of 6 numbers")?
             .iter()
-            .map(|x| x.as_f64().ok_or("seed value must be a number"))
+            .map(|x| {
+                let x = x.as_f64().ok_or("seed value must be a number")?;
+                require_finite("seed", x)
+            })
             .collect::<Result<_, _>>()?;
         if v.len() != 6 {
             return Err(format!("seed needs 6 values, got {}", v.len()));
@@ -632,14 +700,7 @@ struct SampleRun {
 /// 采样整段程序。
 fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, String> {
     let path = arg_str(args, "path")?;
-    let dt_ms = arg_f64(args, "dt_ms", 50.0)?;
-    if !dt_ms.is_finite() || dt_ms <= 0.0 {
-        return Err("dt_ms must be a positive number".into());
-    }
-    let assume = match args.get("assume_seconds") {
-        Some(Value::Null) | None => None,
-        Some(v) => Some(v.as_f64().ok_or("assume_seconds must be a number")?),
-    };
+    let (dt_ms, assume) = sample_params(args)?;
     // 模型先解析：跨形态转换（J 到 XYZWPR / L 到关节表示）要用它做 FK/IK。
     // 走进程内缓存（与 validate_chunk/check_program 同一份条目），不重复解析 def/重建预编译链。
     let model_entry = match args.get("model").and_then(|v| v.as_str()) {
@@ -667,11 +728,30 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
     let mut bbox_min = [f64::INFINITY; 3];
     let mut bbox_max = [f64::NEG_INFINITY; 3];
     let mut points = Vec::new();
+    let dt_s = dt_ms / 1000.0;
+    let mut total_samples = 0usize;
     for (idx, mv) in moves.iter().enumerate() {
+        let move_duration = mv.duration_s().map_err(|e| format!("move {idx}: {e}"))?;
+        if !move_duration.is_finite() || move_duration < 0.0 {
+            return Err(format!("move {idx}: duration must be finite and >= 0"));
+        }
+        let steps_f = (move_duration / dt_s).ceil().max(1.0);
+        if !steps_f.is_finite() || steps_f > MAX_MCP_SAMPLES as f64 {
+            return Err(format!(
+                "sample_program would produce too many samples (move {idx}, limit {MAX_MCP_SAMPLES}); increase dt_ms"
+            ));
+        }
+        let count = steps_f as usize + 1;
+        total_samples = total_samples.saturating_add(count);
+        if total_samples > MAX_MCP_SAMPLES {
+            return Err(format!(
+                "sample_program would produce too many samples ({total_samples}, limit {MAX_MCP_SAMPLES}); increase dt_ms"
+            ));
+        }
         let samples = mv
-            .sample_with(model, dt_ms / 1000.0, cnt)
+            .sample_with(model, dt_s, cnt)
             .map_err(|e| format!("move {idx}: {e}"))?;
-        duration += mv.duration_s().unwrap_or(0.0);
+        duration += move_duration;
         for (k, s) in samples.iter().enumerate() {
             if let Some(p) = s.tcp {
                 let v = [p.x, p.y, p.z];
@@ -722,8 +802,16 @@ fn tool_sample_program(args: &Value) -> Result<Value, String> {
 
 fn tool_check_collision(args: &Value) -> Result<Value, String> {
     let obstacle_path = arg_str(args, "obstacle")?;
-    let radius = arg_f64(args, "tcp_radius_mm", 20.0)?;
-    let gap = arg_f64(args, "gap_mm", 0.0)?;
+    let radius = require_finite("tcp_radius_mm", arg_f64(args, "tcp_radius_mm", 20.0)?)?;
+    if radius <= 0.0 {
+        return Err("tcp_radius_mm must be > 0".into());
+    }
+    let gap = require_finite("gap_mm", arg_f64(args, "gap_mm", 0.0)?)?;
+    if gap < 0.0 {
+        return Err("gap_mm must be >= 0".into());
+    }
+    // 先校验采样参数，避免非法 dt_ms/assume_seconds 在读完大障碍物后才被拒。
+    let _ = sample_params(args)?;
     let (obs, obs_bvh) = crate::load_obstacle(std::path::Path::new(&obstacle_path))?;
     let (mk, mk_bvh) = crate::tcp_marker(radius)?;
     let run = sample_program(args, true)?;
@@ -765,8 +853,22 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
     let a = arg_str(args, "a")?;
     let b = arg_str(args, "b")?;
     let mut tol = rgx_drive::golden::DiffTolerances::default();
-    tol.joint_deg = arg_f64(args, "joint_tol_deg", tol.joint_deg)?;
-    tol.cycle_pct = arg_f64(args, "cycle_tol_pct", tol.cycle_pct)?;
+    let joint_tol = require_finite(
+        "joint_tol_deg",
+        arg_f64(args, "joint_tol_deg", tol.joint_deg)?,
+    )?;
+    if joint_tol < 0.0 {
+        return Err("joint_tol_deg must be >= 0".into());
+    }
+    let cycle_tol = require_finite(
+        "cycle_tol_pct",
+        arg_f64(args, "cycle_tol_pct", tol.cycle_pct)?,
+    )?;
+    if cycle_tol < 0.0 {
+        return Err("cycle_tol_pct must be >= 0".into());
+    }
+    tol.joint_deg = joint_tol;
+    tol.cycle_pct = cycle_tol;
     let ra = crate::load_report(std::path::Path::new(&a))?;
     let rb = crate::load_report(std::path::Path::new(&b))?;
     let rep = rgx_drive::golden::diff_aligned(&ra, &rb, tol);
