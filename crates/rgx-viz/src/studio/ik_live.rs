@@ -373,7 +373,7 @@ pub fn evaluate_live_ik(
         });
     }
 
-    let solved = ik::solve_early(model, target, &ik_options, 1, &|_| true);
+    let solved = ik::solve_early_with_prepared(model, &prepared, target, &ik_options, 1, &|_| true);
     let (sol, mut notes) = match solved {
         Ok(mut sols) => {
             // 若早停前拿到多个（理论上 1 个），仍按距当前关节角的关节空间距离就近选。

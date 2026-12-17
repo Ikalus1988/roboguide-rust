@@ -268,3 +268,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-18 01:xx: 审计 RUST-P1-1 收口（fix/ik-numeric-fallback-p1-1-20261218，只开 PR）：rgx-kin ik.rs 显式 SeedResult 返回约定（迭代耗尽/solve6/球壳外平台均 NotConverged），solve_seed_with_fallback 对歧义机型非球壳外非收敛种子重试数值差分一次并择优，正常解析收敛路径原样返回；fk.rs 注释订正为 sin(姿态残差角)<1e-9 局部退化；新增球腕回归种子与收敛路径不变测试；E 盘 target fmt/clippy/workspace test（rgx-kin 184）/preflight --closing PASS；需求 v75、handoff-2026-12-18 §四。
 
 - 2026-12-18 02:xx: 审计 RUST-P1-2 收口（fix/ik-ambiguity-p1-2-20261218，只开 PR）：fk.rs 歧义检测增 J5=±90° 参考姿态与 (+δ,+δ) 反向共轴符号（覆盖 neg_direction 相反/局部 Z 反向、球腕零位垂直；J2/J3 平行不共线不误判）；ik.rs 恢复 wrist_offset 全 76 种子 solve() 逐根等价并新增 neg_direction+四杆平行+近180°/腕肘肩翻转的 J4+J6 等价类与 FK 残差断言；wrist_topology/fk 增检测边界测试；E 盘 fmt/clippy/workspace test（rgx-kin 186）全 PASS；需求 v76、handoff-2026-12-18 §五。
+
+- 2026-12-18 03:xx: 审计 RUST-P1-4 收口（fix/prepared-model-reuse-p1-4-20261218，只开 PR）：ik.rs 新增 solve/solve_early/solve_from 的预构造 PreparedModel 入口（旧 API 兼容）；reach 批量构造一次共享（100 点不再逐点构造/FK 探测）；ik_live 单帧复用自己那份（2→1）；mimic/traj 同模式复用；fk.rs 暴露测试构造/探测 FK 计数并新增 rgx-kin/rgx-viz prepared_reuse 集成测试；E 盘 fmt/clippy/workspace test 全 PASS；需求 v77、handoff-2026-12-18 §六。
