@@ -1,6 +1,6 @@
 # Release gate for roboguide-rust — Windows/PowerShell 入口。
 #
-# Usage: pwsh scripts/release-gate.ps1                 # 5 fixed + 4 corpus gates (SKIP if no corpus)
+# Usage: pwsh scripts/release-gate.ps1                 # 6 fixed + 4 corpus gates = 10 (SKIP if no corpus)
 #        pwsh scripts/release-gate.ps1 -RequireCorpus  # SKIP becomes FAIL (release host / sign-off)
 #
 # ## 为什么这层变薄了（2026-12-02 移植 macOS）

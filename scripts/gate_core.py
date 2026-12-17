@@ -3,12 +3,12 @@
 
 ## 为什么要有这个文件
 
-原先 9 条门禁只写在 `scripts/release-gate.ps1` 里，macOS/WSL 上默认没有 pwsh
+原先的门禁只写在 `scripts/release-gate.ps1` 里，macOS/WSL 上默认没有 pwsh
 ⇒ 离线内核明明能跑，却卡在「没有 PowerShell」上。把核心检查抽成 Python，
 Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
 都调这里，避免双份脚本逻辑漂移。
 
-## 门禁清单（与 release-gate.ps1 的 9 条对齐）
+## 门禁清单（10 门 = 固定 6 门 + 语料 4 门；与 release-gate.ps1 对齐）
 
 固定 5 条（缺一即 FAIL，不 SKIP）：
   1. cargo fmt --check
@@ -117,7 +117,7 @@ class Gate:
         if not skipped:
             print(f"RELEASE GATE PASSED - ok to ship ({total}/{total} gates)")
             return 0
-        # 有 SKIP 就不是 9/9：不许把它写进落卷判据当全绿。
+        # 有 SKIP 就不是 10/10：不许把它写进落卷判据当全绿。
         print(
             f"RELEASE GATE PASSED (PARTIAL) - {len(passed)}/{total} gates ran, "
             f"{len(skipped)} SKIPPED"
