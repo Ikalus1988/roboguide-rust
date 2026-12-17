@@ -253,3 +253,8 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-16 22:xx: #89 网格导入单位启发式（cindy/issue89-mesh-units）：rgx-geom normalize_suspected_metre（最长边 <5 判米制 ×1000）+ viz import_mesh/load_rig_json 接入并给 note；单测 STL/rig.json/边界全绿；需求 v64、self-collision §4 注记；PR #91 OPEN 待复核
 
 - 2026-12-17 10:xx: T5 rgx-viz Studio（cindy/t5-studio-templates）：3 套零依赖教学场景（绿 PASS/红 FAIL/黄 WARN+FAIL；INCOMPLETE != PASS）；.ls 进程内直读→FK 回放（3 段/83 帧/端点 465→565，复杂特性 CLI 回退）；点位 Undo/Redo + 导出前 .ls diff + 程序名规范拦并建议 RGXDEMO01；selftest 12 步全绿；需求 v65，handoff-2026-12-17；PR #92 OPEN 待复核
+- 2026-12-16 16:58: 推进 #87 IK 性能第一刀 PR #88（cindy/ik-perf-p1 @ ba28496）：zero_placement 零分配 + forward_tcp + residual 去重复矩阵往返；170 kin tests pass，门禁 6 绿+4 SKIP；handoff/memory 更新，P1 解析雅可比/早停 + P2 并行待续
+
+- 2026-12-16 17:1x: #87 P2 跨核批量并行（PR #88 续推）：check_points + selrate 动态分片并行按原序归位；等价门 4 组 JSON 逐字节相同；20 核 Release 中位数 reach100 1.546→0.224s、selrate 18.834→2.467s；需求 v65，P1 解析雅可比/早停/PreparedModel 待续
+
+- 2026-12-17 12:xx: #87 IK P1 完整核（cindy/ik-fast-core，基于 rebase 后 PR#88 + T5 main e22521b）：PreparedModel + 解析几何雅可比 + 球壳界 + reach keep_solutions 早停 + 歧义模型旧数值路径回退；单点库核 1.21ms、远点 14.46ms、reach100 2.15ms、330L selrate 5.26→2.70s（JSON 逐字节同旧）；330L/280L/CR14 等价门；需求 v68、handoff-2026-12-17 §四；#81 PR #93

@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use crate::ik::{IkError, IkOptions, IkSolution, solve};
+use crate::ik::{IkError, IkOptions, IkSolution, solve, solve_early};
 use crate::limits::{AcceptanceSurface, CouplingLimit};
 use crate::model::RobotModel;
 use crate::pose::Pose;
@@ -36,6 +36,9 @@ pub struct ReachOptions {
     /// 与单轴限位/耦合窗一起筛解；全部解落在接受面外同样判 `OutsideLimits`。
     /// 只改接受面判定，不改标定或单轴阈值。
     pub acceptance: Option<AcceptanceSurface>,
+    /// Reach-only early stop: stop seed scan once keep_solutions valid solutions
+    /// are found. Disable via RGX_IK_NO_EARLY_STOP=1 for byte-exact legacy scans.
+    pub early_stop: bool,
 }
 
 impl Default for ReachOptions {
@@ -45,6 +48,7 @@ impl Default for ReachOptions {
             keep_solutions: 1,
             couplings: Vec::new(),
             acceptance: None,
+            early_stop: std::env::var_os("RGX_IK_NO_EARLY_STOP").is_none(),
         }
     }
 }
@@ -126,76 +130,137 @@ impl fmt::Display for ReachReport {
     }
 }
 
+/// 单点可达性检查（[`check_points`] 的单点核；串行/并行共用同一实现）。
+fn check_one(model: &RobotModel, target: &Pose, options: &ReachOptions) -> ReachVerdict {
+    let result = if options.early_stop && options.keep_solutions > 0 {
+        let accept = |s: &IkSolution| {
+            options.couplings.iter().all(|c| c.contains(&s.joints))
+                && options
+                    .acceptance
+                    .as_ref()
+                    .is_none_or(|a| a.contains(model, &s.joints))
+        };
+        solve_early(model, target, &options.ik, options.keep_solutions, &accept)
+    } else {
+        solve(model, target, &options.ik)
+    };
+    match result {
+        Ok(mut sols) => {
+            // 耦合限位（如 J2+J3 窗口）：解必须落在全部耦合窗内。
+            // 全被筛掉 ⇒ OutsideLimits（语义同单轴限位：位姿够得着，但解都超限位）。
+            if !options.couplings.is_empty() || options.acceptance.is_some() {
+                let converged = sols.len();
+                sols.retain(|s| {
+                    options.couplings.iter().all(|c| c.contains(&s.joints))
+                        && options
+                            .acceptance
+                            .as_ref()
+                            .is_none_or(|a| a.contains(model, &s.joints))
+                });
+                if sols.is_empty() {
+                    return ReachVerdict::OutsideLimits {
+                        solutions_found: converged,
+                    };
+                }
+            }
+            if options.keep_solutions > 0 {
+                sols.truncate(options.keep_solutions);
+            }
+            ReachVerdict::Reachable { solutions: sols }
+        }
+        Err(IkError::Unreachable {
+            best_pos_mm,
+            best_ori_deg,
+            ..
+        }) => ReachVerdict::Unreachable {
+            best_pos_mm,
+            best_ori_deg,
+        },
+        Err(IkError::NotConverged {
+            pos_err_mm,
+            ori_err_deg,
+            ..
+        }) => ReachVerdict::Unreachable {
+            best_pos_mm: pos_err_mm,
+            best_ori_deg: ori_err_deg,
+        },
+        // FK 本身失败（机型未校准）不是「不可达」：用无穷残差标记，
+        // CLI 层据此提示「这是模型问题，不是几何问题」。
+        Err(IkError::OutsideLimits { found }) => ReachVerdict::OutsideLimits {
+            solutions_found: found,
+        },
+        Err(IkError::Kinematics(_)) => ReachVerdict::Unreachable {
+            best_pos_mm: f64::INFINITY,
+            best_ori_deg: f64::INFINITY,
+        },
+    }
+}
+
+/// 批量并行阈值：点数少于它时不值得起线程（单次调用开销占主导）。
+const PARALLEL_MIN_POINTS: usize = 8;
+
 /// 检查一串点位。单点 IK 失败不会被吞：`Unreachable` 分支带着最好残差。
+///
+/// **并行（P2，#87）**：点与点之间无共享状态 ⇒ 按连续分片用 `std::thread::scope`
+/// 跨核跑，再按分片原顺序拼回 ⇒ 输出顺序/内容与串行逐位一致（确定性不变）。
+/// 不引 rayon；点数低于阈值或单核时走串行。
 pub fn check_points(
     model: &RobotModel,
     points: &[(String, Pose)],
     options: &ReachOptions,
 ) -> ReachReport {
-    let mut out = Vec::with_capacity(points.len());
-    for (label, target) in points {
-        let verdict = match solve(model, target, &options.ik) {
-            Ok(mut sols) => {
-                // 耦合限位（如 J2+J3 窗口）：解必须落在全部耦合窗内。
-                // 全被筛掉 ⇒ OutsideLimits（语义同单轴限位：位姿够得着，但解都超限位）。
-                if !options.couplings.is_empty() || options.acceptance.is_some() {
-                    let converged = sols.len();
-                    sols.retain(|s| {
-                        options.couplings.iter().all(|c| c.contains(&s.joints))
-                            && options
-                                .acceptance
-                                .as_ref()
-                                .is_none_or(|a| a.contains(model, &s.joints))
-                    });
-                    if sols.is_empty() {
-                        out.push(ReachPoint {
-                            label: label.clone(),
-                            target: *target,
-                            verdict: ReachVerdict::OutsideLimits {
-                                solutions_found: converged,
-                            },
-                        });
-                        continue;
-                    }
-                }
-                if options.keep_solutions > 0 {
-                    sols.truncate(options.keep_solutions);
-                }
-                ReachVerdict::Reachable { solutions: sols }
-            }
-            Err(IkError::Unreachable {
-                best_pos_mm,
-                best_ori_deg,
-                ..
-            }) => ReachVerdict::Unreachable {
-                best_pos_mm,
-                best_ori_deg,
-            },
-            Err(IkError::NotConverged {
-                pos_err_mm,
-                ori_err_deg,
-                ..
-            }) => ReachVerdict::Unreachable {
-                best_pos_mm: pos_err_mm,
-                best_ori_deg: ori_err_deg,
-            },
-            // FK 本身失败（机型未校准）不是「不可达」：用无穷残差标记，
-            // CLI 层据此提示「这是模型问题，不是几何问题」。
-            Err(IkError::OutsideLimits { found }) => ReachVerdict::OutsideLimits {
-                solutions_found: found,
-            },
-            Err(IkError::Kinematics(_)) => ReachVerdict::Unreachable {
-                best_pos_mm: f64::INFINITY,
-                best_ori_deg: f64::INFINITY,
-            },
-        };
-        out.push(ReachPoint {
-            label: label.clone(),
-            target: *target,
-            verdict,
-        });
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(points.len());
+    if workers <= 1 || points.len() < PARALLEL_MIN_POINTS {
+        let out = points
+            .iter()
+            .map(|(label, target)| ReachPoint {
+                label: label.clone(),
+                target: *target,
+                verdict: check_one(model, target, options),
+            })
+            .collect();
+        return ReachReport { points: out };
     }
-    ReachReport { points: out }
+    // 动态领任务（原子计数）+ 按原索引归位：负载均衡且输出顺序与串行一致。
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, ReachPoint)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= points.len() {
+                            break;
+                        }
+                        let (label, target) = &points[i];
+                        local.push((
+                            i,
+                            ReachPoint {
+                                label: label.clone(),
+                                target: *target,
+                                verdict: check_one(model, target, options),
+                            },
+                        ));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("check_points worker panicked"))
+            .collect()
+    });
+    let mut all: Vec<(usize, ReachPoint)> = parts.into_iter().flatten().collect();
+    all.sort_unstable_by_key(|(i, _)| *i);
+    ReachReport {
+        points: all.into_iter().map(|(_, p)| p).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -457,5 +522,69 @@ mod tests {
         assert_eq!(report.reachable(), 1);
         assert_eq!(report.unreachable(), 2);
         assert!((report.ratio().unwrap() - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parallel_check_points_matches_serial_order_and_verdicts() {
+        let model = synth6();
+        let good = crate::fk::forward(&model, &[5.0, 8.0, -4.0, 3.0, -6.0, 10.0])
+            .expect("fk")
+            .tcp_pose();
+        let far = Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut points = Vec::new();
+        for i in 0..16 {
+            let p = if i % 3 == 0 { far } else { good };
+            points.push((format!("P[{i}]"), p));
+        }
+        let opts = ReachOptions {
+            ik: crate::ik::IkOptions {
+                max_seeds: 2,
+                max_iterations: 10,
+                ..crate::ik::IkOptions::default()
+            },
+            ..ReachOptions::default()
+        };
+        let report = check_points(&model, &points, &opts);
+        assert_eq!(report.points.len(), points.len());
+        for (i, (label, target)) in points.iter().enumerate() {
+            let serial = ReachPoint {
+                label: label.clone(),
+                target: *target,
+                verdict: check_one(&model, target, &opts),
+            };
+            assert_eq!(report.points[i], serial, "并行结果必须与串行逐位一致");
+        }
+        // 双跑确定性
+        let again = check_points(&model, &points, &opts);
+        assert_eq!(report, again);
+    }
+
+    #[test]
+    fn early_stop_preserves_verdicts_and_tolerance() {
+        let model = synth6();
+        let good = crate::fk::forward(&model, &[5.0, 8.0, -4.0, 3.0, -6.0, 10.0])
+            .expect("fk")
+            .tcp_pose();
+        let far = Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let points = vec![("good".to_string(), good), ("far".to_string(), far)];
+        let early = ReachOptions {
+            early_stop: true,
+            ..ReachOptions::default()
+        };
+        let full = ReachOptions {
+            early_stop: false,
+            ..ReachOptions::default()
+        };
+        let a = check_points(&model, &points, &early);
+        let b = check_points(&model, &points, &full);
+        assert_eq!(a.points.len(), 2);
+        assert_eq!(a.reachable(), b.reachable());
+        assert_eq!(a.unreachable(), b.unreachable());
+        assert!(a.points[0].is_reachable() && b.points[0].is_reachable());
+        assert!(!a.points[1].is_reachable() && !b.points[1].is_reachable());
+        let joints = a.points[0].best_joints().expect("solution");
+        let back = crate::fk::forward(&model, &joints).expect("fk").tcp_pose();
+        assert!((back.x - good.x).abs() < 1e-2);
+        assert!((back.y - good.y).abs() < 1e-2);
     }
 }
