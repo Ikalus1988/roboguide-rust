@@ -1549,17 +1549,20 @@ mod tests {
         assert!(text.contains("bad config"), "{text}");
     }
 
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()))
+    }
+
     #[test]
     fn cached_model_singleflights_concurrent_cold_miss() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!(
-            "rgx-mcp-singleflight-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let dir = unique_test_dir("rgx-mcp-singleflight");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir tmp");
         let model = dir.join("synth6.def");
@@ -1622,11 +1625,7 @@ mod tests {
     fn cached_model_failure_does_not_pollute_cache_and_allows_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let dir = std::env::temp_dir().join(format!(
-            "rgx-mcp-singleflight-fail-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let dir = unique_test_dir("rgx-mcp-singleflight-fail");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir tmp");
         let model = dir.join("synth6.def");
