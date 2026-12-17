@@ -132,11 +132,19 @@ pub trait KinematicModel {
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
         Vec::new()
     }
+    /// Return the def-chain model when the fast precompiled path applies.
+    fn prepared_robot(&self) -> Option<&RobotModel> {
+        None
+    }
 }
 
 impl KinematicModel for RobotModel {
     fn joint_count(&self) -> usize {
         RobotModel::joint_count(self)
+    }
+
+    fn prepared_robot(&self) -> Option<&RobotModel> {
+        Some(self)
     }
 
     fn tcp_pose(&self, joints: &[f64]) -> Result<Pose, FkError> {
@@ -375,6 +383,310 @@ fn forward_impl(
     }
 
     Ok((acc, frames))
+}
+
+/// Precompiled def chain: zero placements, inverse matrices, and four-bar crank
+/// vectors are computed once at build time.
+///
+/// `tcp` keeps the same multiplication order as `forward` (bitwise identical).
+#[derive(Clone)]
+pub struct PreparedModel<'a> {
+    model: &'a RobotModel,
+    links: Vec<PreparedLink>,
+    base_offset: Mat4,
+    joint_count: usize,
+    has_ambiguous_joints: bool,
+    outer_radius_mm: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedLink {
+    zero: Mat4,
+    prev_inv_zero: Mat4,
+    parallel: Option<PreparedParallel>,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedParallel {
+    /// (c1, axis); None = missing LowerArmOffset (report error at call time).
+    precomp: Option<([f64; 3], [f64; 3])>,
+}
+
+#[derive(Clone, Copy)]
+enum JointContribution {
+    None,
+    Revolute { origin: [f64; 3], axis: [f64; 3] },
+    Parallel { linear: [f64; 3] },
+}
+
+fn norm3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn max_circle_shift(u: [f64; 3], c1: [f64; 3], axis: [f64; 3]) -> f64 {
+    let n = norm3(axis);
+    if n < 1e-12 {
+        return norm3(u);
+    }
+    let ax = [axis[0] / n, axis[1] / n, axis[2] / n];
+    let w = [u[0] - c1[0], u[1] - c1[1], u[2] - c1[2]];
+    let w_par_scalar = dot3(w, ax);
+    let w_par = [
+        w_par_scalar * ax[0],
+        w_par_scalar * ax[1],
+        w_par_scalar * ax[2],
+    ];
+    let w_perp = [w[0] - w_par[0], w[1] - w_par[1], w[2] - w_par[2]];
+    let c_par_scalar = dot3(c1, ax);
+    let c_par = [
+        c_par_scalar * ax[0],
+        c_par_scalar * ax[1],
+        c_par_scalar * ax[2],
+    ];
+    let c_perp = [c1[0] - c_par[0], c1[1] - c_par[1], c1[2] - c_par[2]];
+    let const_par = [
+        w_par[0] + c_par[0],
+        w_par[1] + c_par[1],
+        w_par[2] + c_par[2],
+    ];
+    let par = norm3(const_par);
+    let perp = norm3(w_perp) + norm3(c_perp);
+    (par * par + perp * perp).sqrt()
+}
+
+fn outer_radius_bound(model: &RobotModel, links: &[PreparedLink], base_offset: Mat4) -> f64 {
+    let Some(fj) = model.links.iter().position(|l| l.is_joint()) else {
+        return f64::INFINITY;
+    };
+    let mut bounds = vec![0.0f64; links.len()];
+    let mut acc = base_offset;
+    for pl in links.iter().take(fj + 1) {
+        acc = pose::mat4_mul(acc, pl.prev_inv_zero);
+        acc = pose::mat4_mul(acc, pl.zero);
+    }
+    bounds[fj] = norm3(pose::translation(&acc));
+    for i in (fj + 1)..links.len() {
+        if let Some(prep) = links[i].parallel
+            && i >= 2
+        {
+            let Some((c1, axis)) = prep.precomp else {
+                bounds[i] = f64::INFINITY;
+                continue;
+            };
+            let ti = pose::translation(&links[i].zero);
+            let tref = pose::translation(&links[i - 2].zero);
+            let u = [ti[0] - tref[0], ti[1] - tref[1], ti[2] - tref[2]];
+            bounds[i] = bounds[i - 2] + max_circle_shift(u, c1, axis);
+        } else {
+            let ti = pose::translation(&links[i].zero);
+            let tp = pose::translation(&links[i - 1].zero);
+            let d = [ti[0] - tp[0], ti[1] - tp[1], ti[2] - tp[2]];
+            bounds[i] = bounds[i - 1] + norm3(d);
+        }
+    }
+    bounds.last().copied().unwrap_or(f64::INFINITY)
+}
+
+pub type TcpJacobian = (Mat4, [[f64; 3]; 6], [[f64; 3]; 6]);
+
+impl<'a> PreparedModel<'a> {
+    /// Precompile a def model (once per solve / solve_from).
+    pub fn new(model: &'a RobotModel) -> Self {
+        let mut links = Vec::with_capacity(model.links.len());
+        let mut prev_zero = pose::IDENTITY;
+        let mut prev_joint: Option<usize> = None;
+        for link in &model.links {
+            let zero = link.zero_placement();
+            let mut parallel = None;
+            if let Some(pl) = link.parallel_link
+                && pl.joint_axis_index >= 0
+                && let Some(k) = prev_joint
+                && k as i32 == pl.joint_axis_index
+            {
+                let precomp = model.parallel_crank.map(|crank| {
+                    let rz = zero_rotation(&prev_zero);
+                    (rot_apply(&rz, crank), rot_apply(&rz, [0.0, 0.0, 1.0]))
+                });
+                parallel = Some(PreparedParallel { precomp });
+            }
+            links.push(PreparedLink {
+                zero,
+                prev_inv_zero: pose::inverse_rigid(&prev_zero),
+                parallel,
+            });
+            prev_zero = zero;
+            prev_joint = if link.is_joint() {
+                Some(link.joint_axis_index as usize)
+            } else {
+                None
+            };
+        }
+        let j1_zero = model
+            .links
+            .iter()
+            .find(|l| l.joint_axis_index == 0)
+            .map(|l| pose::translation(&l.zero_placement()))
+            .unwrap_or([0.0; 3]);
+        let base_offset = translation_mat4([-j1_zero[0], -j1_zero[1], -j1_zero[2]]);
+        let has_ambiguous_joints =
+            !KinematicModel::indistinguishable_joint_groups(model).is_empty();
+        let outer_radius_mm = outer_radius_bound(model, &links, base_offset);
+        PreparedModel {
+            model,
+            links,
+            base_offset,
+            joint_count: model.joint_count(),
+            has_ambiguous_joints,
+            outer_radius_mm,
+        }
+    }
+
+    /// Model has an indistinguishable joint group (e.g. coaxial J4/J6 on 330L):
+    /// full-solution scan prefers the legacy numeric Jacobian so the solution
+    /// set along the equivalence continuum stays byte-identical to the old solver.
+    pub fn has_ambiguous_joints(&self) -> bool {
+        self.has_ambiguous_joints
+    }
+
+    /// Safe outer-sphere radius (mm): every reachable TCP satisfies |p| <= this.
+    pub fn outer_radius_mm(&self) -> f64 {
+        self.outer_radius_mm
+    }
+
+    /// TCP matrix (zero allocation, precompiled; same order as `forward`).
+    pub fn tcp(&self, joints_deg: &[f64]) -> Result<Mat4, FkError> {
+        self.forward_inner(joints_deg, false).map(|(t, _, _)| t)
+    }
+
+    /// TCP matrix + geometric Jacobian in the base frame, columns per radian:
+    /// linear[col] = dp_tcp/dq_col (mm/rad), angular[col] = omega/dq_col (rad/rad).
+    /// Four-bar coupled joints (e.g. 330L J2) contribute translation only.
+    pub fn tcp_with_jacobian(&self, joints_deg: &[f64]) -> Result<TcpJacobian, FkError> {
+        self.forward_inner(joints_deg, true)
+    }
+
+    fn forward_inner(&self, joints_deg: &[f64], want_jac: bool) -> Result<TcpJacobian, FkError> {
+        if joints_deg.len() != self.joint_count {
+            return Err(FkError::JointCountMismatch {
+                need: self.joint_count,
+                got: joints_deg.len(),
+            });
+        }
+        let mut acc = self.base_offset;
+        let mut prev_joint: Option<(usize, Mat4, f64)> = None;
+        let mut contrib = [JointContribution::None; 6];
+
+        for (idx, pl) in self.links.iter().enumerate() {
+            let link = &self.model.links[idx];
+            let mut parallel: Option<([f64; 3], Mat4, PreparedParallel, usize, f64)> = None;
+            if let Some(plink) = link.parallel_link
+                && plink.joint_axis_index >= 0
+                && let Some((k, r_prev, sign)) = prev_joint
+                && k as i32 == plink.joint_axis_index
+            {
+                let prep = pl.parallel.ok_or_else(|| FkError::MissingParallelCrank {
+                    link: link.name.clone(),
+                })?;
+                let Some((c1, axis)) = prep.precomp else {
+                    return Err(FkError::MissingParallelCrank {
+                        link: link.name.clone(),
+                    });
+                };
+                let theta = sign * joints_deg[plink.joint_axis_index as usize];
+                let rotated = rot_apply(&rodrigues3(axis, theta), c1);
+                let d = [rotated[0] - c1[0], rotated[1] - c1[1], rotated[2] - c1[2]];
+                parallel = Some((d, r_prev, prep, k, sign));
+            }
+            if let Some((_, r_prev, _, _, _)) = parallel {
+                acc = pose::mat4_mul(acc, pose::inverse_rigid(&r_prev));
+            }
+            acc = pose::mat4_mul(acc, pl.prev_inv_zero);
+            let acc_prefix = acc;
+            if let Some((d, _, _, _, _)) = parallel {
+                acc = pose::mat4_mul(acc, translation_mat4(d));
+            }
+            acc = pose::mat4_mul(acc, pl.zero);
+
+            if want_jac
+                && let Some((d, _, prep, parent_axis, sign)) = parallel
+                && let Some((c1, axis)) = prep.precomp
+            {
+                let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+                let (ux, uy, uz) = if n < 1e-12 {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    (axis[0] / n, axis[1] / n, axis[2] / n)
+                };
+                let rx = [d[0] + c1[0], d[1] + c1[1], d[2] + c1[2]];
+                let cross = [
+                    uy * rx[2] - uz * rx[1],
+                    uz * rx[0] - ux * rx[2],
+                    ux * rx[1] - uy * rx[0],
+                ];
+                let dd_rad = [sign * cross[0], sign * cross[1], sign * cross[2]];
+                let prefix_rot = zero_rotation(&acc_prefix);
+                let linear = rot_apply(&prefix_rot, dd_rad);
+                if parent_axis < 6 {
+                    contrib[parent_axis] = JointContribution::Parallel { linear };
+                }
+            }
+
+            if link.is_joint() {
+                let r = joint_rotation(link, joints_deg)?;
+                if want_jac {
+                    let j = link.joint_axis_index as usize;
+                    if j < 6 {
+                        let origin = pose::translation(&acc);
+                        let rr = zero_rotation(&acc);
+                        let sign = if link.neg_direction { -1.0 } else { 1.0 };
+                        let axis = rot_apply(&rr, [0.0, 0.0, sign]);
+                        contrib[j] = JointContribution::Revolute { origin, axis };
+                    }
+                }
+                acc = pose::mat4_mul(acc, r);
+                prev_joint = Some((
+                    link.joint_axis_index as usize,
+                    r,
+                    if link.neg_direction { -1.0 } else { 1.0 },
+                ));
+            } else {
+                prev_joint = None;
+            }
+        }
+
+        let mut linear = [[0.0f64; 3]; 6];
+        let mut angular = [[0.0f64; 3]; 6];
+        if want_jac {
+            let p_end = pose::translation(&acc);
+            for (j, c) in contrib.iter().enumerate() {
+                match c {
+                    JointContribution::Revolute { origin, axis } => {
+                        let d = [
+                            p_end[0] - origin[0],
+                            p_end[1] - origin[1],
+                            p_end[2] - origin[2],
+                        ];
+                        linear[j] = [
+                            axis[1] * d[2] - axis[2] * d[1],
+                            axis[2] * d[0] - axis[0] * d[2],
+                            axis[0] * d[1] - axis[1] * d[0],
+                        ];
+                        angular[j] = *axis;
+                    }
+                    JointContribution::Parallel { linear: v } => {
+                        linear[j] = *v;
+                        angular[j] = [0.0; 3];
+                    }
+                    JointContribution::None => {}
+                }
+            }
+        }
+        Ok((acc, linear, angular))
+    }
 }
 
 /// TCP-only 正运动学（无 frames / geometry 堆分配；供 IK 残差等热路径用）。

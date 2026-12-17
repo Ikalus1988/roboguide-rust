@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use crate::ik::{IkError, IkOptions, IkSolution, solve};
+use crate::ik::{IkError, IkOptions, IkSolution, solve, solve_early};
 use crate::limits::{AcceptanceSurface, CouplingLimit};
 use crate::model::RobotModel;
 use crate::pose::Pose;
@@ -36,6 +36,9 @@ pub struct ReachOptions {
     /// 与单轴限位/耦合窗一起筛解；全部解落在接受面外同样判 `OutsideLimits`。
     /// 只改接受面判定，不改标定或单轴阈值。
     pub acceptance: Option<AcceptanceSurface>,
+    /// Reach-only early stop: stop seed scan once keep_solutions valid solutions
+    /// are found. Disable via RGX_IK_NO_EARLY_STOP=1 for byte-exact legacy scans.
+    pub early_stop: bool,
 }
 
 impl Default for ReachOptions {
@@ -45,6 +48,7 @@ impl Default for ReachOptions {
             keep_solutions: 1,
             couplings: Vec::new(),
             acceptance: None,
+            early_stop: std::env::var_os("RGX_IK_NO_EARLY_STOP").is_none(),
         }
     }
 }
@@ -128,7 +132,19 @@ impl fmt::Display for ReachReport {
 
 /// 单点可达性检查（[`check_points`] 的单点核；串行/并行共用同一实现）。
 fn check_one(model: &RobotModel, target: &Pose, options: &ReachOptions) -> ReachVerdict {
-    match solve(model, target, &options.ik) {
+    let result = if options.early_stop && options.keep_solutions > 0 {
+        let accept = |s: &IkSolution| {
+            options.couplings.iter().all(|c| c.contains(&s.joints))
+                && options
+                    .acceptance
+                    .as_ref()
+                    .is_none_or(|a| a.contains(model, &s.joints))
+        };
+        solve_early(model, target, &options.ik, options.keep_solutions, &accept)
+    } else {
+        solve(model, target, &options.ik)
+    };
+    match result {
         Ok(mut sols) => {
             // 耦合限位（如 J2+J3 窗口）：解必须落在全部耦合窗内。
             // 全被筛掉 ⇒ OutsideLimits（语义同单轴限位：位姿够得着，但解都超限位）。
@@ -541,5 +557,34 @@ mod tests {
         // 双跑确定性
         let again = check_points(&model, &points, &opts);
         assert_eq!(report, again);
+    }
+
+    #[test]
+    fn early_stop_preserves_verdicts_and_tolerance() {
+        let model = synth6();
+        let good = crate::fk::forward(&model, &[5.0, 8.0, -4.0, 3.0, -6.0, 10.0])
+            .expect("fk")
+            .tcp_pose();
+        let far = Pose::new(9000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let points = vec![("good".to_string(), good), ("far".to_string(), far)];
+        let early = ReachOptions {
+            early_stop: true,
+            ..ReachOptions::default()
+        };
+        let full = ReachOptions {
+            early_stop: false,
+            ..ReachOptions::default()
+        };
+        let a = check_points(&model, &points, &early);
+        let b = check_points(&model, &points, &full);
+        assert_eq!(a.points.len(), 2);
+        assert_eq!(a.reachable(), b.reachable());
+        assert_eq!(a.unreachable(), b.unreachable());
+        assert!(a.points[0].is_reachable() && b.points[0].is_reachable());
+        assert!(!a.points[1].is_reachable() && !b.points[1].is_reachable());
+        let joints = a.points[0].best_joints().expect("solution");
+        let back = crate::fk::forward(&model, &joints).expect("fk").tcp_pose();
+        assert!((back.x - good.x).abs() < 1e-2);
+        assert!((back.y - good.y).abs() < 1e-2);
     }
 }

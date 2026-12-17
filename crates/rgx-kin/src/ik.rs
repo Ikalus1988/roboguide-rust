@@ -26,7 +26,7 @@
 
 use std::fmt;
 
-use crate::fk::{FkError, KinematicModel};
+use crate::fk::{FkError, KinematicModel, PreparedModel};
 use crate::model::WristTopology;
 use crate::pose::{self, Pose};
 
@@ -61,6 +61,8 @@ pub struct IkOptions {
     /// 用途：按构型选解时，把「落在请求那一支」的关节向量当种子，IK 就不用靠网格碰
     /// 运气——网格只有 `max_seeds` 个（默认 8），多解机器上常够不到目标支。
     pub extra_seeds: Vec<[f64; 6]>,
+    /// Legacy fallback: true = 7x numeric finite-difference Jacobian (old path).
+    pub numeric_jacobian: bool,
 }
 
 impl Default for IkOptions {
@@ -77,6 +79,7 @@ impl Default for IkOptions {
             dedupe_deg: 0.5,
             limits: None,
             extra_seeds: Vec::new(),
+            numeric_jacobian: std::env::var_os("RGX_IK_NUMERIC_JACOBIAN").is_some(),
         }
     }
 }
@@ -353,17 +356,58 @@ pub fn solve(
     target: &Pose,
     options: &IkOptions,
 ) -> Result<Vec<IkSolution>, IkError> {
+    solve_impl(model, target, options, 0, None)
+}
+
+/// Reach-only early-stop entry: stop scanning seeds once `stop_after` distinct
+/// solutions satisfy `accept` (plus options.limits). `stop_after == 0` = full scan.
+pub(crate) fn solve_early(
+    model: &dyn KinematicModel,
+    target: &Pose,
+    options: &IkOptions,
+    stop_after: usize,
+    accept: &dyn Fn(&IkSolution) -> bool,
+) -> Result<Vec<IkSolution>, IkError> {
+    solve_impl(model, target, options, stop_after, Some(accept))
+}
+
+fn solve_impl(
+    model: &dyn KinematicModel,
+    target: &Pose,
+    options: &IkOptions,
+    stop_after: usize,
+    accept: Option<&dyn Fn(&IkSolution) -> bool>,
+) -> Result<Vec<IkSolution>, IkError> {
     let seeds = seed_grid(options);
+    let prepared = model.prepared_robot().map(PreparedModel::new);
+    // Full-solution scans on models with an indistinguishable joint group stay on
+    // the legacy numeric Jacobian (byte-exact old solution set); reach early-stop
+    // (stop_after > 0) uses the analytic fast path.
+    let use_analytic = !options.numeric_jacobian
+        && (stop_after > 0 || !prepared.as_ref().is_some_and(|p| p.has_ambiguous_joints()));
+    let outside_shell = prepared.as_ref().is_some_and(|p| {
+        let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
+        d > p.outer_radius_mm() + options.pos_tol_mm
+    });
+    let target_mat = target.to_mat4();
     let mut solutions: Vec<IkSolution> = Vec::new();
+    let mut accepted = 0usize;
     let mut best = (f64::INFINITY, f64::INFINITY);
-    // 残差最小的那颗种子落在哪个奇异面上（跟着 best 一起更新）
     let mut best_faces: Vec<SingularFace> = Vec::new();
 
     for seed in &seeds {
-        // **一颗种子失败 ≠ 整个位姿无解**：位置残差已经压到 0、但姿态卡在 180° 的
-        // 种子（姿态雅可比在翻转点奇异）会让整次枚举直接失败。11-28 实测：种子一加密
-        // 就有 2/51 行这样挂掉 ⇒ 这里把单颗种子的失败记下来、换下一颗继续。
-        let (maybe, residual) = match solve_from_with_residual(model, target, seed, options) {
+        let (maybe, residual) = match solve_seed(
+            model,
+            prepared.as_ref(),
+            target,
+            &target_mat,
+            seed,
+            options,
+            SolveMode {
+                use_analytic,
+                outside_shell,
+            },
+        ) {
             Ok(v) => v,
             Err(IkError::NotConverged {
                 pos_err_mm,
@@ -381,7 +425,6 @@ pub fn solve(
         };
         if residual.0 < best.0 {
             best = residual;
-            // 这颗种子也失败 ⇒ 用它的面；成功了就不需要面信息
             best_faces = Vec::new();
         }
         if let Some(sol) = maybe {
@@ -389,7 +432,15 @@ pub fn solve(
                 .iter()
                 .any(|s| joint_distance_deg(&s.joints, &sol.joints) < options.dedupe_deg);
             if !near {
+                let ok = accept.is_none_or(|f| f(&sol))
+                    && options.limits.is_none_or(|l| within_limits(&sol.joints, l));
                 solutions.push(sol);
+                if ok {
+                    accepted += 1;
+                    if stop_after > 0 && accepted >= stop_after {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -402,7 +453,6 @@ pub fn solve(
             faces: best_faces,
         });
     }
-    // 关节限位：收敛解逐条筛（不 clamp，避免在边界造出假解）。
     if let Some(limits) = options.limits {
         let converged = solutions.len();
         solutions.retain(|s| within_limits(&s.joints, limits));
@@ -443,12 +493,88 @@ pub fn solve_from_with_residual(
     seed: &[f64; 6],
     options: &IkOptions,
 ) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
+    let prepared = model.prepared_robot().map(PreparedModel::new);
+    let target_mat = target.to_mat4();
+    let use_analytic =
+        !options.numeric_jacobian && !prepared.as_ref().is_some_and(|p| p.has_ambiguous_joints());
+    let outside_shell = prepared.as_ref().is_some_and(|p| {
+        let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
+        d > p.outer_radius_mm() + options.pos_tol_mm
+    });
+    solve_seed(
+        model,
+        prepared.as_ref(),
+        target,
+        &target_mat,
+        seed,
+        options,
+        SolveMode {
+            use_analytic,
+            outside_shell,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct SolveMode {
+    use_analytic: bool,
+    outside_shell: bool,
+}
+
+fn solve_seed(
+    model: &dyn KinematicModel,
+    prepared: Option<&PreparedModel<'_>>,
+    target: &Pose,
+    target_mat: &pose::Mat4,
+    seed: &[f64; 6],
+    options: &IkOptions,
+    mode: SolveMode,
+) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
     let mut q = *seed;
     let mut last = (f64::INFINITY, f64::INFINITY);
-    let target_mat = target.to_mat4();
+    let mut prev_resid: Option<(f64, f64)> = None;
+    let mut plateau_count = 0usize;
     for iteration in 0..options.max_iterations {
-        let (r, pos_err, ori_err) = residual(model, target, &target_mat, &q, options)?;
+        let (r, pos_err, ori_err, jac) = if let Some(prep) = prepared
+            && mode.use_analytic
+        {
+            let (tcp, linear, angular) = prep.tcp_with_jacobian(&q)?;
+            let current = Pose::from_mat4(&tcp);
+            let info = residual_from_pose(&current, target, target_mat, options.ori_weight_mm);
+            let jac = if info.degenerate {
+                numeric_jacobian(model, prepared, target, target_mat, &q, options, &info.r)?
+            } else {
+                let rc = current.to_mat4();
+                analytic_jacobian(&rc, info.phi, &linear, &angular, options.ori_weight_mm)
+            };
+            (info.r, info.pos_err, info.ori_err, jac)
+        } else {
+            let current = if let Some(prep) = prepared {
+                let tcp = prep.tcp(&q)?;
+                Pose::from_mat4(&tcp)
+            } else {
+                model.tcp_pose(&q)?
+            };
+            let info = residual_from_pose(&current, target, target_mat, options.ori_weight_mm);
+            let jac = numeric_jacobian(model, prepared, target, target_mat, &q, options, &info.r)?;
+            (info.r, info.pos_err, info.ori_err, jac)
+        };
         last = (pos_err, ori_err);
+        if mode.outside_shell && pos_err > options.pos_tol_mm * 10.0 {
+            let same = prev_resid.is_some_and(|(pp, po)| {
+                (pos_err - pp).abs() <= 1e-12 * pos_err.abs().max(1.0)
+                    && (ori_err - po).abs() <= 1e-12 * ori_err.abs().max(1.0)
+            });
+            if same {
+                plateau_count += 1;
+                if plateau_count >= 2 {
+                    return Ok((None, (pos_err, ori_err)));
+                }
+            } else {
+                plateau_count = 0;
+            }
+            prev_resid = Some((pos_err, ori_err));
+        }
         if pos_err <= options.pos_tol_mm && ori_err <= options.ori_tol_deg {
             // 收敛后先归一化到 (-180, 180]：多圈解（±360k）在真机上与单圈解等价，
             // 不归一化会让「11858°」这类解污染去重、限位判断与输出。
@@ -466,17 +592,6 @@ pub fn solve_from_with_residual(
                 (pos_err, ori_err),
             ));
         }
-        // 数值雅可比：每根轴 0.01° 前向差分（6 列）。
-        let h = 0.01;
-        let mut jac = [[0.0f64; 6]; 6];
-        for col in 0..6 {
-            let mut probe = q;
-            probe[col] += h;
-            let (r_probe, _, _) = residual(model, target, &target_mat, &probe, options)?;
-            for row in 0..6 {
-                jac[row][col] = (r_probe[row] - r[row]) / h;
-            }
-        }
         // 阻尼最小二乘：(JᵀJ + λ²I) Δq = -Jᵀ r
         let mut a = [[0.0f64; 6]; 6];
         let mut b = [0.0f64; 6];
@@ -492,7 +607,6 @@ pub fn solve_from_with_residual(
                 iterations: iteration,
                 pos_err_mm: pos_err,
                 ori_err_deg: ori_err,
-                // 这里拿不到模型（solve6 只看到 6×6 线性系统）⇒ 不猜面
                 faces: Vec::new(),
             });
         };
@@ -500,8 +614,6 @@ pub fn solve_from_with_residual(
             q[i] += dq[i];
         }
     }
-    // 迭代用尽仍未进容差：区分「模型/奇异问题」与「真不可达」——这里只报残差，
-    // 由 solve() 统一汇总成 Unreachable；单点调用（solve_from）给出明确原因。
     if last.0.is_finite() && last.0 > options.pos_tol_mm * 10.0 {
         Ok((None, last))
     } else {
@@ -509,8 +621,6 @@ pub fn solve_from_with_residual(
             iterations: options.max_iterations,
             pos_err_mm: last.0,
             ori_err_deg: last.1,
-            // 用**收敛到的最好那个姿态**判面：它离奇异越近，说明卡住的原因就是它。
-            // 腕部面按模型拓扑门控（offset 腕不许按 |sin J5| 报腕部极点，K2）。
             faces: classify_singular_faces_for(
                 model.wrist_topology(),
                 &q,
@@ -521,10 +631,7 @@ pub fn solve_from_with_residual(
     }
 }
 
-/// 残差向量 `[dx, dy, dz, ωx, ωy, ωz]`（位置 mm；姿态 = 轴角 × `ori_weight_mm`）。
-///
-/// `target_mat` 由调用方每次目标预计算一次（避免每轮迭代重复 `target.to_mat4()`）；
-/// `current.to_mat4()` 只算一次并复用于 ori_err 与轴角残差（旧版重复算 3 次）。
+/// 残差向量 `[dx, dy, dz, wx, wy, wz]` (position mm; orientation = axis-angle * ori_weight_mm).
 fn residual(
     model: &dyn KinematicModel,
     target: &Pose,
@@ -533,15 +640,31 @@ fn residual(
     options: &IkOptions,
 ) -> Result<([f64; 6], f64, f64), IkError> {
     let current = model.tcp_pose(q)?;
+    let info = residual_from_pose(&current, target, target_mat, options.ori_weight_mm);
+    Ok((info.r, info.pos_err, info.ori_err))
+}
+
+struct ResidualInfo {
+    r: [f64; 6],
+    pos_err: f64,
+    ori_err: f64,
+    phi: [f64; 3],
+    degenerate: bool,
+}
+
+fn residual_from_pose(
+    current: &Pose,
+    target: &Pose,
+    target_mat: &pose::Mat4,
+    ori_weight: f64,
+) -> ResidualInfo {
     let pos_err = ((current.x - target.x).powi(2)
         + (current.y - target.y).powi(2)
         + (current.z - target.z).powi(2))
     .sqrt();
     let rc = current.to_mat4();
     let ori_err = pose::rotation_angle_deg_mat(&rc, target_mat);
-    // 世界系姿态误差的轴角表示
-    let rt = target_mat;
-    let rel = pose::mat4_mul(pose::inverse_rigid(&rc), *rt);
+    let rel = pose::mat4_mul(pose::inverse_rigid(&rc), *target_mat);
     let ax = [
         rel[2][1] - rel[1][2],
         rel[0][2] - rel[2][0],
@@ -550,6 +673,7 @@ fn residual(
     let sin = 0.5 * (ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]).sqrt();
     let cos = ((rel[0][0] + rel[1][1] + rel[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
     let angle = sin.atan2(cos);
+    let degenerate = sin.abs() < 1e-9;
     let (k0, k1, k2) = if sin.abs() < 1e-12 {
         (0.0, 0.0, 0.0)
     } else {
@@ -559,16 +683,100 @@ fn residual(
             ax[2] / (2.0 * sin),
         )
     };
-    let w = options.ori_weight_mm;
     let r = [
         current.x - target.x,
         current.y - target.y,
         current.z - target.z,
-        w * k0 * angle,
-        w * k1 * angle,
-        w * k2 * angle,
+        ori_weight * k0 * angle,
+        ori_weight * k1 * angle,
+        ori_weight * k2 * angle,
     ];
-    Ok((r, pos_err, ori_err))
+    ResidualInfo {
+        r,
+        pos_err,
+        ori_err,
+        phi: [k0 * angle, k1 * angle, k2 * angle],
+        degenerate,
+    }
+}
+
+fn numeric_jacobian(
+    model: &dyn KinematicModel,
+    prepared: Option<&PreparedModel<'_>>,
+    target: &Pose,
+    target_mat: &pose::Mat4,
+    q: &[f64; 6],
+    options: &IkOptions,
+    r: &[f64; 6],
+) -> Result<[[f64; 6]; 6], IkError> {
+    let h = 0.01;
+    let mut jac = [[0.0f64; 6]; 6];
+    for col in 0..6 {
+        let mut probe = *q;
+        probe[col] += h;
+        let r_probe = if let Some(prep) = prepared {
+            let tcp = prep.tcp(&probe)?;
+            let current = Pose::from_mat4(&tcp);
+            residual_from_pose(&current, target, target_mat, options.ori_weight_mm).r
+        } else {
+            residual(model, target, target_mat, &probe, options)?.0
+        };
+        for row in 0..6 {
+            jac[row][col] = (r_probe[row] - r[row]) / h;
+        }
+    }
+    Ok(jac)
+}
+
+fn analytic_jacobian(
+    rc: &pose::Mat4,
+    phi: [f64; 3],
+    linear_base: &[[f64; 3]; 6],
+    angular_base: &[[f64; 3]; 6],
+    ori_weight: f64,
+) -> [[f64; 6]; 6] {
+    const DEG_PER_RAD: f64 = std::f64::consts::PI / 180.0;
+    let theta2 = phi[0] * phi[0] + phi[1] * phi[1] + phi[2] * phi[2];
+    let theta = theta2.sqrt();
+    let c2 = if theta < 1e-4 {
+        1.0 / 12.0 + theta2 / 720.0
+    } else {
+        let half = 0.5 * theta;
+        let cot_half = half.cos() / half.sin();
+        1.0 / theta2 - cot_half / (2.0 * theta)
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let mut jac = [[0.0f64; 6]; 6];
+    for col in 0..6 {
+        let lin = linear_base[col];
+        jac[0][col] = lin[0] * DEG_PER_RAD;
+        jac[1][col] = lin[1] * DEG_PER_RAD;
+        jac[2][col] = lin[2] * DEG_PER_RAD;
+        let ang = angular_base[col];
+        let w_local = [
+            rc[0][0] * ang[0] + rc[1][0] * ang[1] + rc[2][0] * ang[2],
+            rc[0][1] * ang[0] + rc[1][1] * ang[1] + rc[2][1] * ang[2],
+            rc[0][2] * ang[0] + rc[1][2] * ang[1] + rc[2][2] * ang[2],
+        ];
+        let pxw = cross(phi, w_local);
+        let pxpxw = cross(phi, pxw);
+        let dlog = [
+            w_local[0] - 0.5 * pxw[0] + c2 * pxpxw[0],
+            w_local[1] - 0.5 * pxw[1] + c2 * pxpxw[1],
+            w_local[2] - 0.5 * pxw[2] + c2 * pxpxw[2],
+        ];
+        let scale = -ori_weight * DEG_PER_RAD;
+        jac[3][col] = scale * dlog[0];
+        jac[4][col] = scale * dlog[1];
+        jac[5][col] = scale * dlog[2];
+    }
+    jac
 }
 
 /// 确定性种子网格：零位 + 每根轴一圈 `seed_step_deg` 偏移，取前 `max_seeds` 个。
@@ -1056,5 +1264,189 @@ mod singular_tests {
             faces: Vec::new(),
         };
         assert!(e2.to_string().contains("ill-conditioned"), "{e2}");
+    }
+}
+
+#[cfg(test)]
+mod jac_verify_tests {
+    use super::*;
+    use crate::fk::{self, PreparedModel};
+    use crate::model::{Link, ParallelLink, PxyzRxyz, RobotModel};
+
+    fn link(name: &str, joint: i32, zero: PxyzRxyz) -> Link {
+        Link {
+            name: name.to_string(),
+            parent: None,
+            joint_axis_index: joint,
+            neg_direction: false,
+            pxyz_rxyz_index: if joint >= 0 { 5 } else { -1 },
+            to_zero: if zero.is_identity() {
+                vec![]
+            } else {
+                vec![zero]
+            },
+            pre_mul: vec![],
+            post_mul: vec![],
+            parallel_link: None,
+        }
+    }
+
+    fn synth(parallel: bool) -> RobotModel {
+        let at = |px: f64, pz: f64| PxyzRxyz {
+            px,
+            pz,
+            ..PxyzRxyz::default()
+        };
+        let mut links = vec![
+            link("LinkBase", -1, PxyzRxyz::default()),
+            link("Axis1", 0, PxyzRxyz::default()),
+            link("Axis2", 1, at(800.0, 0.0)),
+            link("Axis3", 2, at(800.0, 400.0)),
+            link("Axis4", 3, at(1200.0, 400.0)),
+            link(
+                "Axis5",
+                4,
+                PxyzRxyz {
+                    px: 1200.0,
+                    pz: 400.0,
+                    rx: 90.0,
+                    ..PxyzRxyz::default()
+                },
+            ),
+            link(
+                "Axis6",
+                5,
+                PxyzRxyz {
+                    px: 1200.0,
+                    pz: 400.0,
+                    rx: 90.0,
+                    rz: 90.0,
+                    ..PxyzRxyz::default()
+                },
+            ),
+        ];
+        if parallel {
+            links[3].parallel_link = Some(ParallelLink {
+                joint_axis_index: 1,
+                neg_direction: false,
+                offset_angle_deg: 0.0,
+            });
+        }
+        RobotModel {
+            name: "J".into(),
+            cad_file: "j.csb".into(),
+            parallel_crank: if parallel {
+                Some([1000.0, 0.0, 0.0])
+            } else {
+                None
+            },
+            links,
+            rods: vec![],
+        }
+    }
+
+    fn check_jac(model: &RobotModel) {
+        let q = [11.0, 22.0, -13.0, 31.0, -27.0, 19.0];
+        let target_q = [18.0, 9.0, 7.0, -15.0, 12.0, 33.0];
+        let target = fk::forward(model, &target_q).unwrap().tcp_pose();
+        let target_mat = target.to_mat4();
+        let prep = PreparedModel::new(model);
+        let (tcp, lin, ang) = prep.tcp_with_jacobian(&q).unwrap();
+        assert_eq!(tcp, fk::forward_tcp(model, &q).unwrap());
+        let current = Pose::from_mat4(&tcp);
+        let info = residual_from_pose(&current, &target, &target_mat, 500.0);
+        let analytic = analytic_jacobian(&current.to_mat4(), info.phi, &lin, &ang, 500.0);
+        let mut central = [[0.0f64; 6]; 6];
+        let h = 1e-5;
+        for col in 0..6 {
+            let mut qp = q;
+            qp[col] += h;
+            let mut qm = q;
+            qm[col] -= h;
+            let tp = prep.tcp(&qp).unwrap();
+            let tm = prep.tcp(&qm).unwrap();
+            let rp = residual_from_pose(&Pose::from_mat4(&tp), &target, &target_mat, 500.0).r;
+            let rm = residual_from_pose(&Pose::from_mat4(&tm), &target, &target_mat, 500.0).r;
+            for row in 0..6 {
+                central[row][col] = (rp[row] - rm[row]) / (2.0 * h);
+            }
+        }
+        for r in 0..6 {
+            for c in 0..6 {
+                let diff = (analytic[r][c] - central[r][c]).abs();
+                let cabs = central[r][c].abs();
+                if cabs >= 1.0 {
+                    assert!(
+                        diff / cabs < 1e-6,
+                        "r={r} c={c} central={} ana={}",
+                        central[r][c],
+                        analytic[r][c]
+                    );
+                } else {
+                    assert!(
+                        diff < 1e-5,
+                        "r={r} c={c} central={} ana={}",
+                        central[r][c],
+                        analytic[r][c]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_jacobian_matches_central_diff() {
+        check_jac(&synth(false));
+        check_jac(&synth(true));
+    }
+
+    #[test]
+    fn outer_radius_bound_contains_all_sampled_tcp() {
+        let m = synth(true);
+        let prep = PreparedModel::new(&m);
+        let bound = prep.outer_radius_mm();
+        assert!(bound.is_finite() && bound > 0.0);
+        let mut max_r = 0.0f64;
+        for i in 0..200u32 {
+            let q = [
+                (i as f64) * 17.0,
+                (i as f64) * 29.0,
+                (i as f64) * 37.0,
+                (i as f64) * 41.0,
+                (i as f64) * 43.0,
+                (i as f64) * 47.0,
+            ];
+            let t = fk::forward_tcp(&m, &q).unwrap();
+            let p = crate::pose::translation(&t);
+            let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            max_r = max_r.max(r);
+        }
+        assert!(max_r <= bound, "max_r={max_r} > bound={bound}");
+    }
+
+    #[test]
+    fn legacy_numeric_and_analytic_solve_agree_on_unique_synthetic_roots() {
+        let m = synth(false);
+        let target = fk::forward(&m, &[12.0, 8.0, -6.0, 4.0, 5.0, 9.0])
+            .unwrap()
+            .tcp_pose();
+        let a = solve(&m, &target, &IkOptions::default()).unwrap();
+        let legacy = IkOptions {
+            numeric_jacobian: true,
+            ..IkOptions::default()
+        };
+        let b = solve(&m, &target, &legacy).unwrap();
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            let d = (0..6)
+                .map(|i| {
+                    let z = (x.joints[i] - y.joints[i]).rem_euclid(360.0);
+                    let z = if z > 180.0 { 360.0 - z } else { z };
+                    z * z
+                })
+                .sum::<f64>()
+                .sqrt();
+            assert!(d < 1e-4, "root drift {d} deg");
+        }
     }
 }
