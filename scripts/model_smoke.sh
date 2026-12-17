@@ -13,7 +13,7 @@
 #
 # `--sim`（2026-12-10 加）再加「能仿真」半场，每机型多跑两条：
 #   ⑤ 无头 3D：`rgx-studio-selftest --def <库>/<m>-3d.def --fixtures <临时> --rgx <rgx>`
-#      必须 **12 PASS / 0 FAIL**（12 步跑完；NOTE 不算失败）；
+#      必须 **13 PASS / 0 FAIL**（13 步跑完；NOTE 不算失败）；
 #   ⑥ `.rrd` 回放导出：`rgx-replay <临时>.rrd tests/fixtures/golden_synth.json`
 #      退出码 0 且 `.rrd` 字节 > 0。
 #
@@ -41,7 +41,7 @@ usage() {
 用法: bash scripts/model_smoke.sh [--all] [--sim]
 
   --all   扫全部可解析机型（`rgx kin models` 里 -3d 的那些，慢）
-  --sim   加跑「能仿真」半场：每机型 rgx-studio-selftest 12 步（要 12 PASS / 0 FAIL）
+  --sim   加跑「能仿真」半场：每机型 rgx-studio-selftest 13 步（要 13 PASS / 0 FAIL）
           + rgx-replay 写 .rrd（要退出 0 且字节 > 0）。这是**无头口径**，不等于真显示器验过。
   -h, --help  本帮助
 
@@ -202,8 +202,8 @@ except Exception:
     st_out="$("$SELFTEST" --def "$def" --fixtures "$SIM_DIR" --rgx "$BIN" 2>&1)"
     st_rc=$?
     st_sum="$(grep -oE '[0-9]+ PASS / [0-9]+ FAIL' <<<"$st_out" | tail -1)"
-    if ((st_rc == 0)) && [[ "$st_sum" == "12 PASS / 0 FAIL" ]]; then
-      sim_col="9/9"
+    if ((st_rc == 0)) && [[ "$st_sum" == "13 PASS / 0 FAIL" ]]; then
+      sim_col="13/13"
     else
       sim_col="FAIL(${st_sum:-rc=$st_rc})"
       [[ "$verdict" == "PASS" ]] && verdict="FAIL(sim)"
@@ -233,12 +233,12 @@ echo
 echo "MODEL SMOKE: pass=$pass fail=$fail skip=$skip"
 [[ "$skip" -gt 0 ]] && echo "（SKIP = 非 6 轴机型 / 判据不适用，既不算 PASS 也不算 FAIL）"
 if ((SIM)); then
-  echo "（--sim：每机型另跑 rgx-studio-selftest 12 步 + rgx-replay 写 .rrd，判据见脚本头注释）"
+  echo "（--sim：每机型另跑 rgx-studio-selftest 13 步 + rgx-replay 写 .rrd，判据见脚本头注释）"
   echo "（无头口径：软光栅 + 无窗口业务链，不等于真显示器/真 Rerun Viewer 验过）"
 fi
 [[ "$fail" -eq 0 ]] || { echo "FAILED - 有常见机型连基本功能都不齐" >&2; exit 1; }
 if ((SIM)); then
-  echo "OK - 常见机型 FK/IK/可达/运动 四项齐全 + 无头 12/12 仿真链 + .rrd 导出（无头口径）"
+  echo "OK - 常见机型 FK/IK/可达/运动 四项齐全 + 无头 13/13 仿真链 + .rrd 导出（无头口径）"
 else
   echo "OK - 常见机型 FK/IK/可达/运动 四项齐全"
 fi

@@ -43,6 +43,7 @@ pub mod camera;
 pub mod compat;
 pub mod edit;
 pub mod health;
+pub mod ik_live;
 pub mod math;
 pub mod model;
 pub mod playback;
@@ -61,6 +62,9 @@ pub use edit::{
     validate_program_name,
 };
 pub use health::{HealthReport, HealthSection, HealthVerdict};
+pub use ik_live::{
+    CollisionState, LiveIkOptions, LiveIkReport, LiveIkVerdict, ObstacleModel, evaluate_live_ik,
+};
 pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};
 pub use playback::Playback;

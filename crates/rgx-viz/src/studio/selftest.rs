@@ -16,6 +16,7 @@
 //! | 10 程序名规范 | 下划线 / >12 字符 / 纯字母都被拦并建议 RGXDEMO01；实时检查与导出拦截同判据 |
 //! | 11 教学场景三态 | 正常搬运绿 PASS / 碰障碍红 FAIL / 越界黄 WARN+FAIL；INCOMPLETE 黄灯绝不冒充 PASS |
 //! | 12 渲染出图 | 软光栅 480×360：非背景像素 > 3000；首帧 vs 差异最大帧**图像不同**；写出 PPM |
+//! | 13 快 IK 实时反馈 | 可达 TCP 编辑绿 PASS + FK 残差 <0.1mm；球壳外 (5000,0,0) 红 FAIL；障碍碰撞红 FAIL；缺障碍模型黄 INCOMPLETE（`!is_pass()`）；TCP 编辑 → Undo 逐字段复原；Release 中位 ≤2.5ms / 球壳外 ≤1ms |
 //!
 //! 第 9 条是「窗口未在真显示器验证」的替代证据：把「能看见」降级成像素数与差异像素数
 //! 两个数字（口径边界见 [`super::raster`] 模块头）。
@@ -109,14 +110,14 @@ pub fn run(
                 None => (String::new(), 0, 0),
             };
             r.check(
-                "1/12 载入模型",
+                "1/13 载入模型",
                 joints == 6 && links > 0,
                 format!("name={name:?} links={links} joints={joints}"),
                 format!("机型不可用：links={links} joints={joints}"),
             );
         }
         Err(e) => {
-            r.fail("1/12 载入模型", e);
+            r.fail("1/13 载入模型", e);
             println!();
             println!("模型都载不进来，后面无从谈起。先确认 def 路径。");
             return 1;
@@ -133,7 +134,7 @@ pub fn run(
         (m.links.len(), tris, empty)
     };
     r.check(
-        "2/12 占位连杆几何",
+        "2/13 占位连杆几何",
         tris > 100 && empty.is_empty(),
         format!("{link_count} 节 / {tris} 个三角面（程序生成，非厂商 CAD）"),
         format!("三角形 {tris} / 无面节 {empty:?}"),
@@ -150,7 +151,7 @@ pub fn run(
         Ok((z, p)) => {
             let d = dist(z.tcp, p.tcp);
             r.check(
-                "3/12 真实 FK",
+                "3/13 真实 FK",
                 z.tcp.iter().chain(p.tcp.iter()).all(|v| v.is_finite()) && d > 50.0,
                 format!(
                     "零位 TCP=({:.3}, {:.3}, {:.3})；关节 {posed:?} 时 TCP=({:.3}, {:.3}, {:.3})；位移 {d:.2}mm",
@@ -160,12 +161,12 @@ pub fn run(
             );
             if !z.unmodeled.is_empty() {
                 r.note(
-                    "3/12 真实 FK",
+                    "3/13 真实 FK",
                     format!("FK 自己点名的未建模项：{:?}", z.unmodeled),
                 );
             }
         }
-        Err(e) => r.fail("3/12 真实 FK", e),
+        Err(e) => r.fail("3/13 真实 FK", e),
     }
 
     // ④ `.ls` 导入 → FK 轨迹回放（零外部子进程依赖：共享 rgx-fmt 解析器 + FK/IK）
@@ -245,19 +246,19 @@ pub fn run(
                 }
             }
             r.check(
-                "4/12 载入 .ls → FK 轨迹回放",
+                "4/13 载入 .ls → FK 轨迹回放",
                 ok,
                 format!("{how} ⇒ {moves} 段 / {pts} 采样 / {dur:.2}s{extra}"),
                 format!("采样不足或端点不符：{pts} 点 / {dur:.2}s（{how}）{bad}"),
             );
         }
-        Err(e) => r.fail("4/12 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
+        Err(e) => r.fail("4/13 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
     }
 
     // ⑤ 逐帧连杆世界变换（这条就是 Lead 点名要证的链）
     let frames: Vec<super::scene::Frame> = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("5/12 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
+            r.fail("5/13 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let n = 20usize;
@@ -276,7 +277,7 @@ pub fn run(
             ) {
                 Ok(f) => out.push(f),
                 Err(e) => {
-                    r.fail("5/12 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
+                    r.fail("5/13 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
                     out.clear();
                     break;
                 }
@@ -315,7 +316,7 @@ pub fn run(
         .unwrap_or(0);
     let wire = frames.first().map(|f| f.wire.len()).unwrap_or(0);
     r.check(
-        "5/12 逐帧连杆世界变换",
+        "5/13 逐帧连杆世界变换",
         frames.len() == 20 && moved >= 3 && wire > 0,
         format!(
             "{} 帧全部摆出；首帧 vs 差异最大帧（第 {best_idx} 帧，关节偏差 {:.3}°）：{moved}/{} 节世界原点位移 > 1mm；线框 {wire} 条边",
@@ -332,7 +333,7 @@ pub fn run(
     // ⑥ TCP 轨迹点（幽灵线）+ 同源校验
     let (trail, dev) = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("6/12 TCP 轨迹点", "没有轨迹");
+            r.fail("6/13 TCP 轨迹点", "没有轨迹");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let with_tcp = traj.points.iter().filter(|p| p.tcp.is_some()).count();
@@ -356,7 +357,7 @@ pub fn run(
     let (with_tcp, trail, total, dur) = trail;
     let same_source = dev < 0.01;
     r.check(
-        "6/12 TCP 轨迹点",
+        "6/13 TCP 轨迹点",
         with_tcp > 10 && trail.len() == with_tcp && same_source,
         format!(
             "幽灵线 {} 点（= 有 tcp 的采样数 {with_tcp}/{total}）；与本地 FK 最大偏差 {dev:.6}mm",
@@ -392,7 +393,7 @@ pub fn run(
     studio.step(1.0 / 60.0);
     let wrapped = studio.playback.t_s < t_after_play.max(dur);
     r.check(
-        "7/12 时间轴",
+        "7/13 时间轴",
         jmove > 1.0 && wrapped,
         format!(
             "播 1.0s 后最大关节变化 {jmove:.3}°（t={t_after_play:.3}s）；从 {:.3}s 越过末尾后回到 {:.3}s（循环生效）",
@@ -420,7 +421,7 @@ pub fn run(
             let _ = std::fs::remove_file(&out);
             let traj_moves = studio.traj.as_ref().map(|t| t.move_count).unwrap_or(0);
             r.check(
-                "8/12 点位表 + 导出",
+                "8/13 点位表 + 导出",
                 rows == traj_moves + 1 && moves_in_json == traj_moves && exported,
                 format!(
                     "{} 个点位（= 起始点 + {traj_moves} 段）；导出 moves.json {moves_in_json} 段；可回读 = {exported}",
@@ -433,7 +434,7 @@ pub fn run(
             Some(p.summary())
         }
         None => {
-            r.fail("8/12 点位表 + 导出", "点位表没建出来");
+            r.fail("8/13 点位表 + 导出", "点位表没建出来");
             None
         }
     };
@@ -443,7 +444,7 @@ pub fn run(
         } else {
             "找不到 rgx：moves.json 导出可用，`.ls` 导出要 `rgx emit`（界面会如实报错）"
         };
-        r.note("8/12 点位表 + 导出", msg);
+        r.note("8/13 点位表 + 导出", msg);
     }
 
     // ⑨ 点位编辑 Undo/Redo + 导出前 .ls diff（逻辑全在无头 Studio/PointTable）
@@ -490,7 +491,7 @@ pub fn run(
         } else {
             bad = "没有点位表（第 4/8 步失败）".to_string();
         }
-        r.check("9/12 编辑 Undo/Redo + .ls diff", ok, msg, bad);
+        r.check("9/13 编辑 Undo/Redo + .ls diff", ok, msg, bad);
     }
 
     // ⑩ 程序名规范：非法自动拦并建议 RGXDEMO01（实时检查与导出拦截同判据）
@@ -524,7 +525,7 @@ pub fn run(
         }
         ok = ok && blocked_ok && suggestion_ok;
         r.check(
-            "10/12 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
+            "10/13 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
             ok,
             format!(
                 "非法名三例全拦（{}）；导出拦截={blocked_ok}；建议名 RGXDEMO01 可一键采用={suggestion_ok}",
@@ -583,7 +584,7 @@ pub fn run(
             && super::HealthVerdict::Pass.is_pass();
         ok = ok && incomplete_ok;
         r.check(
-            "11/12 三套零依赖教学场景（红/黄/绿三态）",
+            "11/13 三套零依赖教学场景（红/黄/绿三态）",
             ok,
             format!(
                 "{}；INCOMPLETE 黄灯 != PASS（文案含不等于 PASS）={incomplete_ok}",
@@ -627,7 +628,7 @@ pub fn run(
                 let diff = i0.diff_count(&i1);
                 let written = std::fs::write(&shot_ppm, i1.to_ppm()).is_ok();
                 r.check(
-                    "12/12 渲染出图（软光栅 480×360）",
+                    "12/13 渲染出图（软光栅 480×360）",
                     n > 3000 && diff > 0 && written,
                     format!(
                         "首帧非背景像素 {n}（{:.1}%）；首帧 vs 第 {best_idx} 帧差异 {diff} 个像素；PPM → {}",
@@ -638,14 +639,204 @@ pub fn run(
                 );
             }
             (a, b) => r.fail(
-                "12/12 渲染出图（软光栅 480×360）",
+                "12/13 渲染出图（软光栅 480×360）",
                 format!("渲染失败：{:?}", a.err().or(b.err())),
             ),
         }
     } else {
         r.fail(
-            "12/12 渲染出图（软光栅 480×360）",
+            "12/13 渲染出图（软光栅 480×360）",
             "没有可用帧（第 5 步失败）",
+        );
+    }
+
+    // ⑬ 快 IK 实时反馈：#94 快核接入 Studio 的 TCP 拖动（红/黄/绿 + Undo）
+    {
+        let mut ts = Studio::new();
+        let mut details: Vec<String> = Vec::new();
+        let mut bads: Vec<String> = Vec::new();
+        let mut green_ok = false;
+        let mut undo_ok = false;
+        let mut incomplete_ok = false;
+        let mut hit_ok = false;
+        let mut far_ok = false;
+        let mut med_reach = f64::INFINITY;
+        let mut med_shell = f64::INFINITY;
+        let mut perf_gate_ok = false;
+
+        match ts.load_template(super::TeachingTemplateId::SafeHandling) {
+            Ok(_) => {
+                let _ = ts.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0);
+                let cur_joints = ts
+                    .points
+                    .as_ref()
+                    .and_then(|p| p.rows.get(1))
+                    .map(|r| r.joints);
+                let orig_row = ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned();
+                let target = cur_joints.and_then(|j| {
+                    let m = ts.model.as_ref()?;
+                    let near = [
+                        j[0] + 1.0,
+                        j[1] + 0.5,
+                        j[2] - 0.5,
+                        j[3] + 1.0,
+                        j[4] + 0.5,
+                        j[5] + 1.0,
+                    ];
+                    rgx_kin::fk::forward(&m.model, &near)
+                        .ok()
+                        .map(|c| c.tcp_pose())
+                });
+                if let (Some(cur), Some(orig), Some(tgt)) = (cur_joints, orig_row, target) {
+                    // ① 可达 TCP 编辑 → 绿 PASS 且 FK 回代残差 <0.1mm
+                    match ts.edit_point_tcp(1, tgt) {
+                        Ok(rep) => {
+                            let fk_res = rep.fk_pos_err_mm.unwrap_or(f64::INFINITY);
+                            let row_ok = match (
+                                ts.points.as_ref().and_then(|p| p.rows.get(1)),
+                                rep.joints,
+                            ) {
+                                (Some(row), Some(j)) => {
+                                    row.joints == j
+                                        && row.tcp == [tgt.x, tgt.y, tgt.z]
+                                        && row.tcp_wpr == [tgt.w, tgt.p, tgt.r]
+                                }
+                                _ => false,
+                            };
+                            green_ok = rep.verdict == super::LiveIkVerdict::Pass
+                                && rep.is_pass()
+                                && rep.verdict.label().starts_with("绿")
+                                && fk_res < 0.1
+                                && row_ok;
+                            details.push(format!(
+                                "可达编辑：{} FK残差 {:.4}mm 行更新={} ({})",
+                                rep.verdict.label(),
+                                fk_res,
+                                row_ok,
+                                green_ok
+                            ));
+                        }
+                        Err(e) => bads.push(format!("可达编辑失败：{e}")),
+                    }
+                    // ⑤ TCP 编辑 → undo_point_edit → 逐字段复原
+                    let restored = ts
+                        .undo_point_edit()
+                        .then(|| ts.points.as_ref().and_then(|p| p.rows.get(1)).cloned())
+                        .flatten();
+                    undo_ok = restored.as_ref() == Some(&orig);
+                    details.push(format!("TCP编辑→Undo逐字段复原：{}", undo_ok));
+
+                    // ④ 缺障碍模型 → 黄 INCOMPLETE 且 !is_pass()
+                    ts.clear_obstacle();
+                    match ts.edit_point_tcp(1, tgt) {
+                        Ok(rep) => {
+                            incomplete_ok = rep.verdict == super::LiveIkVerdict::Incomplete
+                                && !rep.is_pass()
+                                && rep.collision == super::CollisionState::MissingModel
+                                && rep.verdict.label().starts_with("黄")
+                                && rep.verdict.label().contains("INCOMPLETE");
+                            details.push(format!(
+                                "缺障碍模型：{} ({})",
+                                rep.verdict.label(),
+                                incomplete_ok
+                            ));
+                        }
+                        Err(e) => bads.push(format!("缺障碍模型检查失败：{e}")),
+                    }
+                    let _ = ts.undo_point_edit();
+
+                    // ③ 障碍碰撞点 → 红 FAIL
+                    let _ = ts.set_obstacle_box([tgt.x, tgt.y, tgt.z], 40.0);
+                    match ts.edit_point_tcp(1, tgt) {
+                        Ok(rep) => {
+                            hit_ok = rep.verdict == super::LiveIkVerdict::Fail
+                                && !rep.is_pass()
+                                && rep.collision == super::CollisionState::Hit;
+                            details.push(format!("障碍碰撞：{} ({})", rep.verdict.label(), hit_ok));
+                        }
+                        Err(e) => bads.push(format!("障碍碰撞检查失败：{e}")),
+                    }
+                    let _ = ts.undo_point_edit();
+
+                    // ② 球壳外远点 (5000,0,0) → 红 FAIL 且（Release）单次 ≤1ms
+                    let far = rgx_kin::pose::Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                    match ts.edit_point_tcp(1, far) {
+                        Ok(rep) => {
+                            far_ok = rep.verdict == super::LiveIkVerdict::Fail
+                                && rep.outside_shell
+                                && !rep.is_pass()
+                                && rep.joints.is_none();
+                            details.push(format!(
+                                "球壳外远点：{} 球壳外={} 单次 {:.3}ms ({})",
+                                rep.verdict.label(),
+                                rep.outside_shell,
+                                rep.elapsed_ms,
+                                far_ok
+                            ));
+                        }
+                        Err(e) => bads.push(format!("球壳外检查失败：{e}")),
+                    }
+                    let _ = ts.undo_point_edit();
+
+                    // 性能门（Release）：≥5 次中位；单帧可达调姿 ≤2.5ms、球壳外预拒 ≤1ms
+                    let _ = ts.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0);
+                    let mut reach_ms: Vec<f64> = (0..7)
+                        .filter_map(|_| ts.live_check_tcp_pose(tgt, cur).ok().map(|r| r.elapsed_ms))
+                        .collect();
+                    let mut shell_ms: Vec<f64> = (0..7)
+                        .filter_map(|_| ts.live_check_tcp_pose(far, cur).ok().map(|r| r.elapsed_ms))
+                        .collect();
+                    reach_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    shell_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    med_reach = reach_ms
+                        .get(reach_ms.len() / 2)
+                        .copied()
+                        .unwrap_or(f64::INFINITY);
+                    med_shell = shell_ms
+                        .get(shell_ms.len() / 2)
+                        .copied()
+                        .unwrap_or(f64::INFINITY);
+                    let perf_ok = cfg!(debug_assertions) || (med_reach <= 2.5 && med_shell <= 1.0);
+                    perf_gate_ok = perf_ok;
+                    details.push(format!(
+                        "性能中位：可达 {:.3}ms / 球壳外 {:.3}ms（门 {}）",
+                        med_reach, med_shell, perf_ok
+                    ));
+                    if !perf_ok {
+                        bads.push(format!(
+                            "性能门超限：可达 {:.3}ms (>2.5) 或球壳外 {:.3}ms (>1)",
+                            med_reach, med_shell
+                        ));
+                    }
+                } else {
+                    bads.push("教学场景没有可用点位/模型".to_string());
+                }
+            }
+            Err(e) => bads.push(format!("教学场景载入失败：{e}")),
+        }
+        let ok = green_ok
+            && undo_ok
+            && incomplete_ok
+            && hit_ok
+            && far_ok
+            && perf_gate_ok
+            && med_reach.is_finite()
+            && med_shell.is_finite();
+        r.check(
+            "13/13 快 IK 实时反馈（红/黄/绿 + Undo）",
+            ok,
+            format!(
+                "{}；可达中位 {:.3}ms；球壳外中位 {:.3}ms{}",
+                details.join("；"),
+                med_reach,
+                med_shell,
+                if cfg!(debug_assertions) {
+                    "（调试构建未强制性能门；Release 才断言 ≤2.5ms / ≤1ms）"
+                } else {
+                    ""
+                }
+            ),
+            format!("{} {}", details.join("；"), bads.join("；")),
         );
     }
 

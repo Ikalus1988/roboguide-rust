@@ -16,9 +16,10 @@ use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use egui::{LayerId, Ui, UiBuilder};
 use rgx_drive::golden::GoldenReport;
+use rgx_kin::pose::Pose;
 use rgx_viz::studio::{
-    HealthVerdict, OrbitCam, QuickModelEntry, Studio, TeachingTemplateId, TemplateVerdict,
-    library_dir, scan_library, validate_program_name,
+    HealthVerdict, LiveIkVerdict, OrbitCam, QuickModelEntry, Studio, TeachingTemplateId,
+    TemplateVerdict, library_dir, scan_library, validate_program_name,
 };
 
 #[derive(Resource)]
@@ -142,6 +143,14 @@ fn template_verdict_color(v: TemplateVerdict) -> egui::Color32 {
         TemplateVerdict::Pass => egui::Color32::from_rgb(90, 200, 120),
         TemplateVerdict::Warn => egui::Color32::from_rgb(230, 190, 70),
         TemplateVerdict::Fail => egui::Color32::from_rgb(230, 80, 80),
+    }
+}
+
+fn live_verdict_color(v: LiveIkVerdict) -> egui::Color32 {
+    match v {
+        LiveIkVerdict::Pass => egui::Color32::from_rgb(90, 200, 120),
+        LiveIkVerdict::Warn | LiveIkVerdict::Incomplete => egui::Color32::from_rgb(230, 190, 70),
+        LiveIkVerdict::Fail => egui::Color32::from_rgb(230, 80, 80),
     }
 }
 
@@ -1097,11 +1106,85 @@ fn ui_layout(
                     } else {
                         ui.label("（没有点位表：先载入轨迹）");
                     }
-                    if point_edit_changed
-                        && let Some(before) = before_edit
-                        && st.commit_point_edit(before)
-                    {
-                        // 已把改动前的完整快照压入撤销栈
+                    if point_edit_changed {
+                        if let Some(before) = before_edit
+                            && st.commit_point_edit(before)
+                        {
+                            // 已把改动前的完整快照压入撤销栈
+                        }
+                        st.live_ik = None;
+                    }
+
+                    // 薄壳 TCP 控件：X/Y/Z/W/P/R 拖动 → Studio 快 IK 实时反馈（红/黄/绿）
+                    if st.points.as_ref().is_some_and(|p| !p.rows.is_empty()) {
+                        ui.separator();
+                        ui.label("TCP 拖动（X/Y/Z/W/P/R，快 IK 实时反馈）：");
+                        ui.horizontal_wrapped(|ui| {
+                            match &st.obstacle {
+                                Some(ob) => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(90, 200, 120),
+                                        format!("障碍模型：{}（碰撞已查）", ob.label()),
+                                    );
+                                }
+                                None => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(230, 190, 70),
+                                        "障碍模型：缺（碰撞未查 ⇒ 黄 INCOMPLETE）",
+                                    );
+                                }
+                            }
+                            if ui.button("教学障碍盒（远处）").clicked() {
+                                let _ = st.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0);
+                            }
+                            if ui.button("清除障碍").clicked() {
+                                st.clear_obstacle();
+                            }
+                        });
+                        let row_count = st.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                        let idx = (*sel).min(row_count.saturating_sub(1));
+                        if let Some(row) = st.points.as_ref().and_then(|p| p.rows.get(idx)).cloned()
+                        {
+                            let mut comps = [
+                                row.tcp[0],
+                                row.tcp[1],
+                                row.tcp[2],
+                                row.tcp_wpr[0],
+                                row.tcp_wpr[1],
+                                row.tcp_wpr[2],
+                            ];
+                            let labels = ["X", "Y", "Z", "W", "P", "R"];
+                            let mut tcp_changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, label) in labels.iter().enumerate() {
+                                    ui.label(*label);
+                                    let speed = if i < 3 { 1.0 } else { 0.5 };
+                                    if ui
+                                        .add(egui::DragValue::new(&mut comps[i]).speed(speed))
+                                        .changed()
+                                    {
+                                        tcp_changed = true;
+                                    }
+                                }
+                            });
+                            if tcp_changed {
+                                let pose = Pose::new(
+                                    comps[0], comps[1], comps[2], comps[3], comps[4], comps[5],
+                                );
+                                if let Err(e) = st.edit_point_tcp(idx, pose) {
+                                    st.note(format!("TCP 编辑失败：{e}"));
+                                }
+                            }
+                        }
+                        if let Some(rep) = &st.live_ik {
+                            ui.colored_label(
+                                live_verdict_color(rep.verdict),
+                                format!("● {}", rep.summary_line()),
+                            );
+                            for note in &rep.notes {
+                                ui.label(format!("  · {note}"));
+                            }
+                        }
                     }
                     if let Some(c) = &st.ls_compat {
                         let color = if c.loadable {

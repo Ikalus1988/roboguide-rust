@@ -361,7 +361,7 @@ pub fn solve(
 
 /// Reach-only early-stop entry: stop scanning seeds once `stop_after` distinct
 /// solutions satisfy `accept` (plus options.limits). `stop_after == 0` = full scan.
-pub(crate) fn solve_early(
+pub fn solve_early(
     model: &dyn KinematicModel,
     target: &Pose,
     options: &IkOptions,
