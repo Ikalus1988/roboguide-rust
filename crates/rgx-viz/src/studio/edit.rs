@@ -38,6 +38,76 @@ pub struct PointRow {
     pub comment: String,
 }
 
+/// 程序名不合规时的建议回落名（与内置演示的归一结果一致）。
+pub const SUGGESTED_PROGRAM_NAME: &str = "RGXDEMO01";
+
+/// 程序名规范检查结果（实时提示与导出拦截共用同一份判据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramNameCheck {
+    pub valid: bool,
+    pub issues: Vec<String>,
+    /// 不合规时给用户的可直接采用的建议名；合规为 `None`。
+    pub suggestion: Option<String>,
+}
+
+impl ProgramNameCheck {
+    /// 一行人读提示（UI/错误都可用）。
+    pub fn message(&self) -> String {
+        if self.valid {
+            "程序名合规".to_string()
+        } else {
+            match &self.suggestion {
+                Some(s) => format!("程序名不合规：{}；建议改为 {s}", self.issues.join("；")),
+                None => format!("程序名不合规：{}", self.issues.join("；")),
+            }
+        }
+    }
+}
+
+/// FANUC `.ls` 程序名规范：ASCII 字母数字、1..=12 字符、不许下划线、必须含序号。
+///
+/// 与 `rgx-fmt::emit::check_program_name` 同一口径（本 crate 不引 `rgx-fmt` 的 UI 侧
+/// 也拿到同一判据；不截断、不修补，违规明确拦下并给建议名）。
+pub fn validate_program_name(name: &str) -> ProgramNameCheck {
+    let mut issues: Vec<String> = Vec::new();
+    if name.is_empty() {
+        issues.push("不能为空".to_string());
+    }
+    if !name.is_ascii() {
+        issues.push("只能 ASCII 字符".to_string());
+    }
+    if name.chars().count() > 12 {
+        issues.push("超过 12 字符".to_string());
+    }
+    if name.contains('_') {
+        issues.push("不许下划线（ktrans 报 Id expected.）".to_string());
+    }
+    if !name.is_empty() && !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        issues.push("只能用 ASCII 字母与数字".to_string());
+    }
+    if !name.is_empty() && name.is_ascii() && !name.chars().any(|c| c.is_ascii_digit()) {
+        issues.push("必须含序号（纯字母名会被 rgx emit ls 拒绝）".to_string());
+    }
+    let valid = issues.is_empty();
+    ProgramNameCheck {
+        valid,
+        issues,
+        suggestion: if valid {
+            None
+        } else {
+            Some(SUGGESTED_PROGRAM_NAME.to_string())
+        },
+    }
+}
+
+/// 一次可撤销的点位表状态（不含历史栈/基线本身，避免递归）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointTableSnapshot {
+    pub program_name: String,
+    pub rows: Vec<PointRow>,
+    pub dirty: bool,
+}
+
 /// 点位表。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointTable {
@@ -46,6 +116,10 @@ pub struct PointTable {
     pub notes: Vec<String>,
     /// 有人改过（UI 里提示「未导出」）。
     pub dirty: bool,
+    /// 载入时的基线（导出前 `.ls` diff 的比较对象；不随编辑/撤销改变）。
+    baseline: PointTableSnapshot,
+    undo_stack: Vec<PointTableSnapshot>,
+    redo_stack: Vec<PointTableSnapshot>,
 }
 
 impl PointTable {
@@ -103,12 +177,189 @@ impl PointTable {
         notes.push(
             "导出按关节段写（J from→to）；原程序的直线/圆弧语义不保留 —— 见模块注释".to_string(),
         );
-        Ok(PointTable {
+        let table = PointTable {
             program_name: program_name.to_string(),
             rows,
             notes,
             dirty: false,
-        })
+            baseline: PointTableSnapshot {
+                program_name: program_name.to_string(),
+                rows: Vec::new(),
+                dirty: false,
+            },
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+        let mut table = table;
+        table.baseline = table.snapshot();
+        Ok(table)
+    }
+
+    /// 当前可见状态快照（不含历史栈；程序名/行/脏标记全带）。
+    pub fn snapshot(&self) -> PointTableSnapshot {
+        PointTableSnapshot {
+            program_name: self.program_name.clone(),
+            rows: self.rows.clone(),
+            dirty: self.dirty,
+        }
+    }
+
+    fn restore(&mut self, snap: PointTableSnapshot) {
+        self.program_name = snap.program_name;
+        self.rows = snap.rows;
+        self.dirty = snap.dirty;
+    }
+
+    /// 可撤销步数。
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// 可重做步数。
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// 把 `before` 快照压入撤销栈并标记脏（若内容没变则不动返回 false）。
+    pub fn record_edit(&mut self, before: PointTableSnapshot) -> bool {
+        if before.rows == self.rows && before.program_name == self.program_name {
+            return false;
+        }
+        self.undo_stack.push(before);
+        if self.undo_stack.len() > 100 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.dirty = true;
+        true
+    }
+
+    /// 设某个点位的关节角（可撤销；越界索引报错）。
+    pub fn set_row_joints(&mut self, index: usize, joints: [f64; 6]) -> Result<bool, String> {
+        if index >= self.rows.len() {
+            return Err(format!(
+                "没有第 {index} 个点位（共 {} 行）",
+                self.rows.len()
+            ));
+        }
+        if self.rows[index].joints == joints {
+            return Ok(false);
+        }
+        let before = self.snapshot();
+        self.rows[index].joints = joints;
+        self.record_edit(before);
+        Ok(true)
+    }
+
+    /// 设程序名（可撤销；不合规不在这里拦截，导出前统一拦并提示）。
+    pub fn set_program_name(&mut self, name: impl Into<String>) -> bool {
+        let name = name.into();
+        if self.program_name == name {
+            return false;
+        }
+        let before = self.snapshot();
+        self.program_name = name;
+        self.record_edit(before)
+    }
+
+    /// 采用建议名 `RGXDEMO01`（可撤销）。
+    pub fn apply_suggested_name(&mut self) -> bool {
+        self.set_program_name(SUGGESTED_PROGRAM_NAME)
+    }
+
+    /// 撤销一步；无历史返回 false。
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.restore(prev);
+        true
+    }
+
+    /// 重做一步；无重做历史返回 false。
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.restore(next);
+        true
+    }
+
+    /// 导出前 `.ls` diff（相对载入基线）的逐行表示：
+    /// `-` 旧值 / `+` 新值；无变化返回空表。比较全部点位字段与程序名。
+    pub fn export_diff_lines(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if self.baseline.program_name != self.program_name {
+            out.push(format!("- /PROG {}", self.baseline.program_name));
+            out.push(format!("+ /PROG {}", self.program_name));
+        }
+        let n = self.baseline.rows.len().max(self.rows.len());
+        for i in 0..n {
+            match (self.baseline.rows.get(i), self.rows.get(i)) {
+                (Some(old), None) => out.push(format!("- {} （点位被删除）", old.name)),
+                (None, Some(new)) => out.push(format!(
+                    "+ {} （新增点位 J={}）",
+                    new.name,
+                    fmt_joints(&new.joints)
+                )),
+                (Some(old), Some(new)) => {
+                    if old == new {
+                        continue;
+                    }
+                    if old.name != new.name {
+                        out.push(format!("- 点位名 {}", old.name));
+                        out.push(format!("+ 点位名 {}", new.name));
+                    }
+                    if old.joints != new.joints {
+                        out.push(format!("- {} J={}", old.name, fmt_joints(&old.joints)));
+                        out.push(format!("+ {} J={}", new.name, fmt_joints(&new.joints)));
+                    }
+                    if old.comment != new.comment {
+                        out.push(format!("- {} 备注={}", old.name, old.comment));
+                        out.push(format!("+ {} 备注={}", new.name, new.comment));
+                    }
+                    if old.t_s != new.t_s {
+                        out.push(format!("- {} t_s={:.3}", old.name, old.t_s));
+                        out.push(format!("+ {} t_s={:.3}", new.name, new.t_s));
+                    }
+                    if old.tcp != new.tcp {
+                        out.push(format!("- {} TCP={:?}", old.name, old.tcp));
+                        out.push(format!("+ {} TCP={:?}", new.name, new.tcp));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        out
+    }
+
+    /// 导出前 `.ls` diff 文本（UI 弹窗直接显示）。
+    pub fn export_diff_text(&self) -> String {
+        let lines = self.export_diff_lines();
+        if lines.is_empty() {
+            "（相对载入基线无变化）".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    /// 导出前校验程序名；不合规给出具体原因与建议名（RGXDEMO01）。
+    pub fn ensure_valid_program_name(&self) -> Result<(), String> {
+        let check = validate_program_name(&self.program_name);
+        if check.valid {
+            Ok(())
+        } else {
+            Err(format!(
+                "程序名 {:?} 不合规：{}；建议改为 {}",
+                self.program_name,
+                check.issues.join("；"),
+                SUGGESTED_PROGRAM_NAME
+            ))
+        }
     }
 
     /// 点位 → `moves.json` 的 JSON（`rgx emit ls` / `rgx kin traj` 都吃这个格式）。
@@ -143,6 +394,7 @@ impl PointTable {
 
     /// 写 `moves.json` 到指定路径。
     pub fn export_moves(&self, path: &Path, seconds_per_hop: f64) -> Result<(), String> {
+        self.ensure_valid_program_name()?;
         if self.rows.len() < 2 {
             return Err("点位少于 2 个：一个运动段都构不出来".to_string());
         }
@@ -163,9 +415,7 @@ impl PointTable {
         out: &Path,
         seconds_per_hop: f64,
     ) -> Result<String, String> {
-        if self.program_name.trim().is_empty() {
-            return Err("程序名不能为空（FANUC 要求文件名=程序名）".to_string());
-        }
+        self.ensure_valid_program_name()?;
         let tmp = temp_moves_path(&self.program_name);
         self.export_moves(&tmp, seconds_per_hop)?;
         let bin = rgx_path(rgx_bin);
@@ -218,6 +468,13 @@ impl PointTable {
             }
         )
     }
+}
+
+fn fmt_joints(j: &[f64; 6]) -> String {
+    format!(
+        "[{:.3}, {:.3}, {:.3}, {:.3}, {:.3}, {:.3}]",
+        j[0], j[1], j[2], j[3], j[4], j[5]
+    )
 }
 
 fn temp_moves_path(program: &str) -> PathBuf {
@@ -304,5 +561,134 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text).expect("必须是合法 JSON");
         assert!(v.get("moves").is_some());
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn edit_undo_redo_restores_every_field_exactly() {
+        let mut t = table();
+        let before = t.snapshot();
+        let original_rows = t.rows.clone();
+        let original_name = t.program_name.clone();
+        let original_dirty = t.dirty;
+
+        assert!(
+            t.set_row_joints(1, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
+                .unwrap()
+        );
+        assert!(t.set_program_name("RGXNEW01"));
+        let edited = t.snapshot();
+        assert_eq!(t.undo_depth(), 2);
+        assert!(t.dirty);
+
+        assert!(t.undo(), "undo program name");
+        assert_eq!(t.program_name, original_name);
+        assert_eq!(t.rows[1].joints, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        assert!(t.undo(), "undo joints");
+        assert_eq!(t.program_name, original_name);
+        assert_eq!(
+            t.rows, original_rows,
+            "undo must restore every PointRow field"
+        );
+        assert_eq!(t.dirty, original_dirty);
+        assert!(!t.undo(), "no more undo");
+        assert_eq!(
+            t.export_diff_lines(),
+            Vec::<String>::new(),
+            "back to baseline: no diff"
+        );
+
+        assert!(t.redo(), "redo joints");
+        assert!(t.redo(), "redo program name");
+        assert_eq!(t.program_name, edited.program_name);
+        assert_eq!(
+            t.rows, edited.rows,
+            "redo must restore every PointRow field"
+        );
+        assert_eq!(t.dirty, edited.dirty);
+        assert!(!t.redo(), "no more redo");
+        // 逐字段核对（含只读 tcp/comment/name/move_index/t_s）
+        assert_eq!(t.rows.len(), original_rows.len());
+        for (cur, old) in t.rows.iter().zip(original_rows.iter()) {
+            assert_eq!(cur.name, old.name);
+            assert_eq!(cur.move_index, old.move_index);
+            assert_eq!(cur.t_s, old.t_s);
+            assert_eq!(cur.tcp, old.tcp);
+            assert_eq!(cur.comment, old.comment);
+            if cur.name == "M0" {
+                assert_eq!(cur.joints, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+            } else {
+                assert_eq!(cur.joints, old.joints);
+            }
+        }
+        assert_eq!(t.snapshot(), edited);
+        // 基线快照不被撤销污染
+        let _ = before;
+    }
+
+    #[test]
+    fn export_diff_shows_old_and_new_before_ls_export() {
+        let mut t = table();
+        assert!(t.export_diff_lines().is_empty());
+        assert!(t.export_diff_text().contains("无变化"));
+        assert!(
+            t.set_row_joints(1, [11.0, 22.0, 33.0, 44.0, 55.0, 66.0])
+                .unwrap()
+        );
+        assert!(t.set_program_name("RGXNEW02"));
+        let lines = t.export_diff_lines();
+        let text = lines.join("\n");
+        assert!(text.contains("- /PROG RGXDEMO01"), "{text}");
+        assert!(text.contains("+ /PROG RGXNEW02"), "{text}");
+        assert!(
+            text.contains("- M0 J=[35.000, 18.000, -20.000, 0.000, 42.000, 0.000]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("+ M0 J=[11.000, 22.000, 33.000, 44.000, 55.000, 66.000]"),
+            "{text}"
+        );
+        assert!(t.undo());
+        assert!(t.undo());
+        assert!(t.export_diff_lines().is_empty());
+    }
+
+    #[test]
+    fn invalid_program_names_are_blocked_and_suggest_rgxdemo01() {
+        let cases = [
+            ("BAD_NAME", "下划线"),
+            ("ABCDEFGHIJKLM1", "超过 12"),
+            ("RGXDEMO", "必须含序号"),
+        ];
+        for (bad, _why) in cases {
+            let chk = validate_program_name(bad);
+            assert!(!chk.valid, "{bad:?} must be invalid: {chk:?}");
+            assert_eq!(chk.suggestion.as_deref(), Some("RGXDEMO01"), "{bad:?}");
+            assert!(chk.message().contains("RGXDEMO01"), "{}", chk.message());
+        }
+        let ok = validate_program_name("RGXDEMO01");
+        assert!(ok.valid && ok.suggestion.is_none() && ok.message().contains("合规"));
+
+        let mut t = table();
+        t.program_name = "BAD_NAME".to_string();
+        let out = std::env::temp_dir().join("rgx-studio-invalid-name.moves.json");
+        let _ = std::fs::remove_file(&out);
+        let err = t
+            .export_moves(&out, 1.0)
+            .expect_err("invalid name must be blocked");
+        assert!(err.contains("RGXDEMO01") && err.contains("下划线"), "{err}");
+        assert!(!out.exists(), "blocked export must not write a file");
+        let err_ls = t
+            .export_ls_via_cli(
+                Some(Path::new("/nonexistent/rgx")),
+                Path::new("/tmp/x.ls"),
+                1.0,
+            )
+            .expect_err("invalid name must be blocked before spawning rgx");
+        assert!(err_ls.contains("RGXDEMO01"), "{err_ls}");
+        assert!(t.apply_suggested_name());
+        assert_eq!(t.program_name, "RGXDEMO01");
+        assert!(validate_program_name(&t.program_name).valid);
+        assert!(t.undo());
+        assert_eq!(t.program_name, "BAD_NAME");
     }
 }

@@ -17,7 +17,8 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use egui::{LayerId, Ui, UiBuilder};
 use rgx_drive::golden::GoldenReport;
 use rgx_viz::studio::{
-    HealthVerdict, OrbitCam, QuickModelEntry, Studio, library_dir, scan_library,
+    HealthVerdict, OrbitCam, QuickModelEntry, Studio, TeachingTemplateId, TemplateVerdict,
+    library_dir, scan_library, validate_program_name,
 };
 
 #[derive(Resource)]
@@ -133,6 +134,14 @@ fn verdict_color(v: HealthVerdict) -> egui::Color32 {
         HealthVerdict::Pass => egui::Color32::from_rgb(90, 200, 120),
         HealthVerdict::Incomplete => egui::Color32::from_rgb(230, 190, 70),
         HealthVerdict::Fail | HealthVerdict::Error => egui::Color32::from_rgb(230, 80, 80),
+    }
+}
+
+fn template_verdict_color(v: TemplateVerdict) -> egui::Color32 {
+    match v {
+        TemplateVerdict::Pass => egui::Color32::from_rgb(90, 200, 120),
+        TemplateVerdict::Warn => egui::Color32::from_rgb(230, 190, 70),
+        TemplateVerdict::Fail => egui::Color32::from_rgb(230, 80, 80),
     }
 }
 
@@ -669,6 +678,38 @@ fn ui_layout(
                 .id_salt("studio_panel_scroll")
                 .show(ui, |ui| {
                     ui.heading("机器人 / 程序");
+                    ui.label("教学场景（零依赖：内置合成模型 / 轨迹 / 障碍 / 限位）：");
+                    let mut load_tpl: Option<TeachingTemplateId> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for id in TeachingTemplateId::ALL {
+                            if ui
+                                .button(id.title())
+                                .on_hover_text(format!("{} · {}", id.summary(), id.description()))
+                                .clicked()
+                            {
+                                load_tpl = Some(id);
+                            }
+                        }
+                    });
+                    if let Some(id) = load_tpl
+                        && let Err(e) = st.load_template(id)
+                    {
+                        st.note(format!("教学场景载入失败：{e}"));
+                    }
+                    if let Some(rep) = &st.template_report {
+                        ui.colored_label(
+                            template_verdict_color(rep.verdict),
+                            format!("● {}", rep.verdict.label()),
+                        );
+                        ui.label(format!("{}：{}", rep.title, rep.id.summary()));
+                        for check in &rep.checks {
+                            ui.colored_label(
+                                health_section_color(check.status),
+                                format!("{}：{} — {}", check.name, check.status, check.detail),
+                            );
+                        }
+                    }
+                    ui.separator();
                     ui.label("常用机型（自动扫描本地 Robot Library）：");
                     let mut load_def: Option<std::path::PathBuf> = None;
                     ui.horizontal_wrapped(|ui| {
@@ -937,63 +978,130 @@ fn ui_layout(
 
                     ui.separator();
                     ui.label("点位表（每段的目标点）：");
-                    match st.points.as_mut() {
-                        Some(p) => {
-                            ui.label(p.summary());
-                            egui::ScrollArea::vertical()
-                                .id_salt("studio_points")
-                                .max_height(140.0)
-                                .show(ui, |ui| {
-                                    for (i, row) in p.rows.iter().enumerate() {
-                                        let line = format!(
-                                            "{} · t={:.2}s · J1={:.1}°",
-                                            row.name, row.t_s, row.joints[0]
-                                        );
-                                        if ui.selectable_label(*sel == i, line).clicked() {
-                                            *sel = i;
-                                        }
-                                    }
-                                });
-                            if *sel < p.rows.len() {
-                                let mut j = p.rows[*sel].joints;
-                                let mut changed = false;
-                                for (k, v) in j.iter_mut().enumerate() {
-                                    let s = egui::Slider::new(v, -180.0..=180.0)
-                                        .text(format!("J{}", k + 1));
-                                    if ui.add(s).changed() {
-                                        changed = true;
-                                    }
-                                }
-                                if changed {
-                                    p.rows[*sel].joints = j;
-                                    p.dirty = true;
-                                }
+                    let before_edit = st.point_snapshot();
+                    let mut point_edit_changed = false;
+                    if let Some(p) = st.points.as_mut() {
+                        ui.horizontal(|ui| {
+                            let can_undo = p.undo_depth() > 0;
+                            let can_redo = p.redo_depth() > 0;
+                            if ui
+                                .add_enabled(can_undo, egui::Button::new("撤销 Ctrl+Z"))
+                                .clicked()
+                            {
+                                p.undo();
+                                *sel = (*sel).min(p.rows.len().saturating_sub(1));
                             }
-                            ui.horizontal(|ui| {
-                                if ui.button("在 3D 预览该点位").clicked() && *sel < p.rows.len()
-                                {
-                                    st.joints = p.rows[*sel].joints.to_vec();
-                                    st.follow_traj = false;
-                                }
-                                if ui.button("导出 moves.json").clicked() {
-                                    let out = default_export_path(&p.program_name, "moves.json");
-                                    export_dialog.open = true;
-                                    export_dialog.is_ls = false;
-                                    export_dialog.path = out.display().to_string();
-                                    export_dialog.error = None;
+                            if ui
+                                .add_enabled(can_redo, egui::Button::new("重做 Ctrl+Y"))
+                                .clicked()
+                            {
+                                p.redo();
+                                *sel = (*sel).min(p.rows.len().saturating_sub(1));
+                            }
+                        });
+                        ui.label(p.summary());
+                        ui.label("程序名（FANUC：ASCII 字母数字、≤12、不含下划线、必须含数字）：");
+                        {
+                            let old_name = p.program_name.clone();
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut p.program_name)
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed()
+                                && p.program_name != old_name
+                            {
+                                point_edit_changed = true;
+                            }
+                        }
+                        let name_check = validate_program_name(&p.program_name);
+                        if name_check.valid {
+                            ui.colored_label(egui::Color32::from_rgb(90, 200, 120), "程序名合规");
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(230, 190, 70),
+                                name_check.message(),
+                            );
+                            if let Some(suggest) = &name_check.suggestion
+                                && ui.button(format!("采用建议名 {suggest}")).clicked()
+                            {
+                                p.program_name = suggest.clone();
+                                point_edit_changed = true;
+                            }
+                            if p.dirty && !name_check.valid {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(230, 80, 80),
+                                    "程序名不合规：导出已被拦（格式提示见上）",
+                                );
+                            }
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("studio_points")
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                for (i, row) in p.rows.iter().enumerate() {
+                                    let line = format!(
+                                        "{} · t={:.2}s · J1={:.1}°",
+                                        row.name, row.t_s, row.joints[0]
+                                    );
+                                    if ui.selectable_label(*sel == i, line).clicked() {
+                                        *sel = i;
+                                    }
                                 }
                             });
-                            if ui.button("导出 .ls（rgx emit）").clicked() {
-                                let out = default_export_path(&p.program_name, "ls");
+                        if *sel < p.rows.len() {
+                            let before_j = p.rows[*sel].joints;
+                            let mut j = before_j;
+                            let mut changed = false;
+                            for (k, v) in j.iter_mut().enumerate() {
+                                let s = egui::Slider::new(v, -180.0..=180.0)
+                                    .text(format!("J{}", k + 1));
+                                if ui.add(s).changed() {
+                                    changed = true;
+                                }
+                            }
+                            if changed && j != before_j {
+                                p.rows[*sel].joints = j;
+                                p.dirty = true;
+                                point_edit_changed = true;
+                            }
+                        }
+                        let name_ok = validate_program_name(&p.program_name).valid;
+                        ui.horizontal(|ui| {
+                            if ui.button("在 3D 预览该点位").clicked() && *sel < p.rows.len()
+                            {
+                                st.joints = p.rows[*sel].joints.to_vec();
+                                st.follow_traj = false;
+                            }
+                            if ui
+                                .add_enabled(name_ok, egui::Button::new("导出 moves.json"))
+                                .clicked()
+                            {
+                                let out = default_export_path(&p.program_name, "moves.json");
                                 export_dialog.open = true;
-                                export_dialog.is_ls = true;
+                                export_dialog.is_ls = false;
                                 export_dialog.path = out.display().to_string();
                                 export_dialog.error = None;
                             }
+                        });
+                        if ui
+                            .add_enabled(name_ok, egui::Button::new("导出 .ls（rgx emit）"))
+                            .clicked()
+                        {
+                            let out = default_export_path(&p.program_name, "ls");
+                            export_dialog.open = true;
+                            export_dialog.is_ls = true;
+                            export_dialog.path = out.display().to_string();
+                            export_dialog.error = None;
                         }
-                        None => {
-                            ui.label("（没有点位表：先载入轨迹）");
-                        }
+                    } else {
+                        ui.label("（没有点位表：先载入轨迹）");
+                    }
+                    if point_edit_changed
+                        && let Some(before) = before_edit
+                        && st.commit_point_edit(before)
+                    {
+                        // 已把改动前的完整快照压入撤销栈
                     }
                     if let Some(c) = &st.ls_compat {
                         let color = if c.loadable {
@@ -1084,6 +1192,37 @@ fn ui_layout(
                         "提示：FANUC 要求 /PROG 名 = 文件名，.ls 文件名须为 {ls_name}.ls"
                     ));
                 }
+                if export_dialog.is_ls {
+                    ui.separator();
+                    ui.label("导出前 .ls diff（相对载入基线）：");
+                    if let Some(p) = st.points.as_ref() {
+                        let lines = p.export_diff_lines();
+                        if lines.is_empty() {
+                            ui.small("（相对载入基线无变化）");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("ls_export_diff")
+                                .max_height(130.0)
+                                .show(ui, |ui| {
+                                    for line in &lines {
+                                        let color = if line.starts_with('+') {
+                                            egui::Color32::from_rgb(90, 200, 120)
+                                        } else if line.starts_with('-') {
+                                            egui::Color32::from_rgb(230, 80, 80)
+                                        } else {
+                                            egui::Color32::from_rgb(200, 200, 200)
+                                        };
+                                        ui.colored_label(
+                                            color,
+                                            egui::RichText::new(line).monospace(),
+                                        );
+                                    }
+                                });
+                        }
+                    } else {
+                        ui.small("没有点位表");
+                    }
+                }
                 if let Some(err) = &export_dialog.error {
                     ui.colored_label(egui::Color32::from_rgb(220, 80, 80), err);
                 }
@@ -1161,6 +1300,23 @@ fn ui_layout(
             }
         });
     });
+
+    // 点位编辑撤销/重做快捷键：Ctrl+Z 撤销；Ctrl+Y 或 Ctrl+Shift+Z 重做。
+    let (undo_key, redo_key) = ctx.input(|i| {
+        let cmd = i.modifiers.command;
+        let z = i.key_pressed(egui::Key::Z);
+        let y = i.key_pressed(egui::Key::Y);
+        (
+            cmd && z && !i.modifiers.shift,
+            cmd && (y || (z && i.modifiers.shift)),
+        )
+    });
+    if undo_key && st.undo_point_edit() {
+        st.note("点位编辑：撤销（Ctrl+Z）");
+    }
+    if redo_key && st.redo_point_edit() {
+        st.note("点位编辑：重做");
+    }
 
     // PageUp/PageDown = 切报告（不受备注焦点影响；点击树节点同效，供快操与自动化共用）
     let nav = ctx.input(|i| {

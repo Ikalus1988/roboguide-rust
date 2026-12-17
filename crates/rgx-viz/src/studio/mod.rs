@@ -50,12 +50,16 @@ pub mod presets;
 pub mod raster;
 pub mod scene;
 pub mod selftest;
+pub mod template;
 pub mod traj;
 
 pub use app::Studio;
 pub use camera::{Camera, OrbitCam};
 pub use compat::LsCompatReport;
-pub use edit::{PointRow, PointTable};
+pub use edit::{
+    PointRow, PointTable, PointTableSnapshot, ProgramNameCheck, SUGGESTED_PROGRAM_NAME,
+    validate_program_name,
+};
 pub use health::{HealthReport, HealthSection, HealthVerdict};
 pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};
@@ -63,4 +67,5 @@ pub use playback::Playback;
 pub use presets::{QUICK_MODELS, QuickModel, QuickModelEntry, library_dir, scan_library};
 pub use raster::Image;
 pub use scene::{Frame, frame_of};
+pub use template::{TeachingTemplateId, TemplateCheck, TemplateReport, TemplateVerdict};
 pub use traj::Traj;

@@ -36,13 +36,20 @@ impl HealthVerdict {
     }
 
     /// 红/黄/绿 + 英文状态（颜色同时在 UI 里以 colored_label 呈现）。
+    ///
+    /// **黄灯不是绿灯**：`INCOMPLETE` 只是「没查全」，文案必须明说不等于 PASS。
     pub fn label(self) -> &'static str {
         match self {
             Self::Pass => "绿 · PASS",
-            Self::Incomplete => "黄 · INCOMPLETE（缺输入项未查）",
+            Self::Incomplete => "黄 · INCOMPLETE（缺输入项未查，不等于 PASS）",
             Self::Fail => "红 · FAIL",
             Self::Error => "红 · 体检未完成",
         }
+    }
+
+    /// 只有真正的 PASS 才算通过；`INCOMPLETE`（黄灯）绝不冒充 PASS。
+    pub fn is_pass(self) -> bool {
+        matches!(self, Self::Pass)
     }
 }
 
@@ -256,5 +263,19 @@ mod tests {
         assert_eq!(rep.verdict, HealthVerdict::Error);
         assert!(rep.verdict.label().starts_with("红"));
         assert_eq!(rep.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn incomplete_is_yellow_and_never_counts_as_pass() {
+        let v = HealthVerdict::from_raw("INCOMPLETE").expect("known raw");
+        assert_eq!(v, HealthVerdict::Incomplete);
+        assert!(!v.is_pass(), "INCOMPLETE 是黄灯，绝不等于 PASS");
+        let label = v.label();
+        assert!(label.starts_with("黄"), "{label}");
+        assert!(label.contains("INCOMPLETE"), "{label}");
+        assert!(label.contains("不等于 PASS"), "黄灯文案必须明说：{label}");
+        assert!(HealthVerdict::Pass.is_pass());
+        assert!(!HealthVerdict::Fail.is_pass());
+        assert!(!HealthVerdict::Error.is_pass());
     }
 }
