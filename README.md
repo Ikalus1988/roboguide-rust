@@ -7,6 +7,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 不与 FANUC 争 cycle time 权威性：节拍输出一律标注估算口径与误差带。
 
 - 启动：2026-11-17（P0）
+- 版本状态：`v0.2.0` 为最近已发布包（`rgx-v0.2.0-win-x64.zip`）；当前 `main` 为 **v0.2.1 候选**（`Cargo.toml = 0.2.1`，尚未发 Release/tag），候选新增见「Windows 桌面版」。
 - 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
 - 需求真源与变更历史（要什么）：[docs/requirements.md](docs/requirements.md)
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
@@ -16,7 +17,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 - 本体自碰撞口径：[docs/self-collision.md](docs/self-collision.md)
 - 可达性检查：[docs/reach.md](docs/reach.md)
 - 构型串（Config）口径：[docs/config.md](docs/config.md)
-- 使用与接入（人话版：双击批扫 / `emit ls` / `.rrd` 回放 / MCP 接入）：[docs/mcp-guide.md](docs/mcp-guide.md)
+- 使用与接入（人话版：双击批扫 / `emit ls` / 工作台 `rgx-gui` / `.rrd` 回放 / MCP 接入）：[docs/mcp-guide.md](docs/mcp-guide.md)
 
 ## 仓库结构
 
@@ -26,7 +27,7 @@ crates/
   rgx-kin/    运动学内核：DH 参数库 / FK / IK / 插补 / 节拍估算        (P3 渐进替换)
   rgx-geom/   几何与碰撞：连杆网格 / BVH / 接触+穷举双模式            (P2)
   rgx-drive/  golden schema + 差分（控制器通信**冻结**，走 roboguide-mcp） (P1)
-  rgx-viz/    可视化：wgpu 视口 / 轨迹幽灵线 / 碰撞高亮               (P2)
+  rgx-viz/    可视化与工作台：rgx-gui（Bevy+egui）/ Studio 无头业务层 / rerun 回放 (P2)
   rgx-cli/    命令行入口：门禁复跑 / 差分对拍 / 工具链                (P0 起)
 docs/         计划、验收判据、边界协议、运动学模型口径（kin-model.md）
 ```
@@ -41,7 +42,8 @@ docs/         计划、验收判据、边界协议、运动学模型口径（kin
 | FK/IK/可达/限位/碰撞/差分 | ✅（未对拍机型自带 `calibrated=false`）| — |
 | 生成 `.ls`（`rgx emit ls`） | ✅ 可编译+可注册+可离线校验 | — |
 | 程序体检一页结论（`rgx check`） | ✅ 三态 PASS/FAIL/INCOMPLETE | — |
-| `.rrd` 回放（Rerun Viewer） | ✅（当前仅 golden 报告、关节空间伪 3D） | — |
+| `.rrd` 回放（Rerun Viewer） | ✅（golden 报告；`rgx-replay` 写真实 TCP 轨迹 `tcp_space`/`tcp_cursor` + `joint_space` 对照） | — |
+| 桌面 3D 工作台 `rgx-gui`（Studio） | ✅（`--features workbench`；占位线框 3D：教学场景 / `.ls` 直读回放 / 点位 Undo+导出前 diff / TCP 拖动快 IK 红黄绿反馈） | — |
 | 建工位/灌程序/起停/读状态/TP/DI 信号/录屏 | ❌ 不进离线包 | ✅ |
 
 > **交付顶格不是「能跑」**：ASCII 装载器注册的程序跑到 `END` 即 `ABORTED`（实测），只有原生 `.TP` 能跑运动。
@@ -72,9 +74,11 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 公网/无 ktrans 用 `-NoKtrans`）；Unix/WSL 用 `bash scripts/package-release.sh`
 （产物集合差异是**已知未对齐**，见发包流程）。
 
-## Windows 桌面版（v0.2.0）
+## Windows 桌面版
 
-解压 `rgx-v0.2.0-win-x64.zip` 后双击 **`rgx-gui.exe`**（与 `rgx.exe` 同目录即可）：
+### 已发布 v0.2.0（`rgx-v0.2.0-win-x64.zip`）
+
+解压后双击 **`rgx-gui.exe`**（与 `rgx.exe` 同目录即可）：
 
 - 常用四机型 **210F / 280 / 360 / 400L** 快捷选机（自动扫本机 `Robot Library`）；
 - 载入 `.def` / `.ls` / moves.json 或内置演示，占位线框 3D 播放；
@@ -82,9 +86,22 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 - 一键体检（调 `rgx check` 同源，红/黄/绿 = FAIL/INCOMPLETE/PASS）；
 - `rgx-gui.exe --version` / `--help` 可用于无头冒烟。
 
-> 本版范围冻结：占位线框（不做真模型着色渲染）；C2 残留 6 点 / C1 / C3 / C6 /
+> v0.2.0 已发包范围冻结：占位线框（不做真模型着色渲染）；C2 残留 6 点 / C1 / C3 / C6 /
 > Rerun 嵌入 / Mac 发版均后置。内网包随包带 `ktrans.exe`（许可提醒见包内 `BUNDLED.txt`）。
-发包流程与检查单：[docs/release-process.md](docs/release-process.md)
+> 发包流程与检查单：[docs/release-process.md](docs/release-process.md) · [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md)
+
+### main / v0.2.1 候选新增（尚未发 Release/tag）
+
+当前 `main`（`Cargo.toml = 0.2.1`）在 v0.2.0 之上新增以下能力：
+
+- **原生文件选择/保存对话框**（`rfd`，仅 `workbench` feature）：模型 `.def` / 程序 / `traj.jsonl` / 网格 / rig 载入与保存位置选择，保留手填框兜底；
+- **三套零依赖教学场景**：正常搬运（绿 · PASS）/ 碰障碍（红 · FAIL）/ 越界（黄 · WARN+FAIL，不算 PASS）；`INCOMPLETE` 黄灯同样绝不冒充 `PASS`；
+- **`.ls` 直读 → FK 3D 轨迹回放**：进程内走共享 `rgx-fmt` 解析器 + `rgx-kin` FK（J/L/C 常见语法；PR/偏移/帧表/% 速度等复杂语法报错并回退 `rgx` CLI 子进程）；
+- **点位编辑**：Undo/Redo（Ctrl+Z / Ctrl+Y 或 Ctrl+Shift+Z）、导出前 `.ls` diff 预览、程序名实时规范提示与导出拦截（建议 `RGXDEMO01`）；
+- **实时 TCP 拖动**：拖动 `X/Y/Z/W/P/R` 触发快 IK（`PreparedModel` + `solve_early` + 球壳预拒），毫秒级红/黄/绿可达与障碍碰撞反馈；以当前关节角为种子就近选支，近奇异/构型变化标黄；障碍模型走 `rgx-geom` BVH + TCP 标记球，缺障碍模型显示黄 `INCOMPLETE` 而非 PASS；
+- **无头冒烟**：`cargo run -p rgx-viz --bin rgx-studio-selftest` 扩为 13 步（不需要显示器和 Bevy）。
+
+> 候选边界：仍是**占位线框**（不做真模型着色渲染/厂商 CAD）；无头 selftest 与 Release 性能门为本地证据，真显示器窗口手感仍需实机复核。旧条目中 C2 残留 / C1 / C3 / C6 / Rerun 嵌入 / Mac 发版仍后置。
 
 ⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`
 ——**SKIP ≠ PASS**，落卷只能写「N 门绿 + M 门 SKIP」。
@@ -92,6 +109,8 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 常用命令：
 
 ```bash
+cargo run -p rgx-viz --bin rgx-studio-selftest   # Studio 无头冒烟（13 步；无需显示器与 Bevy）
+cargo run -p rgx-viz --features workbench --bin rgx-gui -- [--model <def>] [--program <ls|moves.json>] [--traj <jsonl>] [report.json|dir]...
 rgx mcp                             # MCP 工具服务（stdio；Agent 与人类共用同一内核）
 rgx emit ls <moves.json> --name RGXDEMO01 --joint-speed 100% --config "N U T, 0, 0, 0" --out <file.ls>   # 生成 .ls（写法见 docs/mcp-guide.md）
 rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀尖碰撞（CLEAR/COLLIDING）
