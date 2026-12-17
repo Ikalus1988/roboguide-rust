@@ -9,7 +9,7 @@ use rgx_kin::fk::{
 use rgx_kin::ik::{self, IkOptions};
 use rgx_kin::model::{RobotModel, parse_robot_def};
 use rgx_kin::pose::Pose;
-use rgx_kin::reach::{ReachOptions, check_points};
+use rgx_kin::reach::{ReachOptions, check_points, check_points_with_prepared};
 
 const OFFSET: &str = include_str!("../../../tests/fixtures/wrist_offset-3d.def");
 
@@ -91,6 +91,112 @@ fn reach_batch_and_prepared_ik_construct_prepared_model_once() {
     let empty = check_points(&model, &[], &reach_opts);
     assert_eq!(empty.points.len(), 0);
     assert_eq!(prepared_model_test_counters(), (0, 0));
+}
+
+/// `EquivModel`（`KinematicModel::prepared_robot() == None`）传给三条
+/// `*_with_prepared` 入口必须 fail-closed 返回 `Err(IkError::Kinematics)`。
+#[test]
+fn equiv_model_is_rejected_by_all_prepared_ik_entries() {
+    let model = load();
+    let prepared = PreparedModel::new(&model);
+    let equiv = rgx_kin::equiv::EquivModel::from_json(include_str!(
+        "../../../tests/fixtures/equiv_synth_model.json"
+    ))
+    .expect("synthetic equiv model fixture must parse");
+    let target = forward(&model, &[12.0, 8.0, -6.0, 4.0, 5.0, 9.0])
+        .unwrap()
+        .tcp_pose();
+    let opts = IkOptions::default();
+    for (label, res) in [
+        (
+            "solve_with_prepared",
+            ik::solve_with_prepared(&equiv, &prepared, &target, &opts).map(|_| ()),
+        ),
+        (
+            "solve_early_with_prepared",
+            ik::solve_early_with_prepared(&equiv, &prepared, &target, &opts, 1, &|_| true)
+                .map(|_| ()),
+        ),
+        (
+            "solve_from_with_prepared",
+            ik::solve_from_with_prepared(&equiv, &prepared, &target, &[0.0; 6], &opts).map(|_| ()),
+        ),
+    ] {
+        match res {
+            Err(rgx_kin::ik::IkError::Kinematics(msg)) => {
+                assert!(
+                    msg.contains("PreparedModel") && msg.contains("model instance"),
+                    "{label}: unexpected message {msg}"
+                );
+            }
+            other => panic!("{label}: EquivModel must be rejected fail-closed, got {other:?}"),
+        }
+    }
+}
+
+/// `check_points_with_prepared` 多线程 worker 分支：汇总点数/标签顺序与串行逐位一致，
+/// 且不一致的 worker 计数不得丢点或重排。
+#[test]
+fn reach_parallel_workers_aggregate_counts_and_keep_serial_order() {
+    let model = load();
+    let prepared = PreparedModel::new(&model);
+    let zero_pose = forward(&model, &[0.0; 6]).unwrap().tcp_pose();
+    // 16 点 >= PARALLEL_MIN_POINTS(8)，max_threads=4 会走多 worker 分支；
+    // 偶数可达 / 奇数远点不可达，逐点 verdict 可预测。
+    let points: Vec<(String, Pose)> = (0..16)
+        .map(|i| {
+            if i % 2 == 0 {
+                (format!("OK[{i}]"), zero_pose)
+            } else {
+                (
+                    format!("FAR[{i}]"),
+                    Pose::new(9000.0 + i as f64, 0.0, 0.0, 0.0, 0.0, 0.0),
+                )
+            }
+        })
+        .collect();
+    let base = ReachOptions {
+        ik: IkOptions {
+            max_seeds: 1,
+            max_iterations: 20,
+            ..IkOptions::default()
+        },
+        ..ReachOptions::default()
+    };
+    let serial_opts = ReachOptions {
+        max_threads: Some(1),
+        ..base.clone()
+    };
+    let parallel_opts = ReachOptions {
+        max_threads: Some(4),
+        ..base
+    };
+
+    reset_prepared_model_test_counters();
+    let serial = check_points_with_prepared(&model, &prepared, &points, &serial_opts)
+        .expect("serial reach with matching prepared");
+    let parallel = check_points_with_prepared(&model, &prepared, &points, &parallel_opts)
+        .expect("parallel reach with matching prepared");
+    assert_eq!(serial.points.len(), 16);
+    assert_eq!(
+        parallel, serial,
+        "多线程 worker 汇总必须与串行逐点/顺序/计数完全一致"
+    );
+    assert_eq!(parallel.reachable(), 8, "可达 worker 计数汇总");
+    assert_eq!(parallel.unreachable(), 8, "不可达 worker 计数汇总");
+    assert_eq!(
+        parallel.reachable() + parallel.unreachable(),
+        points.len(),
+        "汇总计数必须覆盖全部点位"
+    );
+    for ((label, _), got) in points.iter().zip(parallel.points.iter()) {
+        assert_eq!(&got.label, label, "worker 输出必须按原索引归位");
+    }
+    assert_eq!(
+        prepared_model_test_counters(),
+        (0, 0),
+        "复用的 prepared 不得在调用线程重建"
+    );
 }
 
 #[test]
