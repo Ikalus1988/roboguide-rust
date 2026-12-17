@@ -557,7 +557,7 @@ LINE_COUNT\t= 0;\r\nMEMORY_SIZE\t= 0;\r\nPROTECT\t\t= READ_WRITE;\r\nTCD:  STACK
       TASK_PRIORITY\t= 50,\r\n      TIME_SLICE\t= 0,\r\n      BUSY_LAMP_OFF\t= 0,\r\n\
       ABORT_REQUEST\t= 0,\r\n      PAUSE_REQUEST\t= 0;\r\nDEFAULT_GROUP\t= 1,*,*,*,*;\r\n\
 CONTROL_CODE\t= 00000000 00000000;\r\n/APPL\r\n/MN\r\n   1:  J P[1] 100% FINE    ;\r\n\
-/POS\r\nP[1]{{\r\n   GP1:\r\n\tUF : 0, UT : 0,\t\tCONFIG : 'N U T, 0, 0, 0',\r\n\
+/POS\r\nP[1]{{\r\n   GP1:\r\n\tUF : 0, UT : 1,\t\tCONFIG : 'N U T, 0, 0, 0',\r\n\
 \tX = 0.00 mm,\tY = 0.00 mm,\tZ = 0.00 mm,\r\n\tW = 0.00 deg,\tP = 0.00 deg,\tR = 0.00 deg\r\n}};\r\n/END\r\n",
             name = p.prog,
         )
@@ -745,9 +745,10 @@ mod tests {
     }
 
     #[test]
-    fn kl_source_is_crlf_for_the_controller() {
+    fn kl_source_is_crlf_and_ut_one_for_the_controller() {
         // FANUC 控制器只认 CRLF。macOS/Linux 上若误用 `\n`，传回控制器会格式报错
         // （2026-12-02 移植 macOS 时抓到的真隐患：原先 format!("...\n")）。
+        // PRD A2 最小止损：`UT : 0` 会被控制器判 ASBN-022 ⇒ 生成模板必须写 `UT : 1`。
         let o = Options {
             count: 1,
             groups: vec!["bulk".into()],
@@ -762,6 +763,20 @@ mod tests {
         );
         assert!(src.starts_with("/PROG  "), "keeps the FANUC header");
         assert!(src.ends_with("/END\r\n"), "keeps the FANUC trailer");
+        assert!(
+            src.contains("UF : 0, UT : 1,"),
+            "UT 必须从 1 起（UT : 0 会被控制器判 ASBN-022）：{}",
+            src.lines()
+                .find(|l| l.contains("UT :"))
+                .unwrap_or("<missing UT>")
+        );
+        assert!(
+            !src.contains("UT : 0"),
+            "不得写 UT : 0（PRD A2 / ASBN-022）：{}",
+            src.lines()
+                .find(|l| l.contains("UT :"))
+                .unwrap_or("<missing UT>")
+        );
     }
 
     #[test]

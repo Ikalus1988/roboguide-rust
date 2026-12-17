@@ -77,12 +77,25 @@ fn the_index_and_kl_files_follow_the_collection_contract() {
         assert!(v.get("prog").and_then(|x| x.as_str()).is_some(), "{line}");
         assert!(v.get("kl").and_then(|x| x.as_str()).is_some(), "{line}");
     }
-    // 每个点都要有对应的 .KL
-    let kl_count = std::fs::read_dir(&dir)
-        .expect("dir")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "KL"))
-        .count();
+    // 每个点都要有对应的 .KL；模板 `/POS` 必须 `UT : 1`（PRD A2：UT : 0 ⇒ ASBN-022）
+    let mut kl_count = 0usize;
+    for entry in std::fs::read_dir(&dir).expect("dir").filter_map(|e| e.ok()) {
+        if !entry.path().extension().is_some_and(|x| x == "KL") {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).expect("read .KL");
+        assert!(
+            text.contains("UF : 0, UT : 1,"),
+            "{} 缺 UT : 1",
+            entry.path().display()
+        );
+        assert!(
+            !text.contains("UT : 0"),
+            "{} 写了禁止的 UT : 0",
+            entry.path().display()
+        );
+        kl_count += 1;
+    }
     assert_eq!(kl_count, lines.len(), "每个点必须有一个 .KL");
 
     let _ = std::fs::remove_dir_all(&dir);
