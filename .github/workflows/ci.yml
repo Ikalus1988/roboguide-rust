@@ -5,12 +5,12 @@ name: CI
 #   cargo clippy --workspace --all-targets -- -D warnings
 #   cargo test --workspace
 # 外加一条 `rgx mcp` stdio 冒烟（解析层能否对外说话）。
-# 自动触发（#81）：这批门全是自包含、全机器可跑、不依赖语料真源，
-# push 到 main 与 pull_request 都跑；保留 workflow_dispatch 供手动重跑。
+# 2026-12-17 临时降级（#81/#93 后续）：GitHub-hosted runner 因账号 Billing/配额
+# 全部秒失败（annotation: recent account payments have failed / spending limit），
+# 自动触发只会在每个 PR 上制造假红噪音 ⇒ 暂时退回仅手动 workflow_dispatch；
+# 待 Billing 恢复后把 on 改回 push/main + pull_request 即可无损恢复自动回归网。
+# 门禁定义本身（ubuntu + macos 两个 job）保留不动。
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
