@@ -551,6 +551,26 @@ fn batch_non_utf8_names_are_not_collapsed_by_lossy_display_dedup() {
         "两个非 UTF-8 文件名不得因 lossy 显示相同被去重吞掉：{err}\n{v}"
     );
     assert_eq!(v["summary"]["error_count"], 0, "{v}");
+    let mut programs: Vec<String> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["program"].as_str().unwrap().to_string())
+        .collect();
+    programs.sort();
+    assert_eq!(programs.len(), 2, "{v}");
+    assert_ne!(
+        programs[0], programs[1],
+        "非 UTF-8 路径输出不得撞成同一串：{programs:?}"
+    );
+    assert!(
+        programs.iter().any(|p| p.ends_with("a%FE.ls")),
+        "无效字节必须显式转义：{programs:?}"
+    );
+    assert!(
+        programs.iter().any(|p| p.ends_with("a%FF.ls")),
+        "无效字节必须显式转义：{programs:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -598,5 +618,144 @@ fn batch_jobs1_with_many_points_stays_truly_single_threaded() {
     assert!(
         max_threads <= 1,
         "--jobs 1 必须真单线程（观测到最大线程数 {max_threads}；内层 check_points 不得再满核起线程）"
+    );
+}
+
+#[test]
+fn batch_embedded_context_and_limits_source_paths_use_forward_slashes() {
+    let dir = temp_dir("slash_context");
+    std::fs::write(dir.join("a.ls"), passing_program()).unwrap();
+    let limits_src = std::fs::read_to_string(fixture("limits_synth6.json")).unwrap();
+    let mut limits: serde_json::Value = serde_json::from_str(&limits_src).unwrap();
+    limits["SYNTH 6AX"]["source"] = serde_json::json!("fixture\\limits\\source.json");
+    let limits_path = dir.join("limits_backslash.json");
+    std::fs::write(&limits_path, serde_json::to_string(&limits).unwrap()).unwrap();
+    let limits_s = path_s(&limits_path);
+    let dir_s = path_s(&dir);
+    let (code, v, _out, err) = run_json(&[
+        "check",
+        &dir_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--limits-file",
+        &limits_s,
+        "--json",
+    ]);
+    assert_eq!(code, 3, "{err}\n{v}");
+    let embedded = &v["results"][0]["report"];
+    let ctx = &embedded["context"];
+    assert_eq!(
+        ctx["limits_source"], "fixture/limits/source.json",
+        "批量内嵌 context.limits_source 必须归一正斜杠：{v}"
+    );
+    assert!(
+        !ctx["limits_source"].as_str().unwrap().contains('\\'),
+        "{v}"
+    );
+    let reach_sec = embedded["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "reach")
+        .expect("reach section");
+    assert_eq!(
+        reach_sec["detail"]["limits_source"], "fixture/limits/source.json",
+        "嵌套段 detail 的 limits_source 也要归一：{v}"
+    );
+    assert!(
+        !serde_json::to_string(&v)
+            .unwrap()
+            .contains("\\\\limits\\\\"),
+        "批量 JSON 不得残留反斜杠路径：{v}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_symlinks_follow_uniformly_with_explicit_cycle_and_broken_notes() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_dir("symlink_policy");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("a.ls"), passing_program()).unwrap();
+    copy_fixture("moves_synth.json", &real.join("moves.json"));
+    let outside = temp_dir("symlink_policy_external");
+    let ext = outside.join("ext.ls");
+    std::fs::write(&ext, passing_program()).unwrap();
+    symlink(&ext, real.join("linked.ls")).unwrap();
+    // 目录内自指环
+    symlink(&real, real.join("loop")).unwrap();
+    // 顶层 symlink 指向目录（与顶层 path.is_dir 同策略）
+    symlink(&real, dir.join("linkdir")).unwrap();
+    // 断链必须显式报 note，不静默跳过
+    symlink(dir.join("missing-target.ls"), dir.join("broken.ls")).unwrap();
+
+    let dir_s = path_s(&dir);
+    let model = fx("synth6-3d.def");
+    let (out_code, v, out_raw, err) = run_json(&["check", &dir_s, "--model", &model, "--json"]);
+    assert!(
+        out_code == 1 || out_code == 3,
+        "符号链接目录不得 panic/挂死：{err}\n{v}"
+    );
+    assert_eq!(
+        v["summary"]["total"], 3,
+        "real/linkdir 两份目录 + 三份文件（a.ls/moves.json/linked.ls）应去重为 3：{err}\n{v}"
+    );
+    let notes = v["notes"].as_array().expect("batch notes array");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("cyclic or duplicate directory"))),
+        "环/重复目录必须有显式 note：{notes:?}\n{v}"
+    );
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("skipped broken symlink") && s.contains("broken.ls"))),
+        "断链必须有显式 note：{notes:?}\n{v}"
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&out_raw).is_ok(),
+        "JSON 输出必须合法：{out_raw}"
+    );
+
+    // 文本表也显式打印 note
+    let (_, text_out, text_err) = run(&["check", &dir_s, "--model", &model]);
+    assert!(
+        text_out.contains("note:") && text_out.contains("broken.ls"),
+        "文本表必须打印跳过说明：{text_out}\n{text_err}"
+    );
+
+    // 顶层直接传 symlink 目录：统一跟随，结果与传真实目录同口径
+    let link_dir_s = path_s(&dir.join("linkdir"));
+    let (_, v_link, _raw, err_link) =
+        run_json(&["check", &link_dir_s, "--model", &model, "--json"]);
+    assert_eq!(
+        v_link["summary"]["total"], 3,
+        "顶层 symlink 目录必须与子目录同策略跟随：{err_link}\n{v_link}"
+    );
+    assert!(
+        !v_link["notes"].as_array().unwrap().is_empty(),
+        "顶层目录内的环也必须显式 note：{v_link}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_windows_case_variants_are_deduplicated() {
+    let dir = temp_dir("win_case_dedup");
+    let upper = dir.join("A.LS");
+    std::fs::write(&upper, passing_program()).unwrap();
+    let lower = dir.join("a.ls");
+    assert!(lower.is_file(), "Windows 大小写变体应指向同一文件");
+    let upper_s = path_s(&upper);
+    let lower_s = path_s(&lower);
+    let model = fx("synth6-3d.def");
+    let (code, v, _out, err) =
+        run_json(&["check", &upper_s, &lower_s, "--model", &model, "--json"]);
+    assert_eq!(code, 3, "{err}\n{v}");
+    assert_eq!(
+        v["summary"]["total"], 1,
+        "Windows A.LS 与 a.ls 不得重复计入 total：{err}\n{v}"
     );
 }

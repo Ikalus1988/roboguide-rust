@@ -262,3 +262,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 
 - 2026-12-17 23:xx: Issue #8 Mimic 式示教扩增离线核心（cindy/issue8-mimic-augment 自 origin/main c2a60a0）：rgx-kin::mimic（三参考帧刚体变换族 + 零拟合 FK/IK 0.05mm/0.01° 回读门 + 可达/限位/耦合/自碰结构化拒绝 + 覆盖直方图 before/added/after）+ CLI `rgx kin augment` + 合成夹具与 5 单测/4 端到端（输出可被 selrate --model-only 读取）；判据1 标待实机；需求 v72，只开 PR。
 - 2026-12-17 23:5x: 审计 P0-1/P0-2 修复（fix/studio-check-p0-20261217，只开 PR）：#96 Studio TCP 拖动不可达不写/可达 3D 同步/滑杆 FK 回写/拖拽 1 步 Undo；#100 批量 check 共享资源预校验一次加载 + 内层 max_threads=1（jobs1 真单线程）+ exit2 契约；check_batch 11 条、selftest 13/13、model_smoke --sim 7/7、fmt/clippy/workspace test 全绿；需求 v73、handoff §七。
+
+- 2026-12-18 00:xx: 审计 RUST-P1-3 收口（fix/check-batch-p1-3-20261218，只开 PR）：批量 check 非UTF8路径显式转义+canonical键（含Windows小写）、冗余路径/大小写去重、batch内嵌context路径与limits_source正斜杠归一、symlink统一跟随+环/断链notes显式输出；check_batch_cli 13 条；E盘target门禁 fmt/clippy/workspace test/model_smoke --sim 7/7/preflight --closing 全 PASS；需求 v74、handoff-2026-12-18。
