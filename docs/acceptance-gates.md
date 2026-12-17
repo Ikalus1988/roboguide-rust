@@ -90,7 +90,8 @@ bash scripts/model_smoke.sh --sim      # 再加「能仿真」半场（2026-12-1
 - **38 个 SKIP 不是 PASS**：3/4/5/7/8 轴机型不适用「6 轴 FK/IK/可达/运动」四条判据，
   脚本按 `joints=N` 显式报 `SKIP(non-6axis:N)`。
 - **3D 抽查（用户点名四款）**：`rgx-studio-selftest` 对 `R2000iC_210F` / `M-900iB_280` /
-  `M-900iB_360` / `M-900iB_400L` 均 **9 PASS / 0 FAIL**。
+  `M-900iB_360` / `M-900iB_400L` 均 **13 PASS / 0 FAIL**（现行 13 步口径；该抽查首测
+  2026-12-08/09 时为 9 步版 selftest 的历史快照，当时 9 步全部通过）。
   ⚠ `M-900iB_400L` 用仓内 `moves_synth.json` **会 FAIL**——那套夹具是给 ~0.9 m 级小机造的，
   400L 是 2.9 m 级，点落在近基座不可达区；换 400L 可达轨迹后 13/13 PASS。
   ⇒ **一套夹具通吃所有机型不成立**，扩机型时要按机型生成可达轨迹。
@@ -106,7 +107,7 @@ bash scripts/model_smoke.sh --sim      # 再加「能仿真」半场（2026-12-1
 
 | 判据 | 命令 | 过门条件 |
 |---|---|---|
-| ⑤ 无头 3D（S6–S10） | `rgx-studio-selftest --def <库>/<m>-3d.def --fixtures <临时目录> --rgx <rgx>` | **9 PASS / 0 FAIL**（NOTE 不算失败） |
+| ⑤ 无头 3D（S6–S10） | `rgx-studio-selftest --def <库>/<m>-3d.def --fixtures <临时目录> --rgx <rgx>` | **13 PASS / 0 FAIL**（13 步；NOTE 不算失败） |
 | ⑥ `.rrd` 导出（S11） | `rgx-replay <临时>.rrd tests/fixtures/golden_synth.json` | 退出码 `0` 且字节 `> 0` |
 
 **实测（2026-12-10，本机 Robot Library）**：默认 7 机型 `--sim` **7/7 PASS**，逐机型
@@ -114,7 +115,8 @@ bash scripts/model_smoke.sh --sim      # 再加「能仿真」半场（2026-12-1
 
 - ⑤ 的轨迹程序由脚本在临时目录**现生成一份纯 J 段**程序（按构造对任何 6 轴机型可达），不走仓内
   `moves_synth.json`——那份是给 ~0.9 m 级小机造的笛卡尔夹具，2.9 m 级的 `M-900iB_400L` 目标点落在
-  近基座不可达区（IK 残差 1977 mm）⇒ 9 步必挂；这不是 3D 链的缺陷，已按「换可达轨迹」处理。
+  近基座不可达区（IK 残差 1977 mm）⇒ 原 9 步版 selftest 会挂（历史快照）；这不是 3D 链的缺陷，
+  现行 13 步版已按「换可达轨迹」处理。
 - ⑥ 的 `.rrd` 已不再只有关节空间占位线：`/traj/{label}/tcp_space` + `tcp_cursor` 由
   `rgx_kin::fk::forward` 逐 sample 算出（`6a9a96a`）；`.rrd` 是不可解码的二进制，内容判据放在
   `crates/rgx-viz` 的纯函数单测（与 `fk::forward` 差 < 0.01 mm），实体路径可在字节流里比对。
