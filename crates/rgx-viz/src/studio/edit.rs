@@ -32,8 +32,10 @@ pub struct PointRow {
     pub t_s: f64,
     /// 6 个关节角（度）—— 可直接改。
     pub joints: [f64; 6],
-    /// TCP 位置（mm），随关节角由 FK 决定（只读，用来给改动兜底校验）。
+    /// TCP 位置（mm）。编辑关节角时随 FK 同步；拖动 TCP 编辑时由快 IK 解出关节角后写回目标。
     pub tcp: [f64; 3],
+    /// TCP 姿态（W/P/R，度）—— FANUC 口径（W 绕 X、P 绕 Y、R 绕 Z）；拖动 TCP 时一起编辑。
+    pub tcp_wpr: [f64; 3],
     /// 人类备注（做成注释写进导出件）。
     pub comment: String,
 }
@@ -142,6 +144,7 @@ impl PointTable {
             t_s: first.t_s,
             joints: first_joints,
             tcp: first.tcp.unwrap_or([0.0; 3]),
+            tcp_wpr: first.tcp_wpr.unwrap_or([0.0; 3]),
             comment: String::new(),
         });
         let mut i = 0usize;
@@ -163,6 +166,7 @@ impl PointTable {
                 t_s: p.t_s,
                 joints: j,
                 tcp: p.tcp.unwrap_or([0.0; 3]),
+                tcp_wpr: p.tcp_wpr.unwrap_or([0.0; 3]),
                 comment: String::new(),
             });
             i = last + 1;
@@ -329,6 +333,10 @@ impl PointTable {
                     if old.tcp != new.tcp {
                         out.push(format!("- {} TCP={:?}", old.name, old.tcp));
                         out.push(format!("+ {} TCP={:?}", new.name, new.tcp));
+                    }
+                    if old.tcp_wpr != new.tcp_wpr {
+                        out.push(format!("- {} TCP_WPR={:?}", old.name, old.tcp_wpr));
+                        out.push(format!("+ {} TCP_WPR={:?}", new.name, new.tcp_wpr));
                     }
                 }
                 (None, None) => {}
@@ -613,6 +621,7 @@ mod tests {
             assert_eq!(cur.move_index, old.move_index);
             assert_eq!(cur.t_s, old.t_s);
             assert_eq!(cur.tcp, old.tcp);
+            assert_eq!(cur.tcp_wpr, old.tcp_wpr);
             assert_eq!(cur.comment, old.comment);
             if cur.name == "M0" {
                 assert_eq!(cur.joints, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);

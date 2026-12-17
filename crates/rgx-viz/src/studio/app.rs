@@ -5,9 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
+use rgx_kin::pose::Pose;
+
 use super::compat::{self, LsCompatReport};
 use super::edit::{PointTable, PointTableSnapshot, ProgramNameCheck, validate_program_name};
 use super::health::{self, HealthReport};
+use super::ik_live::{LiveIkOptions, LiveIkReport, ObstacleModel, evaluate_live_ik};
 use super::model::{StudioModel, import_mesh};
 use super::playback::Playback;
 use super::scene::{Frame, frame_of};
@@ -35,6 +38,12 @@ pub struct Studio {
     pub ls_compat: Option<LsCompatReport>,
     /// 最近一次载入的教学场景判定（红/黄/绿；切走模型/轨迹时清空）。
     pub template_report: Option<TemplateReport>,
+    /// 可选障碍模型（缺它时实时碰撞项 = 黄灯 INCOMPLETE，绝不冒充 PASS）。
+    pub obstacle: Option<ObstacleModel>,
+    /// 最近一次 TCP 实时快 IK 反馈（GUI 着色展示）。
+    pub live_ik: Option<LiveIkReport>,
+    /// 实时反馈口径（关节限位 / 奇异阈值 / 构型变化阈值）。
+    pub live_options: LiveIkOptions,
     /// 采样步长（毫秒，传给 `rgx kin traj --dt`）。
     pub dt_ms: f64,
     /// 线框预算（最多画多少个三角面的边）。
@@ -65,6 +74,9 @@ impl Studio {
             health: None,
             ls_compat: None,
             template_report: None,
+            obstacle: None,
+            live_ik: None,
+            live_options: LiveIkOptions::default(),
             dt_ms: DEFAULT_DT_MS,
             wire_budget: 240,
             log: Vec::new(),
@@ -96,6 +108,8 @@ impl Studio {
         self.health = None;
         self.ls_compat = None;
         self.template_report = None;
+        self.obstacle = None;
+        self.live_ik = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -319,6 +333,8 @@ impl Studio {
         self.health = None;
         self.ls_compat = None;
         self.template_report = None;
+        self.obstacle = None;
+        self.live_ik = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -347,14 +363,102 @@ impl Studio {
         points.set_row_joints(index, joints)
     }
 
-    /// 撤销一步点位编辑（Ctrl+Z 的 headless 入口）。
+    /// 撤销一步点位编辑（Ctrl+Z 的 headless 入口）；撤销后旧反馈作废。
     pub fn undo_point_edit(&mut self) -> bool {
-        self.points.as_mut().is_some_and(|p| p.undo())
+        let changed = self.points.as_mut().is_some_and(|p| p.undo());
+        if changed {
+            self.live_ik = None;
+        }
+        changed
     }
 
-    /// 重做一步点位编辑（Ctrl+Y / Ctrl+Shift+Z 的 headless 入口）。
+    /// 重做一步点位编辑（Ctrl+Y / Ctrl+Shift+Z 的 headless 入口）；重做后旧反馈作废。
     pub fn redo_point_edit(&mut self) -> bool {
-        self.points.as_mut().is_some_and(|p| p.redo())
+        let changed = self.points.as_mut().is_some_and(|p| p.redo());
+        if changed {
+            self.live_ik = None;
+        }
+        changed
+    }
+
+    /// 设置一个轴对齐立方体障碍（教学/自测用）；随后实时反馈会做碰撞检查。
+    pub fn set_obstacle_box(&mut self, center: [f64; 3], half_mm: f64) -> Result<(), String> {
+        let ob = ObstacleModel::box_at(center, half_mm)?;
+        self.obstacle = Some(ob);
+        self.live_ik = None;
+        Ok(())
+    }
+
+    /// 用任意三角网格设置障碍模型。
+    pub fn set_obstacle_mesh(
+        &mut self,
+        label: impl Into<String>,
+        mesh: rgx_geom::TriMesh,
+    ) -> Result<(), String> {
+        let ob = ObstacleModel::from_mesh(label, mesh)?;
+        self.obstacle = Some(ob);
+        self.live_ik = None;
+        Ok(())
+    }
+
+    /// 清除障碍模型：之后实时碰撞项是黄灯 INCOMPLETE（不算 PASS）。
+    pub fn clear_obstacle(&mut self) {
+        self.obstacle = None;
+        self.live_ik = None;
+    }
+
+    /// 纯检查：给定目标位姿与当前关节角，返回实时快 IK 反馈（不改任何状态）。
+    pub fn live_check_tcp_pose(
+        &self,
+        target: Pose,
+        current_joints: [f64; 6],
+    ) -> Result<LiveIkReport, String> {
+        let model = self.model.as_ref().ok_or("先载入模型（.def）")?;
+        evaluate_live_ik(
+            &model.model,
+            self.obstacle.as_ref(),
+            &target,
+            current_joints,
+            &self.live_options,
+        )
+    }
+
+    /// TCP 编辑：快 IK 选就近支并改写点位表（`tcp` / `tcp_wpr` / 可达时的 `joints`），
+    /// 一次改动自动记入现有 UndoStack；返回红/黄/绿反馈。
+    pub fn edit_point_tcp(&mut self, index: usize, target: Pose) -> Result<LiveIkReport, String> {
+        let report = {
+            let model = self.model.as_ref().ok_or("先载入模型（.def）")?;
+            let points = self.points.as_ref().ok_or("没有点位表：先载入轨迹")?;
+            let row = points
+                .rows
+                .get(index)
+                .ok_or_else(|| format!("没有第 {index} 个点位（共 {} 行）", points.rows.len()))?;
+            evaluate_live_ik(
+                &model.model,
+                self.obstacle.as_ref(),
+                &target,
+                row.joints,
+                &self.live_options,
+            )?
+        };
+        let before = self
+            .points
+            .as_ref()
+            .ok_or("没有点位表：先载入轨迹")?
+            .snapshot();
+        {
+            let points = self.points.as_mut().ok_or("没有点位表：先载入轨迹")?;
+            let row = &mut points.rows[index];
+            row.tcp = [target.x, target.y, target.z];
+            row.tcp_wpr = [target.w, target.p, target.r];
+            if let Some(j) = report.joints {
+                row.joints = j;
+            }
+            points.record_edit(before);
+        }
+        self.live_ik = Some(report.clone());
+        self.note(format!("TCP 快 IK：{}", report.summary_line()));
+        Ok(report)
     }
 
     /// 当前点位表的快照（UI 在控件改动前后调用 `commit_point_edit` 记历史）。
@@ -422,6 +526,7 @@ impl Studio {
         self.health = None;
         self.ls_compat = None;
         self.template_report = None;
+        self.live_ik = None;
         self.follow_traj = true;
         let first_joints = traj.points.first().and_then(|p| p.joints);
         if let Some(j) = first_joints {
@@ -729,5 +834,146 @@ mod tests {
             assert!(s.points.is_some(), "template must produce point table");
             assert!(s.frame().is_ok(), "template model must pose via FK");
         }
+    }
+
+    fn live_studio_with_obstacle_far() -> Studio {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        s.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0)
+            .expect("far obstacle");
+        s
+    }
+
+    fn near_target(s: &Studio, index: usize) -> Pose {
+        let cur = s.points.as_ref().unwrap().rows[index].joints;
+        let near = [
+            cur[0] + 1.0,
+            cur[1] + 0.5,
+            cur[2] - 0.5,
+            cur[3] + 1.0,
+            cur[4] + 0.5,
+            cur[5] + 1.0,
+        ];
+        let m = s.model.as_ref().expect("model");
+        rgx_kin::fk::forward(&m.model, &near)
+            .expect("fk")
+            .tcp_pose()
+    }
+
+    #[test]
+    fn tcp_edit_reachable_green_fk_residual_undo_restores_every_field() {
+        let mut s = live_studio_with_obstacle_far();
+        let before = s.point_snapshot().expect("snapshot");
+        let orig_row = before.rows[1].clone();
+        let target = near_target(&s, 1);
+        let rep = s.edit_point_tcp(1, target).expect("edit tcp");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Pass);
+        assert!(rep.is_pass());
+        assert!(rep.verdict.label().starts_with("绿"));
+        let fk_res = rep.fk_pos_err_mm.expect("fk residual");
+        assert!(fk_res < 0.1, "FK residual {fk_res}");
+        let row = s.points.as_ref().unwrap().rows[1].clone();
+        assert_eq!(Some(row.joints), rep.joints);
+        assert_eq!(row.tcp, [target.x, target.y, target.z]);
+        assert_eq!(row.tcp_wpr, [target.w, target.p, target.r]);
+
+        assert!(s.undo_point_edit(), "undo must succeed");
+        let restored = s.points.as_ref().unwrap().rows[1].clone();
+        assert_eq!(restored, orig_row, "undo must restore every field");
+        assert_eq!(s.point_snapshot().unwrap(), before);
+        assert_eq!(restored.name, orig_row.name);
+        assert_eq!(restored.move_index, orig_row.move_index);
+        assert_eq!(restored.t_s, orig_row.t_s);
+        assert_eq!(restored.joints, orig_row.joints);
+        assert_eq!(restored.tcp, orig_row.tcp);
+        assert_eq!(restored.tcp_wpr, orig_row.tcp_wpr);
+        assert_eq!(restored.comment, orig_row.comment);
+    }
+
+    #[test]
+    fn tcp_edit_far_point_is_red_fail_outside_shell() {
+        let mut s = live_studio_with_obstacle_far();
+        let far = Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let rep = s.edit_point_tcp(1, far).expect("far edit");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Fail);
+        assert!(!rep.is_pass());
+        assert!(rep.outside_shell);
+        assert!(rep.joints.is_none());
+        assert!(rep.verdict.label().starts_with("红"));
+        assert!(rep.summary_line().contains("球壳外"));
+    }
+
+    #[test]
+    fn tcp_edit_obstacle_collision_is_red_fail() {
+        let mut s = live_studio_with_obstacle_far();
+        let target = near_target(&s, 1);
+        s.set_obstacle_box([target.x, target.y, target.z], 40.0)
+            .expect("obstacle at target");
+        let rep = s.edit_point_tcp(1, target).expect("edit tcp");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Fail);
+        assert!(!rep.is_pass());
+        assert_eq!(rep.collision, crate::studio::CollisionState::Hit);
+    }
+
+    #[test]
+    fn tcp_edit_missing_obstacle_is_yellow_incomplete_not_pass() {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        assert!(s.obstacle.is_none());
+        let target = near_target(&s, 1);
+        let rep = s.edit_point_tcp(1, target).expect("edit tcp");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Incomplete);
+        assert!(!rep.is_pass(), "INCOMPLETE must never pass");
+        assert_eq!(rep.collision, crate::studio::CollisionState::MissingModel);
+        assert!(rep.verdict.label().starts_with("黄"));
+        assert!(rep.verdict.label().contains("INCOMPLETE"));
+        assert!(rep.verdict.label().contains("不等于 PASS"));
+    }
+
+    #[test]
+    fn release_far_point_pre_reject_single_call_ms() {
+        let mut s = live_studio_with_obstacle_far();
+        let far = Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let rep = s.edit_point_tcp(1, far).expect("far edit");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Fail);
+        assert!(!rep.is_pass());
+        assert!(rep.outside_shell);
+        assert!(rep.joints.is_none());
+        if !cfg!(debug_assertions) {
+            assert!(
+                rep.elapsed_ms <= 1.0,
+                "release outer-shell pre-reject took {:.3}ms (>1ms)",
+                rep.elapsed_ms
+            );
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_live_ik_performance_median() {
+        let mut s = live_studio_with_obstacle_far();
+        let cur = s.points.as_ref().unwrap().rows[1].joints;
+        let target = near_target(&s, 1);
+        let mut reach: Vec<f64> = (0..7)
+            .map(|_| s.live_check_tcp_pose(target, cur).unwrap().elapsed_ms)
+            .collect();
+        reach.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_reach = reach[reach.len() / 2];
+        assert!(
+            med_reach <= 2.5,
+            "release reachable TCP adjust median {med_reach:.3}ms (>2.5ms)"
+        );
+        let far = Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut outer: Vec<f64> = (0..7)
+            .map(|_| s.live_check_tcp_pose(far, cur).unwrap().elapsed_ms)
+            .collect();
+        outer.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_outer = outer[outer.len() / 2];
+        assert!(
+            med_outer <= 1.0,
+            "release outer-shell pre-reject median {med_outer:.3}ms (>1ms)"
+        );
     }
 }
