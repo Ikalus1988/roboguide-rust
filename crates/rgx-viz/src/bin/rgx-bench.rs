@@ -11,92 +11,18 @@
 //! 构建：`cargo run -p rgx-viz --features workbench --bin rgx-bench --`
 //! （workbench feature 显式启用，门禁快层不拉 Bevy）。
 
-use rgx_viz::bench::{self, BenchConfig, SceneKind};
+use rgx_viz::bench::{self, CliArgs};
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
-    std::process::exit(2);
+    std::process::exit(bench::EXIT_USAGE);
 }
 
 fn main() {
-    let mut cfg = BenchConfig::default();
-    let mut json_out: Option<String> = None;
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        let mut need = |flag: &str| -> String {
-            it.next()
-                .unwrap_or_else(|| die(&format!("FAIL {flag} needs a value")))
-        };
-        match a.as_str() {
-            "--tris" => {
-                cfg.tris = need("--tris")
-                    .parse()
-                    .unwrap_or_else(|_| die("FAIL --tris needs an integer"));
-            }
-            "--warmup" => {
-                cfg.warmup_s = need("--warmup")
-                    .parse()
-                    .unwrap_or_else(|_| die("FAIL --warmup needs seconds"));
-            }
-            "--seconds" => {
-                cfg.measure_s = need("--seconds")
-                    .parse()
-                    .unwrap_or_else(|_| die("FAIL --seconds needs seconds"));
-            }
-            "--size" => {
-                let v = need("--size");
-                let (w, h) = v
-                    .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                    .unwrap_or_else(|| die("FAIL --size needs WxH, e.g. 1200x700"));
-                cfg.width = w;
-                cfg.height = h;
-            }
-            "--gate" => {
-                cfg.gate_fps = need("--gate")
-                    .parse()
-                    .unwrap_or_else(|_| die("FAIL --gate needs fps"));
-            }
-            "--scene" => {
-                cfg.scene = match need("--scene").as_str() {
-                    "heightfield" => SceneKind::Heightfield,
-                    "links" => SceneKind::Links,
-                    "gltf-arm" => SceneKind::GltfArm,
-                    other => die(&format!(
-                        "FAIL --scene unknown {other} (heightfield|links|gltf-arm)"
-                    )),
-                };
-            }
-            "--gltf" => {
-                cfg.gltf = Some(need("--gltf").into());
-            }
-            "--no-vsync" => cfg.vsync = false,
-            "--json" => json_out = Some(need("--json")),
-            "-h" | "--help" => {
-                eprintln!(
-                    "usage: rgx-bench [--tris N] [--scene heightfield|links|gltf-arm] [--gltf <path>] [--warmup S] \
-                     [--seconds S] [--size WxH] [--gate FPS] [--no-vsync] [--json OUT.jsonl]"
-                );
-                std::process::exit(2);
-            }
-            other => die(&format!("FAIL unknown arg {other}")),
-        }
-    }
-
-    if cfg.tris == 0 || cfg.measure_s <= 0.0 || cfg.warmup_s < 0.0 {
-        die("FAIL --tris/--seconds must be positive, --warmup non-negative");
-    }
-    if cfg.scene == SceneKind::GltfArm {
-        match &cfg.gltf {
-            None => die(
-                "FAIL --scene gltf-arm 需要 --gltf <path>（合成夹具：tests/fixtures/synth_arm.glb）",
-            ),
-            Some(p) if !p.exists() => die(&format!("FAIL --gltf 文件不存在: {}", p.display())),
-            _ => {}
-        }
-    }
+    let CliArgs { cfg, json_out } = match bench::parse_cli_args(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(msg) => die(&msg),
+    };
 
     // 机型指纹（防「两机两数」）：cpu 走环境变量；gpu 以 Bevy 实际适配器为准
     // （WMI 第一块可能是远程桌面/虚拟显示驱动，实测抓错过 OrayIddDriver），
@@ -121,7 +47,7 @@ fn main() {
 
     let Some(out) = bench::run_app(cfg) else {
         eprintln!("FAIL 测量窗内没有采到帧（窗口被关/渲染初始化失败）");
-        std::process::exit(2);
+        std::process::exit(bench::EXIT_USAGE);
     };
 
     let s = &out.stats;
@@ -153,12 +79,12 @@ fn main() {
             Ok(()) => println!("  报告追加: {path}"),
             Err(e) => {
                 eprintln!("FAIL 写报告 {path}: {e}");
-                std::process::exit(2);
+                std::process::exit(bench::EXIT_USAGE);
             }
         }
     }
 
-    std::process::exit(if pass { 0 } else { 1 });
+    std::process::exit(bench::exit_code_for_outcome(&out));
 }
 
 fn cpu_name() -> String {

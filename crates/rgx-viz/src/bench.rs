@@ -287,6 +287,108 @@ impl Default for BenchConfig {
     }
 }
 
+/// 退出码契约（docs/g23-bench.md）：0 = PASS、1 = FAIL、2 = 用法/环境错误。
+pub const EXIT_PASS: i32 = 0;
+pub const EXIT_FAIL: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+
+/// `rgx-bench` 命令行解析结果（窗口启动前的纯参数契约）。
+#[derive(Debug, Clone)]
+pub struct CliArgs {
+    pub cfg: BenchConfig,
+    pub json_out: Option<String>,
+}
+
+/// 解析 `rgx-bench` 参数（不含 argv[0]）。用法错/未知参数/非法数值返回 `Err`，
+/// 由 bin 打印并映射到 [`EXIT_USAGE`]（`--help` 同样以 2 退出，文本在 `Err`）。
+pub fn parse_cli_args<I>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut cfg = BenchConfig::default();
+    let mut json_out: Option<String> = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut need = |flag: &str| -> Result<String, String> {
+            it.next()
+                .ok_or_else(|| format!("FAIL {flag} needs a value"))
+        };
+        match a.as_str() {
+            "--tris" => {
+                cfg.tris = need("--tris")?
+                    .parse()
+                    .map_err(|_| "FAIL --tris needs an integer".to_string())?;
+            }
+            "--warmup" => {
+                cfg.warmup_s = need("--warmup")?
+                    .parse()
+                    .map_err(|_| "FAIL --warmup needs seconds".to_string())?;
+            }
+            "--seconds" => {
+                cfg.measure_s = need("--seconds")?
+                    .parse()
+                    .map_err(|_| "FAIL --seconds needs seconds".to_string())?;
+            }
+            "--size" => {
+                let v = need("--size")?;
+                let (w, h) = v
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                    .ok_or_else(|| "FAIL --size needs WxH, e.g. 1200x700".to_string())?;
+                cfg.width = w;
+                cfg.height = h;
+            }
+            "--gate" => {
+                cfg.gate_fps = need("--gate")?
+                    .parse()
+                    .map_err(|_| "FAIL --gate needs fps".to_string())?;
+            }
+            "--scene" => {
+                cfg.scene = match need("--scene")?.as_str() {
+                    "heightfield" => SceneKind::Heightfield,
+                    "links" => SceneKind::Links,
+                    "gltf-arm" => SceneKind::GltfArm,
+                    other => {
+                        return Err(format!(
+                            "FAIL --scene unknown {other} (heightfield|links|gltf-arm)"
+                        ));
+                    }
+                };
+            }
+            "--gltf" => {
+                cfg.gltf = Some(need("--gltf")?.into());
+            }
+            "--no-vsync" => cfg.vsync = false,
+            "--json" => json_out = Some(need("--json")?),
+            "-h" | "--help" => {
+                return Err(
+                    "usage: rgx-bench [--tris N] [--scene heightfield|links|gltf-arm] [--gltf <path>] [--warmup S] [--seconds S] [--size WxH] [--gate FPS] [--no-vsync] [--json OUT.jsonl]"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("FAIL unknown arg {other}")),
+        }
+    }
+    if cfg.tris == 0 || cfg.measure_s <= 0.0 || cfg.warmup_s < 0.0 {
+        return Err("FAIL --tris/--seconds must be positive, --warmup non-negative".to_string());
+    }
+    if cfg.scene == SceneKind::GltfArm {
+        match &cfg.gltf {
+            None => {
+                return Err(
+                    "FAIL --scene gltf-arm 需要 --gltf <path>（合成夹具：tests/fixtures/synth_arm.glb）"
+                        .to_string(),
+                );
+            }
+            Some(p) if !p.exists() => {
+                return Err(format!("FAIL --gltf 文件不存在: {}", p.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(CliArgs { cfg, json_out })
+}
+
 /// 一趟 bench 的完整结果（报告字段的内存形态）。
 #[derive(Debug, Clone)]
 pub struct BenchOutcome {
@@ -616,6 +718,11 @@ pub fn verdict(out: &BenchOutcome) -> bool {
     out.stats.fps_mean >= out.cfg.gate_fps
 }
 
+/// 判定 → 进程退出码（0 PASS / 1 FAIL；用法/环境错固定在 [`EXIT_USAGE`]）。
+pub fn exit_code_for_outcome(out: &BenchOutcome) -> i32 {
+    if verdict(out) { EXIT_PASS } else { EXIT_FAIL }
+}
+
 /// JSONL 一行（agent 腿）。手工格式化——报告是扁平标量表，不引序列化依赖。
 /// `gpu` 取 [`BenchOutcome::gpu`]（渲染实际适配器）。
 pub fn report_jsonl(out: &BenchOutcome, cpu: &str) -> String {
@@ -790,5 +897,181 @@ mod tests {
         assert!(!line.contains('\n'));
         assert!(line.contains("\"schema\":\"rgx/viz-bench/v0.1\""));
         assert!(line.contains("GPU \\\"X\\\"\\\\Y"), "转义必须正确: {line}");
+    }
+
+    #[test]
+    fn heightfield_500k_is_counted_and_bit_identical() {
+        let cells = cells_for_tris(BENCH_TRIS_DEFAULT);
+        assert_eq!(cells, 500, "500k 目标对应 500×500 格");
+        let (pos_a, nrm_a, idx_a) = heightfield(cells);
+        let (pos_b, nrm_b, idx_b) = heightfield(cells);
+        assert_eq!(idx_a.len() / 3, 500_000, "精确 500,000 三角形");
+        assert_eq!(idx_a.len(), 3 * BENCH_TRIS_DEFAULT);
+        assert_eq!(pos_a.len(), 501 * 501);
+        assert_eq!(nrm_a.len(), pos_a.len());
+        assert!(pos_a == pos_b, "500k 高度场两次生成必须逐位相同");
+        assert!(nrm_a == nrm_b, "500k 高度场法线两次生成必须逐位相同");
+        assert!(idx_a == idx_b, "500k 高度场索引两次生成必须逐位相同");
+        assert!(
+            pos_a
+                .iter()
+                .chain(nrm_a.iter())
+                .all(|v| v.iter().all(|x| x.is_finite())),
+            "位置/法线必须全部有限"
+        );
+        let max_idx = idx_a.iter().copied().max().unwrap_or(0) as usize;
+        assert!(
+            max_idx < pos_a.len(),
+            "索引越界: {max_idx} >= {}",
+            pos_a.len()
+        );
+    }
+
+    #[test]
+    fn report_jsonl_schema_has_all_required_fields_and_verdict_values() {
+        let required = [
+            "schema",
+            "ts",
+            "scene",
+            "tris",
+            "verts",
+            "frames",
+            "warmup_s",
+            "measure_s",
+            "fps_mean",
+            "frame_ms_p50",
+            "frame_ms_p95",
+            "frame_ms_max",
+            "gate_fps",
+            "verdict",
+            "width",
+            "height",
+            "vsync",
+            "present_mode",
+            "gpu",
+            "cpu",
+            "os",
+        ];
+        let cases = [
+            (true, 60.0, "PASS", "Fifo"),
+            (false, 20.0, "FAIL", "Immediate"),
+        ];
+        for (vsync, fps, expected_verdict, expected_pm) in cases {
+            let cfg = BenchConfig {
+                tris: 500_000,
+                scene: SceneKind::Links,
+                warmup_s: 1.0,
+                measure_s: 2.0,
+                width: 800,
+                height: 600,
+                vsync,
+                gate_fps: 30.0,
+                ..Default::default()
+            };
+            let frame_ms = vec![1000.0 / fps; 10];
+            let out = BenchOutcome {
+                stats: compute_stats(&frame_ms),
+                tris: 500_000,
+                verts: 251_001,
+                cfg,
+                gpu: "gpu-\"quoted\"".to_string(),
+            };
+            let line = report_jsonl(&out, "cpu-X");
+            assert_eq!(line.lines().count(), 1, "JSONL 必须单行: {line}");
+            let v: serde_json::Value = serde_json::from_str(&line).expect("必须是合法 JSON");
+            let obj = v.as_object().expect("顶层必须是对象");
+            assert_eq!(obj.len(), required.len(), "字段集合不漂移: {line}");
+            for key in required {
+                assert!(obj.contains_key(key), "缺 schema 字段 {key}: {line}");
+            }
+            assert_eq!(obj["schema"], "rgx/viz-bench/v0.1");
+            assert!(!obj["ts"].as_str().unwrap_or("").is_empty());
+            assert_eq!(obj["scene"], "links");
+            assert_eq!(obj["tris"], 500_000);
+            assert_eq!(obj["verts"], 251_001);
+            assert_eq!(obj["frames"], 10);
+            assert_eq!(obj["gate_fps"], 30.0);
+            assert_eq!(obj["verdict"], expected_verdict);
+            assert_eq!(obj["width"], 800);
+            assert_eq!(obj["height"], 600);
+            assert_eq!(obj["vsync"], vsync);
+            assert_eq!(obj["present_mode"], expected_pm);
+            assert_eq!(obj["gpu"], "gpu-\"quoted\"");
+            assert_eq!(obj["cpu"], "cpu-X");
+            assert!(obj["fps_mean"].as_f64().unwrap() > 0.0);
+            assert!(obj["frame_ms_p50"].is_number());
+            assert!(obj["frame_ms_p95"].is_number());
+            assert!(obj["frame_ms_max"].is_number());
+        }
+    }
+
+    #[test]
+    fn cli_exit_codes_are_pass_fail_and_usage_error() {
+        assert_eq!(EXIT_PASS, 0);
+        assert_eq!(EXIT_FAIL, 1);
+        assert_eq!(EXIT_USAGE, 2);
+
+        let mk = |fps: f64| {
+            let dt = 1000.0 / fps;
+            BenchOutcome {
+                stats: compute_stats(&[dt; 10]),
+                tris: 500_000,
+                verts: 251_001,
+                cfg: BenchConfig {
+                    gate_fps: 30.0,
+                    ..Default::default()
+                },
+                gpu: "gpu".to_string(),
+            }
+        };
+        assert_eq!(exit_code_for_outcome(&mk(60.0)), EXIT_PASS);
+        assert_eq!(exit_code_for_outcome(&mk(20.0)), EXIT_FAIL);
+
+        let ok = parse_cli_args(
+            [
+                "--tris",
+                "1000",
+                "--warmup",
+                "0.5",
+                "--seconds",
+                "2",
+                "--size",
+                "800x600",
+                "--gate",
+                "45",
+                "--no-vsync",
+                "--json",
+                "bench.jsonl",
+            ]
+            .map(String::from),
+        )
+        .expect("valid CLI args must parse");
+        assert_eq!(ok.cfg.tris, 1000);
+        assert_eq!(ok.cfg.warmup_s, 0.5);
+        assert_eq!(ok.cfg.measure_s, 2.0);
+        assert_eq!((ok.cfg.width, ok.cfg.height), (800, 600));
+        assert_eq!(ok.cfg.gate_fps, 45.0);
+        assert!(!ok.cfg.vsync);
+        assert_eq!(ok.json_out.as_deref(), Some("bench.jsonl"));
+
+        let bad_cases: [&[&str]; 10] = [
+            &["--tris", "0"],
+            &["--tris", "abc"],
+            &["--warmup", "-1"],
+            &["--seconds", "0"],
+            &["--size", "bad"],
+            &["--scene", "nope"],
+            &["--scene", "gltf-arm"],
+            &["--gltf"],
+            &["--unknown-flag"],
+            &["--json"],
+        ];
+        for bad in bad_cases {
+            let err = parse_cli_args(bad.iter().copied().map(String::from))
+                .expect_err("invalid CLI args must map to usage error");
+            assert!(!err.is_empty(), "bad={bad:?}");
+        }
+        let help = parse_cli_args(["--help".to_string()]).expect_err("--help exits 2");
+        assert!(help.starts_with("usage: rgx-bench"), "{help}");
     }
 }
