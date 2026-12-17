@@ -11,17 +11,19 @@
 //! - 退出码：`0`=PASS，`1`=FAIL（有检查项没过），`2`=用法/输入错误，`3`=INCOMPLETE
 //!   （都跑了且通过，但有检查项因缺输入没跑）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rgx_geom::{LinkMesh, RobotMesh, SelfCollisionOptions};
 use rgx_kin::reach::{ReachOptions, ReachVerdict, check_points};
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: rgx check <program.ls|moves.json> --model <label|def> \
+const USAGE: &str = "usage: rgx check <program.ls|moves.json|dir|files...> --model <label|def> \
     [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] \
     [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] \
-    [--assume-seconds d] [--json]";
+    [--assume-seconds d] [--pr-table <file>] [--frames <file>] \
+    [--jobs <N|auto>] [--json]";
 
 /// 命令行选项（`pub` 是因为 `rgx mcp` 的 `check_program` 与 CLI 共用同一个 [`run_check`]）。
 pub struct CheckOpts {
@@ -269,21 +271,51 @@ pub struct CheckReport {
     pub skipped_sections: Vec<&'static str>,
 }
 
-/// `rgx check <program.ls|moves.json> --model <M> [...]`（薄壳：解析参数 → run_check → 打印）。
-pub fn run(spec: &Path, args: &[&str]) -> ExitCode {
-    let opts = match parse_args(args) {
-        Ok(o) => o,
+/// `--jobs` 口径：固定并发数或按可用核数自动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jobs {
+    Auto,
+    Fixed(usize),
+}
+
+/// 解析后的命令行：位置参数（单文件 / 目录 / 多文件）+ 共用选项 + 并发度。
+struct CliArgs {
+    positionals: Vec<String>,
+    opts: CheckOpts,
+    jobs: Jobs,
+}
+
+/// `rgx check <program.ls|moves.json|dir|files...> --model <M> [...]`：
+/// 单文件走原有单份报告（100% 向后兼容）；目录或多文件走批量并行体检表。
+pub fn run(args: &[&str]) -> ExitCode {
+    let cli = match parse_cli(args) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match run_check(spec, &opts) {
-        Ok(report) => {
-            print_report(&report, opts.json);
-            ExitCode::from(report.exit_code)
-        }
+    if cli.positionals.is_empty() {
+        eprintln!("rgx check 需要程序文件或目录\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    // 兼容门：恰好一个非目录路径 ⇒ 旧单文件入口，报告结构与退出码不变。
+    if cli.positionals.len() == 1 && !Path::new(&cli.positionals[0]).is_dir() {
+        let spec = Path::new(&cli.positionals[0]);
+        return match run_check(spec, &cli.opts) {
+            Ok(report) => {
+                print_report(&report, cli.opts.json);
+                ExitCode::from(report.exit_code)
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    match run_batch_cli(&cli.positionals, &cli.opts, cli.jobs) {
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("{e}");
             ExitCode::from(2)
@@ -301,6 +333,15 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
         ));
     };
     let model = crate::kin_resolve_model(&model_spec)?;
+    run_check_with_model(spec, opts, &model)
+}
+
+/// 同 [`run_check`]，但复用已解析的模型（批量目录体检只解析一次 def，且每份结果与单文件同一口径）。
+fn run_check_with_model(
+    spec: &Path,
+    opts: &CheckOpts,
+    model: &rgx_kin::model::RobotModel,
+) -> Result<CheckReport, String> {
     // PR 表：控制器 `read_reg(n,'PR')` 的原样回读，或等价 JSON。
     // 没有它 ⇒ `J PR[n]` 只能是 unresolved（值在控制器）；有它 ⇒ 与 `P[n]` 等价。
     let prs = match &opts.pr_table {
@@ -325,7 +366,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
     let (moves, notes, unresolved) = crate::load_moves_full(
         spec,
         opts.assume_seconds,
-        Some(&model),
+        Some(model),
         prs.as_ref(),
         frames.as_ref(),
     )?;
@@ -341,13 +382,13 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
         ..ReachOptions::default()
     };
     let limits_source =
-        crate::reach::apply_limits(&mut reach_opts, &model, opts.limits_file.as_deref())?;
+        crate::reach::apply_limits(&mut reach_opts, model, opts.limits_file.as_deref())?;
     let targets = if is_ls(spec) {
         // 有 PR 表就让它也进分母：否则「12/13」的分母是 /POS 记录数，
         // 与运动语句数不对应（`J PR[n]` 没有 /POS 记录）。
-        crate::program::ls_targets_with_prs(spec, &model, prs.as_ref())
+        crate::program::ls_targets_with_prs(spec, model, prs.as_ref())
     } else {
-        Ok(crate::program::move_targets(&moves, &model))
+        Ok(crate::program::move_targets(&moves, model))
     };
     let targets = targets?;
     let reach = if targets.is_empty() {
@@ -363,7 +404,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
             skip_reason: Some("程序里没有笛卡尔点位（全是关节表示）".to_string()),
         }
     } else {
-        let report = check_points(&model, &targets, &reach_opts);
+        let report = check_points(model, &targets, &reach_opts);
         let mut details = Vec::new();
         let mut ok = 0usize;
         let mut limit = 0usize;
@@ -430,7 +471,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
     // ---- 采样（本体碰撞与刀尖碰撞共用同一批采样点）----
     let need_samples = opts.robot_mesh.is_some() || opts.obstacle.is_some();
     let samples = if need_samples {
-        let s = crate::program::sample_program(&model, &moves, dt_s)?;
+        let s = crate::program::sample_program(model, &moves, dt_s)?;
         if s.is_empty() {
             return Err("no samples to check".to_string());
         }
@@ -458,7 +499,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
             for s in &samples.samples {
                 if let Some(j) = s.joints {
                     let c =
-                        rgx_kin::fk::forward(&model, &j).map_err(|e| format!("FK failed: {e}"))?;
+                        rgx_kin::fk::forward(model, &j).map_err(|e| format!("FK failed: {e}"))?;
                     chains.push(c.frames);
                 }
             }
@@ -599,7 +640,7 @@ pub fn run_check(spec: &Path, opts: &CheckOpts) -> Result<CheckReport, String> {
 
     Ok(CheckReport {
         program: spec.display().to_string(),
-        model: model.name,
+        model: model.name.clone(),
         dt_ms: opts.dt_ms,
         verdict,
         exit_code: exit,
@@ -927,9 +968,11 @@ fn is_ls(spec: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("ls"))
 }
 
-/// 解析命令行选项。
-fn parse_args(args: &[&str]) -> Result<CheckOpts, String> {
+/// 解析命令行（位置参数 + flags 可任意顺序）。
+fn parse_cli(args: &[&str]) -> Result<CliArgs, String> {
     let mut opts = CheckOpts::default();
+    let mut jobs = Jobs::Auto;
+    let mut positionals = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         match args[i] {
@@ -1006,11 +1049,368 @@ fn parse_args(args: &[&str]) -> Result<CheckOpts, String> {
                         .to_string(),
                 );
             }
+            "--jobs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--jobs needs a positive integer or 'auto'")?;
+                jobs = parse_jobs(raw)?;
+            }
             "--check-adjacent" => opts.check_adjacent = true,
             "--json" => opts.json = true,
-            other => return Err(format!("unknown flag {other}")),
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            other => positionals.push(other.to_string()),
         }
         i += 1;
     }
-    Ok(opts)
+    Ok(CliArgs {
+        positionals,
+        opts,
+        jobs,
+    })
+}
+
+fn parse_jobs(raw: &str) -> Result<Jobs, String> {
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(Jobs::Auto);
+    }
+    match raw.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(Jobs::Fixed(n)),
+        _ => Err("--jobs needs a positive integer or 'auto'".to_string()),
+    }
+}
+
+/// 批量入口的一个输入文件。
+#[derive(Debug, Clone)]
+struct BatchInput {
+    actual: PathBuf,
+    /// 规范化为正斜杠路径，既用于字典序排序，也用于确定性 JSON 输出。
+    display: String,
+}
+
+/// 批量体检中一份程序的结论（成功为 PASS/FAIL/INCOMPLETE；读/解析失败为 ERROR）。
+struct BatchItem {
+    display: String,
+    verdict: &'static str,
+    exit_code: u8,
+    report: Option<CheckReport>,
+    error: Option<String>,
+}
+
+/// 批量体检汇总（纯数据，无 stdout/退出码；CLI 只负责打印）。
+struct BatchReport {
+    model: String,
+    dt_ms: f64,
+    verdict: &'static str,
+    exit_code: u8,
+    total: usize,
+    pass_count: usize,
+    incomplete_count: usize,
+    fail_count: usize,
+    error_count: usize,
+    items: Vec<BatchItem>,
+}
+
+fn normalize_display(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn is_batch_candidate(path: &Path) -> bool {
+    let ext_ls = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
+    let moves_json = path
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("moves.json"));
+    ext_ls || moves_json
+}
+
+fn walk_program_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read dir {}: {e}", dir.display()))?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("cannot read dir {}: {e}", dir.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        let meta = std::fs::symlink_metadata(&child)
+            .map_err(|e| format!("cannot stat {}: {e}", child.display()))?;
+        if meta.is_dir() {
+            walk_program_dir(&child, out)?;
+        } else if meta.is_file() && is_batch_candidate(&child) {
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// 把目录/多文件输入展开成合成目录：目录递归收集 `.ls`/`moves.json`，显式文件原样纳入。
+fn discover_batch_inputs(inputs: &[String]) -> Result<Vec<BatchInput>, String> {
+    let mut out = Vec::new();
+    for raw in inputs {
+        let path = PathBuf::from(raw);
+        if path.is_dir() {
+            let mut files = Vec::new();
+            walk_program_dir(&path, &mut files)?;
+            for f in files {
+                out.push(BatchInput {
+                    display: normalize_display(&f),
+                    actual: f,
+                });
+            }
+        } else if path.is_file() {
+            out.push(BatchInput {
+                display: normalize_display(&path),
+                actual: path,
+            });
+        } else {
+            return Err(format!("input path not found: {raw}"));
+        }
+    }
+    out.sort_by(|a, b| {
+        a.display
+            .cmp(&b.display)
+            .then_with(|| a.actual.cmp(&b.actual))
+    });
+    out.dedup_by(|a, b| a.display == b.display);
+    Ok(out)
+}
+
+fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, String> {
+    let Some(model_spec) = opts.model.clone() else {
+        return Err(format!(
+            "rgx check 需要 --model（要用 FK/IK 把程序算成位姿）\n{USAGE}"
+        ));
+    };
+    let entries = discover_batch_inputs(inputs)?;
+    if entries.is_empty() {
+        return Err("没有匹配的程序文件（目录内需包含 .ls 或 moves.json）".to_string());
+    }
+    let model = crate::kin_resolve_model(&model_spec)?;
+    let report = run_batch_check(&entries, opts, &model, jobs);
+    if opts.json {
+        let value = batch_report_json(&report);
+        println!(
+            "{}",
+            serde_json::to_string(&value).map_err(|e| format!("serialize batch report: {e}"))?
+        );
+    } else {
+        print_batch_report(&report);
+    }
+    Ok(report.exit_code)
+}
+
+/// 并行批量体检：入口按规范化路径字典序固定索引；thread::scope 原子动态领任务，
+/// 每份独立 `Result`（坏文件只记 ERROR，不中断整批），最后按原索引归约。
+fn run_batch_check(
+    entries: &[BatchInput],
+    opts: &CheckOpts,
+    model: &rgx_kin::model::RobotModel,
+    jobs: Jobs,
+) -> BatchReport {
+    let requested = match jobs {
+        Jobs::Auto => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        Jobs::Fixed(n) => n,
+    };
+    let workers = requested.max(1).min(entries.len().max(1));
+    let mut results: Vec<(usize, Result<CheckReport, String>)> = if workers <= 1
+        || entries.len() < 2
+    {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, run_check_with_model(&e.actual, opts, model)))
+            .collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let parts: Vec<Vec<(usize, Result<CheckReport, String>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next = &next;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= entries.len() {
+                                break;
+                            }
+                            local.push((i, run_check_with_model(&entries[i].actual, opts, model)));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("check worker panicked"))
+                .collect()
+        });
+        let mut all: Vec<_> = parts.into_iter().flatten().collect();
+        all.sort_unstable_by_key(|(i, _)| *i);
+        all
+    };
+
+    let mut items = Vec::with_capacity(entries.len());
+    let mut pass_count = 0usize;
+    let mut incomplete_count = 0usize;
+    let mut fail_count = 0usize;
+    let mut error_count = 0usize;
+    for (idx, result) in results.drain(..) {
+        let entry = &entries[idx];
+        match result {
+            Ok(mut report) => {
+                report.program = entry.display.clone();
+                match report.verdict {
+                    "PASS" => pass_count += 1,
+                    "INCOMPLETE" => incomplete_count += 1,
+                    _ => fail_count += 1,
+                }
+                items.push(BatchItem {
+                    display: entry.display.clone(),
+                    verdict: report.verdict,
+                    exit_code: report.exit_code,
+                    report: Some(report),
+                    error: None,
+                });
+            }
+            Err(msg) => {
+                error_count += 1;
+                items.push(BatchItem {
+                    display: entry.display.clone(),
+                    verdict: "ERROR",
+                    exit_code: 2,
+                    report: None,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+    // 汇总退出码优先级：FAIL/ERROR(1) > INCOMPLETE(3) > PASS(0)；INCOMPLETE 绝不计入 PASS。
+    let (verdict, exit_code) = if fail_count > 0 || error_count > 0 {
+        ("FAIL", 1)
+    } else if incomplete_count > 0 {
+        ("INCOMPLETE", 3)
+    } else {
+        ("PASS", 0)
+    };
+    BatchReport {
+        model: model.name.clone(),
+        dt_ms: opts.dt_ms,
+        verdict,
+        exit_code,
+        total: entries.len(),
+        pass_count,
+        incomplete_count,
+        fail_count,
+        error_count,
+        items,
+    }
+}
+
+fn join_names(names: &[&str]) -> String {
+    if names.is_empty() {
+        "（无）".to_string()
+    } else {
+        names.join("、")
+    }
+}
+
+fn print_batch_report(r: &BatchReport) {
+    println!(
+        "check-batch: programs={} model={} dt={:.0}ms",
+        r.total, r.model, r.dt_ms
+    );
+    println!("──────── 批量体检（FAIL > INCOMPLETE > PASS）────────────");
+    for group in ["FAIL", "ERROR", "INCOMPLETE", "PASS"] {
+        let members: Vec<&BatchItem> = r.items.iter().filter(|it| it.verdict == group).collect();
+        if members.is_empty() {
+            continue;
+        }
+        println!("{group} ({})", members.len());
+        for it in members {
+            match it.verdict {
+                "PASS" => println!("  PASS        {}", it.display),
+                "FAIL" => {
+                    let failed = it
+                        .report
+                        .as_ref()
+                        .map(|rep| join_names(&rep.failed_sections))
+                        .unwrap_or_else(|| "（无）".to_string());
+                    println!("  FAIL        {}  failed: {failed}", it.display);
+                }
+                "INCOMPLETE" => {
+                    let skipped = it
+                        .report
+                        .as_ref()
+                        .map(|rep| join_names(&rep.skipped_sections))
+                        .unwrap_or_else(|| "（无）".to_string());
+                    println!("  INCOMPLETE  {}  skipped: {skipped}", it.display);
+                }
+                _ => {
+                    let msg = it
+                        .error
+                        .as_deref()
+                        .unwrap_or("input error")
+                        .lines()
+                        .next()
+                        .unwrap_or("input error");
+                    println!("  ERROR       {}  {msg}", it.display);
+                }
+            }
+        }
+    }
+    println!("──────── 汇总 ─────────────────────────────");
+    println!(
+        "total={} pass_count={} incomplete_count={} fail_count={} error_count={}",
+        r.total, r.pass_count, r.incomplete_count, r.fail_count, r.error_count
+    );
+    match r.verdict {
+        "FAIL" => println!("结论      FAIL（存在 FAIL/ERROR，优先级最高）"),
+        "INCOMPLETE" => {
+            println!("结论      INCOMPLETE（无 FAIL/ERROR，但有检查项没跑；没查≠没事）")
+        }
+        _ => println!("结论      PASS（全部程序三项检查都跑过且通过）"),
+    }
+}
+
+/// 批量 JSON（确定性：结果按 program 路径升序；不含并发度/耗时字段，jobs 1 与 auto 逐字节一致）。
+fn batch_report_json(r: &BatchReport) -> Value {
+    json!({
+        "schema": "rgx/check-batch/v0.1",
+        "model": r.model,
+        "dt_ms": r.dt_ms,
+        "verdict": r.verdict,
+        "exit_code": r.exit_code,
+        "summary": {
+            "total": r.total,
+            "pass_count": r.pass_count,
+            "incomplete_count": r.incomplete_count,
+            "fail_count": r.fail_count,
+            "error_count": r.error_count,
+        },
+        "results": r.items.iter().map(|it| match &it.report {
+            Some(rep) => json!({
+                "program": &it.display,
+                "verdict": it.verdict,
+                "exit_code": it.exit_code,
+                "error": Value::Null,
+                "failed_sections": &rep.failed_sections,
+                "skipped_sections": &rep.skipped_sections,
+                "report": report_json(rep),
+            }),
+            None => json!({
+                "program": &it.display,
+                "verdict": it.verdict,
+                "exit_code": it.exit_code,
+                "error": &it.error,
+                "failed_sections": Vec::<&str>::new(),
+                "skipped_sections": Vec::<&str>::new(),
+                "report": Value::Null,
+            }),
+        }).collect::<Vec<_>>(),
+    })
 }
