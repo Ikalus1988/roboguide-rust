@@ -1154,7 +1154,7 @@ fn ui_layout(
                                 Some(ob) => {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(90, 200, 120),
-                                        format!("障碍模型：{}（碰撞已查）", ob.label()),
+                                        format!("障碍模型：{}（已查 TCP r=20mm 球 vs 障碍；不查连杆/自碰撞）", ob.label()),
                                     );
                                 }
                                 None => {
