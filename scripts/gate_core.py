@@ -10,25 +10,23 @@ Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
 
 ## 门禁清单（10 门 = 固定 6 门 + 语料 4 门；与 release-gate.ps1 对齐）
 
-固定 5 条（缺一即 FAIL，不 SKIP）：
+固定 6 门（缺一即 FAIL，不 SKIP；调试参数 --skip-release 只适用于本地调试，发版/签收不得使用）：
   1. cargo fmt --check
   2. cargo clippy -- -D warnings
   3. cargo test --workspace
   4. cargo build --release
   5. artifact smoke: rgx --version（与 Cargo.toml 版本对齐）
+  6. python budget —— scripts/*.py（非 test_*）行数 ≤ docs/python-debt-budget.json
 
-语料 4 条（真源在 `RGX_CORPUS_DIR`，不在本机时 SKIP，**SKIP ≠ PASS**）：
-  6. tpcheck  —— .tp vs tpLs oracle
-  7. tpbytes  —— position byte round-trip
-  8. crosscheck —— .ls/.tp pairs vs tpLs oracle
-  9. golden selfcheck —— G1.5 zero-claim
-
-外加一条（preflight 也查，发版面同样拦）：
- 10. python budget —— scripts/*.py（非 test_*）行数 ≤ docs/python-debt-budget.json
+语料 4 门（真源在 `RGX_CORPUS_DIR`，不在本机时 SKIP，**SKIP ≠ PASS**）：
+  7. tpcheck  —— .tp vs tpLs oracle
+  8. tpbytes  —— position byte round-trip
+  9. crosscheck —— .ls/.tp pairs vs tpLs oracle
+ 10. golden selfcheck —— G1.5 zero-claim
 
 ## 用法
 
-    python3 scripts/gate_core.py                 # 5+1 固定 + 4 语料（无语料则 SKIP）
+    python3 scripts/gate_core.py                 # 6 固定 + 4 语料（无语料则 SKIP）
     python3 scripts/gate_core.py --require-corpus  # SKIP 判 FAIL（发版/签收机）
     python3 scripts/gate_core.py --skip-release  # 跳过 build --release（调试用）
 

@@ -93,5 +93,5 @@ for f in sysmast sysservo sysspot syspress dcsioc sysvars; do
 done
 
 # crosscheck（G1.1 门禁，release-gate 亦含）
-pwsh scripts/release-gate.ps1 -RequireCorpus   # 9/9 一键
+pwsh scripts/release-gate.ps1 -RequireCorpus   # 10/10 一键（6 固定 + 4 语料）
 ```
