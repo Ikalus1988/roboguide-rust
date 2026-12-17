@@ -118,6 +118,11 @@ rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰�
 rgx kin cfg "N U T, 0, 0, 0"                     # 构型串解析/比较（推导走显式约定）
 rgx reach <program.ls> --model <M>              # 可达性（OK / WARN 多圈解 / FAIL 不可达）
 rgx kin ik <model> --pose x,y,z,w,p,r --config 'N U T, 0, 0, 0'   # 按解支选解（约定未对拍时自带标记）
+rgx kin augment --samples <kin_calib.jsonl> --model <M> --transforms <transforms.json> \
+  --limits-file <limits.json> --robot-mesh <rig.json> --out <variants.jsonl> --report <report.json> --json
+  # Mimic 式示教扩增（issue #8）：刚体变换族生成空间变体；逐变体过滤可达/限位/J2+J3 耦合/自碰，
+  # 拒绝原因结构化（判据+帧）；输出沿用 kin_calib JSONL 并附扩增前后覆盖直方图对照；
+  # 判据1「仿真侧摆姿回读」本轮为离线 FK/IK 等价替代（pending_real_readback=true，待实机/仿真确认）
 rgx kin selrate --samples <jsonl> --model <label|def>   # IK 选解一致率（G3.1 分母；支命中/解一致分开报）
 rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>]  # 程序体检一页结论（PASS/FAIL/INCOMPLETE）
 rgx check <dir|files...> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>] [--jobs <N|auto>] [--json]  # 目录/多文件并行全检表（FAIL > INCOMPLETE > PASS；INCOMPLETE 不计入 PASS）

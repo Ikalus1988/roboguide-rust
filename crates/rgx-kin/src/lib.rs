@@ -22,6 +22,8 @@
 //! - [`config`] FANUC 构型串（`N U T, 0, 0, 0`）：解析/比较是确定的，**推导**走显式约定参数。
 //! - [`config_fit`] 从 `(关节角, 构型串)` 监督信号**拟合**那套约定（`calibrated` 要证据）。
 //! - [`posegen`] **独立对拍姿态生成器**：排除拟合集、覆盖关节空间、按实测采样域过滤。
+//! - [`mimic`] **Mimic 式示教扩增**：用户/工具帧刚体变换族 → FK/IK 变体 → 限位/耦合/
+//!   接受面/自碰过滤（结构化拒绝原因）→ kin_calib JSONL + 覆盖分布直方图对照（issue #8）。
 //!
 //! ## 已知口径缺口（S4 待办）
 //!
@@ -38,6 +40,7 @@ pub mod equiv_fit;
 pub mod fk;
 pub mod ik;
 pub mod limits;
+pub mod mimic;
 pub mod model;
 pub mod pose;
 pub mod posegen;
