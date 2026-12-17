@@ -87,10 +87,12 @@ rgx emit ls m.json --name RGXDEMO01 --joint-speed 100% --config "N U T, 0, 0, 0"
 ⇒ 运动行改成引用 `PR[n]`、`/POS` 留空，另出一张 `.va` 文本 PR 灌入表（关节块里的角度**就是度**，
 可直接被 `rgx-fmt` 的 `.va` 解析器读回；也能作为 `rgx check --pr-table` 的输入）。
 
-## 3. `.rrd` 回放怎么看（免费、离线）
+## 3. 3D 回放与工作台怎么看（免费、离线）
 
-当前能力：**golden 报告 JSON → `.rrd` → Rerun Viewer**。⚠ **只吃 golden 报告**（不吃 `.ls`、不吃 `traj.jsonl`），
-且幽灵线是**关节空间伪 3D**（`J1,J2,J3` 当 XYZ 画）——`rgx-replay.rs` 里写明了「TCP 幽灵线随 rgx-kin FK 落地（P3）」。
+### Rerun `.rrd`（golden 报告）
+
+当前能力：**golden 报告 JSON → `.rrd` → Rerun Viewer**。⚠ `rgx-replay` 只吃 golden 报告（不吃 `.ls`、不吃 `traj.jsonl`）；
+输出同时含 `joint_space`（关节空间对照）与**真实 TCP 轨迹** `tcp_space` / `tcp_cursor`（由 `rgx_kin::fk::forward` 算出，不再只是 J1/J2/J3 伪 3D）。
 
 ```bash
 # 1) 生成/拿到 golden 报告 JSON（采集链或 golden 工具产出，schema: docs/golden-schema.md）
@@ -99,10 +101,21 @@ rgx-replay out.rrd report.json [more.json ...]
 # 3) 用 Rerun Viewer 打开（免费；把 .rrd 拖进 Viewer，或 rerun out.rrd）
 ```
 
-> `rgx-gui`（workbench 桌面视口）是另一条腿：`rgx-gui <report.json|目录>...`，需要 `--features workbench` 构建。
-> 它不是本指南的主路径：当前只读预览（ADR-003），不做编辑/表单。
+### 桌面工作台 `rgx-gui`（Studio，另一条腿）
 
-**不要**把 `.ls` 直接喂给回放链——今天没有这条接线。想看 `.ls` 的轨迹，先转成 golden 报告或用 `rgx check --json`。
+需要 `--features workbench` 构建（Bevy + egui；真显示器手感仍需实机复核）：
+
+```bash
+cargo run -p rgx-viz --features workbench --bin rgx-gui -- [--model <def>] [--program <ls|moves.json>] [--traj <jsonl>] [report.json|目录]...
+cargo run -p rgx-viz --bin rgx-studio-selftest   # 无头冒烟 13 步（不需要显示器/Bevy）
+```
+
+- **教学场景**：三套零依赖内置场景（正常搬运绿 PASS / 碰障碍红 FAIL / 越界黄 WARN+FAIL，黄灯 `INCOMPLETE` 不冒充 PASS）；
+- **`.ls` 直读回放**：J/L/C 常见语法进程内由共享 `rgx-fmt` 解析 + `rgx-kin` FK 驱动 3D；PR/偏移/帧表/% 速度等复杂语法会报错并回退 `rgx` CLI 子进程；
+- **点位编辑**：Undo/Redo、导出前 `.ls` diff、程序名规范提示与拦截、保存 `.ls`/`moves.json`；
+- **实时 TCP 快 IK**：拖动 `X/Y/Z/W/P/R` 得到毫秒级红/黄/绿可达与障碍碰撞反馈（当前关节角就近选支；近奇异/构型变化标黄；缺障碍模型显示黄 `INCOMPLETE` 不算 PASS）。
+
+> `rgx-gui` 当前仍是**占位线框 3D**（不做真模型着色渲染/厂商 CAD）。
 
 ## 4. 串起来用：`emit ls` → `fmt roundtrip` → `check`
 
