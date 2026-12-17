@@ -1203,6 +1203,15 @@ fn triage(base: &'static str, branch_alias: bool, domain_out: bool) -> &'static 
     }
 }
 
+/// 测试用：并行 worker 线内自发的 `PreparedModel` 构造数。
+///
+/// `fk.rs` 的测试计数是 `thread_local`（避免并行单测互相污染），主线程读不到
+/// worker 线程的计数 ⇒ 这里由每个 worker 自己汇总「开工前/收工后」的本地差值，
+/// 防止并行批次退回逐点重建仍被误判为绿（审计 RUST-P1-4 / W2）。
+#[cfg(test)]
+static TEST_WORKER_PREPARED_CONSTRUCTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// 批量评估：样本间无共享状态 ⇒ 按连续分片用 `std::thread::scope` 并行，
 /// 再按原顺序拼回（输出顺序/内容与串行逐位一致；#87 P2，不引 rayon）。
 fn evaluate_all(
@@ -1211,6 +1220,8 @@ fn evaluate_all(
     samples: &[Sample],
     opts: &Opts,
 ) -> Vec<Row> {
+    #[cfg(test)]
+    TEST_WORKER_PREPARED_CONSTRUCTIONS.store(0, std::sync::atomic::Ordering::SeqCst);
     // 批量前只构造一次 PreparedModel（A-2）：逐点 ik::solve 每次都会重建并
     // 重跑构造期 FK 探测；`--model-only` 不跑 IK ⇒ 不付这份构造成本。
     let prepared = if opts.model_only {
@@ -1239,6 +1250,8 @@ fn evaluate_all(
             .map(|_| {
                 let next = &next;
                 scope.spawn(move || {
+                    #[cfg(test)]
+                    let before = rgx_kin::fk::prepared_model_test_counters().0;
                     let mut local = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1246,6 +1259,14 @@ fn evaluate_all(
                             break;
                         }
                         local.push((i, evaluate(model, prepared, conv, &samples[i], opts)));
+                    }
+                    #[cfg(test)]
+                    {
+                        let after = rgx_kin::fk::prepared_model_test_counters().0;
+                        TEST_WORKER_PREPARED_CONSTRUCTIONS.fetch_add(
+                            after.saturating_sub(before),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                     }
                     local
                 })
@@ -1683,24 +1704,19 @@ mod tests {
     fn assert_one_prepared_construction(model: &KinModel, samples: &[Sample], label: &str) {
         let conv = ConfigConvention::synthetic_default();
         let opts = test_opts();
-        let mut observed = Vec::new();
-        let mut row_count = 0;
-        for _ in 0..5 {
-            rgx_kin::fk::reset_prepared_model_test_counters();
-            let rows = evaluate_all(model, &conv, samples, &opts);
-            row_count = rows.len();
-            let counts = rgx_kin::fk::prepared_model_test_counters();
-            if counts.0 == 1 {
-                observed.push(counts);
-                break;
-            }
-            observed.push(counts);
-        }
-        assert_eq!(row_count, samples.len(), "{label}: row count");
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let rows = evaluate_all(model, &conv, samples, &opts);
+        let counts = rgx_kin::fk::prepared_model_test_counters();
+        let worker_counts =
+            TEST_WORKER_PREPARED_CONSTRUCTIONS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(rows.len(), samples.len(), "{label}: row count");
         assert_eq!(
-            observed.last().map(|c| c.0),
-            Some(1),
-            "{label}: batch must construct PreparedModel exactly once (observed {observed:?})"
+            counts.0, 1,
+            "{label}: batch must construct PreparedModel exactly once on the caller thread (observed {counts:?})"
+        );
+        assert_eq!(
+            worker_counts, 0,
+            "{label}: worker threads must not rebuild PreparedModel (observed {worker_counts})"
         );
     }
 

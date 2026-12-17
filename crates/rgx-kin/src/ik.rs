@@ -363,6 +363,21 @@ pub fn solve(
     solve_impl(model, prepared.as_ref(), target, options, 0, None)
 }
 
+/// 校验 `prepared` 与 `model` 是同一份模型实例（`PreparedModel::matches`，指针同一性）。
+///
+/// 错配直接报 `IkError::Kinematics`，绝不静默拿 A 模型的预编译几何去算 B 模型。
+fn ensure_prepared_matches(
+    model: &dyn KinematicModel,
+    prepared: &PreparedModel<'_>,
+) -> Result<(), IkError> {
+    match model.prepared_robot() {
+        Some(m) if prepared.matches(m) => Ok(()),
+        _ => Err(IkError::Kinematics(
+            "PreparedModel does not belong to this model instance (rebuild it with PreparedModel::new on the same model)".to_string(),
+        )),
+    }
+}
+
 /// 带预构造 [`PreparedModel`] 的全解入口（热路径复用，语义与 [`solve`] 相同）。
 pub fn solve_with_prepared(
     model: &dyn KinematicModel,
@@ -370,6 +385,7 @@ pub fn solve_with_prepared(
     target: &Pose,
     options: &IkOptions,
 ) -> Result<Vec<IkSolution>, IkError> {
+    ensure_prepared_matches(model, prepared)?;
     solve_impl(model, Some(prepared), target, options, 0, None)
 }
 
@@ -402,6 +418,7 @@ pub fn solve_early_with_prepared(
     stop_after: usize,
     accept: &dyn Fn(&IkSolution) -> bool,
 ) -> Result<Vec<IkSolution>, IkError> {
+    ensure_prepared_matches(model, prepared)?;
     solve_impl(
         model,
         Some(prepared),
@@ -535,6 +552,7 @@ pub fn solve_from_with_prepared(
     seed: &[f64; 6],
     options: &IkOptions,
 ) -> Result<Option<IkSolution>, IkError> {
+    ensure_prepared_matches(model, prepared)?;
     solve_from_with_residual_impl(model, Some(prepared), target, seed, options).map(|(sol, _)| sol)
 }
 

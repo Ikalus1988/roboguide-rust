@@ -135,6 +135,8 @@ pub(crate) fn cached_model(spec: &str) -> Result<Arc<ModelEntry>, String> {
     {
         let mut cache = lock_cache();
         cache.builds += 1;
+        // 失效重建时同路径旧槽一并清掉（同一文件不留旧 mtime/len 的僵尸条目）。
+        cache.entries.retain(|e| e.path != entry.path);
         cache.entries.push(entry.clone());
         while cache.entries.len() > MODEL_CACHE_CAPACITY {
             cache.entries.remove(0);
@@ -440,8 +442,9 @@ fn tool_fk(args: &Value) -> Result<Value, String> {
         .iter()
         .map(|v| v.as_f64().ok_or("joint value must be a number"))
         .collect::<Result<_, _>>()?;
-    let model = crate::kin_resolve_model(&model_spec)?;
-    let chain = rgx_kin::fk::forward(&model, &joints).map_err(|e| e.to_string())?;
+    let entry = cached_model(&model_spec)?;
+    let model = entry.model();
+    let chain = rgx_kin::fk::forward(model, &joints).map_err(|e| e.to_string())?;
     let tcp = chain.tcp_pose();
     Ok(json!({
         "model": model.name,
@@ -471,7 +474,9 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
         get("p").unwrap_or(0.0),
         get("r").unwrap_or(0.0),
     );
-    let model = crate::kin_resolve_model(&model_spec)?;
+    let entry = cached_model(&model_spec)?;
+    let model = entry.model();
+    let prepared = entry.prepared();
     let mut opts = rgx_kin::ik::IkOptions::default();
     if let Some(n) = args.get("max_seeds").and_then(|v| v.as_u64()) {
         opts.max_seeds = n.max(1) as usize;
@@ -493,24 +498,24 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
                 "synthetic_default".to_string(),
             ),
         };
-        let sols =
-            rgx_kin::ik::solve(&model, &target, &opts).map_err(|e| format!("IK failed: {e}"))?;
+        let sols = rgx_kin::ik::solve_with_prepared(model, prepared, &target, &opts)
+            .map_err(|e| format!("IK failed: {e}"))?;
         let sel = rgx_kin::config::select_by_branch_with_model(
             &sols,
             &requested,
             &conv,
             rgx_kin::config::TieBreak::Neutral,
-            Some(&model),
+            Some(model),
         );
         return Ok(json!({
             "model": model.name,
             "requested_config": requested.to_string_canonical(),
             "found": sel.found(),
             "selected_joints": sel.selected().map(|s| s.joints),
-            "selected_config": sel.selected().map(|s| conv.derive_with_model(&s.joints, Some(&model)).to_string_canonical()),
+            "selected_config": sel.selected().map(|s| conv.derive_with_model(&s.joints, Some(model)).to_string_canonical()),
             "in_branch": sel.in_branch.iter().map(|s| json!({
                 "joints": s.joints,
-                "config": conv.derive_with_model(&s.joints, Some(&model)).to_string_canonical(),
+                "config": conv.derive_with_model(&s.joints, Some(model)).to_string_canonical(),
                 "pos_err_mm": s.pos_err_mm, "ori_err_deg": s.ori_err_deg,
             })).collect::<Vec<_>>(),
             "other_branches": sel.other_branches.iter().map(|(s, c)| json!({
@@ -536,7 +541,7 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
             return Err(format!("seed needs 6 values, got {}", v.len()));
         }
         let seed = [v[0], v[1], v[2], v[3], v[4], v[5]];
-        return match rgx_kin::ik::solve_from(&model, &target, &seed, &opts) {
+        return match rgx_kin::ik::solve_from_with_prepared(model, prepared, &target, &seed, &opts) {
             Ok(Some(sol)) => Ok(json!({
                 "model": model.name,
                 "solutions": [{"joints": sol.joints, "pos_err_mm": sol.pos_err_mm,
@@ -553,7 +558,7 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
             Err(e) => Err(e.to_string()),
         };
     }
-    match rgx_kin::ik::solve(&model, &target, &opts) {
+    match rgx_kin::ik::solve_with_prepared(model, prepared, &target, &opts) {
         Ok(sols) => Ok(json!({
             "model": model.name,
             "count": sols.len(),
@@ -636,12 +641,21 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
         Some(v) => Some(v.as_f64().ok_or("assume_seconds must be a number")?),
     };
     // 模型先解析：跨形态转换（J 到 XYZWPR / L 到关节表示）要用它做 FK/IK。
-    let model = match args.get("model").and_then(|v| v.as_str()) {
-        Some(m) => Some(crate::kin_resolve_model(m)?),
+    // 走进程内缓存（与 validate_chunk/check_program 同一份条目），不重复解析 def/重建预编译链。
+    let model_entry = match args.get("model").and_then(|v| v.as_str()) {
+        Some(m) => Some(cached_model(m)?),
         None => None,
     };
-    let (moves, notes, unresolved) =
-        crate::load_moves(std::path::Path::new(&path), assume, model.as_ref())?;
+    let model = model_entry.as_ref().map(|e| e.model());
+    let prepared = model_entry.as_ref().map(|e| e.prepared());
+    let (moves, notes, unresolved) = crate::load_moves_full_with_prepared(
+        std::path::Path::new(&path),
+        assume,
+        model,
+        None,
+        None,
+        prepared,
+    )?;
     let cnt = match args.get("cnt").and_then(|v| v.as_str()).unwrap_or("reject") {
         "stop" => rgx_kin::traj::CntPolicy::StopAtTarget,
         "reject" => rgx_kin::traj::CntPolicy::Reject,
@@ -655,7 +669,7 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
     let mut points = Vec::new();
     for (idx, mv) in moves.iter().enumerate() {
         let samples = mv
-            .sample_with(model.as_ref(), dt_ms / 1000.0, cnt)
+            .sample_with(model, dt_ms / 1000.0, cnt)
             .map_err(|e| format!("move {idx}: {e}"))?;
         duration += mv.duration_s().unwrap_or(0.0);
         for (k, s) in samples.iter().enumerate() {
@@ -758,11 +772,12 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
     let rep = rgx_drive::golden::diff_aligned(&ra, &rb, tol);
     // 可选 TCP 级对比（--model 等价物）：关节序列过同一 FK 比位置/姿态。
     let tcp = match args.get("model").and_then(|v| v.as_str()) {
-        Some(spec) => match crate::kin_resolve_model(spec) {
-            Ok(model) => {
+        Some(spec) => match cached_model(spec) {
+            Ok(entry) => {
+                let model = entry.model();
                 let ja: Vec<[f64; 6]> = ra.samples.iter().map(|s| s.j_deg).collect();
                 let jb: Vec<[f64; 6]> = rb.samples.iter().map(|s| s.j_deg).collect();
-                match rgx_kin::fk::tcp_deviation(&model, &ja, &jb) {
+                match rgx_kin::fk::tcp_deviation(model, &ja, &jb) {
                     Ok(d) => Some(json!({
                         "model": model.name,
                         "samples": d.samples,

@@ -387,9 +387,34 @@ pub fn attach_joints(
     samples: &mut [Sample],
     seed: [f64; 6],
 ) -> Result<usize, (usize, String)> {
+    // 纯 J 段（所有采样已有 joints）根本不需要 IK ⇒ 不付 PreparedModel 构造/探测成本。
+    if samples.iter().all(|s| s.joints.is_some()) {
+        return Ok(0);
+    }
+    let prepared = crate::fk::PreparedModel::new(model);
+    attach_joints_with_prepared(model, &prepared, samples, seed)
+}
+
+/// 与 [`attach_joints`] 同一判据，但复用调用方已构造的 [`PreparedModel`]
+/// （批量程序逐 Move 补关节时只构造一次，不再每段重建）。
+///
+/// `prepared` 必须由同一个 `model` 实例构造（[`PreparedModel::matches`]）；
+/// 错配返回 `Err((0, ...))`，不静默混算。
+pub fn attach_joints_with_prepared(
+    model: &RobotModel,
+    prepared: &crate::fk::PreparedModel<'_>,
+    samples: &mut [Sample],
+    seed: [f64; 6],
+) -> Result<usize, (usize, String)> {
+    if !prepared.matches(model) {
+        return Err((
+            0,
+            "PreparedModel does not belong to this model instance (rebuild it with PreparedModel::new on the same model)"
+                .to_string(),
+        ));
+    }
     let mut prev = seed;
     let mut filled = 0usize;
-    let prepared = crate::fk::PreparedModel::new(model);
     for (idx, s) in samples.iter_mut().enumerate() {
         if let Some(j) = s.joints {
             prev = j;
@@ -400,35 +425,35 @@ pub fn attach_joints(
             return Err((filled, format!("sample {idx} has neither joints nor tcp")));
         };
         let opts = crate::ik::IkOptions::default();
-        let joints =
-            match crate::ik::solve_from_with_prepared(model, &prepared, &pose, &prev, &opts) {
-                Ok(Some(sol)) => sol.joints,
-                _ => {
-                    // 上一颗种子失败 ⇒ 退到确定性多种子，取关节空间最近
-                    match crate::ik::solve_with_prepared(model, &prepared, &pose, &opts) {
-                        Ok(sols) => {
-                            let best = sols
-                                .into_iter()
-                                .min_by(|a, bb| {
-                                    joint_gap(&a.joints, &prev)
-                                        .partial_cmp(&joint_gap(&bb.joints, &prev))
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                })
-                                .map(|s| s.joints);
-                            match best {
-                                Some(j) => j,
-                                None => {
-                                    return Err((
-                                        filled,
-                                        format!("sample {idx}: IK found no solution for this pose"),
-                                    ));
-                                }
+        let joints = match crate::ik::solve_from_with_prepared(model, prepared, &pose, &prev, &opts)
+        {
+            Ok(Some(sol)) => sol.joints,
+            _ => {
+                // 上一颗种子失败 ⇒ 退到确定性多种子，取关节空间最近
+                match crate::ik::solve_with_prepared(model, prepared, &pose, &opts) {
+                    Ok(sols) => {
+                        let best = sols
+                            .into_iter()
+                            .min_by(|a, bb| {
+                                joint_gap(&a.joints, &prev)
+                                    .partial_cmp(&joint_gap(&bb.joints, &prev))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|s| s.joints);
+                        match best {
+                            Some(j) => j,
+                            None => {
+                                return Err((
+                                    filled,
+                                    format!("sample {idx}: IK found no solution for this pose"),
+                                ));
                             }
                         }
-                        Err(e) => return Err((filled, format!("sample {idx}: {e}"))),
                     }
+                    Err(e) => return Err((filled, format!("sample {idx}: {e}"))),
                 }
-            };
+            }
+        };
         s.joints = Some(joints);
         prev = joints;
         filled += 1;

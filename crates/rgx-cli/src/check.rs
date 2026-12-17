@@ -486,8 +486,14 @@ fn run_check_with_resources(
     let frames = resources.frames.as_ref();
     let pr_table_fp = resources.pr_table_fp.clone();
     let frames_fp = resources.frames_fp.clone();
-    let (moves, notes, unresolved) =
-        crate::load_moves_full(spec, opts.assume_seconds, Some(model), prs, frames)?;
+    let (moves, notes, unresolved) = crate::load_moves_full_with_prepared(
+        spec,
+        opts.assume_seconds,
+        Some(model),
+        prs,
+        frames,
+        Some(resources.prepared()),
+    )?;
 
     let dt_s = opts.dt_ms / 1000.0;
     if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -520,7 +526,8 @@ fn run_check_with_resources(
             skip_reason: Some("程序里没有笛卡尔点位（全是关节表示）".to_string()),
         }
     } else {
-        let report = check_points_with_prepared(model, resources.prepared(), &targets, &reach_opts);
+        let report = check_points_with_prepared(model, resources.prepared(), &targets, &reach_opts)
+            .map_err(|e| format!("reach check failed: {e}"))?;
         let mut details = Vec::new();
         let mut ok = 0usize;
         let mut limit = 0usize;
@@ -587,7 +594,12 @@ fn run_check_with_resources(
     // ---- 采样（本体碰撞与刀尖碰撞共用同一批采样点）----
     let need_samples = opts.robot_mesh.is_some() || opts.obstacle.is_some();
     let samples = if need_samples {
-        let s = crate::program::sample_program(model, &moves, dt_s)?;
+        let s = crate::program::sample_program_with_prepared(
+            model,
+            resources.prepared(),
+            &moves,
+            dt_s,
+        )?;
         if s.is_empty() {
             return Err("no samples to check".to_string());
         }

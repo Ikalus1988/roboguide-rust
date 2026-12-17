@@ -92,3 +92,131 @@ fn reach_batch_and_prepared_ik_construct_prepared_model_once() {
     assert_eq!(empty.points.len(), 0);
     assert_eq!(prepared_model_test_counters(), (0, 0));
 }
+
+#[test]
+fn prepared_model_mismatch_is_rejected_and_attach_joints_reuses_prepared() {
+    let model = load();
+    let other = load();
+    let prepared = PreparedModel::new(&model);
+    assert!(prepared.matches(&model), "same instance must match");
+    assert!(
+        !prepared.matches(&other),
+        "distinct RobotModel instance must not match"
+    );
+
+    // IK 三个 *_with_prepared 入口：错配必须返回 Err(IkError::Kinematics)，不许静默混算。
+    let target = forward(&model, &[12.0, 8.0, -6.0, 4.0, 5.0, 9.0])
+        .unwrap()
+        .tcp_pose();
+    let opts = IkOptions::default();
+    for (label, res) in [
+        (
+            "solve_with_prepared",
+            ik::solve_with_prepared(&other, &prepared, &target, &opts).map(|_| ()),
+        ),
+        (
+            "solve_early_with_prepared",
+            ik::solve_early_with_prepared(&other, &prepared, &target, &opts, 1, &|_| true)
+                .map(|_| ()),
+        ),
+        (
+            "solve_from_with_prepared",
+            ik::solve_from_with_prepared(&other, &prepared, &target, &[0.0; 6], &opts).map(|_| ()),
+        ),
+    ] {
+        match res {
+            Err(rgx_kin::ik::IkError::Kinematics(msg)) => {
+                assert!(
+                    msg.contains("PreparedModel") && msg.contains("model instance"),
+                    "{label}: unexpected message {msg}"
+                );
+            }
+            other_err => panic!("{label}: mismatch must be rejected, got {other_err:?}"),
+        }
+    }
+
+    // reach 复用入口同样拒绝错配。
+    let points: Vec<(String, Pose)> = vec![("P[0]".to_string(), target)];
+    let err = rgx_kin::reach::check_points_with_prepared(
+        &other,
+        &prepared,
+        &points,
+        &ReachOptions::default(),
+    )
+    .expect_err("reach mismatch must be rejected");
+    assert!(err.contains("PreparedModel"), "{err}");
+
+    // traj：L/C 补关节复用 prepared 时 0 构造；旧 attach_joints 仍自动构造 1 次且结果一致。
+    let pose = forward(&model, &[0.0; 6]).unwrap().tcp_pose();
+    let mk_samples = || {
+        vec![
+            rgx_kin::traj::Sample {
+                t_s: 0.0,
+                s: 0.0,
+                tcp: Some(pose),
+                joints: None,
+                blend_ignored: false,
+            },
+            rgx_kin::traj::Sample {
+                t_s: 1.0,
+                s: 1.0,
+                tcp: Some(pose),
+                joints: None,
+                blend_ignored: false,
+            },
+        ]
+    };
+
+    reset_prepared_model_test_counters();
+    let mut reused = mk_samples();
+    let filled =
+        rgx_kin::traj::attach_joints_with_prepared(&model, &prepared, &mut reused, [0.0; 6])
+            .expect("attach_joints_with_prepared must work");
+    assert_eq!(filled, 2);
+    assert_eq!(
+        prepared_model_test_counters(),
+        (0, 0),
+        "attach_joints_with_prepared 不得重复构造 PreparedModel"
+    );
+
+    reset_prepared_model_test_counters();
+    let mut legacy_samples = mk_samples();
+    let legacy_filled = rgx_kin::traj::attach_joints(&model, &mut legacy_samples, [0.0; 6])
+        .expect("legacy attach_joints must still work");
+    assert_eq!(legacy_filled, 2);
+    assert_eq!(
+        prepared_model_test_counters().0,
+        1,
+        "旧 attach_joints 仍自行构造 1 次（兼容入口）"
+    );
+    for (a, b) in reused.iter().zip(legacy_samples.iter()) {
+        assert_eq!(a.joints, b.joints, "预构造与旧入口补出的关节角必须一致");
+    }
+
+    // 错配给 attach_joints_with_prepared 必须显式 Err（不静默补错模型）。
+    let mut mismatched = mk_samples();
+    let (done, why) =
+        rgx_kin::traj::attach_joints_with_prepared(&other, &prepared, &mut mismatched, [0.0; 6])
+            .expect_err("attach_joints_with_prepared mismatch must be rejected");
+    assert_eq!(done, 0);
+    assert!(why.contains("PreparedModel"), "{why}");
+
+    // 纯 J 采样（全部已有 joints）不构造 PreparedModel。
+    reset_prepared_model_test_counters();
+    let mut j_only = vec![rgx_kin::traj::Sample {
+        t_s: 0.0,
+        s: 0.0,
+        tcp: Some(pose),
+        joints: Some([0.0; 6]),
+        blend_ignored: false,
+    }];
+    assert_eq!(
+        rgx_kin::traj::attach_joints(&model, &mut j_only, [0.0; 6]).unwrap(),
+        0
+    );
+    assert_eq!(
+        prepared_model_test_counters(),
+        (0, 0),
+        "纯 J 段（已有 joints）不得构造 PreparedModel"
+    );
+}
