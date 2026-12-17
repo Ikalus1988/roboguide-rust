@@ -168,33 +168,64 @@ impl KinematicModel for RobotModel {
     }
 
     fn indistinguishable_joint_groups(&self) -> Vec<Vec<usize>> {
-        // **数值判据**（通用，不靠机型硬编码）：在零位姿态下，把 δ 从一根轴
-        // **换到**另一根轴，若 TCP 位姿不变 ⇒ 这两根轴**可互换** ⇒ 机器自带歧义。
+        // **数值判据**（通用，不靠机型硬编码）：在一组参考姿态下，把 δ 从一根轴
+        // **换到**另一根轴（两种符号组合都试），若 TCP 位姿不变 ⇒ 这两根轴
+        // **可互换** ⇒ 机器自带歧义。
         // ⇒ M-900iB 的 J4/J6 共轴 ⇒ 命中 [3,5]（实测）。
+        // ⇒ `neg_direction` 相反 / 局部 Z 反向时两根共轴轴的方向相反，抵消条件
+        //   是 `q[i]+δ, q[j]+δ`（而不是 `+δ,-δ`）；两种符号都试才不会漏。
+        // ⇒ 球腕零位若 J4/J6 不共线（例如零位下互相垂直），J5=±90° 才会让两轴
+        //   共线 ⇒ 参考姿态除了零位还要覆盖 J5=±90°。
         // ⚠ J2/J3 虽然**轴向平行**，但不**共线** ⇒ 换 δ 会改变位姿 ⇒ 不命中 ✓。
         let n = self.joint_count();
         if n == 0 {
             return Vec::new();
         }
-        let base = vec![0.0f64; n];
-        let Ok(zero) = forward(self, &base) else {
+        let mut bases = vec![vec![0.0f64; n]];
+        if n > 4 {
+            for angle in [90.0f64, -90.0] {
+                let mut q = vec![0.0f64; n];
+                q[4] = angle;
+                bases.push(q);
+            }
+        }
+        let mut base_poses = Vec::new();
+        for base in &bases {
+            let Ok(tcp) = forward_tcp(self, base) else {
+                continue;
+            };
+            base_poses.push((base.clone(), tcp));
+        }
+        if base_poses.is_empty() {
             return Vec::new();
-        };
+        }
         let delta = 1.0f64;
         let mut groups = Vec::new();
         for i in 0..n {
             for j in (i + 1)..n {
-                let mut q = base.clone();
-                q[i] = delta;
-                q[j] = -delta;
-                let Ok(p) = forward(self, &q) else { continue };
-                let dp = pose::translation(&p.tcp)
-                    .iter()
-                    .zip(pose::translation(&zero.tcp).iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f64, f64::max);
-                let da = pose::rotation_angle_deg_mat(&p.tcp, &zero.tcp);
-                if dp < 1e-6 && da < 1e-6 {
+                let mut ambiguous = false;
+                'pair: for (base, zero_tcp) in &base_poses {
+                    // (+, -) cancels same-direction axes; (+, +) cancels opposite-direction axes.
+                    for (si, sj) in [(1.0f64, -1.0f64), (1.0f64, 1.0f64)] {
+                        let mut q = base.clone();
+                        q[i] += si * delta;
+                        q[j] += sj * delta;
+                        let Ok(p) = forward_tcp(self, &q) else {
+                            continue;
+                        };
+                        let dp = pose::translation(&p)
+                            .iter()
+                            .zip(pose::translation(zero_tcp).iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f64, f64::max);
+                        let da = pose::rotation_angle_deg_mat(&p, zero_tcp);
+                        if dp < 1e-6 && da < 1e-6 {
+                            ambiguous = true;
+                            break 'pair;
+                        }
+                    }
+                }
+                if ambiguous {
                     groups.push(vec![i, j]);
                 }
             }
@@ -1123,5 +1154,16 @@ mod tests {
         assert!((tcp.y - 1000.0).abs() < 1e-9);
         assert!((tcp.r - 90.0).abs() < 1e-9, "{tcp:?}");
         assert!(tcp.w.abs() < 1e-9, "{tcp:?}");
+    }
+
+    #[test]
+    fn parallel_offset_axes_are_not_reported_as_coaxial() {
+        // J1 在原点、J2 在 x=1000：两根轴平行但**不共线** ⇒ 换 δ 会改变 TCP 位置。
+        let model = planar_chain();
+        let groups = KinematicModel::indistinguishable_joint_groups(&model);
+        assert!(
+            groups.is_empty(),
+            "平行不共线不能误判成可互换歧义组：{groups:?}"
+        );
     }
 }

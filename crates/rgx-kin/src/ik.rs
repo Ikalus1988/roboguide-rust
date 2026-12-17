@@ -1652,38 +1652,90 @@ mod jac_verify_tests {
         assert!(max_r <= bound, "max_r={max_r} > bound={bound}");
     }
 
+    fn max_axis_diff_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+        (0..6)
+            .map(|i| {
+                let d = (a[i] - b[i]).rem_euclid(360.0);
+                if d > 180.0 { 360.0 - d } else { d }
+            })
+            .fold(0.0f64, f64::max)
+    }
+
     #[test]
     fn legacy_numeric_and_analytic_solve_agree_on_unique_synthetic_roots() {
-        // 用无歧义的 offset-wrist 合成夹具（J4/J6 不共线 ⇒ 解集唯一可比）。
+        // 用无歧义的 offset-wrist 合成夹具（J4/J6 平行但不共线 ⇒ 解集唯一可比）。
+        // 恢复为**全 76 种子网格 `solve()` 逐根比对**，不再用共轴的 `synth(false)`
+        // 假绿，也不再降级成单颗近邻种子 `solve_from`。
         let m = crate::model::parse_robot_def(include_str!(
             "../../../tests/fixtures/wrist_offset-3d.def"
         ))
         .expect("synthetic offset wrist def");
         assert!(!PreparedModel::new(&m).has_ambiguous_joints());
-        let target = fk::forward(&m, &[12.0, 8.0, -6.0, 4.0, 5.0, 9.0])
-            .unwrap()
-            .tcp_pose();
-        let seed = [15.0, 10.0, -3.0, 8.0, 2.0, 12.0];
-        let a = solve_from(&m, &target, &seed, &IkOptions::default())
-            .unwrap()
-            .expect("analytic root");
+        let opts = IkOptions::default();
+        assert_eq!(seed_grid(&opts).len(), 76, "默认网格必须是 76 颗");
         let legacy = IkOptions {
             numeric_jacobian: true,
             ..IkOptions::default()
         };
-        let b = solve_from(&m, &target, &seed, &legacy)
-            .unwrap()
-            .expect("legacy root");
-        let d = (0..6)
-            .map(|i| {
-                let z = (a.joints[i] - b.joints[i]).rem_euclid(360.0);
-                let z = if z > 180.0 { 360.0 - z } else { z };
-                z * z
-            })
-            .sum::<f64>()
-            .sqrt();
-        assert!(d < 1e-4, "root drift {d} deg");
+        // 覆盖普通姿态与近 180° / 大关节角翻转姿态。
+        let targets = [
+            [12.0, 8.0, -6.0, 4.0, 5.0, 9.0],
+            [-170.0, 35.0, 40.0, -150.0, -45.0, -160.0],
+        ];
+        const ROOT_TOL_DEG: f64 = 1e-3;
+        for target_q in targets {
+            let target = fk::forward(&m, &target_q).unwrap().tcp_pose();
+            let a = solve(&m, &target, &opts).unwrap();
+            let b = solve(&m, &target, &legacy).unwrap();
+            assert!(
+                a.len() >= 4,
+                "target {target_q:?} roots too few: {}",
+                a.len()
+            );
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "target {target_q:?} root count mismatch analytic={} numeric={}",
+                a.len(),
+                b.len()
+            );
+            for sol in a.iter().chain(b.iter()) {
+                assert!(sol.pos_err_mm <= opts.pos_tol_mm, "{target_q:?} {sol:?}");
+                assert!(sol.ori_err_deg <= opts.ori_tol_deg, "{target_q:?} {sol:?}");
+                let back = fk::forward(&m, &sol.joints).unwrap().tcp_pose();
+                let dp = ((back.x - target.x).powi(2)
+                    + (back.y - target.y).powi(2)
+                    + (back.z - target.z).powi(2))
+                .sqrt();
+                let da = pose::rotation_angle_deg(&back, &target);
+                assert!(dp <= opts.pos_tol_mm, "target {target_q:?} FK pos {dp}");
+                assert!(da <= opts.ori_tol_deg, "target {target_q:?} FK ori {da}");
+            }
+            for sa in &a {
+                let best = b
+                    .iter()
+                    .map(|sb| max_axis_diff_deg(&sa.joints, &sb.joints))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    best <= ROOT_TOL_DEG,
+                    "target {target_q:?} analytic root {:?} drifts {best} deg from numeric roots",
+                    sa.joints
+                );
+            }
+            for sb in &b {
+                let best = a
+                    .iter()
+                    .map(|sa| max_axis_diff_deg(&sa.joints, &sb.joints))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    best <= ROOT_TOL_DEG,
+                    "target {target_q:?} numeric root {:?} drifts {best} deg from analytic roots",
+                    sb.joints
+                );
+            }
+        }
     }
+
     #[test]
     fn analytic_nonconvergence_seed_retries_numeric_on_ambiguous_model() {
         // 合成球腕夹具：J4/J6 共线（has_ambiguous_joints=true）。
@@ -1824,5 +1876,138 @@ mod jac_verify_tests {
             direct, via,
             "converged analytic path must be returned unchanged (no numeric retry)"
         );
+    }
+
+    fn equiv_j4_j6_diff_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+        let ang = |x: f64| {
+            let z = x.rem_euclid(360.0);
+            if z > 180.0 { 360.0 - z } else { z }
+        };
+        let mut worst = 0.0f64;
+        for i in [0usize, 1, 2, 4] {
+            worst = worst.max(ang(a[i] - b[i]));
+        }
+        worst.max(ang((a[3] + a[5]) - (b[3] + b[5])))
+    }
+
+    fn ambiguous_neg_direction_four_bar_model() -> RobotModel {
+        let mut m = crate::model::parse_robot_def(include_str!(
+            "../../../tests/fixtures/wrist_spherical-3d.def"
+        ))
+        .expect("synthetic spherical wrist def");
+        // neg_direction 与四杆平行同时存在：J2 反向 + J3 由 J2 的四杆驱动。
+        let axis2 = m.links.iter().position(|l| l.name == "Axis2").unwrap();
+        m.links[axis2].neg_direction = true;
+        let axis3 = m.links.iter().position(|l| l.name == "Axis3").unwrap();
+        m.links[axis3].parallel_link = Some(ParallelLink {
+            joint_axis_index: 1,
+            neg_direction: false,
+            offset_angle_deg: 0.0,
+        });
+        m.parallel_crank = Some([300.0, 0.0, 0.0]);
+        m
+    }
+
+    #[test]
+    fn ambiguous_neg_direction_four_bar_flips_match_on_j4_j6_equivalence_class() {
+        let m = ambiguous_neg_direction_four_bar_model();
+        assert!(
+            m.links.iter().any(|l| l.neg_direction),
+            "neg_direction 必须真的打开"
+        );
+        assert!(
+            m.links.iter().any(|l| l.parallel_link.is_some()) && m.parallel_crank.is_some(),
+            "四杆平行必须真的接入"
+        );
+        let prep = PreparedModel::new(&m);
+        assert_eq!(
+            prep.ambiguous_groups(),
+            &[vec![3usize, 5usize]],
+            "球腕 J4/J6 本体歧义必须被检出"
+        );
+        let opts = IkOptions::default();
+        let legacy = IkOptions {
+            numeric_jacobian: true,
+            ..IkOptions::default()
+        };
+        let targets = [
+            // 常规可达姿态
+            [12.0, 8.0, -6.0, 4.0, 30.0, 9.0],
+            // 姿态相对零位转动约 173.5°（近 180°）
+            [170.0, 170.0, -170.0, 170.0, 60.0, 170.0],
+            // 腕翻转（J5 取反）
+            [170.0, 35.0, 40.0, -150.0, 120.0, -160.0],
+            // 肘翻转（J2/J3 换到另一支）
+            [-170.0, 35.0, 40.0, -150.0, -60.0, -160.0],
+            // 肩翻转（J1/J2/J3 同步换支）
+            [-170.0, -35.0, -40.0, 150.0, -120.0, 160.0],
+            [170.0, -35.0, -40.0, 150.0, 60.0, 160.0],
+        ];
+        let zero = fk::forward(&m, &[0.0; 6]).unwrap().tcp_pose();
+        let mut saw_near_180 = false;
+        const EQUIV_TOL_DEG: f64 = 1e-2;
+        for target_q in targets {
+            let target = fk::forward(&m, &target_q).unwrap().tcp_pose();
+            if pose::rotation_angle_deg(&target, &zero) > 170.0 {
+                saw_near_180 = true;
+            }
+            let a = solve(&m, &target, &opts).unwrap();
+            let b = solve(&m, &target, &legacy).unwrap();
+            assert!(
+                a.len() >= 4,
+                "target {target_q:?} roots too few: {}",
+                a.len()
+            );
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "target {target_q:?} root count mismatch analytic={} numeric={}",
+                a.len(),
+                b.len()
+            );
+            let min_equiv_to_truth = a
+                .iter()
+                .map(|s| equiv_j4_j6_diff_deg(&s.joints, &target_q))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_equiv_to_truth <= EQUIV_TOL_DEG,
+                "target {target_q:?} missing its J4+J6 equivalence class: {min_equiv_to_truth}"
+            );
+            for sol in a.iter().chain(b.iter()) {
+                assert!(sol.pos_err_mm <= opts.pos_tol_mm, "{target_q:?} {sol:?}");
+                assert!(sol.ori_err_deg <= opts.ori_tol_deg, "{target_q:?} {sol:?}");
+                let back = fk::forward(&m, &sol.joints).unwrap().tcp_pose();
+                let dp = ((back.x - target.x).powi(2)
+                    + (back.y - target.y).powi(2)
+                    + (back.z - target.z).powi(2))
+                .sqrt();
+                let da = pose::rotation_angle_deg(&back, &target);
+                assert!(dp <= opts.pos_tol_mm, "target {target_q:?} FK pos {dp}");
+                assert!(da <= opts.ori_tol_deg, "target {target_q:?} FK ori {da}");
+            }
+            for sa in &a {
+                let best = b
+                    .iter()
+                    .map(|sb| equiv_j4_j6_diff_deg(&sa.joints, &sb.joints))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    best <= EQUIV_TOL_DEG,
+                    "target {target_q:?} analytic root {:?} drifts {best} deg on J4+J6 class",
+                    sa.joints
+                );
+            }
+            for sb in &b {
+                let best = a
+                    .iter()
+                    .map(|sa| equiv_j4_j6_diff_deg(&sa.joints, &sb.joints))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    best <= EQUIV_TOL_DEG,
+                    "target {target_q:?} numeric root {:?} drifts {best} deg on J4+J6 class",
+                    sb.joints
+                );
+            }
+        }
+        assert!(saw_near_180, "用例必须覆盖近 180° 姿态");
     }
 }
