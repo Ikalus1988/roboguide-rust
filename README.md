@@ -120,6 +120,7 @@ rgx reach <program.ls> --model <M>              # 可达性（OK / WARN 多圈�
 rgx kin ik <model> --pose x,y,z,w,p,r --config 'N U T, 0, 0, 0'   # 按解支选解（约定未对拍时自带标记）
 rgx kin selrate --samples <jsonl> --model <label|def>   # IK 选解一致率（G3.1 分母；支命中/解一致分开报）
 rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>]  # 程序体检一页结论（PASS/FAIL/INCOMPLETE）
+rgx check <dir|files...> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>] [--jobs <N|auto>] [--json]  # 目录/多文件并行全检表（FAIL > INCOMPLETE > PASS；INCOMPLETE 不计入 PASS）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
 rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）
