@@ -7,12 +7,15 @@
 //! | 1 载入模型 | def 解析出机型/节数/轴数，且轴数 = 6 |
 //! | 2 占位几何 | 每节都有面，总面数 > 100 |
 //! | 3 真实 FK | 零位与姿态点 TCP 有限，位移 > 50mm |
-//! | 4 载入 traj.jsonl | 走 CLI / 指定文件 / 内置兜底三条路之一，采样数 > 10，时长 > 0.5s |
+//! | 4 载入 .ls → FK 轨迹回放 | 默认直读 `program_synth.ls`（共享 rgx-fmt 解析器）：3 段 / 83 帧、首端 465→末端 565；也支持 `--traj` 覆盖 |
 //! | 5 逐帧连杆世界变换 | 跨时间的 20 帧全部摆出，首帧 vs 差异最大帧 ≥3 节世界原点位移 > 1mm |
 //! | 6 TCP 轨迹点 | 幽灵线点数 = 有 tcp 的采样数；与本地 FK 偏差 < 0.01mm |
 //! | 7 时间轴 | 播 1s 关节角变化 > 1°；越过末尾能回到 0 |
 //! | 8 点位表 + 导出 | 点位数 = 起始点 + 运动段数；导出的 moves.json 段数 = 运动段数 且可回读 |
-//! | 9 渲染出图 | 软光栅 480×360：非背景像素 > 3000；首帧 vs 差异最大帧**图像不同**；写出 PPM |
+//! | 9 编辑 Undo/Redo + .ls diff | 改点位 → Undo 逐字段还原 → Redo 逐字段还原；导出前 diff 含旧/新值，回基线为空 |
+//! | 10 程序名规范 | 下划线 / >12 字符 / 纯字母都被拦并建议 RGXDEMO01；实时检查与导出拦截同判据 |
+//! | 11 教学场景三态 | 正常搬运绿 PASS / 碰障碍红 FAIL / 越界黄 WARN+FAIL；INCOMPLETE 黄灯绝不冒充 PASS |
+//! | 12 渲染出图 | 软光栅 480×360：非背景像素 > 3000；首帧 vs 差异最大帧**图像不同**；写出 PPM |
 //!
 //! 第 9 条是「窗口未在真显示器验证」的替代证据：把「能看见」降级成像素数与差异像素数
 //! 两个数字（口径边界见 [`super::raster`] 模块头）。
@@ -106,14 +109,14 @@ pub fn run(
                 None => (String::new(), 0, 0),
             };
             r.check(
-                "1/9 载入模型",
+                "1/12 载入模型",
                 joints == 6 && links > 0,
                 format!("name={name:?} links={links} joints={joints}"),
                 format!("机型不可用：links={links} joints={joints}"),
             );
         }
         Err(e) => {
-            r.fail("1/9 载入模型", e);
+            r.fail("1/12 载入模型", e);
             println!();
             println!("模型都载不进来，后面无从谈起。先确认 def 路径。");
             return 1;
@@ -130,7 +133,7 @@ pub fn run(
         (m.links.len(), tris, empty)
     };
     r.check(
-        "2/9 占位连杆几何",
+        "2/12 占位连杆几何",
         tris > 100 && empty.is_empty(),
         format!("{link_count} 节 / {tris} 个三角面（程序生成，非厂商 CAD）"),
         format!("三角形 {tris} / 无面节 {empty:?}"),
@@ -147,7 +150,7 @@ pub fn run(
         Ok((z, p)) => {
             let d = dist(z.tcp, p.tcp);
             r.check(
-                "3/9 真实 FK",
+                "3/12 真实 FK",
                 z.tcp.iter().chain(p.tcp.iter()).all(|v| v.is_finite()) && d > 50.0,
                 format!(
                     "零位 TCP=({:.3}, {:.3}, {:.3})；关节 {posed:?} 时 TCP=({:.3}, {:.3}, {:.3})；位移 {d:.2}mm",
@@ -157,34 +160,33 @@ pub fn run(
             );
             if !z.unmodeled.is_empty() {
                 r.note(
-                    "3/9 真实 FK",
+                    "3/12 真实 FK",
                     format!("FK 自己点名的未建模项：{:?}", z.unmodeled),
                 );
             }
         }
-        Err(e) => r.fail("3/9 真实 FK", e),
+        Err(e) => r.fail("3/12 真实 FK", e),
     }
 
-    // ④ 载入 traj.jsonl（三条路，按可用性挑；都如实打印用了哪条）
-    let moves_fixture = fixtures.join("moves_synth.json");
-    let (how, loaded) = if let Some(p) = traj_arg {
+    // ④ `.ls` 导入 → FK 轨迹回放（零外部子进程依赖：共享 rgx-fmt 解析器 + FK/IK）
+    let ls_fixture = fixtures.join("program_synth.ls");
+    let (how, loaded, ls_expect) = if let Some(p) = traj_arg {
         (
             format!("--traj 指定的 JSONL：{}", p.display()),
             studio.load_traj(p),
+            None,
         )
-    } else if studio.has_rgx() && moves_fixture.is_file() {
+    } else if ls_fixture.is_file() {
         (
-            format!(
-                "rgx kin traj 子进程（{}）+ JSONL 回读",
-                moves_fixture.display()
-            ),
-            studio.prepare_program(&moves_fixture),
+            format!(".ls 直读（共享 rgx-fmt 解析器）：{}", ls_fixture.display()),
+            studio.prepare_program(&ls_fixture),
+            Some((3usize, 83usize, [465.0, 0.0, 115.0], [565.0, 0.0, 115.0])),
         )
     } else {
-        // 兜底：内置关节段 → 写成 JSONL → 读回（这样「载入 jsonl」这一段本身也被覆盖）
+        // 兜底：内置关节段 → 写成 JSONL → 读回（自定义夹具目录缺 program_synth.ls 时）
         let tmp = std::env::temp_dir().join("rgx-studio-selftest-traj.jsonl");
         let how = format!(
-            "兜底：内置 J 段 → 写 {} → 读回（找不到 rgx 可执行文件）",
+            "兜底：内置 J 段 → 写 {} → 读回（找不到 .ls 夹具）",
             tmp.display()
         );
         let built = {
@@ -203,7 +205,7 @@ pub fn run(
             },
             Err(e) => Err(e),
         };
-        (how, result)
+        (how, result, None)
     };
     match loaded {
         Ok(()) => {
@@ -211,20 +213,51 @@ pub fn run(
                 Some(t) => (t.move_count, t.points.len(), t.duration_s),
                 None => (0, 0, 0.0),
             };
+            let mut ok = pts > 10 && dur > 0.5;
+            let mut extra = String::new();
+            let mut bad = String::new();
+            if let Some((want_moves, want_pts, p0, p1)) = ls_expect {
+                let first = studio
+                    .traj
+                    .as_ref()
+                    .and_then(|t| t.points.first())
+                    .and_then(|p| p.tcp);
+                let last = studio
+                    .traj
+                    .as_ref()
+                    .and_then(|t| t.points.last())
+                    .and_then(|p| p.tcp);
+                let endpoint_ok = match (first, last) {
+                    (Some(a), Some(b)) => dist(a, p0) < 1e-4 && dist(b, p1) < 1e-4,
+                    _ => false,
+                };
+                let frames_ok = moves == want_moves && pts == want_pts;
+                ok = ok && frames_ok && endpoint_ok;
+                extra = format!(
+                    "；.ls 断言：moves={moves}/{want_moves} 帧数={pts}/{want_pts} 首端={:?} 末端={:?}",
+                    first, last
+                );
+                if !frames_ok || !endpoint_ok {
+                    bad = format!(
+                        "；期望 moves={want_moves} 帧数={want_pts} 端点 {:?}→{:?}",
+                        p0, p1
+                    );
+                }
+            }
             r.check(
-                "4/9 载入 traj.jsonl",
-                pts > 10 && dur > 0.5,
-                format!("{how} ⇒ {moves} 段 / {pts} 采样 / {dur:.2}s"),
-                format!("采样不足：{pts} 点 / {dur:.2}s（{how}）"),
+                "4/12 载入 .ls → FK 轨迹回放",
+                ok,
+                format!("{how} ⇒ {moves} 段 / {pts} 采样 / {dur:.2}s{extra}"),
+                format!("采样不足或端点不符：{pts} 点 / {dur:.2}s（{how}）{bad}"),
             );
         }
-        Err(e) => r.fail("4/9 载入 traj.jsonl", format!("{how} ⇒ {e}")),
+        Err(e) => r.fail("4/12 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
     }
 
     // ⑤ 逐帧连杆世界变换（这条就是 Lead 点名要证的链）
     let frames: Vec<super::scene::Frame> = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("5/9 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
+            r.fail("5/12 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let n = 20usize;
@@ -243,7 +276,7 @@ pub fn run(
             ) {
                 Ok(f) => out.push(f),
                 Err(e) => {
-                    r.fail("5/9 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
+                    r.fail("5/12 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
                     out.clear();
                     break;
                 }
@@ -282,7 +315,7 @@ pub fn run(
         .unwrap_or(0);
     let wire = frames.first().map(|f| f.wire.len()).unwrap_or(0);
     r.check(
-        "5/9 逐帧连杆世界变换",
+        "5/12 逐帧连杆世界变换",
         frames.len() == 20 && moved >= 3 && wire > 0,
         format!(
             "{} 帧全部摆出；首帧 vs 差异最大帧（第 {best_idx} 帧，关节偏差 {:.3}°）：{moved}/{} 节世界原点位移 > 1mm；线框 {wire} 条边",
@@ -299,7 +332,7 @@ pub fn run(
     // ⑥ TCP 轨迹点（幽灵线）+ 同源校验
     let (trail, dev) = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("6/9 TCP 轨迹点", "没有轨迹");
+            r.fail("6/12 TCP 轨迹点", "没有轨迹");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let with_tcp = traj.points.iter().filter(|p| p.tcp.is_some()).count();
@@ -323,7 +356,7 @@ pub fn run(
     let (with_tcp, trail, total, dur) = trail;
     let same_source = dev < 0.01;
     r.check(
-        "6/9 TCP 轨迹点",
+        "6/12 TCP 轨迹点",
         with_tcp > 10 && trail.len() == with_tcp && same_source,
         format!(
             "幽灵线 {} 点（= 有 tcp 的采样数 {with_tcp}/{total}）；与本地 FK 最大偏差 {dev:.6}mm",
@@ -359,7 +392,7 @@ pub fn run(
     studio.step(1.0 / 60.0);
     let wrapped = studio.playback.t_s < t_after_play.max(dur);
     r.check(
-        "7/9 时间轴",
+        "7/12 时间轴",
         jmove > 1.0 && wrapped,
         format!(
             "播 1.0s 后最大关节变化 {jmove:.3}°（t={t_after_play:.3}s）；从 {:.3}s 越过末尾后回到 {:.3}s（循环生效）",
@@ -387,7 +420,7 @@ pub fn run(
             let _ = std::fs::remove_file(&out);
             let traj_moves = studio.traj.as_ref().map(|t| t.move_count).unwrap_or(0);
             r.check(
-                "8/9 点位表 + 导出",
+                "8/12 点位表 + 导出",
                 rows == traj_moves + 1 && moves_in_json == traj_moves && exported,
                 format!(
                     "{} 个点位（= 起始点 + {traj_moves} 段）；导出 moves.json {moves_in_json} 段；可回读 = {exported}",
@@ -400,7 +433,7 @@ pub fn run(
             Some(p.summary())
         }
         None => {
-            r.fail("8/9 点位表 + 导出", "点位表没建出来");
+            r.fail("8/12 点位表 + 导出", "点位表没建出来");
             None
         }
     };
@@ -410,7 +443,154 @@ pub fn run(
         } else {
             "找不到 rgx：moves.json 导出可用，`.ls` 导出要 `rgx emit`（界面会如实报错）"
         };
-        r.note("8/9 点位表 + 导出", msg);
+        r.note("8/12 点位表 + 导出", msg);
+    }
+
+    // ⑨ 点位编辑 Undo/Redo + 导出前 .ls diff（逻辑全在无头 Studio/PointTable）
+    {
+        let mut ok = false;
+        let mut msg = String::new();
+        let mut bad = String::new();
+        if let Some(before) = studio.point_snapshot() {
+            let orig_row = studio.points.as_ref().and_then(|p| p.rows.get(1)).cloned();
+            let edited_j = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0];
+            match studio.edit_point_joints(1, edited_j) {
+                Ok(true) => {
+                    let edited = studio.point_snapshot().expect("snapshot after edit");
+                    let diff = studio.export_diff_lines().join("\n");
+                    let diff_ok = diff.contains("- M0 J=")
+                        && diff.contains("+ M0 J=")
+                        && diff.contains("66.000");
+                    let undo_ok = studio.undo_point_edit();
+                    let after_undo = studio.point_snapshot().expect("snapshot after undo");
+                    let undo_equal = undo_ok && after_undo == before;
+                    let base_diff_empty = studio.export_diff_lines().is_empty();
+                    let redo_ok = studio.redo_point_edit();
+                    let after_redo = studio.point_snapshot().expect("snapshot after redo");
+                    let redo_equal = redo_ok && after_redo == edited;
+                    // 恢复基线，后续步骤用未改动的点位表
+                    let _ = studio.undo_point_edit();
+                    let row_field_ok = orig_row
+                        .as_ref()
+                        .zip(studio.points.as_ref().and_then(|p| p.rows.get(1)))
+                        .is_some_and(|(a, b)| a == b);
+                    ok = diff_ok && undo_equal && base_diff_empty && redo_equal && row_field_ok;
+                    msg = format!(
+                        "改 M0 → diff 含旧/新值（{diff_ok}）→ Undo 逐字段还原（{undo_equal}）→ 基线 diff 为空（{base_diff_empty}）→ Redo 逐字段还原（{redo_equal}）→ 行字段一致（{row_field_ok}）"
+                    );
+                    if !ok {
+                        bad = format!(
+                            "diff_ok={diff_ok} undo={undo_equal} redo={redo_equal} row={row_field_ok}"
+                        );
+                    }
+                }
+                Ok(false) => bad = "编辑未生效（值相同）".to_string(),
+                Err(e) => bad = format!("编辑失败：{e}"),
+            }
+        } else {
+            bad = "没有点位表（第 4/8 步失败）".to_string();
+        }
+        r.check("9/12 编辑 Undo/Redo + .ls diff", ok, msg, bad);
+    }
+
+    // ⑩ 程序名规范：非法自动拦并建议 RGXDEMO01（实时检查与导出拦截同判据）
+    {
+        let mut ok = true;
+        let mut details = Vec::new();
+        for bad_name in ["BAD_NAME", "ABCDEFGHIJKLM1", "RGXDEMO"] {
+            let chk = super::edit::validate_program_name(bad_name);
+            let case_ok = !chk.valid
+                && chk.suggestion.as_deref() == Some("RGXDEMO01")
+                && chk.message().contains("RGXDEMO01");
+            details.push(format!("{bad_name}=>{case_ok}"));
+            ok = ok && case_ok;
+        }
+        let mut blocked_ok = false;
+        let mut suggestion_ok = false;
+        if let Some(points) = studio.points.as_mut() {
+            points.program_name = "BAD_NAME".to_string();
+            let live = studio.program_name_check().expect("live check");
+            let out = std::env::temp_dir().join("rgx-studio-selftest-invalid.moves.json");
+            let _ = std::fs::remove_file(&out);
+            let blocked = studio.export_points_moves(&out).is_err() && !out.exists();
+            let _ = std::fs::remove_file(&out);
+            blocked_ok = blocked && !live.valid && live.suggestion.as_deref() == Some("RGXDEMO01");
+            suggestion_ok = studio.apply_program_name_suggestion()
+                && studio
+                    .points
+                    .as_ref()
+                    .is_some_and(|p| p.program_name == "RGXDEMO01")
+                && studio.program_name_check().is_some_and(|c| c.valid);
+        }
+        ok = ok && blocked_ok && suggestion_ok;
+        r.check(
+            "10/12 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
+            ok,
+            format!(
+                "非法名三例全拦（{}）；导出拦截={blocked_ok}；建议名 RGXDEMO01 可一键采用={suggestion_ok}",
+                details.join(" ")
+            ),
+            format!("details={details:?} blocked={blocked_ok} suggestion={suggestion_ok}"),
+        );
+    }
+
+    // ⑪ 三套零依赖教学场景（红/黄/绿 + INCOMPLETE 绝不冒充 PASS）
+    {
+        let mut ok = true;
+        let mut parts = Vec::new();
+        let expect = [
+            (
+                super::TeachingTemplateId::SafeHandling,
+                super::TemplateVerdict::Pass,
+                "绿",
+            ),
+            (
+                super::TeachingTemplateId::ObstacleCollision,
+                super::TemplateVerdict::Fail,
+                "红",
+            ),
+            (
+                super::TeachingTemplateId::OutOfLimits,
+                super::TemplateVerdict::Warn,
+                "黄",
+            ),
+        ];
+        for (id, want, color) in expect {
+            let mut ts = Studio::new();
+            match ts.load_template(id) {
+                Ok(rep) => {
+                    let pass_flag = rep.verdict == want
+                        && rep.verdict.label().starts_with(color)
+                        && rep.verdict.is_pass() == (want == super::TemplateVerdict::Pass)
+                        && rep.checks.len() >= 2;
+                    if !pass_flag {
+                        ok = false;
+                    }
+                    parts.push(format!("{}=>{}", rep.title, rep.verdict.label()));
+                }
+                Err(e) => {
+                    ok = false;
+                    parts.push(format!("{} 载入失败：{e}", id.title()));
+                }
+            }
+        }
+        let inc = super::HealthVerdict::Incomplete;
+        let incomplete_ok = inc.raw() == "INCOMPLETE"
+            && !inc.is_pass()
+            && inc.label().starts_with("黄")
+            && inc.label().contains("INCOMPLETE")
+            && inc.label().contains("不等于 PASS")
+            && super::HealthVerdict::Pass.is_pass();
+        ok = ok && incomplete_ok;
+        r.check(
+            "11/12 三套零依赖教学场景（红/黄/绿三态）",
+            ok,
+            format!(
+                "{}；INCOMPLETE 黄灯 != PASS（文案含不等于 PASS）={incomplete_ok}",
+                parts.join("；")
+            ),
+            format!("templates={parts:?} incomplete_ok={incomplete_ok}"),
+        );
     }
 
     // ⑨ 渲染出图（软光栅，480×360）：把「能看见」变成可断言的数字
@@ -447,7 +627,7 @@ pub fn run(
                 let diff = i0.diff_count(&i1);
                 let written = std::fs::write(&shot_ppm, i1.to_ppm()).is_ok();
                 r.check(
-                    "9/9 渲染出图（软光栅 480×360）",
+                    "12/12 渲染出图（软光栅 480×360）",
                     n > 3000 && diff > 0 && written,
                     format!(
                         "首帧非背景像素 {n}（{:.1}%）；首帧 vs 第 {best_idx} 帧差异 {diff} 个像素；PPM → {}",
@@ -458,13 +638,13 @@ pub fn run(
                 );
             }
             (a, b) => r.fail(
-                "9/9 渲染出图（软光栅 480×360）",
+                "12/12 渲染出图（软光栅 480×360）",
                 format!("渲染失败：{:?}", a.err().or(b.err())),
             ),
         }
     } else {
         r.fail(
-            "9/9 渲染出图（软光栅 480×360）",
+            "12/12 渲染出图（软光栅 480×360）",
             "没有可用帧（第 5 步失败）",
         );
     }

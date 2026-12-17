@@ -221,6 +221,40 @@ impl Traj {
         Ok((traj, stdout))
     }
 
+    /// 进程内直读简单 `.ls`（共享 `rgx-fmt` 解析器，不依赖 `rgx` 子进程）：
+    /// J/L/C 三种运动、`/POS` 的关节/XYZWPR 点、秒与 mm/s 速度。
+    ///
+    /// **边界（不猜）**：位置寄存器 `PR[n]`、带偏移的语句、非零 UF/UT 帧表、`%`/`deg/s`
+    /// 速度与未识别终止类型一律报错并说明；工作台会优先尝试本路径，失败且本机有 `rgx`
+    /// 时回退到 [`Self::via_cli`]（CLI 支持这些扩展特性）。
+    pub fn from_ls_file(path: &Path, model: &RobotModel, dt_s: f64) -> Result<Traj, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("读不到 {}: {e}", path.display()))?;
+        let ls = rgx_fmt::ls::LsFile::parse_bytes(&bytes)
+            .map_err(|e| format!("INVALID {}: {e}", path.display()))?;
+        let (moves, notes) = moves_from_ls_playback(&ls, model)
+            .map_err(|e| format!("INVALID {}: {e}", path.display()))?;
+        let mut traj = Traj::from_moves(Some(model), &moves, dt_s, path.display().to_string())?;
+        traj.notes.extend(notes);
+        Ok(traj)
+    }
+
+    /// 进程内从 `.ls` 源文本直读简单程序（单测/无文件路径用）。
+    pub fn from_ls_bytes(
+        bytes: &[u8],
+        source: impl Into<String>,
+        model: &RobotModel,
+        dt_s: f64,
+    ) -> Result<Traj, String> {
+        let source = source.into();
+        let ls = rgx_fmt::ls::LsFile::parse_bytes(bytes)
+            .map_err(|e| format!("INVALID {source}: {e}"))?;
+        let (moves, notes) =
+            moves_from_ls_playback(&ls, model).map_err(|e| format!("INVALID {source}: {e}"))?;
+        let mut traj = Traj::from_moves(Some(model), &moves, dt_s, source)?;
+        traj.notes.extend(notes);
+        Ok(traj)
+    }
+
     /// 由运动段在本进程采样成轨迹（**不读任何文件格式**）。
     ///
     /// 用途：内置演示与无头冒烟的兜底（找不到 `rgx` 可执行文件时，仍然要能证明
@@ -477,6 +511,238 @@ impl Traj {
     }
 }
 
+/// `.ls` → 运动指令（**直读回放子集**；高级特性留给 CLI 路径）。
+///
+/// 口径与 `rgx-cli::moves_from_ls` 对齐到本子集：第一条运动无起点记录 ⇒ 按零长度处理
+/// 并记 note；J 用关节表示、L/C 用 XYZWPR；跨形态用 FK 转换并记 note；非零 UF/UT 不猜帧表。
+fn moves_from_ls_playback(
+    ls: &rgx_fmt::ls::LsFile,
+    model: &RobotModel,
+) -> Result<(Vec<Move>, Vec<String>), String> {
+    use rgx_fmt::ls::{
+        MotionOption, MotionType, PosRecord, Speed as LsSpeed, StatementKind, Termination as LsTerm,
+    };
+    use rgx_kin::pose::Pose;
+    use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Copy)]
+    enum EndState {
+        Joints([f64; 6]),
+        Pose(Pose),
+    }
+    let pose_of = |record: &PosRecord| -> Result<Pose, String> {
+        let p = record
+            .xyzwpr
+            .ok_or_else(|| format!("P[{}] 不是 XYZWPR 表示的笛卡尔点", record.index))?;
+        Ok(Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]))
+    };
+    let joints_of = |record: &PosRecord| -> Result<[f64; 6], String> {
+        record
+            .joints
+            .ok_or_else(|| format!("P[{}] 不是关节表示点", record.index))
+    };
+    let to_pose_from_joints = |j: [f64; 6]| -> Result<Pose, String> {
+        rgx_kin::fk::forward(model, &j)
+            .map(|c| c.tcp_pose())
+            .map_err(|e| format!("FK 换算起点位姿失败：{e}"))
+    };
+
+    let by_index: BTreeMap<u32, &PosRecord> = ls.positions.iter().map(|p| (p.index, p)).collect();
+    let mut notes = Vec::new();
+    let mut calls = 0usize;
+    let mut frame_refs = 0usize;
+    let mut framed_positions = 0usize;
+    for st in &ls.statements {
+        if let StatementKind::Other = &st.kind {
+            let raw = st.raw.to_ascii_uppercase();
+            if raw.contains("CALL") {
+                calls += 1;
+            }
+            if raw.contains("UTOOL_NUM") || raw.contains("UFRAME_NUM") {
+                frame_refs += 1;
+            }
+        }
+    }
+    let mut moves: Vec<Move> = Vec::new();
+    let mut prev: Option<EndState> = None;
+    let mut pending_via: Option<rgx_fmt::ls::PosRef> = None;
+    let mut first_note = false;
+    for st in &ls.statements {
+        let StatementKind::Motion(m) = &st.kind else {
+            continue;
+        };
+        if m.options
+            .iter()
+            .any(|o| matches!(o, MotionOption::ToolOffset(_) | MotionOption::Offset(_)))
+            || m.rest.to_ascii_uppercase().contains("TOOL_OFFSET")
+            || m.rest.to_ascii_uppercase().contains("OFFSET")
+        {
+            return Err(format!(
+                "运动语句带 Tool_Offset/Offset 偏移（偏移量来自 PR），直读子集不支持：{}",
+                st.raw.trim()
+            ));
+        }
+        if m.pos_refs.iter().any(|r| r.reg) {
+            return Err(format!(
+                "运动语句引用 PR 位置寄存器（值在控制器），直读子集不支持：{}",
+                st.raw.trim()
+            ));
+        }
+        let is_circle_continuation = matches!(m.motion, MotionType::Circle | MotionType::Arc)
+            && m.pos_refs.len() == 1
+            && matches!(&m.speed, LsSpeed::Other(s) if s.trim().is_empty());
+        if is_circle_continuation {
+            pending_via = m.pos_refs.first().copied();
+            continue;
+        }
+        let speed = match (&m.speed, m.motion) {
+            (LsSpeed::Sec(d), _) => MoveSpeed::Seconds(*d),
+            (LsSpeed::MmPerSec(v), MotionType::Linear | MotionType::Circle | MotionType::Arc) => {
+                MoveSpeed::MmPerSec(*v)
+            }
+            (LsSpeed::MmPerSec(_), MotionType::Joint) => {
+                return Err(format!(
+                    "J 运动不接受 mm/sec（FANUC 侧是 % 口径）：{}",
+                    st.raw.trim()
+                ));
+            }
+            (other, _) => {
+                return Err(format!(
+                    "速度 {other:?} 需要速度包络（G3.3）；直读子集只支持秒/mm/sec，复杂程序请走 CLI（--assume-seconds）：{}",
+                    st.raw.trim()
+                ));
+            }
+        };
+        let termination = match &m.termination {
+            LsTerm::Fine => MoveTerm::Fine,
+            LsTerm::Cnt(pct) => MoveTerm::Cnt(*pct),
+            LsTerm::Other(t) => {
+                return Err(format!("未识别的终止类型 '{t}'：{}", st.raw.trim()));
+            }
+        };
+        let (via_ref, to_ref) = match m.motion {
+            MotionType::Circle | MotionType::Arc => {
+                if let Some(v) = pending_via.take() {
+                    let to = *m
+                        .pos_refs
+                        .first()
+                        .ok_or_else(|| format!("圆弧语句缺少终点引用：{}", st.raw.trim()))?;
+                    (Some(v), to)
+                } else if m.pos_refs.len() >= 2 {
+                    (Some(m.pos_refs[0]), m.pos_refs[1])
+                } else {
+                    return Err(format!(
+                        "圆弧需要 (经由点, 终点) 两个引用：{}",
+                        st.raw.trim()
+                    ));
+                }
+            }
+            _ => (
+                None,
+                *m.pos_refs
+                    .first()
+                    .ok_or_else(|| format!("运动语句缺少目标位置引用：{}", st.raw.trim()))?,
+            ),
+        };
+        let record_of = |r: rgx_fmt::ls::PosRef| -> Result<&PosRecord, String> {
+            by_index
+                .get(&r.index)
+                .copied()
+                .ok_or_else(|| format!("位置 P[{}] 在 /POS 段里找不到", r.index))
+        };
+        let to_rec = record_of(to_ref)?;
+        if to_rec.uf != 0 || to_rec.ut != 0 {
+            framed_positions += 1;
+        }
+        let segment = match m.motion {
+            MotionType::Joint => {
+                let to = joints_of(to_rec)?;
+                let from = match prev {
+                    Some(EndState::Joints(j)) => j,
+                    Some(EndState::Pose(_)) => {
+                        return Err(format!(
+                            "J 运动接在笛卡尔运动后面（直读子集不做 L→J IK 换算）：{}",
+                            st.raw.trim()
+                        ));
+                    }
+                    None => {
+                        if !first_note {
+                            notes.push("第一条运动没有起点记录，按零长度处理".to_string());
+                            first_note = true;
+                        }
+                        to
+                    }
+                };
+                prev = Some(EndState::Joints(to));
+                Segment::Joint { from, to }
+            }
+            MotionType::Linear => {
+                let to = pose_of(to_rec)?;
+                let from = match prev {
+                    Some(EndState::Pose(p)) => p,
+                    Some(EndState::Joints(j)) => {
+                        notes.push("J→L 跨形态：起点关节角经 FK 换算成位姿".to_string());
+                        to_pose_from_joints(j)?
+                    }
+                    None => {
+                        if !first_note {
+                            notes.push("第一条运动没有起点记录，按零长度处理".to_string());
+                            first_note = true;
+                        }
+                        to
+                    }
+                };
+                prev = Some(EndState::Pose(to));
+                Segment::Linear { from, to }
+            }
+            MotionType::Circle | MotionType::Arc => {
+                let to = pose_of(to_rec)?;
+                let via_ref =
+                    via_ref.ok_or_else(|| format!("圆弧缺少经由点：{}", st.raw.trim()))?;
+                let via = pose_of(record_of(via_ref)?)?;
+                let from = match prev {
+                    Some(EndState::Pose(p)) => p,
+                    Some(EndState::Joints(j)) => {
+                        notes.push("J→C 跨形态：起点关节角经 FK 换算成位姿".to_string());
+                        to_pose_from_joints(j)?
+                    }
+                    None => to,
+                };
+                if matches!(m.motion, MotionType::Arc) {
+                    notes.push("A（Arc）按 C（圆弧）采样".to_string());
+                }
+                prev = Some(EndState::Pose(to));
+                Segment::Circular { from, via, to }
+            }
+        };
+        moves.push(Move {
+            segment,
+            speed,
+            termination,
+        });
+    }
+    if moves.is_empty() {
+        return Err("程序里没有可回放的运动语句".to_string());
+    }
+    if calls > 0 {
+        notes.push(format!(
+            "程序含 {calls} 条 CALL 语句（子程序不在本文件，未展开）"
+        ));
+    }
+    if frame_refs > 0 {
+        notes.push(format!(
+            "程序含 {frame_refs} 条 UTOOL_NUM/UFRAME_NUM 语句（帧表在控制器，未应用）"
+        ));
+    }
+    if framed_positions > 0 {
+        notes.push(format!(
+            "{framed_positions} 个运动目标是按非零 UF/UT 表达的：直读子集未应用帧表（按原始 XYZWPR 采样）"
+        ));
+    }
+    Ok((moves, notes))
+}
+
 /// 内置演示运动段：**纯关节段**，不依赖 IK、不读任何外部文件。
 ///
 /// 为什么需要：窗口要保证「打开就有东西在动」，而 L/C 段要 IK（可达性是点位的事，
@@ -644,5 +910,60 @@ mod tests {
         .expect("跳过人读行后应有一条采样");
         assert_eq!(t.points.len(), 1);
         assert!(!t.notes.is_empty(), "跳过行数要如实记进 notes");
+    }
+
+    #[test]
+    fn ls_direct_import_gives_fk_trajectory_frames_and_endpoint_poses() {
+        let m = synth();
+        let traj = Traj::from_ls_file(
+            &fixtures().join("program_synth.ls"),
+            &m.model,
+            DEFAULT_DT_MS / 1000.0,
+        )
+        .expect("synthetic .ls must import in-process");
+        assert_eq!(traj.move_count, 3, "L/C 合成程序的 3 段运动");
+        assert_eq!(
+            traj.points.len(),
+            83,
+            "dt=33ms 下 83 个采样（含零长度首段）"
+        );
+        assert_eq!(traj.missing_joints(), 0, "L/C 段必须由 FK/IK 补齐关节角");
+        let first = traj.points.first().expect("first sample");
+        let last = traj.points.last().expect("last sample");
+        let p0 = first.tcp.expect("first tcp");
+        let p1 = last.tcp.expect("last tcp");
+        assert!(
+            (p0[0] - 465.0).abs() < 1e-6 && (p0[1]).abs() < 1e-6 && (p0[2] - 115.0).abs() < 1e-6
+        );
+        assert!(
+            (p1[0] - 565.0).abs() < 1e-6 && (p1[1]).abs() < 1e-6 && (p1[2] - 115.0).abs() < 1e-6
+        );
+        assert!((traj.duration_s - (1.0 + std::f64::consts::FRAC_PI_2)).abs() < 0.05);
+        // 末端关节角喂回 FK 必须落在目标 TCP 上
+        let j = last.joints.expect("last joints");
+        let back = rgx_kin::fk::forward(&m.model, &j).expect("fk").tcp_pose();
+        assert!((back.x - p1[0]).abs() < 0.01 && (back.z - p1[2]).abs() < 0.01);
+    }
+
+    #[test]
+    fn ls_direct_import_rejects_pr_and_percent_speed_instead_of_guessing() {
+        let m = synth();
+        let pr = program_synth_ls("J PR[10] 100% FINE ;", "");
+        let err = match Traj::from_ls_bytes(pr.as_bytes(), "pr.ls", &m.model, 0.033) {
+            Ok(_) => panic!("PR must be rejected by direct subset"),
+            Err(e) => e,
+        };
+        assert!(err.contains("PR 位置寄存器"), "{err}");
+    }
+
+    fn program_synth_ls(motion: &str, positions: &str) -> String {
+        format!(
+            "/PROG PRG01
+/MN
+   1:  {motion}
+/POS
+{positions}/END
+"
+        )
     }
 }

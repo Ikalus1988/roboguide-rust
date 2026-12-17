@@ -12408,6 +12408,7 @@ dependencies = [
  "rerun",
  "rfd",
  "rgx-drive",
+ "rgx-fmt",
  "rgx-geom",
  "rgx-kin",
  "serde_json",

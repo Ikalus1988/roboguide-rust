@@ -6,11 +6,14 @@
 use std::path::{Path, PathBuf};
 
 use super::compat::{self, LsCompatReport};
-use super::edit::PointTable;
+use super::edit::{PointTable, PointTableSnapshot, ProgramNameCheck, validate_program_name};
 use super::health::{self, HealthReport};
 use super::model::{StudioModel, import_mesh};
 use super::playback::Playback;
 use super::scene::{Frame, frame_of};
+use super::template::{
+    TeachingTemplateId, TemplateReport, builtin_model, evaluate_template, template_traj,
+};
 use super::traj::{DEFAULT_DT_MS, Traj, demo_moves, rgx_available, rgx_path};
 
 /// 工作台状态。
@@ -30,6 +33,8 @@ pub struct Studio {
     pub health: Option<HealthReport>,
     /// 最近一次导出 `.ls` 后的 `rgx compat ls` 校验结果。
     pub ls_compat: Option<LsCompatReport>,
+    /// 最近一次载入的教学场景判定（红/黄/绿；切走模型/轨迹时清空）。
+    pub template_report: Option<TemplateReport>,
     /// 采样步长（毫秒，传给 `rgx kin traj --dt`）。
     pub dt_ms: f64,
     /// 线框预算（最多画多少个三角面的边）。
@@ -59,6 +64,7 @@ impl Studio {
             program_path: None,
             health: None,
             ls_compat: None,
+            template_report: None,
             dt_ms: DEFAULT_DT_MS,
             wire_budget: 240,
             log: Vec::new(),
@@ -89,6 +95,7 @@ impl Studio {
         self.program_path = None;
         self.health = None;
         self.ls_compat = None;
+        self.template_report = None;
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -146,20 +153,63 @@ impl Studio {
         Ok(())
     }
 
-    /// 程序（`.ls` / `moves.json`）→ `rgx kin traj` → JSONL → 轨迹。
+    /// 程序（`.ls` / `moves.json`）→ FK 轨迹 → 可回放轨迹。
     ///
-    /// 需要模型来自 `.def` 路径：`rgx kin traj --model` 要用它做 FK/IK。
+    /// `.ls` 先走**进程内直读**（共享 `rgx-fmt` 解析器 + FK/IK 补角，不依赖 `rgx` 子进程；
+    /// 零依赖可跑简单 J/L/C 程序）；直读子集不支持的高级特性（PR/帧表/偏移/% 速度等）
+    /// 且本机有 `rgx` 时自动回退到 `rgx kin traj --out` 子进程路径。
     pub fn prepare_program(&mut self, program: &Path) -> Result<(), String> {
+        let is_ls = program
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ls"));
+        let mut direct_err: Option<String> = None;
+        if is_ls {
+            let dt_s = self.dt_ms / 1000.0;
+            let direct = {
+                let m = self.model.as_ref().ok_or("先载入模型（.def）")?;
+                Traj::from_ls_file(program, &m.model, dt_s)
+            };
+            match direct {
+                Ok(traj) => {
+                    self.program_path = Some(program.to_path_buf());
+                    self.note(format!(
+                        "直读 .ls（共享 rgx-fmt 解析器，不依赖 rgx 子进程）→ FK 轨迹回放：{}",
+                        program.display()
+                    ));
+                    return self.complete_and_adopt(traj);
+                }
+                Err(e) => {
+                    direct_err = Some(e);
+                }
+            }
+        }
         let (def, bin) = {
             let m = self.model.as_ref().ok_or("先载入模型（.def）")?;
-            let def = m
-                .def_path
-                .clone()
-                .ok_or("该模型不是从 .def 文件来的：`rgx kin traj --model` 需要 def 路径")?;
+            let def = m.def_path.clone().ok_or_else(|| {
+                let base =
+                    "该模型不是从 .def 文件来的：`rgx kin traj --model` 需要 def 路径".to_string();
+                match &direct_err {
+                    Some(e) => format!("{base}；进程内直读 .ls 也失败：{e}"),
+                    None => base,
+                }
+            })?;
             (def, self.rgx_bin.clone())
         };
         let out = self.traj_path();
-        let (traj, cli_log) = Traj::via_cli(bin.as_deref(), program, &def, self.dt_ms, &out)?;
+        let (traj, cli_log) = match Traj::via_cli(bin.as_deref(), program, &def, self.dt_ms, &out) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(match direct_err {
+                    Some(de) => format!("进程内直读 .ls 失败：{de}\n回退 rgx 子进程也失败：{e}"),
+                    None => e,
+                });
+            }
+        };
+        if let Some(de) = direct_err {
+            self.note(format!(
+                "进程内直读 .ls 不可用（{de}）→ 已回退 rgx kin traj 子进程"
+            ));
+        }
         self.program_path = Some(program.to_path_buf());
         for line in cli_log.lines() {
             if !line.trim().is_empty() {
@@ -180,7 +230,8 @@ impl Studio {
             .ok_or_else(|| "先载入 .def 模型（体检需要 FK/IK）".to_string())?;
         let program = if let Some(points) = &self.points {
             let tmp = std::env::temp_dir().join("rgx-studio-health.moves.json");
-            points.export_moves(&tmp, 1.0)?;
+            std::fs::write(&tmp, points.to_moves_json_text(1.0))
+                .map_err(|e| format!("写 {} 失败：{e}", tmp.display()))?;
             tmp
         } else if let Some(p) = &self.program_path {
             p.clone()
@@ -256,6 +307,88 @@ impl Studio {
         self.complete_and_adopt(traj)
     }
 
+    /// 载入零依赖教学场景（内置合成模型 + 内置轨迹 + 内置障碍/限位；不起 rgx 子进程）。
+    pub fn load_template(&mut self, id: TeachingTemplateId) -> Result<TemplateReport, String> {
+        let model = builtin_model()?;
+        let traj = template_traj(id, &model.model)?;
+        let report = evaluate_template(id)?;
+        self.joints = vec![0.0; 6];
+        self.traj = None;
+        self.points = None;
+        self.program_path = None;
+        self.health = None;
+        self.ls_compat = None;
+        self.template_report = None;
+        self.playback.t_s = 0.0;
+        self.playback.playing = false;
+        self.follow_traj = false;
+        for n in &model.notes {
+            self.note(format!("模型：{n}"));
+        }
+        self.model = Some(model);
+        self.complete_and_adopt(traj)?;
+        self.template_report = Some(report.clone());
+        for n in &report.notes {
+            self.note(format!("教学场景：{n}"));
+        }
+        for check in &report.checks {
+            self.note(format!(
+                "教学场景·{}：{} — {}",
+                check.name, check.status, check.detail
+            ));
+        }
+        self.note(format!("教学场景：{}", report.summary_line()));
+        Ok(report)
+    }
+
+    /// 点位编辑：设某行关节角（走 UndoStack）。
+    pub fn edit_point_joints(&mut self, index: usize, joints: [f64; 6]) -> Result<bool, String> {
+        let points = self.points.as_mut().ok_or("没有点位表：先载入轨迹")?;
+        points.set_row_joints(index, joints)
+    }
+
+    /// 撤销一步点位编辑（Ctrl+Z 的 headless 入口）。
+    pub fn undo_point_edit(&mut self) -> bool {
+        self.points.as_mut().is_some_and(|p| p.undo())
+    }
+
+    /// 重做一步点位编辑（Ctrl+Y / Ctrl+Shift+Z 的 headless 入口）。
+    pub fn redo_point_edit(&mut self) -> bool {
+        self.points.as_mut().is_some_and(|p| p.redo())
+    }
+
+    /// 当前点位表的快照（UI 在控件改动前后调用 `commit_point_edit` 记历史）。
+    pub fn point_snapshot(&self) -> Option<PointTableSnapshot> {
+        self.points.as_ref().map(|p| p.snapshot())
+    }
+
+    /// 把 `before` 快照压入撤销栈（若内容已有变化）；返回是否真的记录了改动。
+    pub fn commit_point_edit(&mut self, before: PointTableSnapshot) -> bool {
+        self.points.as_mut().is_some_and(|p| p.record_edit(before))
+    }
+
+    /// 导出前 `.ls` diff 行（相对载入基线；无点位表返回空）。
+    pub fn export_diff_lines(&self) -> Vec<String> {
+        self.points
+            .as_ref()
+            .map(|p| p.export_diff_lines())
+            .unwrap_or_default()
+    }
+
+    /// 实时程序名规范检查（UI 每帧提示 / 导出前拦截同一判据）。
+    pub fn program_name_check(&self) -> Option<ProgramNameCheck> {
+        self.points
+            .as_ref()
+            .map(|p| validate_program_name(&p.program_name))
+    }
+
+    /// 采用建议程序名 `RGXDEMO01`（可撤销）。
+    pub fn apply_program_name_suggestion(&mut self) -> bool {
+        self.points
+            .as_mut()
+            .is_some_and(|p| p.apply_suggested_name())
+    }
+
     fn complete_and_adopt(&mut self, mut traj: Traj) -> Result<(), String> {
         {
             let m = self.model.as_ref().ok_or("先载入模型（.def）")?;
@@ -288,6 +421,7 @@ impl Studio {
         self.playback.looping = true;
         self.health = None;
         self.ls_compat = None;
+        self.template_report = None;
         self.follow_traj = true;
         let first_joints = traj.points.first().and_then(|p| p.joints);
         if let Some(j) = first_joints {
@@ -400,6 +534,7 @@ fn derive_program_name(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::studio::TemplateVerdict;
 
     fn fixtures() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
@@ -499,5 +634,100 @@ mod tests {
             "rig unit note must be in Studio log: {:?}",
             s.log
         );
+    }
+
+    #[test]
+    fn ls_import_replays_through_fk_without_rgx_subprocess() {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        // 明确把 rgx 指向不存在路径：证明 .ls 直读不依赖子进程
+        s.rgx_bin = Some(PathBuf::from("/nonexistent/rgx-definitely-absent"));
+        s.prepare_program(&fixtures().join("program_synth.ls"))
+            .expect(".ls must import in-process");
+        let traj = s.traj.as_ref().expect("traj adopted");
+        assert_eq!(traj.move_count, 3);
+        assert_eq!(traj.points.len(), 83, "dt=33ms → 83 帧");
+        let first = traj.points.first().unwrap().tcp.unwrap();
+        let last = traj.points.last().unwrap().tcp.unwrap();
+        assert!((first[0] - 465.0).abs() < 1e-6 && (last[0] - 565.0).abs() < 1e-6);
+        assert!(s.log.iter().any(|n| n.contains("直读 .ls")), "{:?}", s.log);
+        assert!(s.points.is_some());
+    }
+
+    #[test]
+    fn point_edit_undo_redo_and_export_diff_through_studio() {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        let before = s.point_snapshot().unwrap();
+        let orig_row = s.points.as_ref().unwrap().rows[1].clone();
+        let edited_j = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0];
+        assert!(s.edit_point_joints(1, edited_j).unwrap());
+        let edited = s.point_snapshot().unwrap();
+        let diff = s.export_diff_lines().join("\n");
+        assert!(
+            diff.contains("- M0 J=") && diff.contains("+ M0 J="),
+            "{diff}"
+        );
+        assert!(s.undo_point_edit());
+        assert_eq!(s.points.as_ref().unwrap().rows[1], orig_row, "字段逐个还原");
+        assert!(!s.commit_point_edit(before));
+        assert!(s.export_diff_lines().is_empty());
+        assert!(s.redo_point_edit());
+        assert_eq!(s.point_snapshot().unwrap(), edited);
+        assert!(s.export_diff_lines().join("\n").contains("66.000"));
+    }
+
+    #[test]
+    fn program_name_hint_blocks_export_and_offers_rgxdemo01() {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        for bad in ["BAD_NAME", "ABCDEFGHIJKLM1", "RGXDEMO"] {
+            s.points.as_mut().unwrap().program_name = bad.to_string();
+            let chk = s.program_name_check().unwrap();
+            assert!(!chk.valid, "{bad}");
+            assert_eq!(chk.suggestion.as_deref(), Some("RGXDEMO01"));
+            assert!(chk.message().contains("RGXDEMO01"));
+            let out = std::env::temp_dir().join("rgx-t5-invalid.moves.json");
+            let _ = std::fs::remove_file(&out);
+            assert!(
+                s.export_points_moves(&out).is_err(),
+                "{bad} must be blocked"
+            );
+            assert!(!out.exists());
+        }
+        s.points.as_mut().unwrap().program_name = "BAD_NAME".to_string();
+        assert!(s.apply_program_name_suggestion());
+        assert_eq!(s.points.as_ref().unwrap().program_name, "RGXDEMO01");
+        assert!(s.program_name_check().unwrap().valid);
+        let out = std::env::temp_dir().join("rgx-t5-valid.moves.json");
+        s.export_points_moves(&out)
+            .expect("valid name export works");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn teaching_templates_load_headlessly_with_three_state_verdicts() {
+        for (id, expected) in [
+            (TeachingTemplateId::SafeHandling, TemplateVerdict::Pass),
+            (TeachingTemplateId::ObstacleCollision, TemplateVerdict::Fail),
+            (TeachingTemplateId::OutOfLimits, TemplateVerdict::Warn),
+        ] {
+            let mut s = Studio::new();
+            let report = s.load_template(id).expect("template loads");
+            assert_eq!(report.verdict, expected, "{:?}", report);
+            assert_eq!(report.verdict.is_pass(), expected == TemplateVerdict::Pass);
+            assert_eq!(
+                s.template_report.as_ref().map(|r| r.verdict),
+                Some(expected)
+            );
+            assert!(
+                s.traj.is_some(),
+                "template must produce replayable trajectory"
+            );
+            assert!(s.points.is_some(), "template must produce point table");
+            assert!(s.frame().is_ok(), "template model must pose via FK");
+        }
     }
 }
