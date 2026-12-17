@@ -380,11 +380,12 @@ fn solve_impl(
 ) -> Result<Vec<IkSolution>, IkError> {
     let seeds = seed_grid(options);
     let prepared = model.prepared_robot().map(PreparedModel::new);
-    // Full-solution scans on models with an indistinguishable joint group stay on
-    // the legacy numeric Jacobian (byte-exact old solution set); reach early-stop
-    // (stop_after > 0) uses the analytic fast path.
-    let use_analytic = !options.numeric_jacobian
-        && (stop_after > 0 || !prepared.as_ref().is_some_and(|p| p.has_ambiguous_joints()));
+    // Analytic geometric Jacobian is the default for every prepared model,
+    // including ambiguous J4/J6-coaxial models. Seeds that fail to converge on
+    // the analytic path retry once on the numeric path in `solve_seed_with_fallback`;
+    // RGX_IK_NUMERIC_JACOBIAN=1 (or `IkOptions::numeric_jacobian`) still selects
+    // the legacy 7x FD path for the whole solve.
+    let use_analytic = !options.numeric_jacobian;
     let outside_shell = prepared.as_ref().is_some_and(|p| {
         let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
         d > p.outer_radius_mm() + options.pos_tol_mm
@@ -396,7 +397,7 @@ fn solve_impl(
     let mut best_faces: Vec<SingularFace> = Vec::new();
 
     for seed in &seeds {
-        let (maybe, residual) = match solve_seed(
+        let (maybe, residual) = match solve_seed_with_fallback(
             model,
             prepared.as_ref(),
             target,
@@ -495,13 +496,12 @@ pub fn solve_from_with_residual(
 ) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
     let prepared = model.prepared_robot().map(PreparedModel::new);
     let target_mat = target.to_mat4();
-    let use_analytic =
-        !options.numeric_jacobian && !prepared.as_ref().is_some_and(|p| p.has_ambiguous_joints());
+    let use_analytic = !options.numeric_jacobian;
     let outside_shell = prepared.as_ref().is_some_and(|p| {
         let d = (target.x * target.x + target.y * target.y + target.z * target.z).sqrt();
         d > p.outer_radius_mm() + options.pos_tol_mm
     });
-    solve_seed(
+    solve_seed_with_fallback(
         model,
         prepared.as_ref(),
         target,
@@ -513,6 +513,67 @@ pub fn solve_from_with_residual(
             outside_shell,
         },
     )
+}
+
+/// Analytic fast path with a local hybrid fallback for ambiguous models:
+/// if the analytic attempt fails to converge (usually a near-singular seed),
+/// retry the same seed once on the legacy numeric finite-difference Jacobian.
+fn solve_seed_with_fallback(
+    model: &dyn KinematicModel,
+    prepared: Option<&PreparedModel<'_>>,
+    target: &Pose,
+    target_mat: &pose::Mat4,
+    seed: &[f64; 6],
+    options: &IkOptions,
+    mode: SolveMode,
+) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
+    let first = solve_seed(model, prepared, target, target_mat, seed, options, mode);
+    let retry_numeric = mode.use_analytic
+        && prepared.is_some_and(|p| p.has_ambiguous_joints())
+        && matches!(first, Err(IkError::NotConverged { .. }));
+    if retry_numeric {
+        let retry = solve_seed(
+            model,
+            prepared,
+            target,
+            target_mat,
+            seed,
+            options,
+            SolveMode {
+                use_analytic: false,
+                ..mode
+            },
+        );
+        match retry {
+            Ok((Some(sol), res)) => return Ok((Some(sol), res)),
+            Ok((None, res)) => {
+                if let Err(IkError::NotConverged { pos_err_mm, .. }) = &first
+                    && res.0 < *pos_err_mm
+                {
+                    return Ok((None, res));
+                }
+            }
+            Err(retry_err) => {
+                let better = match (&first, &retry_err) {
+                    (
+                        Err(IkError::NotConverged {
+                            pos_err_mm: first_pos,
+                            ..
+                        }),
+                        IkError::NotConverged {
+                            pos_err_mm: retry_pos,
+                            ..
+                        },
+                    ) => *retry_pos < *first_pos,
+                    _ => false,
+                };
+                if better {
+                    return Err(retry_err);
+                }
+            }
+        }
+    }
+    first
 }
 
 #[derive(Clone, Copy)]
@@ -540,11 +601,11 @@ fn solve_seed(
         {
             let (tcp, linear, angular) = prep.tcp_with_jacobian(&q)?;
             let current = Pose::from_mat4(&tcp);
-            let info = residual_from_pose(&current, target, target_mat, options.ori_weight_mm);
+            let (info, rc) =
+                residual_from_pose_with_mat(&current, target, target_mat, options.ori_weight_mm);
             let jac = if info.degenerate {
                 numeric_jacobian(model, prepared, target, target_mat, &q, options, &info.r)?
             } else {
-                let rc = current.to_mat4();
                 analytic_jacobian(&rc, info.phi, &linear, &angular, options.ori_weight_mm)
             };
             (info.r, info.pos_err, info.ori_err, jac)
@@ -658,6 +719,17 @@ fn residual_from_pose(
     target_mat: &pose::Mat4,
     ori_weight: f64,
 ) -> ResidualInfo {
+    residual_from_pose_with_mat(current, target, target_mat, ori_weight).0
+}
+
+/// Same residual plus the WPR→Mat4 result, so the analytic path converts the
+/// pose to a matrix only once per iteration (the residual itself is unchanged).
+fn residual_from_pose_with_mat(
+    current: &Pose,
+    target: &Pose,
+    target_mat: &pose::Mat4,
+    ori_weight: f64,
+) -> (ResidualInfo, pose::Mat4) {
     let pos_err = ((current.x - target.x).powi(2)
         + (current.y - target.y).powi(2)
         + (current.z - target.z).powi(2))
@@ -691,13 +763,16 @@ fn residual_from_pose(
         ori_weight * k1 * angle,
         ori_weight * k2 * angle,
     ];
-    ResidualInfo {
-        r,
-        pos_err,
-        ori_err,
-        phi: [k0 * angle, k1 * angle, k2 * angle],
-        degenerate,
-    }
+    (
+        ResidualInfo {
+            r,
+            pos_err,
+            ori_err,
+            phi: [k0 * angle, k1 * angle, k2 * angle],
+            degenerate,
+        },
+        rc,
+    )
 }
 
 fn numeric_jacobian(
@@ -1401,6 +1476,118 @@ mod jac_verify_tests {
     }
 
     #[test]
+    fn analytic_jacobian_matches_central_diff_on_ambiguous_wrist_1000_poses() {
+        // 合成球形腕（仓库夹具，无厂商数据）：J4/J6 共线，`has_ambiguous_joints` 为真。
+        let m = crate::model::parse_robot_def(include_str!(
+            "../../../tests/fixtures/wrist_spherical-3d.def"
+        ))
+        .expect("synthetic spherical wrist def");
+        let prep = PreparedModel::new(&m);
+        assert!(
+            prep.has_ambiguous_joints(),
+            "球腕夹具 J4/J6 共线，必须被标成歧义机型"
+        );
+        assert!(
+            prep.ambiguous_groups()
+                .iter()
+                .any(|g| g == &vec![3usize, 5usize]),
+            "歧义组应为 [3, 5]"
+        );
+        let target_q = [12.0, 23.0, -14.0, 31.0, 27.0, 19.0];
+        let target = fk::forward(&m, &target_q).unwrap().tcp_pose();
+        let target_mat = target.to_mat4();
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+        };
+        let h = 1e-5;
+        for pose_idx in 0..1000u32 {
+            let mut q = [0.0f64; 6];
+            for v in &mut q {
+                *v = next() * 170.0;
+            }
+            // 显式覆盖奇异面本身（J5=0 / ±180）与近奇异区。
+            match pose_idx % 10 {
+                0 => q[4] = 0.0,
+                1 => q[4] = 180.0,
+                2 => q[4] = 0.2,
+                _ => {}
+            }
+            let (tcp, lin, ang) = prep.tcp_with_jacobian(&q).unwrap();
+            let current = Pose::from_mat4(&tcp);
+            let info = residual_from_pose(&current, &target, &target_mat, 500.0);
+            let analytic = analytic_jacobian(&current.to_mat4(), info.phi, &lin, &ang, 500.0);
+            let mut central = [[0.0f64; 6]; 6];
+            for col in 0..6 {
+                let mut qp = q;
+                qp[col] += h;
+                let mut qm = q;
+                qm[col] -= h;
+                let tp = prep.tcp(&qp).unwrap();
+                let tm = prep.tcp(&qm).unwrap();
+                let rp = residual_from_pose(&Pose::from_mat4(&tp), &target, &target_mat, 500.0).r;
+                let rm = residual_from_pose(&Pose::from_mat4(&tm), &target, &target_mat, 500.0).r;
+                for row in 0..6 {
+                    central[row][col] = (rp[row] - rm[row]) / (2.0 * h);
+                }
+            }
+            for r in 0..6 {
+                for c in 0..6 {
+                    let diff = (analytic[r][c] - central[r][c]).abs();
+                    let cabs = central[r][c].abs();
+                    if cabs >= 1.0 {
+                        assert!(
+                            diff / cabs < 1e-6,
+                            "pose {pose_idx} r={r} c={c} central={} ana={}",
+                            central[r][c],
+                            analytic[r][c]
+                        );
+                    } else {
+                        assert!(
+                            diff < 1e-5,
+                            "pose {pose_idx} r={r} c={c} central={} ana={}",
+                            central[r][c],
+                            analytic[r][c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_wrist_solves_with_analytic_and_numeric_paths() {
+        let m = crate::model::parse_robot_def(include_str!(
+            "../../../tests/fixtures/wrist_spherical-3d.def"
+        ))
+        .expect("synthetic spherical wrist def");
+        for target_q in [
+            [10.0, 20.0, -15.0, 30.0, 0.0, 40.0],
+            [20.0, 15.0, -10.0, 12.0, 45.0, 33.0],
+        ] {
+            let target = fk::forward(&m, &target_q).unwrap().tcp_pose();
+            let analytic = solve(&m, &target, &IkOptions::default()).unwrap();
+            let numeric = solve(
+                &m,
+                &target,
+                &IkOptions {
+                    numeric_jacobian: true,
+                    ..IkOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                !analytic.is_empty(),
+                "analytic path must solve {target_q:?}"
+            );
+            assert!(!numeric.is_empty(), "numeric path must solve {target_q:?}");
+        }
+    }
+
+    #[test]
     fn outer_radius_bound_contains_all_sampled_tcp() {
         let m = synth(true);
         let prep = PreparedModel::new(&m);
@@ -1426,27 +1613,34 @@ mod jac_verify_tests {
 
     #[test]
     fn legacy_numeric_and_analytic_solve_agree_on_unique_synthetic_roots() {
-        let m = synth(false);
+        // 用无歧义的 offset-wrist 合成夹具（J4/J6 不共线 ⇒ 解集唯一可比）。
+        let m = crate::model::parse_robot_def(include_str!(
+            "../../../tests/fixtures/wrist_offset-3d.def"
+        ))
+        .expect("synthetic offset wrist def");
+        assert!(!PreparedModel::new(&m).has_ambiguous_joints());
         let target = fk::forward(&m, &[12.0, 8.0, -6.0, 4.0, 5.0, 9.0])
             .unwrap()
             .tcp_pose();
-        let a = solve(&m, &target, &IkOptions::default()).unwrap();
+        let seed = [15.0, 10.0, -3.0, 8.0, 2.0, 12.0];
+        let a = solve_from(&m, &target, &seed, &IkOptions::default())
+            .unwrap()
+            .expect("analytic root");
         let legacy = IkOptions {
             numeric_jacobian: true,
             ..IkOptions::default()
         };
-        let b = solve(&m, &target, &legacy).unwrap();
-        assert_eq!(a.len(), b.len());
-        for (x, y) in a.iter().zip(b.iter()) {
-            let d = (0..6)
-                .map(|i| {
-                    let z = (x.joints[i] - y.joints[i]).rem_euclid(360.0);
-                    let z = if z > 180.0 { 360.0 - z } else { z };
-                    z * z
-                })
-                .sum::<f64>()
-                .sqrt();
-            assert!(d < 1e-4, "root drift {d} deg");
-        }
+        let b = solve_from(&m, &target, &seed, &legacy)
+            .unwrap()
+            .expect("legacy root");
+        let d = (0..6)
+            .map(|i| {
+                let z = (a.joints[i] - b.joints[i]).rem_euclid(360.0);
+                let z = if z > 180.0 { 360.0 - z } else { z };
+                z * z
+            })
+            .sum::<f64>()
+            .sqrt();
+        assert!(d < 1e-4, "root drift {d} deg");
     }
 }

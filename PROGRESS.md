@@ -258,3 +258,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-16 17:1x: #87 P2 跨核批量并行（PR #88 续推）：check_points + selrate 动态分片并行按原序归位；等价门 4 组 JSON 逐字节相同；20 核 Release 中位数 reach100 1.546→0.224s、selrate 18.834→2.467s；需求 v65，P1 解析雅可比/早停/PreparedModel 待续
 
 - 2026-12-17 12:xx: #87 IK P1 完整核（cindy/ik-fast-core，基于 rebase 后 PR#88 + T5 main e22521b）：PreparedModel + 解析几何雅可比 + 球壳界 + reach keep_solutions 早停 + 歧义模型旧数值路径回退；单点库核 1.21ms、远点 14.46ms、reach100 2.15ms、330L selrate 5.26→2.70s（JSON 逐字节同旧）；330L/280L/CR14 等价门；需求 v68、handoff-2026-12-17 §四；#81 PR #93
+- 2026-12-17 20:xx: #87 歧义机型解析雅可比提速（cindy/ik-ambiguous-analytic 自 origin/main 44d5c24）：去掉 has_ambiguous_joints 整函数级数值回退，330L def selrate 5 次中位 2100→612ms（3.43×）；合成球腕 1000 位姿解析 vs 中心差分 <1e-6；rate_equiv/matched_equiv 逐位不变、280L 留出 32/32、reach verdict 0 差异、equiv/旧数值开关 JSON 逐字节一致；需求 v70（rebase 主线后顺延）、bench-ik-ambiguous-2026-12-17；PR #99 只开 PR。

@@ -395,7 +395,7 @@ pub struct PreparedModel<'a> {
     links: Vec<PreparedLink>,
     base_offset: Mat4,
     joint_count: usize,
-    has_ambiguous_joints: bool,
+    ambiguous_groups: Vec<Vec<usize>>,
     outer_radius_mm: f64,
 }
 
@@ -532,24 +532,28 @@ impl<'a> PreparedModel<'a> {
             .map(|l| pose::translation(&l.zero_placement()))
             .unwrap_or([0.0; 3]);
         let base_offset = translation_mat4([-j1_zero[0], -j1_zero[1], -j1_zero[2]]);
-        let has_ambiguous_joints =
-            !KinematicModel::indistinguishable_joint_groups(model).is_empty();
+        let ambiguous_groups = KinematicModel::indistinguishable_joint_groups(model);
         let outer_radius_mm = outer_radius_bound(model, &links, base_offset);
         PreparedModel {
             model,
             links,
             base_offset,
             joint_count: model.joint_count(),
-            has_ambiguous_joints,
+            ambiguous_groups,
             outer_radius_mm,
         }
     }
 
-    /// Model has an indistinguishable joint group (e.g. coaxial J4/J6 on 330L):
-    /// full-solution scan prefers the legacy numeric Jacobian so the solution
-    /// set along the equivalence continuum stays byte-identical to the old solver.
+    /// Model has an indistinguishable joint group (e.g. coaxial J4/J6 on 330L).
+    /// The analytic Jacobian is still used on the non-singular part of these
+    /// models; only near-singular iterations locally fall back to numeric FD.
     pub fn has_ambiguous_joints(&self) -> bool {
-        self.has_ambiguous_joints
+        !self.ambiguous_groups.is_empty()
+    }
+
+    /// Joint groups that a pose cannot distinguish (e.g. `[3, 5]`).
+    pub fn ambiguous_groups(&self) -> &[Vec<usize>] {
+        &self.ambiguous_groups
     }
 
     /// Safe outer-sphere radius (mm): every reachable TCP satisfies |p| <= this.
