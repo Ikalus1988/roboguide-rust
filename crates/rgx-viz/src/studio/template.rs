@@ -210,6 +210,24 @@ fn limits_for(id: TeachingTemplateId) -> [[f64; 2]; 6] {
     }
 }
 
+/// 教学场景障碍盒半径（mm）。
+pub(crate) const TEMPLATE_OBSTACLE_HALF_MM: f64 = 40.0;
+
+/// 教学场景内置障碍盒中心（与 `evaluate_template` 判定用的是同一个几何）。
+///
+/// 碰障碍场景把障碍盒放在轨迹中点 TCP；其余场景放在远处以确保轨迹避开。
+pub(crate) fn template_obstacle_center(id: TeachingTemplateId, traj: &Traj) -> [f64; 3] {
+    match id {
+        TeachingTemplateId::SafeHandling | TeachingTemplateId::OutOfLimits => {
+            [2500.0, 2500.0, 1500.0]
+        }
+        TeachingTemplateId::ObstacleCollision => {
+            let mid = &traj.points[traj.points.len() / 2];
+            mid.tcp.unwrap_or([0.0, 0.0, 0.0])
+        }
+    }
+}
+
 fn box_mesh(center: [f64; 3], half: f64) -> Result<TriMesh, String> {
     let (x0, x1) = (center[0] - half, center[0] + half);
     let (y0, y1) = (center[1] - half, center[1] + half);
@@ -319,16 +337,8 @@ pub fn evaluate_template(id: TeachingTemplateId) -> Result<TemplateReport, Strin
     };
 
     // 2) 刀尖（TCP）障碍碰撞检查
-    let obstacle_center = match id {
-        TeachingTemplateId::SafeHandling | TeachingTemplateId::OutOfLimits => {
-            [2500.0, 2500.0, 1500.0]
-        }
-        TeachingTemplateId::ObstacleCollision => {
-            let mid = &traj.points[traj.points.len() / 2];
-            mid.tcp.unwrap_or([0.0, 0.0, 0.0])
-        }
-    };
-    let obstacle = box_mesh(obstacle_center, 40.0)?;
+    let obstacle_center = template_obstacle_center(id, &traj);
+    let obstacle = box_mesh(obstacle_center, TEMPLATE_OBSTACLE_HALF_MM)?;
     let obstacle_bvh = Bvh::build(&obstacle);
     let marker = tcp_marker(20.0)?;
     let marker_bvh = Bvh::build(&marker);

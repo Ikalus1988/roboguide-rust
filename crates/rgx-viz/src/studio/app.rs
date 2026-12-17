@@ -15,7 +15,8 @@ use super::model::{StudioModel, import_mesh};
 use super::playback::Playback;
 use super::scene::{Frame, frame_of};
 use super::template::{
-    TeachingTemplateId, TemplateReport, builtin_model, evaluate_template, template_traj,
+    TEMPLATE_OBSTACLE_HALF_MM, TeachingTemplateId, TemplateReport, builtin_model,
+    evaluate_template, template_obstacle_center, template_traj,
 };
 use super::traj::{DEFAULT_DT_MS, Traj, demo_moves, rgx_available, rgx_path};
 
@@ -338,6 +339,7 @@ impl Studio {
         let model = builtin_model()?;
         let traj = template_traj(id, &model.model)?;
         let report = evaluate_template(id)?;
+        let obstacle_center = template_obstacle_center(id, &traj);
         self.joints = vec![0.0; 6];
         self.traj = None;
         self.points = None;
@@ -357,8 +359,14 @@ impl Studio {
             self.note(format!("模型：{n}"));
         }
         self.model = Some(model);
+        // Wire the scene's embedded obstacle so TCP live feedback checks it instead of
+        // going yellow INCOMPLETE (the template includes the same obstacle evaluated above).
+        self.set_obstacle_box(obstacle_center, TEMPLATE_OBSTACLE_HALF_MM)?;
         self.complete_and_adopt(traj)?;
         self.template_report = Some(report.clone());
+        self.note(format!(
+            "教学场景障碍盒：中心 {obstacle_center:?} ±{TEMPLATE_OBSTACLE_HALF_MM}mm（TCP 实时碰撞检查）"
+        ));
         for n in &report.notes {
             self.note(format!("教学场景：{n}"));
         }
@@ -939,6 +947,46 @@ mod tests {
             assert!(s.points.is_some(), "template must produce point table");
             assert!(s.frame().is_ok(), "template model must pose via FK");
         }
+    }
+
+    #[test]
+    fn teaching_templates_load_wire_the_scene_obstacle_for_tcp_live_collision() {
+        for id in [
+            TeachingTemplateId::SafeHandling,
+            TeachingTemplateId::ObstacleCollision,
+            TeachingTemplateId::OutOfLimits,
+        ] {
+            let mut s = Studio::new();
+            s.load_template(id).expect("template loads");
+            let ob = s
+                .obstacle
+                .as_ref()
+                .unwrap_or_else(|| panic!("{id:?} 必须接入内置障碍盒（不得清空成 None）"));
+            assert!(ob.label().contains("box@"), "{}", ob.label());
+        }
+
+        // 碰障碍场景：中点 TCP 就是障碍盒中心 ⇒ TCP 实时检查应为红 FAIL/Hit，绝不再是黄 INCOMPLETE。
+        let mut s = Studio::new();
+        s.load_template(TeachingTemplateId::ObstacleCollision)
+            .expect("obstacle template loads");
+        let traj = s.traj.as_ref().expect("traj");
+        let mid = traj.points[traj.points.len() / 2];
+        let tcp = mid.tcp.expect("mid tcp");
+        let wpr = mid.tcp_wpr.unwrap_or([0.0, 0.0, 0.0]);
+        let joints = mid.joints.expect("mid joints");
+        let target = Pose::new(tcp[0], tcp[1], tcp[2], wpr[0], wpr[1], wpr[2]);
+        let rep = s.live_check_tcp_pose(target, joints).expect("live check");
+        assert_eq!(rep.collision, crate::studio::CollisionState::Hit, "{rep:?}");
+        assert_eq!(rep.verdict, crate::studio::LiveIkVerdict::Fail, "{rep:?}");
+        assert!(!rep.is_pass());
+
+        // 仍可手动清除障碍：清除后明确回落到黄 INCOMPLETE（不冒充 PASS）。
+        s.clear_obstacle();
+        assert!(s.obstacle.is_none());
+        let rep2 = s.live_check_tcp_pose(target, joints).expect("live check");
+        assert_eq!(rep2.collision, crate::studio::CollisionState::MissingModel);
+        assert_eq!(rep2.verdict, crate::studio::LiveIkVerdict::Incomplete);
+        assert!(!rep2.is_pass());
     }
 
     fn live_studio_with_obstacle_far() -> Studio {

@@ -524,13 +524,16 @@ fn outer_radius_bound(model: &RobotModel, links: &[PreparedLink], base_offset: M
     let Some(fj) = model.links.iter().position(|l| l.is_joint()) else {
         return f64::INFINITY;
     };
-    let mut bounds = vec![0.0f64; links.len()];
+    // Fail closed: any index left uninitialised must not look like a zero-radius bound.
+    let mut bounds = vec![f64::INFINITY; links.len()];
     let mut acc = base_offset;
-    for pl in links.iter().take(fj + 1) {
+    for (idx, pl) in links.iter().take(fj + 1).enumerate() {
         acc = pose::mat4_mul(acc, pl.prev_inv_zero);
         acc = pose::mat4_mul(acc, pl.zero);
+        // Populate every prefix link (not only the first joint): a parallel link can
+        // reference `i - 2` below `fj` when the def has non-joint prefix links.
+        bounds[idx] = norm3(pose::translation(&acc));
     }
-    bounds[fj] = norm3(pose::translation(&acc));
     for i in (fj + 1)..links.len() {
         if let Some(prep) = links[i].parallel
             && i >= 2
@@ -1188,6 +1191,78 @@ mod tests {
         assert!((tcp.y - 1000.0).abs() < 1e-9);
         assert!((tcp.r - 90.0).abs() < 1e-9, "{tcp:?}");
         assert!(tcp.w.abs() < 1e-9, "{tcp:?}");
+    }
+
+    #[test]
+    fn outer_radius_bound_is_not_underestimated_for_parallel_link_with_prefix_links() {
+        // Audit RUST-P2-1: a parallel link at `i` references bound `i - 2`.  When the def
+        // has non-joint prefix links, `i - 2 < fj`; the old zero-initialised bounds returned
+        // 2mm for a TCP that is actually 1000mm from the base.  Populate prefix bounds.
+        let mut links = vec![
+            link("LinkBase", -1, false, PxyzRxyz::default()),
+            link(
+                "Pedestal",
+                -1,
+                false,
+                PxyzRxyz {
+                    px: 1000.0,
+                    pz: 500.0,
+                    ..PxyzRxyz::default()
+                },
+            ),
+            link(
+                "Axis1",
+                0,
+                false,
+                PxyzRxyz {
+                    pz: 500.0,
+                    ..PxyzRxyz::default()
+                },
+            ),
+            link(
+                "Axis2",
+                1,
+                false,
+                PxyzRxyz {
+                    px: 1000.0,
+                    pz: 500.0,
+                    ..PxyzRxyz::default()
+                },
+            ),
+        ];
+        links[3].parallel_link = Some(ParallelLink {
+            joint_axis_index: 0,
+            neg_direction: false,
+            offset_angle_deg: 0.0,
+        });
+        let model = RobotModel {
+            name: "PREFIX-PARALLEL".to_string(),
+            cad_file: "prefix-parallel-3d.csb".to_string(),
+            rods: vec![],
+            parallel_crank: Some([1.0, 0.0, 0.0]),
+            links,
+        };
+        let prepared = PreparedModel::new(&model);
+        let radius = prepared.outer_radius_mm();
+        let zero_tcp = pose::translation(&forward_tcp(&model, &[0.0, 0.0]).expect("fk"));
+        let zero_norm = norm3(zero_tcp);
+        assert!(
+            (zero_norm - 1000.0).abs() < 1e-6,
+            "fixture geometry: zero TCP should be 1000mm from base, got {zero_norm}"
+        );
+        assert!(
+            radius >= zero_norm - 1e-9,
+            "outer radius {radius} must not underestimate reachable TCP radius {zero_norm}"
+        );
+        // Also verify sampled configurations stay inside the bound.
+        for j1 in [-180.0, -90.0, 0.0, 90.0, 180.0] {
+            let p = pose::translation(&forward_tcp(&model, &[j1, 0.0]).expect("fk"));
+            assert!(
+                norm3(p) <= radius + 1e-9,
+                "|TCP|={} > bound {radius}",
+                norm3(p)
+            );
+        }
     }
 
     #[test]
