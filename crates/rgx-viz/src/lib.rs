@@ -17,7 +17,12 @@ pub mod studio;
 #[cfg(feature = "replay")]
 pub mod replay;
 
-/// G2.3 后半判据工具（issue #6）：50 万三角形 ≥30fps 测量与判定。
+/// G2.3 后半判据工具的零 Bevy 契约层（issue #6）：场景生成/CLI/统计/JSONL/退出码。
+/// 无 feature 门 ⇒ 默认 `cargo test` 真跑 9 条离线契约测试。
+pub mod bench_core;
+
+/// G2.3 后半判据工具的 Bevy 渲染循环（`workbench` feature）；`pub use crate::bench_core::*;`
+/// 保持原 `rgx_viz::bench::*` 公开 API 不变。
 #[cfg(feature = "workbench")]
 pub mod bench;
 

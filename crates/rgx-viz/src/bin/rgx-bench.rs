@@ -11,15 +11,16 @@
 //! 构建：`cargo run -p rgx-viz --features workbench --bin rgx-bench --`
 //! （workbench feature 显式启用，门禁快层不拉 Bevy）。
 
-use rgx_viz::bench::{self, CliArgs};
+use rgx_viz::bench;
+use rgx_viz::bench_core::{self, CliArgs};
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
-    std::process::exit(bench::EXIT_USAGE);
+    std::process::exit(bench_core::EXIT_USAGE);
 }
 
 fn main() {
-    let CliArgs { cfg, json_out } = match bench::parse_cli_args(std::env::args().skip(1)) {
+    let CliArgs { cfg, json_out } = match bench_core::parse_cli_args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(msg) => die(&msg),
     };
@@ -47,7 +48,7 @@ fn main() {
 
     let Some(out) = bench::run_app(cfg) else {
         eprintln!("FAIL 测量窗内没有采到帧（窗口被关/渲染初始化失败）");
-        std::process::exit(bench::EXIT_USAGE);
+        std::process::exit(bench_core::EXIT_USAGE);
     };
 
     let s = &out.stats;
@@ -58,7 +59,7 @@ fn main() {
         "  fps mean={:.2}  frame_ms p50={:.2} p95={:.2} max={:.2} (frames={})",
         s.fps_mean, s.frame_ms_p50, s.frame_ms_p95, s.frame_ms_max, s.frames
     );
-    let pass = bench::verdict(&out);
+    let pass = bench_core::verdict(&out);
     println!(
         "  verdict: {} (fps_mean {:.2} {} gate {})",
         if pass { "PASS" } else { "FAIL" },
@@ -69,7 +70,7 @@ fn main() {
 
     if let Some(path) = json_out {
         use std::io::Write;
-        let line = bench::report_jsonl(&out, &cpu);
+        let line = bench_core::report_jsonl(&out, &cpu);
         let appended = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -79,12 +80,12 @@ fn main() {
             Ok(()) => println!("  报告追加: {path}"),
             Err(e) => {
                 eprintln!("FAIL 写报告 {path}: {e}");
-                std::process::exit(bench::EXIT_USAGE);
+                std::process::exit(bench_core::EXIT_USAGE);
             }
         }
     }
 
-    std::process::exit(bench::exit_code_for_outcome(&out));
+    std::process::exit(bench_core::exit_code_for_outcome(&out));
 }
 
 fn cpu_name() -> String {
