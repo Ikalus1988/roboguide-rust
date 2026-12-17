@@ -1,0 +1,12 @@
+{
+  "_comment": "synthetic transform family for `rgx kin augment` (issue #8): user frame = identity; includes one deliberately unreachable far shift.",
+  "frame": "user",
+  "user_frame": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "transforms": [
+    {"id": "identity"},
+    {"id": "dx10", "translate": [10.0, 0.0, 0.0]},
+    {"id": "dz_m5", "translate": [0.0, 0.0, -5.0]},
+    {"id": "yaw5", "rotate_wpr_deg": [0.0, 0.0, 5.0]},
+    {"id": "far", "translate": [100000.0, 0.0, 0.0]}
+  ]
+}

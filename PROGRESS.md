@@ -259,3 +259,5 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 
 - 2026-12-17 12:xx: #87 IK P1 完整核（cindy/ik-fast-core，基于 rebase 后 PR#88 + T5 main e22521b）：PreparedModel + 解析几何雅可比 + 球壳界 + reach keep_solutions 早停 + 歧义模型旧数值路径回退；单点库核 1.21ms、远点 14.46ms、reach100 2.15ms、330L selrate 5.26→2.70s（JSON 逐字节同旧）；330L/280L/CR14 等价门；需求 v68、handoff-2026-12-17 §四；#81 PR #93
 - 2026-12-17 20:xx: #87 歧义机型解析雅可比提速（cindy/ik-ambiguous-analytic 自 origin/main 44d5c24）：去掉 has_ambiguous_joints 整函数级数值回退，330L def selrate 5 次中位 2100→612ms（3.43×）；合成球腕 1000 位姿解析 vs 中心差分 <1e-6；rate_equiv/matched_equiv 逐位不变、280L 留出 32/32、reach verdict 0 差异、equiv/旧数值开关 JSON 逐字节一致；需求 v70（rebase 主线后顺延）、bench-ik-ambiguous-2026-12-17；PR #99 只开 PR。
+
+- 2026-12-17 23:xx: Issue #8 Mimic 式示教扩增离线核心（cindy/issue8-mimic-augment 自 origin/main c2a60a0）：rgx-kin::mimic（三参考帧刚体变换族 + 零拟合 FK/IK 0.05mm/0.01° 回读门 + 可达/限位/耦合/自碰结构化拒绝 + 覆盖直方图 before/added/after）+ CLI `rgx kin augment` + 合成夹具与 5 单测/4 端到端（输出可被 selrate --model-only 读取）；判据1 标待实机；需求 v72，只开 PR。

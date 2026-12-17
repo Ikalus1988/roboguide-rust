@@ -1,0 +1,1235 @@
+//! **Mimic 式示教扩增（离线几何核心，issue #8）**。
+//!
+//! 目标（`docs/rfc-vla-bridge.md` §三.2）：拿少量教点/轨迹，在任务空间施加**刚体变换族**
+//! 批量生成空间变体，再逐变体过滤并给结构化拒绝原因。本模块只做离线确定性几何：
+//!
+//! 1. **输入**：kin_calib JSONL（每行至少有 `j_deg`〔6〕；`id` / `xyzwpr_f2` / `cfg` 可带）。
+//!    行序即轨迹帧序（0 基 `frame` 随拒绝原因一起报出）。
+//! 2. **变换**：在基座 / 用户帧 / 工具帧下施加平移+旋转刚体变换（`TransformSpec`）。
+//!    - `base`: `Δ ∘ P`
+//!    - `user`: `UF ∘ Δ ∘ UF⁻¹ ∘ P`
+//!    - `tool`: `P ∘ Δ`
+//!
+//!    教点关节角先用 [`crate::fk::forward`] 算零拟合参数 FK（位置/姿态口径与 G3.1 一致）。
+//! 3. **过滤**（逐变体，结构化原因「哪个判据、哪一帧」）：
+//!    `reachability`（IK 无收敛解）→ `joint_limits`（全部解超单轴限位）→
+//!    `coupling`（全部解超 J2/J3 等耦合包络）→ `acceptance_surface`（可选接受面）→
+//!    `self_collision`（全部候选解本体自碰，由调用方注入网格检查闭包）。
+//!    过滤顺序固定，且**选解优先离教点关节角最近**（Mimic 的构型连续性口径）。
+//! 4. **输出**：沿用 kin_calib JSONL schema（`id/j_deg/xyzwpr_f2/cfg`；`arrived=true` 表示
+//!    **离线 FK/IK 回读过门**，不是实机到位——同时写 `pending_real_readback=true` 与
+//!    `verification="offline_fk_ik_roundtrip"`），附扩增前后覆盖分布直方图（关节空间 +
+//!    TCP 位置 + TCP 姿态）。
+//!
+//! 口径边界：
+//! - FK/IK 仍是未与 ROBOGUIDE 校准的 def 链（issue #2 S4）⇒ 结论只在这套运动学下成立；
+//! - 判据 1「仿真侧摆姿回读到位」需要真实控制器/仿真器执行，本模块只做离线等价替代，
+//!   在输出与报告里显式写 `pending_real_readback`。
+
+use std::collections::HashSet;
+
+use serde_json::{Value, json};
+
+use crate::config::ConfigConvention;
+use crate::fk::{self, KinematicModel};
+use crate::ik::{IkError, IkOptions, IkSolution, solve_early};
+use crate::limits::{AcceptanceSurface, CouplingLimit};
+use crate::model::RobotModel;
+use crate::pose::{self, Mat4, Pose, mat4_mul};
+
+/// G3.1① 的位姿门（位置 mm / 姿态 deg）：变体 FK 回读必须过这道门才算接受。
+pub const GATE_POS_MM: f64 = 0.05;
+/// 姿态门（度）。
+pub const GATE_ORI_DEG: f64 = 0.01;
+
+/// 刚体变换施加的参考帧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformFrame {
+    /// 基座/世界帧：`Δ ∘ P`。
+    Base,
+    /// 用户帧：`UF ∘ Δ ∘ UF⁻¹ ∘ P`。
+    User,
+    /// 工具/TCP 帧：`P ∘ Δ`（变换随工具姿态走）。
+    Tool,
+}
+
+impl TransformFrame {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransformFrame::Base => "base",
+            TransformFrame::User => "user",
+            TransformFrame::Tool => "tool",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<TransformFrame, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base" | "world" | "base_frame" => Ok(TransformFrame::Base),
+            "user" | "user_frame" | "uf" => Ok(TransformFrame::User),
+            "tool" | "tool_frame" | "tcp" | "ut" => Ok(TransformFrame::Tool),
+            other => Err(format!(
+                "unknown transform frame '{other}' (expected base | user | tool)"
+            )),
+        }
+    }
+}
+
+/// 一个刚体变换项：`id` + 平移(mm)/旋转(WPR deg)。零值 = 恒等变换。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformItem {
+    pub id: String,
+    pub delta: Pose,
+}
+
+/// 变换族规格（来自 `--transforms` JSON）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformSpec {
+    pub frame: TransformFrame,
+    /// 仅在 `frame=user` 时生效；缺省 = 单位用户帧。
+    pub user_frame: Pose,
+    pub transforms: Vec<TransformItem>,
+}
+
+impl TransformSpec {
+    /// 解析 JSON：
+    ///
+    /// ```json
+    /// {
+    ///   "frame": "user",
+    ///   "user_frame": [100, 0, 0, 0, 0, 90],
+    ///   "transforms": [
+    ///     {"id": "shift_x10", "translate": [10, 0, 0]},
+    ///     {"id": "yaw5", "rotate_wpr_deg": [0, 0, 5]}
+    ///   ]
+    /// }
+    /// ```
+    ///
+    /// - `frame` 缺省 `base`；也只认 `base | user | tool`（别名 world/uf/ut/tcp）。
+    /// - `user_frame` 也接受 `{"xyz": [3], "wpr": [3]}`。
+    /// - 每项 `translate`（或 `xyz`）与 `rotate_wpr_deg`（或 `wpr` / `rotate`）可省，
+    ///   省 = 0；数值必须有限；id 重复直接报错（不静默覆盖）。
+    pub fn from_json(text: &str) -> Result<TransformSpec, String> {
+        let doc: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| "transform spec must be a JSON object".to_string())?;
+        let frame = match obj.get("frame").and_then(|v| v.as_str()) {
+            Some(s) => TransformFrame::parse(s)?,
+            None => TransformFrame::Base,
+        };
+        let user_frame = match obj.get("user_frame") {
+            None | Some(Value::Null) => Pose::ZERO,
+            Some(v) => parse_pose_value(v).map_err(|e| format!("user_frame: {e}"))?,
+        };
+        let list = obj
+            .get("transforms")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "transform spec needs 'transforms' array".to_string())?;
+        if list.is_empty() {
+            return Err("'transforms' array is empty".to_string());
+        }
+        let mut out = Vec::with_capacity(list.len());
+        let mut seen = HashSet::new();
+        for (i, item) in list.iter().enumerate() {
+            let it = item
+                .as_object()
+                .ok_or_else(|| format!("transforms[{i}] must be an object"))?;
+            let id = match it.get("id").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(_) => return Err(format!("transforms[{i}].id is empty")),
+                None => format!("tf_{i:03}"),
+            };
+            if !seen.insert(id.clone()) {
+                return Err(format!("duplicate transform id '{id}'"));
+            }
+            let translate = first_present(it, &["translate", "xyz"])
+                .map(|v| parse_vec3_f64(v, &format!("transforms[{i}].translate")))
+                .transpose()?
+                .unwrap_or([0.0; 3]);
+            let rotate = first_present(it, &["rotate_wpr_deg", "rotate", "wpr"])
+                .map(|v| parse_vec3_f64(v, &format!("transforms[{i}].rotate_wpr_deg")))
+                .transpose()?
+                .unwrap_or([0.0; 3]);
+            let delta = Pose::new(
+                translate[0],
+                translate[1],
+                translate[2],
+                rotate[0],
+                rotate[1],
+                rotate[2],
+            );
+            out.push(TransformItem { id, delta });
+        }
+        Ok(TransformSpec {
+            frame,
+            user_frame,
+            transforms: out,
+        })
+    }
+
+    /// `user_frame` / 变换摘要（报告用）。
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "frame": self.frame.as_str(),
+            "user_frame": pose_json(self.user_frame),
+            "transforms": self.transforms.iter().map(|t| json!({
+                "id": t.id,
+                "translate": [t.delta.x, t.delta.y, t.delta.z],
+                "rotate_wpr_deg": [t.delta.w, t.delta.p, t.delta.r],
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn first_present<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| obj.get(*k))
+}
+
+fn parse_vec3_f64(v: &Value, what: &str) -> Result<[f64; 3], String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{what} must be [3 numbers]"))?;
+    if arr.len() != 3 {
+        return Err(format!("{what} must have 3 numbers, got {}", arr.len()));
+    }
+    let mut out = [0.0f64; 3];
+    for (i, x) in arr.iter().enumerate() {
+        let f = x
+            .as_f64()
+            .ok_or_else(|| format!("{what}[{i}] must be a number"))?;
+        if !f.is_finite() {
+            return Err(format!("{what}[{i}] must be finite"));
+        }
+        out[i] = f;
+    }
+    Ok(out)
+}
+
+fn parse_pose_value(v: &Value) -> Result<Pose, String> {
+    if let Some(arr) = v.as_array() {
+        if arr.len() != 6 {
+            return Err(format!("pose array must have 6 numbers, got {}", arr.len()));
+        }
+        let mut n = [0.0f64; 6];
+        for (i, x) in arr.iter().enumerate() {
+            n[i] = x
+                .as_f64()
+                .ok_or_else(|| format!("pose[{i}] must be a number"))?;
+            if !n[i].is_finite() {
+                return Err(format!("pose[{i}] must be finite"));
+            }
+        }
+        return Ok(Pose::new(n[0], n[1], n[2], n[3], n[4], n[5]));
+    }
+    if let Some(obj) = v.as_object() {
+        let xyz = obj
+            .get("xyz")
+            .map(|x| parse_vec3_f64(x, "xyz"))
+            .transpose()?
+            .unwrap_or([0.0; 3]);
+        let wpr = obj
+            .get("wpr")
+            .map(|x| parse_vec3_f64(x, "wpr"))
+            .transpose()?
+            .unwrap_or([0.0; 3]);
+        Ok(Pose::new(xyz[0], xyz[1], xyz[2], wpr[0], wpr[1], wpr[2]))
+    } else {
+        Err("pose must be [x,y,z,w,p,r] or {\"xyz\":[...], \"wpr\":[...]}".to_string())
+    }
+}
+
+/// 输入样本（kin_calib JSONL 的一行）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct KinCalibSample {
+    pub id: String,
+    /// 0 基样本/轨迹帧序号（非空 JSONL 行计数）。
+    pub frame: usize,
+    /// 1 基原始文件行号（含空行）。
+    pub line: usize,
+    pub j_deg: [f64; 6],
+    /// 输入里的 `xyzwpr_f2`（可缺；扩增用 FK 重新算，不拿它当真源）。
+    pub xyzwpr_f2: Option<Pose>,
+    pub cfg: Option<String>,
+}
+
+/// 解析 kin_calib JSONL。每行至少 `j_deg`（6 个有限数）；缺 `j_deg` 时回落
+/// `target_j_deg`（到位采集行的教点值）。空行跳过但保留原始行号。
+pub fn parse_kin_calib_jsonl(text: &str) -> Result<Vec<KinCalibSample>, String> {
+    let mut out = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("line {}: not JSON: {e}", lineno + 1))?;
+        let j = v
+            .get("j_deg")
+            .or_else(|| v.get("target_j_deg"))
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| format!("line {}: needs j_deg (6 numbers)", lineno + 1))?;
+        if j.len() != 6 {
+            return Err(format!(
+                "line {}: j_deg must have 6 numbers, got {}",
+                lineno + 1,
+                j.len()
+            ));
+        }
+        let mut joints = [0.0f64; 6];
+        for (i, x) in j.iter().enumerate() {
+            let f = x
+                .as_f64()
+                .ok_or_else(|| format!("line {}: j_deg[{i}] must be a number", lineno + 1))?;
+            if !f.is_finite() {
+                return Err(format!("line {}: j_deg[{i}] must be finite", lineno + 1));
+            }
+            joints[i] = f;
+        }
+        let id = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("line{}", lineno + 1));
+        let xyzwpr_f2 = match v.get("xyzwpr_f2") {
+            None | Some(Value::Null) => None,
+            Some(x) => Some(
+                parse_pose_value(x).map_err(|e| format!("line {}: xyzwpr_f2: {e}", lineno + 1))?,
+            ),
+        };
+        let cfg = v.get("cfg").and_then(|x| x.as_str()).map(|s| s.to_string());
+        out.push(KinCalibSample {
+            id,
+            frame: out.len(),
+            line: lineno + 1,
+            j_deg: joints,
+            xyzwpr_f2,
+            cfg,
+        });
+    }
+    if out.is_empty() {
+        return Err("no samples in JSONL".to_string());
+    }
+    Ok(out)
+}
+
+/// 在指定参考帧下把刚体变换 `delta` 作用到基座系 TCP 位姿 `base`。
+pub fn apply_delta(frame: TransformFrame, user_frame: &Pose, base: &Pose, delta: &Pose) -> Pose {
+    let base_m = base.to_mat4();
+    let delta_m = delta.to_mat4();
+    let out_m: Mat4 = match frame {
+        TransformFrame::Base => mat4_mul(delta_m, base_m),
+        TransformFrame::Tool => mat4_mul(base_m, delta_m),
+        TransformFrame::User => {
+            let uf = user_frame.to_mat4();
+            let uf_inv = pose::inverse_rigid(&uf);
+            mat4_mul(mat4_mul(mat4_mul(uf, delta_m), uf_inv), base_m)
+        }
+    };
+    Pose::from_mat4(&out_m)
+}
+
+/// 过滤判据（结构化拒绝原因的 `criterion` 字段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Criterion {
+    /// 目标位姿 IK 没有任何收敛解（够不着/模型病态）。
+    Reachability,
+    /// 收敛解全部超出单轴关节限位。
+    JointLimits,
+    /// 收敛解全部落在耦合包络（如 J2+J3 窗口）外。
+    Coupling,
+    /// 收敛解全部落在接受面包络（folded/extended）外。
+    AcceptanceSurface,
+    /// 位姿可达且满足限位/耦合，但全部候选解本体自碰。
+    SelfCollision,
+}
+
+impl Criterion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Criterion::Reachability => "reachability",
+            Criterion::JointLimits => "joint_limits",
+            Criterion::Coupling => "coupling",
+            Criterion::AcceptanceSurface => "acceptance_surface",
+            Criterion::SelfCollision => "self_collision",
+        }
+    }
+
+    /// 候选解阶段的进度排序：数字越大 = 通过的前置判据越多（选最深失败原因）。
+    fn stage_rank(self) -> u8 {
+        match self {
+            Criterion::Reachability => 0,
+            Criterion::JointLimits => 1,
+            Criterion::Coupling => 2,
+            Criterion::AcceptanceSurface => 3,
+            Criterion::SelfCollision => 4,
+        }
+    }
+}
+
+/// 扩增过滤选项。
+#[derive(Debug, Clone)]
+pub struct AugmentOptions {
+    /// 单轴关节限位（度，含端点）；`None` = 不限位（不推荐，报告会点名）。
+    pub limits: Option<[[f64; 2]; 6]>,
+    /// 耦合包络（如 J2+J3）。
+    pub couplings: Vec<CouplingLimit>,
+    /// 可选接受面包络（需要 def 模型的几何量）。
+    pub acceptance: Option<AcceptanceSurface>,
+    /// 输出 `cfg` 的推导约定（默认 synthesis；输出自带来源标记）。
+    pub convention: ConfigConvention,
+    /// IK 种子数上限（None = 默认 76）。
+    pub max_seeds: Option<usize>,
+    /// FK 回读门（mm）。
+    pub position_tolerance_mm: f64,
+    /// FK 回读门（deg）。
+    pub orientation_tolerance_deg: f64,
+}
+
+impl Default for AugmentOptions {
+    fn default() -> Self {
+        AugmentOptions {
+            limits: None,
+            couplings: Vec::new(),
+            acceptance: None,
+            convention: ConfigConvention::synthetic_default(),
+            max_seeds: None,
+            position_tolerance_mm: GATE_POS_MM,
+            orientation_tolerance_deg: GATE_ORI_DEG,
+        }
+    }
+}
+
+/// 被接受的变体（kin_calib JSONL 行 + 溯源字段）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptedVariant {
+    pub id: String,
+    pub source_id: String,
+    pub source_frame: usize,
+    pub transform_id: String,
+    pub j_deg: [f64; 6],
+    pub target_pose: Pose,
+    pub xyzwpr_f2: Pose,
+    pub cfg: String,
+    pub pos_err_mm: f64,
+    pub ori_err_deg: f64,
+}
+
+impl AcceptedVariant {
+    /// kin_calib JSONL 行（既有 `rgx kin selrate` 可读：`j_deg` + `cfg` 必备）。
+    pub fn to_json(&self, convention_synthetic: bool) -> Value {
+        json!({
+            "id": self.id,
+            "j_deg": self.j_deg,
+            "xyzwpr_f2": pose_array(self.xyzwpr_f2),
+            "cfg": self.cfg,
+            // 离线语义：过的是 FK/IK 回读门，不是实机到位；真实回读仍待实机/仿真器。
+            "arrived": true,
+            "verification": "offline_fk_ik_roundtrip",
+            "pending_real_readback": true,
+            "source_id": self.source_id,
+            "source_frame": self.source_frame,
+            "transform_id": self.transform_id,
+            "target_xyzwpr_f2": pose_array(self.target_pose),
+            "pos_err_mm": self.pos_err_mm,
+            "ori_err_deg": self.ori_err_deg,
+            "cfg_convention_synthetic": convention_synthetic,
+        })
+    }
+}
+
+/// 被拒绝的变体（结构化原因：判据 + 源帧 + 变换 + 细节）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RejectedVariant {
+    pub variant_id: String,
+    pub source_id: String,
+    pub source_frame: usize,
+    pub source_line: usize,
+    pub transform_id: String,
+    pub criterion: Criterion,
+    pub detail: String,
+    pub target_pose: Pose,
+    /// 失败阶段最深的候选解关节角（可达性失败时无候选解）。
+    pub candidate_joints: Option<[f64; 6]>,
+}
+
+impl RejectedVariant {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "variant_id": self.variant_id,
+            "source_id": self.source_id,
+            "frame": self.source_frame,
+            "source_line": self.source_line,
+            "transform_id": self.transform_id,
+            "criterion": self.criterion.as_str(),
+            "detail": self.detail,
+            "target_xyzwpr_f2": pose_array(self.target_pose),
+            "candidate_joints": self.candidate_joints,
+        })
+    }
+}
+
+/// 单个轴（或姿态分量）的直方图对照。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AxisCoverage {
+    pub axis: String,
+    pub edges: Vec<f64>,
+    pub before: Vec<usize>,
+    pub added: Vec<usize>,
+    pub after: Vec<usize>,
+}
+
+impl AxisCoverage {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "axis": self.axis,
+            "edges": self.edges,
+            "before": self.before,
+            "added": self.added,
+            "after": self.after,
+        })
+    }
+}
+
+/// 扩增前后覆盖分布（姿态空间采样直方图级）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverageReport {
+    pub samples_before: usize,
+    pub samples_added: usize,
+    pub samples_after: usize,
+    /// 6 轴关节角直方图（12 桶 × 30°，归一化到 (-180,180]）。
+    pub joint_deg: Vec<AxisCoverage>,
+    /// TCP 位置 X/Y/Z 直方图（10 桶，边沿按合并样本范围自适应并随报告固定）。
+    pub tcp_position_mm: Vec<AxisCoverage>,
+    /// TCP 姿态 W/P/R 直方图（12 桶 × 30°，规范 WPR）。
+    pub tcp_orientation_deg: Vec<AxisCoverage>,
+}
+
+impl CoverageReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "definition": "before = input samples; added = accepted variants; after = before + added",
+            "samples_before": self.samples_before,
+            "samples_added": self.samples_added,
+            "samples_after": self.samples_after,
+            "joint_deg": self.joint_deg.iter().map(AxisCoverage::to_json).collect::<Vec<_>>(),
+            "tcp_position_mm": self.tcp_position_mm.iter().map(AxisCoverage::to_json).collect::<Vec<_>>(),
+            "tcp_orientation_deg": self.tcp_orientation_deg.iter().map(AxisCoverage::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// 扩增结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AugmentResult {
+    pub variants: Vec<AcceptedVariant>,
+    pub rejections: Vec<RejectedVariant>,
+    pub coverage: CoverageReport,
+    pub attempted: usize,
+}
+
+impl AugmentResult {
+    pub fn accepted(&self) -> usize {
+        self.variants.len()
+    }
+
+    pub fn rejected(&self) -> usize {
+        self.rejections.len()
+    }
+
+    pub fn rejected_by(&self, criterion: Criterion) -> usize {
+        self.rejections
+            .iter()
+            .filter(|r| r.criterion == criterion)
+            .count()
+    }
+
+    /// 接受变体的 kin_calib JSONL（每行一个对象，末尾换行）。
+    pub fn accepted_jsonl(&self, convention_synthetic: bool) -> String {
+        let mut out = String::new();
+        for v in &self.variants {
+            out.push_str(&v.to_json(convention_synthetic).to_string());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// 本体自碰检查闭包：返回 `Some(detail)` = 撞了（`None` = 无碰撞）。
+pub type SelfCollisionFn<'a> = dyn Fn(&[f64; 6]) -> Option<String> + 'a;
+
+fn candidate_rejection(
+    model: &RobotModel,
+    joints: &[f64; 6],
+    opts: &AugmentOptions,
+    self_collision: Option<&SelfCollisionFn<'_>>,
+) -> Option<(Criterion, String)> {
+    if let Some(limits) = opts.limits {
+        let mut bad = Vec::new();
+        for (i, v) in joints.iter().enumerate() {
+            let [lo, hi] = limits[i];
+            if *v < lo - 1e-9 || *v > hi + 1e-9 {
+                bad.push(format!("J{}={:.3}° 超出 [{:.3}, {:.3}]", i + 1, v, lo, hi));
+            }
+        }
+        if !bad.is_empty() {
+            return Some((Criterion::JointLimits, bad.join("; ")));
+        }
+    }
+    for c in &opts.couplings {
+        if !c.contains(joints) {
+            return Some((
+                Criterion::Coupling,
+                format!("{}（候选值 {:.3}）", c.describe(), c.evaluate(joints)),
+            ));
+        }
+    }
+    if let Some(a) = &opts.acceptance {
+        if let Some(lo) = a.min_j2_plus_j3 {
+            let sum = joints[1] + joints[2];
+            if sum < lo - 1e-9 {
+                return Some((
+                    Criterion::AcceptanceSurface,
+                    format!("min_j2_plus_j3={lo:.3}：J2+J3={sum:.3}"),
+                ));
+            }
+        }
+        if let Some(hi) = a.max_wrist_x_mm {
+            match model.geometry("wrist_x_mm", joints) {
+                Some(wx) if wx <= hi + 1e-9 => {}
+                Some(wx) => {
+                    return Some((
+                        Criterion::AcceptanceSurface,
+                        format!("max_wrist_x_mm={hi:.3}：wrist_x={wx:.3}mm"),
+                    ));
+                }
+                None => {
+                    return Some((
+                        Criterion::AcceptanceSurface,
+                        "max_wrist_x_mm：模型给不出 wrist_x_mm（按不在接受面内处理）".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(check) = self_collision
+        && let Some(detail) = check(joints)
+    {
+        return Some((Criterion::SelfCollision, detail));
+    }
+    None
+}
+
+fn pose_distance_mm(a: &Pose, b: &Pose) -> f64 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn joint_distance_deg(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    (0..6)
+        .map(|i| {
+            let d = (a[i] - b[i]).rem_euclid(360.0);
+            let d = if d > 180.0 { 360.0 - d } else { d };
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// 对输入样本 × 变换族做离线 Mimic 式扩增。
+///
+/// - `self_collision`：可选本体自碰检查闭包（`None` = 无碰撞结论；返回 `Some(detail)` = 撞了）。
+///   rgx-kin 不依赖 rgx-geom，CLI 层把 `RobotMesh::check` 注入进来（同一口径只有一份实现）。
+pub fn augment(
+    model: &RobotModel,
+    samples: &[KinCalibSample],
+    spec: &TransformSpec,
+    opts: &AugmentOptions,
+    self_collision: Option<&SelfCollisionFn<'_>>,
+) -> Result<AugmentResult, String> {
+    if samples.is_empty() {
+        return Err("no samples to augment".to_string());
+    }
+    if spec.transforms.is_empty() {
+        return Err("transform list is empty".to_string());
+    }
+    if !opts.position_tolerance_mm.is_finite() || opts.position_tolerance_mm < 0.0 {
+        return Err("position_tolerance_mm must be finite and >= 0".to_string());
+    }
+    if !opts.orientation_tolerance_deg.is_finite() || opts.orientation_tolerance_deg < 0.0 {
+        return Err("orientation_tolerance_deg must be finite and >= 0".to_string());
+    }
+
+    // 先算源样本 FK 位姿（覆盖分布的 before 也要它）。
+    let mut source_poses = Vec::with_capacity(samples.len());
+    for s in samples {
+        if s.j_deg.iter().any(|v| !v.is_finite()) {
+            return Err(format!("sample '{}' has non-finite joints", s.id));
+        }
+        let chain = fk::forward(model, &s.j_deg)
+            .map_err(|e| format!("sample '{}' ({}) FK failed: {e}", s.id, s.line))?;
+        source_poses.push(chain.tcp_pose());
+    }
+
+    let mut variants: Vec<AcceptedVariant> = Vec::new();
+    let mut rejections: Vec<RejectedVariant> = Vec::new();
+    let attempted = samples.len() * spec.transforms.len();
+
+    let mut ik_opts = IkOptions::default();
+    if let Some(n) = opts.max_seeds {
+        ik_opts.max_seeds = n.max(1);
+    }
+    // 单轴限位不交给 IK：这里要区分「不可达」与「够得着但全超限位」两种拒绝原因。
+    ik_opts.limits = None;
+
+    for (s, source_pose) in samples.iter().zip(source_poses.iter()) {
+        let mut sample_ik = ik_opts.clone();
+        // 先用教点关节角当种子（Mimic 的构型连续性），IK 仍会枚举其余种子。
+        sample_ik.extra_seeds = vec![s.j_deg];
+        for (tf_idx, tf) in spec.transforms.iter().enumerate() {
+            let variant_id = format!("AUG_{:04}_{:03}", s.frame, tf_idx);
+            let delta = Pose::new(
+                tf.delta.x, tf.delta.y, tf.delta.z, tf.delta.w, tf.delta.p, tf.delta.r,
+            );
+            if !tf.delta.x.is_finite()
+                || !tf.delta.y.is_finite()
+                || !tf.delta.z.is_finite()
+                || !tf.delta.w.is_finite()
+                || !tf.delta.p.is_finite()
+                || !tf.delta.r.is_finite()
+            {
+                return Err(format!("transform '{}' has non-finite numbers", tf.id));
+            }
+            let target_pose = apply_delta(spec.frame, &spec.user_frame, source_pose, &delta);
+            let target_mat = target_pose.to_mat4();
+            let accept = |sol: &IkSolution| {
+                candidate_rejection(model, &sol.joints, opts, self_collision).is_none()
+            };
+            let solved = solve_early(
+                model as &dyn KinematicModel,
+                &target_pose,
+                &sample_ik,
+                1,
+                &accept,
+            );
+            match solved {
+                Err(IkError::Kinematics(msg)) => {
+                    return Err(format!(
+                        "sample '{}' transform '{}' FK/IK model failure: {msg}",
+                        s.id, tf.id
+                    ));
+                }
+                Err(e) => {
+                    rejections.push(RejectedVariant {
+                        variant_id,
+                        source_id: s.id.clone(),
+                        source_frame: s.frame,
+                        source_line: s.line,
+                        transform_id: tf.id.clone(),
+                        criterion: Criterion::Reachability,
+                        detail: e.to_string(),
+                        target_pose,
+                        candidate_joints: None,
+                    });
+                }
+                Ok(solutions) => {
+                    let accepted: Vec<&IkSolution> = solutions
+                        .iter()
+                        .filter(|sol| {
+                            candidate_rejection(model, &sol.joints, opts, self_collision).is_none()
+                        })
+                        .collect();
+                    if accepted.is_empty() {
+                        // 没有候选通过全部判据：选「走得最深」的失败原因（同深度取残差小的）。
+                        let mut best: Option<(Criterion, String, [f64; 6])> = None;
+                        for sol in &solutions {
+                            let Some((crit, detail)) =
+                                candidate_rejection(model, &sol.joints, opts, self_collision)
+                            else {
+                                continue;
+                            };
+                            let replace = match &best {
+                                None => true,
+                                Some((bc, _, _)) => crit.stage_rank() > bc.stage_rank(),
+                            };
+                            if replace {
+                                best = Some((crit, detail, sol.joints));
+                            }
+                        }
+                        let (criterion, detail, joints) = best.unwrap_or((
+                            Criterion::Reachability,
+                            "no candidate solution passed filters".to_string(),
+                            [0.0; 6],
+                        ));
+                        rejections.push(RejectedVariant {
+                            variant_id,
+                            source_id: s.id.clone(),
+                            source_frame: s.frame,
+                            source_line: s.line,
+                            transform_id: tf.id.clone(),
+                            criterion,
+                            detail,
+                            target_pose,
+                            candidate_joints: Some(joints),
+                        });
+                        continue;
+                    }
+                    // 多解时选离教点关节角最近的（构型连续性），并列按残差/关节字典序。
+                    let picked = accepted
+                        .iter()
+                        .min_by(|a, b| {
+                            joint_distance_deg(&a.joints, &s.j_deg)
+                                .partial_cmp(&joint_distance_deg(&b.joints, &s.j_deg))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then(
+                                    a.pos_err_mm
+                                        .partial_cmp(&b.pos_err_mm)
+                                        .unwrap_or(std::cmp::Ordering::Equal),
+                                )
+                                .then(
+                                    a.ori_err_deg
+                                        .partial_cmp(&b.ori_err_deg)
+                                        .unwrap_or(std::cmp::Ordering::Equal),
+                                )
+                                .then_with(|| {
+                                    a.joints
+                                        .iter()
+                                        .zip(b.joints.iter())
+                                        .find_map(|(x, y)| x.partial_cmp(y))
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                        })
+                        .copied()
+                        .expect("accepted is non-empty");
+                    let joints = picked.joints;
+                    let fk = match fk::forward(model, &joints) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return Err(format!("variant {variant_id}: FK failed after IK: {e}"));
+                        }
+                    };
+                    let feedback_pose = Pose::from_mat4(&fk.tcp);
+                    let target_canonical = Pose::from_mat4(&target_mat);
+                    let pos_err_mm = pose_distance_mm(&feedback_pose, &target_canonical);
+                    let ori_err_deg = pose::rotation_angle_deg_mat(&fk.tcp, &target_mat);
+                    if pos_err_mm > opts.position_tolerance_mm
+                        || ori_err_deg > opts.orientation_tolerance_deg
+                    {
+                        rejections.push(RejectedVariant {
+                            variant_id,
+                            source_id: s.id.clone(),
+                            source_frame: s.frame,
+                            source_line: s.line,
+                            transform_id: tf.id.clone(),
+                            criterion: Criterion::Reachability,
+                            detail: format!(
+                                "FK 回读超过 {:.3}mm/{:.3}° 门：实测 {:.4}mm/{:.4}°",
+                                opts.position_tolerance_mm,
+                                opts.orientation_tolerance_deg,
+                                pos_err_mm,
+                                ori_err_deg
+                            ),
+                            target_pose,
+                            candidate_joints: Some(joints),
+                        });
+                        continue;
+                    }
+                    let cfg = opts
+                        .convention
+                        .derive_with_model(&joints, Some(model as &dyn KinematicModel))
+                        .to_string();
+                    variants.push(AcceptedVariant {
+                        id: variant_id,
+                        source_id: s.id.clone(),
+                        source_frame: s.frame,
+                        transform_id: tf.id.clone(),
+                        j_deg: joints,
+                        target_pose,
+                        xyzwpr_f2: feedback_pose,
+                        cfg,
+                        pos_err_mm,
+                        ori_err_deg,
+                    });
+                }
+            }
+        }
+    }
+
+    let accepted_poses: Vec<Pose> = variants.iter().map(|v| v.xyzwpr_f2).collect();
+    let coverage = build_coverage(samples, &source_poses, &variants, &accepted_poses)?;
+    Ok(AugmentResult {
+        variants,
+        rejections,
+        coverage,
+        attempted,
+    })
+}
+
+fn pose_array(p: Pose) -> [f64; 6] {
+    [p.x, p.y, p.z, p.w, p.p, p.r]
+}
+
+fn pose_json(p: Pose) -> [f64; 6] {
+    pose_array(p)
+}
+
+fn fixed_edges(lo: f64, hi: f64, bins: usize) -> Vec<f64> {
+    (0..=bins)
+        .map(|i| lo + (hi - lo) * (i as f64 / bins as f64))
+        .collect()
+}
+
+fn bin_counts(values: &[f64], edges: &[f64]) -> Vec<usize> {
+    let bins = edges.len() - 1;
+    let mut out = vec![0usize; bins];
+    let lo = edges[0];
+    let hi = edges[bins];
+    for &v in values {
+        if !v.is_finite() {
+            continue;
+        }
+        let v = v.clamp(lo, hi);
+        let mut idx = 0usize;
+        // edges 升序；落在最后一个边界（含）归最后一桶。
+        if v >= hi {
+            idx = bins - 1;
+        } else {
+            while idx + 1 < bins && v >= edges[idx + 1] {
+                idx += 1;
+            }
+        }
+        out[idx] += 1;
+    }
+    out
+}
+
+fn axis_coverage(
+    axis: &str,
+    edges: Vec<f64>,
+    before_vals: &[f64],
+    added_vals: &[f64],
+) -> AxisCoverage {
+    let before = bin_counts(before_vals, &edges);
+    let added = bin_counts(added_vals, &edges);
+    let after = before
+        .iter()
+        .zip(added.iter())
+        .map(|(a, b)| a + b)
+        .collect();
+    AxisCoverage {
+        axis: axis.to_string(),
+        edges,
+        before,
+        added,
+        after,
+    }
+}
+
+fn adaptive_edges(before_vals: &[f64], added_vals: &[f64], bins: usize) -> Vec<f64> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in before_vals.iter().chain(added_vals.iter()) {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        lo = -1.0;
+        hi = 1.0;
+    }
+    if (hi - lo).abs() < 1e-9 {
+        // 全部重合：给 ±0.5 的窄窗，避免除零。
+        lo -= 0.5;
+        hi += 0.5;
+    }
+    fixed_edges(lo, hi, bins)
+}
+
+fn build_coverage(
+    samples: &[KinCalibSample],
+    source_poses: &[Pose],
+    variants: &[AcceptedVariant],
+    accepted_poses: &[Pose],
+) -> Result<CoverageReport, String> {
+    if source_poses.len() != samples.len() || accepted_poses.len() != variants.len() {
+        return Err("internal coverage length mismatch".to_string());
+    }
+    // 关节空间：固定 [-180,180] 12 桶，归一化到 (-180,180]。
+    let joint_edges = fixed_edges(-180.0, 180.0, 12);
+    let mut joint = Vec::with_capacity(6);
+    for axis in 0..6 {
+        let before_vals: Vec<f64> = samples
+            .iter()
+            .map(|s| crate::normalize_deg(s.j_deg[axis]))
+            .collect();
+        let added_vals: Vec<f64> = variants
+            .iter()
+            .map(|v| crate::normalize_deg(v.j_deg[axis]))
+            .collect();
+        joint.push(axis_coverage(
+            &format!("J{}", axis + 1),
+            joint_edges.clone(),
+            &before_vals,
+            &added_vals,
+        ));
+    }
+    // TCP 位置：自适应 10 桶（边沿写进报告 ⇒ 可复现）。
+    let before_pos: [Vec<f64>; 3] = [
+        source_poses.iter().map(|p| p.x).collect(),
+        source_poses.iter().map(|p| p.y).collect(),
+        source_poses.iter().map(|p| p.z).collect(),
+    ];
+    let added_pos: [Vec<f64>; 3] = [
+        accepted_poses.iter().map(|p| p.x).collect(),
+        accepted_poses.iter().map(|p| p.y).collect(),
+        accepted_poses.iter().map(|p| p.z).collect(),
+    ];
+    let mut pos = Vec::with_capacity(3);
+    for (i, name) in ["X", "Y", "Z"].iter().enumerate() {
+        let edges = adaptive_edges(&before_pos[i], &added_pos[i], 10);
+        pos.push(axis_coverage(name, edges, &before_pos[i], &added_pos[i]));
+    }
+    // TCP 姿态：固定 [-180,180] 12 桶（规范 WPR）。
+    let ori_edges = fixed_edges(-180.0, 180.0, 12);
+    let mut ori = Vec::with_capacity(3);
+    let comp = |p: &Pose| -> [f64; 3] {
+        let c = pose::canonical_wpr(p);
+        [
+            crate::normalize_deg(c.w),
+            crate::normalize_deg(c.p),
+            crate::normalize_deg(c.r),
+        ]
+    };
+    let before_ori: Vec<[f64; 3]> = source_poses.iter().map(comp).collect();
+    let added_ori: Vec<[f64; 3]> = accepted_poses.iter().map(comp).collect();
+    for (i, name) in ["W", "P", "R"].iter().enumerate() {
+        let b: Vec<f64> = before_ori.iter().map(|a| a[i]).collect();
+        let a: Vec<f64> = added_ori.iter().map(|x| x[i]).collect();
+        ori.push(axis_coverage(name, ori_edges.clone(), &b, &a));
+    }
+    Ok(CoverageReport {
+        samples_before: samples.len(),
+        samples_added: variants.len(),
+        samples_after: samples.len() + variants.len(),
+        joint_deg: joint,
+        tcp_position_mm: pos,
+        tcp_orientation_deg: ori,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::CouplingLimit;
+
+    fn synth6() -> RobotModel {
+        crate::model::parse_robot_def(include_str!("../../../tests/fixtures/synth6-3d.def"))
+            .expect("synth6 fixture")
+    }
+
+    fn samples() -> Vec<KinCalibSample> {
+        vec![
+            KinCalibSample {
+                id: "A".into(),
+                frame: 0,
+                line: 1,
+                j_deg: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                xyzwpr_f2: None,
+                cfg: None,
+            },
+            KinCalibSample {
+                id: "B".into(),
+                frame: 1,
+                line: 2,
+                j_deg: [0.0, 20.0, 20.0, 0.0, 10.0, 0.0],
+                xyzwpr_f2: None,
+                cfg: None,
+            },
+        ]
+    }
+
+    fn spec(frame: TransformFrame, deltas: Vec<(&str, Pose)>) -> TransformSpec {
+        TransformSpec {
+            frame,
+            user_frame: Pose::ZERO,
+            transforms: deltas
+                .into_iter()
+                .map(|(id, delta)| TransformItem {
+                    id: id.to_string(),
+                    delta,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn transforms_apply_in_base_user_and_tool_frames() {
+        let base = Pose::new(100.0, 0.0, 50.0, 0.0, 0.0, 0.0);
+        let shift_x = Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        // base：直接 +X
+        let b = apply_delta(TransformFrame::Base, &Pose::ZERO, &base, &shift_x);
+        assert!((b.x - 110.0).abs() < 1e-9 && b.y.abs() < 1e-9, "{b:?}");
+
+        // tool：base 姿态绕 Z 转 90° ⇒ 工具系 +X 落到基座 +Y
+        let rotated = Pose::new(100.0, 0.0, 50.0, 0.0, 0.0, 90.0);
+        let t = apply_delta(TransformFrame::Tool, &Pose::ZERO, &rotated, &shift_x);
+        assert!((t.x - 100.0).abs() < 1e-9, "{t:?}");
+        assert!((t.y - 10.0).abs() < 1e-9, "{t:?}");
+
+        // user：UF 绕 Z 转 90° ⇒ 用户系 +X 也落在基座 +Y（带 UF 平移）
+        let uf = Pose::new(200.0, 0.0, 50.0, 0.0, 0.0, 90.0);
+        let u = apply_delta(TransformFrame::User, &uf, &base, &shift_x);
+        assert!((u.x - 100.0).abs() < 1e-9, "{u:?}");
+        assert!((u.y - 10.0).abs() < 1e-9, "{u:?}");
+    }
+
+    #[test]
+    fn transform_spec_json_parses_and_rejects_bad_shapes() {
+        let ok = TransformSpec::from_json(
+            r#"{
+              "frame": "user",
+              "user_frame": [100, 0, 0, 0, 0, 90],
+              "transforms": [
+                {"id": "a", "translate": [10, 0, 0]},
+                {"id": "b", "rotate_wpr_deg": [0, 0, 5]}
+              ]
+            }"#,
+        )
+        .expect("valid spec");
+        assert_eq!(ok.frame, TransformFrame::User);
+        assert_eq!(ok.transforms.len(), 2);
+        assert_eq!(ok.transforms[0].delta.x, 10.0);
+        assert_eq!(ok.transforms[1].delta.r, 5.0);
+
+        assert!(TransformSpec::from_json(r#"{"frame":"nope","transforms":[{}]}"#).is_err());
+        assert!(TransformSpec::from_json(r#"{"transforms":[]}"#).is_err());
+        assert!(
+            TransformSpec::from_json(r#"{"transforms":[{"id":"a","translate":[1,2]} ]}"#).is_err()
+        );
+        assert!(TransformSpec::from_json(r#"{"transforms":[{"id":"a"},{"id":"a"}]}"#).is_err());
+    }
+
+    #[test]
+    fn parses_kin_calib_jsonl_with_frames_and_target_fallback() {
+        let text = "\n{\"id\":\"S0\",\"j_deg\":[0,0,0,0,0,0],\"cfg\":\"N D B, 0, 0, 0\"}\n\n{\"target_j_deg\":[1,2,3,4,5,6],\"xyzwpr_f2\":[1,2,3,4,5,6]}\n";
+        let got = parse_kin_calib_jsonl(text).expect("parse");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].frame, 0);
+        assert_eq!(got[0].line, 2);
+        assert_eq!(got[1].id, "line4");
+        assert_eq!(got[1].frame, 1);
+        assert_eq!(got[1].line, 4);
+        assert_eq!(got[1].j_deg, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert!(parse_kin_calib_jsonl("{\"id\":\"x\"}").is_err());
+        assert!(parse_kin_calib_jsonl("{\"j_deg\":[1,2,3]}").is_err());
+    }
+
+    #[test]
+    fn augments_identity_and_small_shift_with_offline_verification() {
+        let model = synth6();
+        let samples = samples();
+        let spec = spec(
+            TransformFrame::Base,
+            vec![
+                ("identity", Pose::ZERO),
+                ("dx10", Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            ],
+        );
+        let opts = AugmentOptions {
+            limits: Some([[-180.0, 180.0]; 6]),
+            ..AugmentOptions::default()
+        };
+        let res = augment(&model, &samples, &spec, &opts, None).expect("augment");
+        assert_eq!(res.attempted, 4);
+        assert_eq!(res.accepted(), 4, "rejections: {:?}", res.rejections);
+        for v in &res.variants {
+            assert!(v.pos_err_mm <= GATE_POS_MM, "{v:?}");
+            assert!(v.ori_err_deg <= GATE_ORI_DEG, "{v:?}");
+            let row = v.to_json(true);
+            assert_eq!(row["j_deg"].as_array().map(|a| a.len()), Some(6));
+            assert_eq!(row["cfg"].as_str().map(|s| s.contains(',')), Some(true));
+            assert_eq!(row["pending_real_readback"], true);
+        }
+        // 覆盖分布：after = before + added，桶计数守恒。
+        let cov = &res.coverage;
+        assert_eq!(cov.samples_before, 2);
+        assert_eq!(cov.samples_added, 4);
+        assert_eq!(cov.samples_after, 6);
+        for ax in cov
+            .joint_deg
+            .iter()
+            .chain(cov.tcp_position_mm.iter())
+            .chain(cov.tcp_orientation_deg.iter())
+        {
+            assert_eq!(ax.before.iter().sum::<usize>(), 2, "{}", ax.axis);
+            assert_eq!(ax.added.iter().sum::<usize>(), 4, "{}", ax.axis);
+            assert_eq!(ax.after.iter().sum::<usize>(), 6, "{}", ax.axis);
+        }
+    }
+
+    #[test]
+    fn rejections_are_classified_by_criterion_with_frame_and_transform() {
+        let model = synth6();
+        let samples = samples();
+        // 1) 不可达：极大的平移
+        let far = spec(
+            TransformFrame::Base,
+            vec![("far", Pose::new(100_000.0, 0.0, 0.0, 0.0, 0.0, 0.0))],
+        );
+        let mut opts = AugmentOptions {
+            limits: Some([[-180.0, 180.0]; 6]),
+            max_seeds: Some(4),
+            ..AugmentOptions::default()
+        };
+        let r = augment(&model, &samples, &far, &opts, None).expect("augment far");
+        assert_eq!(r.accepted(), 0);
+        assert_eq!(r.rejected(), 2);
+        for rej in &r.rejections {
+            assert_eq!(rej.criterion, Criterion::Reachability, "{rej:?}");
+            assert_eq!(rej.transform_id, "far");
+            assert!(rej.detail.contains("no seed") || rej.detail.contains("residual"));
+        }
+        assert_eq!(r.rejections[0].source_frame, 0);
+        assert_eq!(r.rejections[1].source_frame, 1);
+
+        // 2) 耦合包络：窗口整体设到不可能区间
+        let identity = spec(TransformFrame::Base, vec![("id", Pose::ZERO)]);
+        opts.couplings = vec![CouplingLimit {
+            coeffs: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            min: Some(1000.0),
+            max: Some(1001.0),
+            source: "synthetic impossible window".into(),
+        }];
+        let r = augment(&model, &samples, &identity, &opts, None).expect("augment coupling");
+        assert_eq!(r.accepted(), 0);
+        assert!(
+            r.rejections
+                .iter()
+                .all(|x| { x.criterion == Criterion::Coupling && x.detail.contains("J2+J3") })
+        );
+
+        // 3) 单轴限位：J1 只允许 0 附近，sample B 的 J1=... 等原姿态全在界外时
+        let lim_opts = AugmentOptions {
+            limits: Some([[0.0, 0.001]; 6]),
+            max_seeds: Some(8),
+            ..AugmentOptions::default()
+        };
+        let r = augment(&model, &samples, &identity, &lim_opts, None).expect("augment limits");
+        // sample A 零位在限位内会被接受；至少 sample B 的等价位姿必有超限位被拒。
+        assert!(r.rejected_by(Criterion::JointLimits) >= 1, "{r:?}");
+
+        // 4) 自碰：可达/限位/耦合全过，但闭包说撞
+        let c_opts = AugmentOptions {
+            limits: Some([[-180.0, 180.0]; 6]),
+            max_seeds: Some(8),
+            ..AugmentOptions::default()
+        };
+        let hit = |_: &[f64; 6]| Some("link 1 ↔ 5: Surface(12) @ sample 0".to_string());
+        let r = augment(&model, &samples, &identity, &c_opts, Some(&hit)).expect("augment hit");
+        assert_eq!(r.accepted(), 0);
+        assert_eq!(r.rejected_by(Criterion::SelfCollision), 2);
+        assert!(r.rejections.iter().all(|x| x.detail.contains("link 1 ↔ 5")));
+    }
+}
