@@ -54,6 +54,8 @@ pub enum ImportError {
     BinaryStlTruncated,
     /// 文本格式里出现无法解析的行。
     BadLine { line: usize, reason: String },
+    /// 顶点坐标非有限（NaN/±Inf）；损坏几何不得进入网格/BVH。
+    NonFiniteCoordinate(String),
     /// 面索引越界或面点数不足。
     BadFace { line: usize, reason: String },
     /// 网格校验失败（由 [`TriMesh::new`] 报的具体原因，转成字符串保留原文）。
@@ -76,10 +78,13 @@ impl fmt::Display for ImportError {
                 f,
                 "binary STL declares {declared} triangles but file has {bytes} bytes \
                  (expected {}); is this actually an ASCII STL?",
-                84 + 50 * *declared as usize
+                84u64 + 50u64 * u64::from(*declared)
             ),
             ImportError::BinaryStlTruncated => write!(f, "binary STL is truncated"),
             ImportError::BadLine { line, reason } => write!(f, "line {line}: {reason}"),
+            ImportError::NonFiniteCoordinate(reason) => {
+                write!(f, "non-finite vertex coordinate: {reason}")
+            }
             ImportError::BadFace { line, reason } => write!(f, "line {line}: {reason}"),
             ImportError::Mesh(msg) => write!(f, "{msg}"),
             ImportError::Gltf(reason) => write!(f, "glTF: {reason}"),
@@ -124,8 +129,11 @@ pub fn import_stl(bytes: &[u8], options: &ImportOptions) -> Result<Imported, Imp
     // 二进制 STL：84 字节头 + 50 字节/三角形；对角线校验优先。
     if bytes.len() >= 84 {
         let declared = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
-        let expected = 84 + 50 * declared as usize;
-        if declared > 0 && expected == bytes.len() {
+        // checked 算术：declared = u32::MAX 等超大值不得溢出 panic，也不得在校验前分配容量。
+        let expected = (declared as usize)
+            .checked_mul(50)
+            .and_then(|n| n.checked_add(84));
+        if declared > 0 && expected == Some(bytes.len()) {
             return import_stl_binary(bytes, declared, options);
         }
         // 有明确 "solid" 前缀且能按 ASCII 解析时优先 ASCII（有的二进制文件也写 solid）
@@ -137,10 +145,12 @@ pub fn import_stl(bytes: &[u8], options: &ImportOptions) -> Result<Imported, Imp
             .collect::<String>()
             .trim_start()
             .starts_with("solid");
-        if looks_ascii && let Ok(r) = import_stl_ascii(bytes, options) {
-            return Ok(r);
+        if looks_ascii {
+            // 已经确认是 ASCII 前缀：解析失败时如实返回文本解析错误（如非有限坐标），
+            // 不要落进二进制长度不符分支，把真正的病因盖掉。
+            return import_stl_ascii(bytes, options);
         }
-        if declared > 0 && expected != bytes.len() {
+        if declared > 0 {
             return Err(ImportError::BinaryStlSizeMismatch {
                 declared,
                 bytes: bytes.len(),
@@ -157,8 +167,17 @@ fn import_stl_binary(
 ) -> Result<Imported, ImportError> {
     let mut triangles: Vec<Triangle> = Vec::with_capacity(declared as usize);
     for i in 0..declared as usize {
-        let base = 84 + 50 * i;
-        if base + 50 > bytes.len() {
+        let base = 84usize
+            .checked_add(
+                50usize
+                    .checked_mul(i)
+                    .ok_or(ImportError::BinaryStlTruncated)?,
+            )
+            .ok_or(ImportError::BinaryStlTruncated)?;
+        let end = base
+            .checked_add(50)
+            .ok_or(ImportError::BinaryStlTruncated)?;
+        if end > bytes.len() {
             return Err(ImportError::BinaryStlTruncated);
         }
         let mut tri = [[0.0f64; 3]; 3];
@@ -168,6 +187,11 @@ fn import_stl_binary(
                 let o = off + 4 * c;
                 *x =
                     f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]).into();
+                if !x.is_finite() {
+                    return Err(ImportError::NonFiniteCoordinate(format!(
+                        "binary STL triangle {i} vertex {k} coordinate {c} is {x}"
+                    )));
+                }
             }
         }
         triangles.push(tri);
@@ -195,6 +219,13 @@ fn import_stl_ascii(bytes: &[u8], options: &ImportOptions) -> Result<Imported, I
                     line: idx + 1,
                     reason: format!("vertex needs 3 coordinates, got {}", nums.len()),
                 });
+            }
+            if !(nums[0].is_finite() && nums[1].is_finite() && nums[2].is_finite()) {
+                return Err(ImportError::NonFiniteCoordinate(format!(
+                    "ASCII STL line {}: '{}'",
+                    idx + 1,
+                    line
+                )));
             }
             current.push([nums[0], nums[1], nums[2]]);
         } else if line.starts_with("endloop") {
@@ -241,6 +272,13 @@ pub fn import_obj(text: &str, options: &ImportOptions) -> Result<Imported, Impor
                         reason: format!("vertex needs 3 coordinates, got {}", nums.len()),
                     });
                 }
+                if !(nums[0].is_finite() && nums[1].is_finite() && nums[2].is_finite()) {
+                    return Err(ImportError::NonFiniteCoordinate(format!(
+                        "OBJ line {}: '{}'",
+                        idx + 1,
+                        line
+                    )));
+                }
                 vertices.push([nums[0], nums[1], nums[2]]);
             }
             Some("f") => {
@@ -260,7 +298,20 @@ pub fn import_obj(text: &str, options: &ImportOptions) -> Result<Imported, Impor
                     let resolved = if n > 0 {
                         n as usize - 1
                     } else {
-                        vertices.len().saturating_sub(n.unsigned_abs())
+                        // 负索引按 OBJ 语义从**当前已见**顶点末尾回数；越界必须报错，
+                        // 不能用 saturating_sub 静默饱和到 0（那会把非法面连到顶点 0）。
+                        match vertices.len().checked_sub(n.unsigned_abs()) {
+                            Some(r) => r,
+                            None => {
+                                return Err(ImportError::BadFace {
+                                    line: idx + 1,
+                                    reason: format!(
+                                        "face references vertex {n} but only {} vertices seen so far",
+                                        vertices.len()
+                                    ),
+                                });
+                            }
+                        }
                     };
                     if resolved >= vertices.len() {
                         return Err(ImportError::BadFace {
@@ -311,14 +362,28 @@ pub(crate) fn build_from_triangles(
         .weld_tolerance
         .filter(|tol| *tol > 0.0)
         .map(|_| HashMap::new());
-    let quantize = |p: [f64; 3], tol: f64| -> (i64, i64, i64) {
-        (
-            (p[0] / tol).round() as i64,
-            (p[1] / tol).round() as i64,
-            (p[2] / tol).round() as i64,
-        )
+    let quantize = |p: [f64; 3], tol: f64| -> Option<(i64, i64, i64)> {
+        let mut key = [0i64; 3];
+        for (i, out) in key.iter_mut().enumerate() {
+            let q = (p[i] / tol).round();
+            const I64_MIN_AS_F64: f64 = -9_223_372_036_854_775_808.0;
+            const I64_MAX_EXCLUSIVE_AS_F64: f64 = 9_223_372_036_854_775_808.0;
+            if !q.is_finite() || !(I64_MIN_AS_F64..I64_MAX_EXCLUSIVE_AS_F64).contains(&q) {
+                // 超出 i64 精确表示范围：不饱和折叠，按「不参与焊接」处理。
+                return None;
+            }
+            *out = q as i64;
+        }
+        Some((key[0], key[1], key[2]))
     };
-    for tri in triangles {
+    for (ti, tri) in triangles.into_iter().enumerate() {
+        for (vi, p) in tri.iter().enumerate() {
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                return Err(ImportError::NonFiniteCoordinate(format!(
+                    "triangle {ti} vertex {vi}: {p:?}"
+                )));
+            }
+        }
         let degenerate = tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] || {
             let u = [
                 tri[1][0] - tri[0][0],
@@ -351,11 +416,17 @@ pub(crate) fn build_from_triangles(
         for (k, p) in tri.iter().enumerate() {
             idx[k] = match &mut weld {
                 Some(map) => {
-                    let key = quantize(*p, options.weld_tolerance.unwrap_or(1e-6));
-                    *map.entry(key).or_insert_with(|| {
-                        vertices.push(*p);
-                        (vertices.len() - 1) as u32
-                    })
+                    match quantize(*p, options.weld_tolerance.unwrap_or(1e-6)) {
+                        Some(key) => *map.entry(key).or_insert_with(|| {
+                            vertices.push(*p);
+                            (vertices.len() - 1) as u32
+                        }),
+                        None => {
+                            // 极端大坐标：不焊接，避免饱和键把不同顶点错并成一个。
+                            vertices.push(*p);
+                            (vertices.len() - 1) as u32
+                        }
+                    }
                 }
                 None => {
                     vertices.push(*p);
