@@ -1536,21 +1536,23 @@ fn run_batch_check(
     let mut compat_not_loadable = 0usize;
     for (idx, result) in results.drain(..) {
         let entry = &entries[idx];
-        let compat = if opts.compat {
-            compute_batch_compat(&entry.actual)
-        } else {
-            None
-        };
-        if let Some(c) = &compat {
-            compat_checked += 1;
-            if c.loadable {
-                compat_loadable += 1;
-            } else {
-                compat_not_loadable += 1;
-            }
-        }
         match result {
             Ok(mut report) => {
+                // 装载兼容只在可解析的程序上产出；ERROR（连体检解析都失败）不产出
+                // 半份 compat 结论，也不计入 checked/loadable/not_loadable。
+                let compat = if opts.compat {
+                    compute_batch_compat(&entry.actual)
+                } else {
+                    None
+                };
+                if let Some(c) = &compat {
+                    compat_checked += 1;
+                    if c.loadable {
+                        compat_loadable += 1;
+                    } else {
+                        compat_not_loadable += 1;
+                    }
+                }
                 report.program = entry.display.clone();
                 match report.verdict {
                     "PASS" => pass_count += 1,
@@ -1574,7 +1576,7 @@ fn run_batch_check(
                     exit_code: 2,
                     report: None,
                     error: Some(msg),
-                    compat,
+                    compat: None,
                 });
             }
         }

@@ -2047,6 +2047,27 @@ fn moves_from_ls_with_prepared(
     use rgx_fmt::ls::{MotionType, StatementKind};
     use rgx_kin::traj::{Move, Segment, Speed as MoveSpeed, Termination as MoveTerm};
 
+    // 入口早拒（与 `program::sample_program_with_prepared` 同契约）：纯 J 段并不走 IK，
+    // 原先只在 `try_ik!` 里校验 ⇒ 错配的 PreparedModel 或 `model=None, prepared=Some`
+    // 会静默 Ok。这里在扫描任何语句前先核对所有权，非法组合一律 Err。
+    if let Some(p) = prepared {
+        match model {
+            Some(m) if p.matches(m) => {}
+            Some(m) => {
+                return Err(format!(
+                    "PreparedModel 与机型实例不匹配（{}）：必须用同一个 RobotModel 构造",
+                    m.name
+                ));
+            }
+            None => {
+                return Err(
+                    "传入了 PreparedModel 但 model 为 None：必须同时提供构造该 PreparedModel 的 RobotModel"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     let mut by_index: std::collections::BTreeMap<u32, &rgx_fmt::ls::PosRecord> =
         std::collections::BTreeMap::new();
     for p in &ls.positions {
@@ -3943,6 +3964,44 @@ mod tests {
             }
             other => panic!("expected joint segment, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn moves_from_ls_with_prepared_rejects_pure_j_mismatch_and_missing_model_at_entry() {
+        let model = synth6_model();
+        let other = synth6_model();
+        // 纯 J 段（零 L/C、零跨形态 IK）：旧实现跳过校验静默 Ok，现在入口必须早拒。
+        let joint_src = synth_ls(
+            &format!("{JOINT_POS}{JOINT_POS2}"),
+            "   1:  J P[1] 0.5sec FINE    ;\n   2:  J P[2] 0.5sec FINE    ;\n",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&joint_src).expect("parse");
+        let prepared = rgx_kin::fk::PreparedModel::new(&model);
+        assert!(prepared.matches(&model));
+
+        // 匹配的 model + prepared：纯 J 仍正常通过且 0 构造。
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let ok = moves_from_ls_with_prepared(&ls, None, Some(&model), None, None, Some(&prepared))
+            .expect("matching prepared on pure-J program must work");
+        assert_eq!(ok.moves.len(), 2);
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters(),
+            (0, 0),
+            "纯 J 段复用 prepared 不得构造"
+        );
+
+        // 错配 RobotModel 实例：纯 J 段也必须在入口 Err 并点名 PreparedModel。
+        assert!(!prepared.matches(&other));
+        let err = moves_from_ls_with_prepared(&ls, None, Some(&other), None, None, Some(&prepared))
+            .expect_err("pure-J program with mismatched PreparedModel must be rejected");
+        assert!(err.contains("PreparedModel"), "{err}");
+        assert!(err.contains("不匹配"), "{err}");
+
+        // model=None + prepared=Some：入口直接 Err（不再等 IK 才报 --model）。
+        let err = moves_from_ls_with_prepared(&ls, None, None, None, None, Some(&prepared))
+            .expect_err("model=None with prepared=Some must be rejected");
+        assert!(err.contains("PreparedModel"), "{err}");
+        assert!(err.contains("model"), "{err}");
     }
 
     #[test]

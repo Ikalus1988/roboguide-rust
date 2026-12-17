@@ -998,7 +998,61 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
     assert_eq!(bad["compat"]["loadable"], false, "{bad}");
     assert_eq!(bad["compat"]["exit_code"], 1, "{bad}");
 
-    // 5) moves.json 不是 .ls：--compat 下 compat 为 null，不混算进 checked。
+    // 5) 混合「可装载好 .ls（INCOMPLETE）」+「损坏坏 .ls（ERROR）」+ --compat --json：
+    //    整批不中断，exit 1；坏文件 status=ERROR 且 compat=null，好文件 compat.loadable=true。
+    let mix_dir = temp_dir("compat_error_mix");
+    std::fs::write(
+        mix_dir.join("GOOD_OK.LS"),
+        loadable_program("GOOD_OK", true),
+    )
+    .unwrap();
+    copy_fixture(
+        "malformed/03_ls_garbage_text.ls",
+        &mix_dir.join("BAD_BROKEN.LS"),
+    );
+    let mix_s = path_s(&mix_dir);
+    let (code, v, _out, err) = run_json(&[
+        "check",
+        &mix_s,
+        "--model",
+        &fx("synth6-3d.def"),
+        "--compat",
+        "--jobs",
+        "2",
+        "--json",
+    ]);
+    assert!(!err.contains("panicked"), "坏 .ls 不得打断整批：{err}");
+    assert_eq!(code, 1, "ERROR + --compat 必须退出 1：{err}\n{v}");
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["summary"]["total"], 2, "{v}");
+    assert_eq!(v["summary"]["error_count"], 1, "{v}");
+    assert_eq!(v["summary"]["incomplete_count"], 1, "{v}");
+    assert_eq!(v["summary"]["pass_count"], 0, "{v}");
+    let results = v["results"].as_array().expect("results array");
+    let bad = results
+        .iter()
+        .find(|r| {
+            r["program"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("BAD_BROKEN.LS")
+        })
+        .expect("BAD_BROKEN result");
+    let good = results
+        .iter()
+        .find(|r| r["program"].as_str().unwrap_or("").ends_with("GOOD_OK.LS"))
+        .expect("GOOD_OK result");
+    assert_eq!(bad["verdict"], "ERROR", "{bad}");
+    assert!(bad["error"].as_str().is_some(), "{bad}");
+    assert_eq!(bad["report"], serde_json::Value::Null, "{bad}");
+    assert_eq!(bad["compat"], serde_json::Value::Null, "{bad}");
+    assert_eq!(good["verdict"], "INCOMPLETE", "{good}");
+    assert_eq!(good["compat"]["loadable"], true, "{good}");
+    assert_eq!(v["compat"]["checked"], 1, "{v}");
+    assert_eq!(v["compat"]["loadable"], 1, "{v}");
+    assert_eq!(v["compat"]["not_loadable"], 0, "{v}");
+
+    // 6) moves.json 不是 .ls：--compat 下 compat 为 null，不混算进 checked。
     let moves_dir = temp_dir("compat_moves_null");
     copy_fixture("moves_synth.json", &moves_dir.join("moves.json"));
     let moves_s = path_s(&moves_dir);
