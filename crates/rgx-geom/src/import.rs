@@ -347,6 +347,46 @@ pub fn import_obj(text: &str, options: &ImportOptions) -> Result<Imported, Impor
     build_from_triangles(triangles, options)
 }
 
+/// 退化三角形判定（重复顶点或叉积恰为零）。
+///
+/// 大坐标（如 1e200 共线点）下差分叉积会溢出成 `Inf - Inf = NaN`，单纯 `c == 0.0`
+/// 会漏判并把退化三角形放进 `TriMesh`。这里对超大/超小坐标先用 2 的整数次幂
+/// 归一化（乘法精确、不改变共线性），再检查叉积是否有限且为零。
+fn is_degenerate_triangle(tri: &Triangle) -> bool {
+    if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+        return true;
+    }
+    let max_abs = tri
+        .iter()
+        .flat_map(|p| p.iter())
+        .fold(0.0f64, |m, v| m.max(v.abs()));
+    let scale =
+        if (max_abs > 1.0e150 || (max_abs > 0.0 && max_abs < 1.0e-150)) && max_abs.is_finite() {
+            let exp = max_abs.log2().floor() as i32;
+            if (-1022..=1023).contains(&exp) {
+                2.0_f64.powi(-exp)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+    let a = [tri[0][0] * scale, tri[0][1] * scale, tri[0][2] * scale];
+    let b = [tri[1][0] * scale, tri[1][1] * scale, tri[1][2] * scale];
+    let d = [tri[2][0] * scale, tri[2][1] * scale, tri[2][2] * scale];
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+    let cross = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    if !(cross[0].is_finite() && cross[1].is_finite() && cross[2].is_finite()) {
+        return true;
+    }
+    cross[0] == 0.0 && cross[1] == 0.0 && cross[2] == 0.0
+}
+
 /// 三角形汤 → 网格（可选焊接 + 可选丢退化），并统计丢弃数。
 ///
 /// `pub(crate)`：glTF 导入（[`crate::gltf`]）复用它做烘焙后的同一套校验/丢弃口径。
@@ -384,24 +424,7 @@ pub(crate) fn build_from_triangles(
                 )));
             }
         }
-        let degenerate = tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] || {
-            let u = [
-                tri[1][0] - tri[0][0],
-                tri[1][1] - tri[0][1],
-                tri[1][2] - tri[0][2],
-            ];
-            let v = [
-                tri[2][0] - tri[0][0],
-                tri[2][1] - tri[0][1],
-                tri[2][2] - tri[0][2],
-            ];
-            let c = [
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            ];
-            c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0
-        };
+        let degenerate = is_degenerate_triangle(&tri);
         if degenerate {
             if options.drop_degenerate {
                 dropped += 1;

@@ -686,7 +686,13 @@ impl GltfRig {
                             primitive.positions.len()
                         ))
                     })?;
-                    vertices.push(transform.apply_point(*p));
+                    let placed = transform.apply_point(*p);
+                    if !(placed[0].is_finite() && placed[1].is_finite() && placed[2].is_finite()) {
+                        return Err(ImportError::NonFiniteCoordinate(format!(
+                            "mesh {mesh_index} node {node_index} transformed vertex is not finite: {placed:?}"
+                        )));
+                    }
+                    vertices.push(placed);
                 }
                 triangles += 1;
             }
@@ -1149,19 +1155,32 @@ fn read_buffer_views(doc: &Json, buffers: &[Vec<u8>]) -> Result<Vec<ViewSpec>, I
                 "bufferViews[{index}] references missing buffer {buffer}"
             ))
         })?;
-        let byte_offset = entry
-            .get("byteOffset")
-            .and_then(Json::as_usize)
-            .unwrap_or(0);
-        let byte_length = entry
-            .get("byteLength")
-            .and_then(Json::as_usize)
-            .ok_or_else(|| bad(format!("bufferViews[{index}].byteLength is missing")))?;
-        if byte_offset + byte_length > data.len() {
+        let byte_offset = match entry.get("byteOffset") {
+            None => 0,
+            Some(value) => read_usize_strict(value).ok_or_else(|| {
+                bad(format!(
+                    "bufferViews[{index}].byteOffset overflows usize or is not a non-negative integer"
+                ))
+            })?,
+        };
+        let byte_length = match entry.get("byteLength") {
+            None => return Err(bad(format!("bufferViews[{index}].byteLength is missing"))),
+            Some(value) => read_usize_strict(value).ok_or_else(|| {
+                bad(format!(
+                    "bufferViews[{index}].byteLength overflows usize or is not a non-negative integer"
+                ))
+            })?,
+        };
+        let end = byte_offset.checked_add(byte_length).ok_or_else(|| {
+            bad(format!(
+                "bufferViews[{index}] byteOffset {byte_offset} + byteLength {byte_length} overflows usize"
+            ))
+        })?;
+        if end > data.len() {
             return Err(bad(format!(
                 "bufferViews[{index}] spans {}..{} but buffer {buffer} has {} bytes",
                 byte_offset,
-                byte_offset + byte_length,
+                end,
                 data.len()
             )));
         }
@@ -1303,7 +1322,14 @@ impl<'d> Decoder<'d> {
             let mut p = [0.0f64; 3];
             for (k, cell) in p.iter_mut().enumerate() {
                 let o = base + 4 * k;
-                *cell = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as f64;
+                let value =
+                    f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as f64;
+                if !value.is_finite() {
+                    return Err(ImportError::NonFiniteCoordinate(format!(
+                        "{what} (accessor {index}) element {i} component {k} is not finite: {value}"
+                    )));
+                }
+                *cell = value;
             }
             out.push(p);
         }
@@ -1542,6 +1568,20 @@ fn read_scene(doc: &Json, nodes: &[GltfNode]) -> Result<(Vec<usize>, Option<Stri
             Ok(((0..nodes.len()).filter(|i| !has_parent[*i]).collect(), None))
         }
     }
+}
+
+/// Strict non-negative integer for size/offset fields: invalid or overflowing values
+/// must error instead of silently falling back to 0.
+fn read_usize_strict(value: &Json) -> Option<usize> {
+    let n = value.as_f64()?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+        return None;
+    }
+    let max_exclusive = ((usize::MAX as u128) + 1) as f64;
+    if n >= max_exclusive {
+        return None;
+    }
+    Some(n as usize)
 }
 
 fn read_numbers(value: &Json, count: usize, what: &str) -> Result<Vec<f64>, ImportError> {
