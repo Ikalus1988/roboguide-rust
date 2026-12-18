@@ -53,6 +53,19 @@ impl McpChild {
         }
     }
 
+    fn write_raw(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{line}").expect("write request");
+        stdin.flush().expect("flush request");
+    }
+
+    fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).expect("read response");
+        assert!(n > 0, "mcp closed stdout before responding");
+        serde_json::from_str(&line).expect("response JSON")
+    }
+
     fn call(&mut self, tool: &str, args: Value) -> (Value, Duration) {
         let id = self.next_id;
         self.next_id += 1;
@@ -62,15 +75,12 @@ impl McpChild {
             "method": "tools/call",
             "params": {"name": tool, "arguments": args}
         });
+        // 序列化不算服务端响应耗时（超长输入用例尤需如此）。
+        let line = req.to_string();
         let t0 = Instant::now();
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        writeln!(stdin, "{req}").expect("write request");
-        stdin.flush().expect("flush request");
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).expect("read response");
+        self.write_raw(&line);
+        let resp = self.read_response();
         let elapsed = t0.elapsed();
-        assert!(n > 0, "mcp closed stdout before responding to {tool}");
-        let resp: Value = serde_json::from_str(&line).expect("response JSON");
         assert_eq!(resp["id"], json!(id), "{resp}");
         (resp, elapsed)
     }
@@ -87,7 +97,7 @@ impl McpChild {
     }
 }
 
-fn expect_error(resp: &Value, elapsed: Duration, field: &str, ctx: &str) {
+fn expect_error_within(resp: &Value, elapsed: Duration, field: &str, ctx: &str, limit: Duration) {
     assert_eq!(resp["result"]["isError"], json!(true), "{ctx}: {resp}");
     let text = resp["result"]["content"][0]["text"]
         .as_str()
@@ -97,9 +107,17 @@ fn expect_error(resp: &Value, elapsed: Duration, field: &str, ctx: &str) {
         "{ctx}: error text must mention `{field}`: {text}"
     );
     assert!(
-        elapsed < Duration::from_millis(100),
-        "{ctx}: rejection took {elapsed:?} (must be <100ms, proving no allocation/loop)"
+        elapsed < limit,
+        "{ctx}: rejection took {elapsed:?} (must be <{limit:?}, proving no allocation/loop)"
     );
+}
+
+fn expect_error(resp: &Value, elapsed: Duration, field: &str, ctx: &str) {
+    expect_error_within(resp, elapsed, field, ctx, Duration::from_millis(100));
+}
+
+fn expect_error_fast(resp: &Value, elapsed: Duration, field: &str, ctx: &str) {
+    expect_error_within(resp, elapsed, field, ctx, Duration::from_millis(200));
 }
 
 fn expect_ok(resp: &Value, ctx: &str) -> Value {
@@ -265,5 +283,152 @@ fn fk_and_ik_reject_wrong_types_without_panic() {
         json!({"model": model, "pose": {"x": 465.0, "y": 0.0, "z": 115.0}, "seed": [0, 0, 0, 0, 0, "x"]}),
     );
     assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+    mcp.close();
+}
+
+// ── AA1 / #118 审计残余：check_program / validate_chunk / emit uf,ut 与 stdio 行长 ──
+
+const MAX_MCP_SAMPLES: usize = 100_000;
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[test]
+fn check_program_rejects_bad_scalars_fast() {
+    let mut mcp = McpChild::spawn();
+    let base = json!({
+        "path": fixture("program_synth.ls"),
+        "model": fixture("synth6-3d.def"),
+    });
+    let cases: [(&str, Value, &str); 6] = [
+        ("dt_ms", json!(0.05), "dt_ms"),
+        ("dt_ms", json!(1e-6), "dt_ms"),
+        ("dt_ms", json!("NaN"), "dt_ms"),
+        ("tcp_radius_mm", json!(-10), "tcp_radius_mm"),
+        ("gap_mm", json!(-1), "gap_mm"),
+        ("assume_seconds", json!(0), "assume_seconds"),
+    ];
+    for (i, (field, value, needle)) in cases.into_iter().enumerate() {
+        let mut args = base.clone();
+        args[field] = value;
+        let (resp, elapsed) = mcp.call("check_program", args);
+        expect_error_fast(
+            &resp,
+            elapsed,
+            needle,
+            &format!("check_program bad {field} #{i}"),
+        );
+    }
+    mcp.close();
+}
+
+#[test]
+fn validate_chunk_rejects_bad_params_and_oversize_frames_fast() {
+    let mut mcp = McpChild::spawn();
+    let model = fixture("synth6-3d.def");
+    let base = json!({
+        "model": model,
+        "joints": [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+    });
+    for (i, (field, value)) in [
+        ("max_jump_deg", json!("bad")),
+        ("max_jump_deg", json!(-1)),
+        ("gap", json!(-5)),
+        ("tcp_radius_mm", json!(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = base.clone();
+        args[field] = value;
+        let (resp, elapsed) = mcp.call("validate_chunk", args);
+        expect_error_fast(
+            &resp,
+            elapsed,
+            field,
+            &format!("validate_chunk bad {field} #{i}"),
+        );
+    }
+    let frames = vec![json!([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]); MAX_MCP_SAMPLES + 1];
+    let (resp, elapsed) = mcp.call("validate_chunk", json!({"model": model, "joints": frames}));
+    expect_error_fast(&resp, elapsed, "frames", "validate_chunk frames over limit");
+    mcp.close();
+}
+
+#[test]
+fn emit_ls_rejects_uf_ut_overflow_and_bad_type_fast() {
+    let mut mcp = McpChild::spawn();
+    let base = json!({
+        "path": fixture("moves_synth.json"),
+        "name": "RGXDEMO01",
+    });
+    for (i, (field, value)) in [
+        ("uf", json!(u64::MAX)),
+        ("ut", json!(u64::MAX)),
+        ("uf", json!("12")),
+        ("ut", json!(-1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = base.clone();
+        args[field] = value;
+        let (resp, elapsed) = mcp.call("emit_ls", args);
+        expect_error_fast(&resp, elapsed, field, &format!("emit_ls bad {field} #{i}"));
+    }
+    mcp.close();
+}
+
+#[test]
+fn mcp_schema_declares_numeric_limits() {
+    let mut mcp = McpChild::spawn();
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    mcp.write_raw(&req.to_string());
+    let resp = mcp.read_response();
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}: {resp}"))
+    };
+    assert_eq!(
+        tool("ik")["inputSchema"]["properties"]["max_seeds"]["maximum"],
+        json!(256)
+    );
+    assert_eq!(
+        tool("sample_program")["inputSchema"]["properties"]["dt_ms"]["minimum"],
+        json!(0.5)
+    );
+    assert_eq!(
+        tool("check_collision")["inputSchema"]["properties"]["dt_ms"]["minimum"],
+        json!(0.5)
+    );
+    assert_eq!(
+        tool("check_program")["inputSchema"]["properties"]["dt_ms"]["minimum"],
+        json!(0.5)
+    );
+    mcp.close();
+}
+
+#[test]
+fn oversized_line_returns_32600_and_next_ping_still_works() {
+    let mut mcp = McpChild::spawn();
+    let mut bad = String::with_capacity(MAX_MCP_LINE_BYTES + 128);
+    bad.push_str("{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"ping\",\"pad\":\"");
+    let pad_len = MAX_MCP_LINE_BYTES + 128 - bad.len();
+    bad.push_str(&"a".repeat(pad_len));
+    // 故意不闭合 JSON（畸形行），且长度严格超过 MAX_MCP_LINE_BYTES。
+    assert!(bad.len() > MAX_MCP_LINE_BYTES);
+    mcp.write_raw(&bad);
+    let ping = json!({"jsonrpc": "2.0", "id": 42, "method": "ping"});
+    mcp.write_raw(&ping.to_string());
+
+    let first = mcp.read_response();
+    assert_eq!(first["error"]["code"], json!(-32600), "{first}");
+    assert!(first.get("result").is_none(), "{first}");
+    assert_eq!(first["id"], Value::Null, "{first}");
+
+    let second = mcp.read_response();
+    assert_eq!(second["id"], json!(42), "{second}");
+    assert_eq!(second["result"], json!({}), "{second}");
     mcp.close();
 }

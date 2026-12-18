@@ -1021,7 +1021,7 @@ pub fn mcp_tool_spec() -> Value {
             "limits_file": {"type": "string", "description": "可选：机型关节限位表 JSON；不给则可达性不套限位"},
             "tcp_radius_mm": {"type": "number", "default": 20},
             "gap_mm": {"type": "number", "default": 0},
-            "dt_ms": {"type": "number", "default": 50},
+            "dt_ms": {"type": "number", "default": 50, "minimum": 0.5},
             "assume_seconds": {"type": "number", "description": "% 速度无法换算时长时，按每段固定秒数采样（输出会标注是假设）"},
             "check_adjacent": {"type": "boolean", "default": false},
             "pr_table": {"type": "string", "description": "可选：控制器回读的 PR 表（.va 文本或 JSON），有它 J PR[n] 才能算"},
@@ -1041,9 +1041,18 @@ pub fn tool_check_program(args: &Value) -> Result<Value, String> {
         .get("model")
         .and_then(|v| v.as_str())
         .ok_or("missing 'model' (label or .def path)")?;
+    // 与 sample_program/check_collision 共用同一套数值边界：非法类型/非有限/负值/过小
+    // dt_ms 一律先拒，绝不静默回落默认值。
+    let (dt_ms, assume_seconds) = crate::mcp::sample_params(args)?;
+    let tcp_radius = crate::mcp::positive_f64_arg(args, "tcp_radius_mm", 20.0)?;
+    let gap = crate::mcp::non_negative_f64_arg(args, "gap_mm", 0.0)?;
     let mut opts = CheckOpts {
         model: Some(model.to_string()),
         json: true,
+        tcp_radius,
+        gap,
+        dt_ms,
+        assume_seconds,
         ..CheckOpts::default()
     };
     if let Some(v) = args.get("robot_mesh").and_then(|v| v.as_str()) {
@@ -1061,22 +1070,29 @@ pub fn tool_check_program(args: &Value) -> Result<Value, String> {
     if let Some(v) = args.get("frames").and_then(|v| v.as_str()) {
         opts.frames = Some(v.to_string());
     }
-    if let Some(v) = args.get("tcp_radius_mm").and_then(|v| v.as_f64()) {
-        opts.tcp_radius = v;
-    }
-    if let Some(v) = args.get("gap_mm").and_then(|v| v.as_f64()) {
-        opts.gap = v;
-    }
-    if let Some(v) = args.get("dt_ms").and_then(|v| v.as_f64()) {
-        opts.dt_ms = v;
-    }
-    if let Some(v) = args.get("assume_seconds").and_then(|v| v.as_f64()) {
-        opts.assume_seconds = Some(v);
-    }
     opts.check_adjacent = args
         .get("check_adjacent")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // 与 sample_program 同口径：采样前先 pre-pass 总样本数，防止小 dt_ms 拖垮常驻服务。
+    let entry = crate::mcp::cached_model(model)?;
+    let prs = match opts.pr_table.as_deref() {
+        Some(p) => Some(crate::load_pr_table(Path::new(p))?),
+        None => None,
+    };
+    let frames = match opts.frames.as_deref() {
+        Some(p) => Some(crate::load_frames(Path::new(p))?),
+        None => None,
+    };
+    let (moves, _, _) = crate::load_moves_full_with_prepared(
+        Path::new(path),
+        opts.assume_seconds,
+        Some(entry.model()),
+        prs.as_ref(),
+        frames.as_ref(),
+        Some(entry.prepared()),
+    )?;
+    crate::mcp::validate_sample_budget(&moves, opts.dt_ms)?;
     let report = run_check(Path::new(path), &opts)?;
     Ok(report_json(&report))
 }
