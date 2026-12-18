@@ -76,14 +76,23 @@ impl FrameTable {
 ///
 /// 非刚体（带缩放/错切）**报错**：帧位姿必须是刚体的原点 + 姿态，
 /// 拿非刚体的原点冒充帧位姿会把误差算到互导头上，是假的。
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // 非有限值已先挡住；保留 NaN 安全的 `!(x <= tol)` 写法
 fn pose_of(affine: &Affine, node: usize) -> Result<Pose, String> {
     let l = &affine.linear;
+    // 先挡非有限值：NaN 会让下面的 `>` 比较恒为 false，静默绕过刚体门禁。
+    if !l.iter().all(|row| row.iter().all(|v| v.is_finite()))
+        || !affine.translation.iter().all(|v| v.is_finite())
+    {
+        return Err(format!(
+            "帧节点 {node} 的累积变换含非有限分量（NaN/Inf）⇒ 不能当刚体帧"
+        ));
+    }
     // 正交性 + 行列式：刚体 ⇒ 行正交、det = +1。
     for i in 0..3 {
         for j in 0..3 {
             if i != j {
                 let dot: f64 = (0..3).map(|k| l[i][k] * l[j][k]).sum();
-                if dot.abs() > 1e-9 {
+                if !(dot.abs() <= 1e-9) {
                     return Err(format!(
                         "帧节点 {node} 的累积变换不是刚体（行 {i}·{j} 内积 {dot:.3e}）⇒ 帧位姿无意义"
                     ));
@@ -94,7 +103,7 @@ fn pose_of(affine: &Affine, node: usize) -> Result<Pose, String> {
     let det = l[0][0] * (l[1][1] * l[2][2] - l[1][2] * l[2][1])
         - l[0][1] * (l[1][0] * l[2][2] - l[1][2] * l[2][0])
         + l[0][2] * (l[1][0] * l[2][1] - l[1][1] * l[2][0]);
-    if (det - 1.0).abs() > 1e-9 {
+    if !((det - 1.0).abs() <= 1e-9) {
         return Err(format!(
             "帧节点 {node} 的累积变换行列式 {det:.9}（≠1）⇒ 带缩放/镜像，不能当刚体帧"
         ));
@@ -141,6 +150,12 @@ pub fn frames_from_scene(scene: &GltfScene) -> Result<FrameTable, String> {
         ));
     }
     frames.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Some(pair) = frames.windows(2).find(|w| w[0].name == w[1].name) {
+        return Err(format!(
+            "帧名重复 `{}`（节点 {} 与 {}）⇒ G2.4 帧表按名唯一，不能静默产出重复条目",
+            pair[0].name, pair[0].node, pair[1].node
+        ));
+    }
     Ok(FrameTable { frames })
 }
 
@@ -305,6 +320,19 @@ mod tests {
         let scene = rgx_geom::gltf::import_gltf_nodes_bytes(text.as_bytes(), None).expect("scene");
         let err = frames_from_scene(&scene).expect_err("scaled frame must be rejected");
         assert!(err.contains("刚体"), "{err}");
+    }
+
+    #[test]
+    fn pose_of_rejects_non_finite_components_directly() {
+        let mut nan_linear = Affine::identity();
+        nan_linear.linear[0][1] = f64::NAN;
+        let err = pose_of(&nan_linear, 0).expect_err("NaN 旋转必须拒绝");
+        assert!(err.contains("非有限"), "{err}");
+
+        let mut inf_translation = Affine::identity();
+        inf_translation.translation[1] = f64::INFINITY;
+        let err = pose_of(&inf_translation, 0).expect_err("Inf 平移必须拒绝");
+        assert!(err.contains("非有限"), "{err}");
     }
 
     #[test]
