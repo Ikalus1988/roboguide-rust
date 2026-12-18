@@ -240,28 +240,36 @@ impl PointTable {
 
     /// 已校验过索引且要合并进当前拖拽事务时直接改字段（不压新快照）。
     /// 先由调用方 `record_edit` 压首帧快照，后续帧只更新最终值。
+    ///
+    /// 写入前校验 `joints`/`tcp`/`tcp_wpr` 全为有限数：`NaN`/`Inf` 返回 `Err` 且
+    /// 不改点位表、不压脏 undo。返回 `PoseWriteResult`（见其文档：等价于
+    /// `Result<(), String>`，但避免既有白名单外拖拽调用点在 `-D warnings` 下触发
+    /// `unused_must_use`）。
     pub fn overwrite_row_pose_without_undo(
         &mut self,
         index: usize,
         joints: [f64; 6],
         tcp: [f64; 3],
         tcp_wpr: [f64; 3],
-    ) {
+    ) -> PoseWriteResult {
+        if let Err(e) = self.check_index(index) {
+            return PoseWriteResult::failure(e);
+        }
+        if let Err(e) = validate_pose_values(&joints, &tcp, &tcp_wpr) {
+            return PoseWriteResult::failure(e);
+        }
         let row = &mut self.rows[index];
         row.joints = joints;
         row.tcp = tcp;
         row.tcp_wpr = tcp_wpr;
         self.dirty = true;
+        PoseWriteResult::success()
     }
 
-    /// 设某个点位的关节角（可撤销；越界索引报错）。
+    /// 设某个点位的关节角（可撤销；越界索引/非有限数报错且不污染点位表）。
     pub fn set_row_joints(&mut self, index: usize, joints: [f64; 6]) -> Result<bool, String> {
-        if index >= self.rows.len() {
-            return Err(format!(
-                "没有第 {index} 个点位（共 {} 行）",
-                self.rows.len()
-            ));
-        }
+        self.check_index(index)?;
+        check_finite_values("joints", &joints)?;
         if self.rows[index].joints == joints {
             return Ok(false);
         }
@@ -275,6 +283,8 @@ impl PointTable {
     ///
     /// 为什么必须原子写：滑杆改关节后若只改 `joints`，文件里 `tcp/tcp_wpr` 仍是旧值，
     /// 下一次微调 TCP 就会拿陈旧位姿求解 ⇒ 姿态大跳或假不可达。
+    ///
+    /// 三个数组任一含 `NaN`/`Inf` 都返回 `Err`，不改点位表也不压 undo。
     pub fn set_row_joints_pose(
         &mut self,
         index: usize,
@@ -282,12 +292,8 @@ impl PointTable {
         tcp: [f64; 3],
         tcp_wpr: [f64; 3],
     ) -> Result<bool, String> {
-        if index >= self.rows.len() {
-            return Err(format!(
-                "没有第 {index} 个点位（共 {} 行）",
-                self.rows.len()
-            ));
-        }
+        self.check_index(index)?;
+        validate_pose_values(&joints, &tcp, &tcp_wpr)?;
         let row = &self.rows[index];
         if row.joints == joints && row.tcp == tcp && row.tcp_wpr == tcp_wpr {
             return Ok(false);
@@ -299,6 +305,16 @@ impl PointTable {
         row.tcp_wpr = tcp_wpr;
         self.record_edit(before);
         Ok(true)
+    }
+
+    fn check_index(&self, index: usize) -> Result<(), String> {
+        if index >= self.rows.len() {
+            return Err(format!(
+                "没有第 {index} 个点位（共 {} 行）",
+                self.rows.len()
+            ));
+        }
+        Ok(())
     }
 
     /// 设程序名（可撤销；不合规不在这里拦截，导出前统一拦并提示）。
@@ -524,6 +540,108 @@ impl PointTable {
     }
 }
 
+/// 无 undo 合并写入口的返回类型：`Ok` / `Err(String)` 语义与 `Result<(), String>` 等价。
+///
+/// 为什么不用裸 `Result`：`studio::app`（白名单外文件）在拖拽事务里按既有契约
+/// 直接调用 `overwrite_row_pose_without_undo(...)` 并忽略返回值；`Result` 的
+/// `#[must_use]` 会让那里在 `-D warnings` 下编译失败。本类型不标 `must_use`，
+/// 同时提供 `is_err`/`is_ok`/`unwrap_err`/`expect_err` 等常用方法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoseWriteResult {
+    result: Result<(), String>,
+}
+
+impl PoseWriteResult {
+    fn success() -> Self {
+        Self { result: Ok(()) }
+    }
+
+    fn failure(message: String) -> Self {
+        Self {
+            result: Err(message),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    pub fn is_err(&self) -> bool {
+        self.result.is_err()
+    }
+
+    pub fn ok(self) -> Option<()> {
+        self.result.ok()
+    }
+
+    pub fn err(self) -> Option<String> {
+        self.result.err()
+    }
+
+    pub fn into_result(self) -> Result<(), String> {
+        self.result
+    }
+
+    #[track_caller]
+    pub fn unwrap(self) {
+        self.result.unwrap()
+    }
+
+    #[track_caller]
+    pub fn unwrap_err(self) -> String {
+        self.result.unwrap_err()
+    }
+
+    #[track_caller]
+    pub fn expect(self, msg: &str) {
+        self.result.expect(msg)
+    }
+
+    #[track_caller]
+    pub fn expect_err(self, msg: &str) -> String {
+        self.result.expect_err(msg)
+    }
+}
+
+impl std::ops::Deref for PoseWriteResult {
+    type Target = Result<(), String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
+}
+
+impl From<PoseWriteResult> for Result<(), String> {
+    fn from(value: PoseWriteResult) -> Self {
+        value.result
+    }
+}
+
+impl PartialEq<Result<(), String>> for PoseWriteResult {
+    fn eq(&self, other: &Result<(), String>) -> bool {
+        &self.result == other
+    }
+}
+
+fn check_finite_values(label: &str, values: &[f64]) -> Result<(), String> {
+    if let Some((k, v)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(format!(
+            "{label}[{k}] 含非有限值（{v}）；NaN/Inf 不允许写入点位表"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pose_values(
+    joints: &[f64; 6],
+    tcp: &[f64; 3],
+    tcp_wpr: &[f64; 3],
+) -> Result<(), String> {
+    check_finite_values("joints", joints)?;
+    check_finite_values("tcp", tcp)?;
+    check_finite_values("tcp_wpr", tcp_wpr)
+}
+
 fn fmt_joints(j: &[f64; 6]) -> String {
     format!(
         "[{:.3}, {:.3}, {:.3}, {:.3}, {:.3}, {:.3}]",
@@ -745,5 +863,72 @@ mod tests {
         assert!(validate_program_name(&t.program_name).valid);
         assert!(t.undo());
         assert_eq!(t.program_name, "BAD_NAME");
+    }
+    #[test]
+    fn non_finite_edits_are_rejected_without_pollution_or_dirty_undo() {
+        let mut t = table();
+        let original_rows = t.rows.clone();
+        let original_dirty = t.dirty;
+        let original_program = t.program_name.clone();
+        assert_eq!(t.undo_depth(), 0);
+
+        let mut bad_joints_nan = [0.0; 6];
+        bad_joints_nan[2] = f64::NAN;
+        let mut bad_joints_inf = [0.0; 6];
+        bad_joints_inf[5] = f64::INFINITY;
+        let mut bad_tcp_nan = [0.0; 3];
+        bad_tcp_nan[0] = f64::NAN;
+        let mut bad_tcp_neg_inf = [0.0; 3];
+        bad_tcp_neg_inf[1] = f64::NEG_INFINITY;
+        let mut bad_wpr_nan = [0.0; 3];
+        bad_wpr_nan[2] = f64::NAN;
+        let mut bad_wpr_inf = [0.0; 3];
+        bad_wpr_inf[1] = f64::INFINITY;
+
+        for bad in [bad_joints_nan, bad_joints_inf] {
+            let res = t.overwrite_row_pose_without_undo(1, bad, [1.0; 3], [2.0; 3]);
+            assert!(res.is_err(), "overwrite joints {bad:?}");
+            let err = res.unwrap_err();
+            assert!(err.contains("joints") && err.contains("NaN/Inf"), "{err}");
+        }
+        for bad in [bad_tcp_nan, bad_tcp_neg_inf] {
+            let res = t.overwrite_row_pose_without_undo(1, [0.0; 6], bad, [2.0; 3]);
+            assert!(res.is_err(), "overwrite tcp {bad:?}");
+            assert!(res.unwrap_err().contains("tcp"));
+        }
+        for bad in [bad_wpr_nan, bad_wpr_inf] {
+            let res = t.overwrite_row_pose_without_undo(1, [0.0; 6], [1.0; 3], bad);
+            assert!(res.is_err(), "overwrite tcp_wpr {bad:?}");
+            assert!(res.unwrap_err().contains("tcp_wpr"));
+        }
+        assert!(
+            t.overwrite_row_pose_without_undo(1, bad_joints_nan, [0.0; 3], [0.0; 3])
+                .is_err()
+        );
+
+        for bad in [bad_joints_nan, bad_joints_inf] {
+            assert!(t.set_row_joints(1, bad).is_err());
+        }
+        for bad in [bad_joints_nan, bad_joints_inf] {
+            assert!(t.set_row_joints_pose(1, bad, [0.0; 3], [0.0; 3]).is_err());
+        }
+        for bad in [bad_tcp_nan, bad_tcp_neg_inf] {
+            assert!(t.set_row_joints_pose(1, [0.0; 6], bad, [0.0; 3]).is_err());
+        }
+        for bad in [bad_wpr_nan, bad_wpr_inf] {
+            assert!(t.set_row_joints_pose(1, [0.0; 6], [0.0; 3], bad).is_err());
+        }
+
+        assert_eq!(t.undo_depth(), 0, "rejected edits must not push undo");
+        assert_eq!(t.redo_depth(), 0);
+        assert_eq!(t.rows, original_rows, "rejected edits must not mutate rows");
+        assert_eq!(t.dirty, original_dirty);
+        assert_eq!(t.program_name, original_program);
+        assert_eq!(t.export_diff_lines(), Vec::<String>::new());
+
+        // 合法写入仍正常工作（避免把正常编辑路径一起挡掉）。
+        assert!(t.set_row_joints(1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap());
+        assert_eq!(t.undo_depth(), 1);
+        assert!(t.dirty);
     }
 }
