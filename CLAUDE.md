@@ -30,6 +30,9 @@ bash scripts/preflight.sh --closing    # 收尾：多查「改了 crates ⇒ 该
   对待，不许靠权限兜底）。只放代码与合成夹具。产线备份、金标准、语料、workcell
   二进制真源在 `D:\roboguide-rust-data\`（.gitignore 兜底），**永不入库**。
   合成夹具确需入库放 `tests/fixtures/` 并在提交说明中声明。
+  **公网开源示例资产白名单**：仅公网开源许可（BSD/MIT/Apache-2.0 等，须带完整
+  `LICENSE` 文本与来源说明）的示例网格可入 `examples/`，且须非门禁依赖、单包
+  ≤1MB；厂商私有 `.csb`/`.def`/产线数据/金标准/语料一律禁入。
 - **未推历史不乱推**：push 前过一遍横扫（无数据文件/无密钥/无绝对路径泄漏
   到不该去的地方），外发动作（push/Release）按 SOP §6 拍板口径。
 - **不许悬空**：验收项不一致必须归因归档（采集口径 or 实现 bug），不许留

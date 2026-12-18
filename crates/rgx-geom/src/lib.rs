@@ -66,6 +66,7 @@ pub mod mesh;
 #[cfg(feature = "parry-backend")]
 pub mod parry_backend;
 pub mod rig;
+pub mod stl_rig;
 pub mod transform;
 pub mod tri_tri;
 

@@ -43,7 +43,7 @@ use crate::import::{ImportError, ImportOptions, Imported, build_from_triangles};
 use crate::mesh::TriMesh;
 use crate::rig::LinkMesh;
 
-mod json;
+pub(crate) mod json;
 use json::Json;
 
 /// glTF 图元的三角形模式（`mode = 4`）。
