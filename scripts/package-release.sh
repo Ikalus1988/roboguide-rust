@@ -8,7 +8,7 @@
 # 用法：
 #   bash scripts/package-release.sh                 # 跑完整门禁（含 release 构建）再打包
 #   bash scripts/package-release.sh --skip-gate     # 跳过门禁（本机已构建过、只想打包）
-#   bash scripts/package-release.sh --with-gui      # 额外构建并打进 rgx-gui（需 Bevy/ALSA）
+#   bash scripts/package-release.sh --with-gui      # 额外构建并打进 rgx-gui（需 workbench/Bevy 依赖，构建较重）
 #   bash scripts/package-release.sh --with-compiler <path>   # 随包带编译组件（如 ktrans.exe）
 #
 # 产物（都在 `dist/`，已被 .gitignore 忽略）：
@@ -28,7 +28,8 @@
 #
 # ## 与 ps1 的已知差异（故意不同，别当 bug）
 # ps1 的产物集合**含 rgx-gui**（Windows 发版面），本脚本**默认不含**：Bevy 构建重，
-# 且在无 ALSA/无显示环境下会直接失败。要对齐就显式 `--with-gui`。两边的产物集合
+# 且 workbench/Bevy 构建较重（注：ALSA 障碍已由 crates/rgx-viz 关闭 audio/gilrs 解除，
+# 但默认离线内核仍不拉 Bevy，避免无谓的构建税）。要对齐就显式 `--with-gui`。两边的产物集合
 # 不一致是**已知未对齐**，订正需要同时动 Windows 发版面（另开一条）。
 
 set -uo pipefail
@@ -71,6 +72,11 @@ die() {
     printf 'package: %s\n' "$*" >&2
     exit 1
 }
+sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
+copy_or_die() {
+    local from="$1" to="$2"
+    cp "$from" "$to" || die "copy failed: $from -> $to"
+}
 
 # ---- 1. 门禁（判据只有一份：scripts/gate.sh → gate_core.py）----
 if [ "$SKIP_GATE" -eq 0 ]; then
@@ -110,6 +116,8 @@ if [ -z "${bin:-}" ] || [ ! -f "$bin" ]; then
     fi
 fi
 [ -f "$bin" ] || die "missing release binary（cargo 没报可执行文件，也不用兜底路径）: $bin"
+[ -x "$bin" ] || die "release binary is not executable: $bin"
+bin_sha="$(sha256_of "$bin")"
 say "    bin: $bin"
 
 gui_bin=""
@@ -119,12 +127,16 @@ if [ "$WITH_GUI" -eq 1 ]; then
     if [ -z "${gui_bin:-}" ] || [ ! -f "$gui_bin" ]; then
         die "missing rgx-gui after build（--with-gui 显式要求它）"
     fi
-    # 判据照抄 package-release.ps1:88-89：无参 ⇒ 用法行 + 退出码 2（不猜窗口行为）。
-    gui_out="$("$gui_bin" 2>&1 || true)"
-    if ! printf '%s' "$gui_out" | grep -q "usage: rgx-gui"; then
-        die "rgx-gui 无参冒烟失败（应打 usage 行）: $gui_out"
+    [ -x "$gui_bin" ] || die "rgx-gui is not executable: $gui_bin"
+    # 与 package-release.ps1 对齐：GUI 无参会开窗，不能当无头 smoke；用 --version 出口验新鲜度。
+    gui_out="$("$gui_bin" --version 2>&1)"
+    gui_rc=$?
+    if [ "$gui_rc" -ne 0 ] || ! printf '%s' "$gui_out" | grep -q "rgx-gui" ||
+        ! printf '%s' "$gui_out" | grep -q "$ver"; then
+        die "rgx-gui --version 冒烟失败（exit=$gui_rc，期望含 rgx-gui 与 $ver）: $gui_out"
     fi
-    say "    gui: $gui_bin（无参冒烟 OK）"
+    gui_sha="$(sha256_of "$gui_bin")"
+    say "    gui: $gui_bin（--version 冒烟 OK: $gui_out）"
 fi
 
 # ---- 3b. 随包组件（用户 2026-12-08：「发版能带依赖」「不需要 RG 本身，组件即可」）----
@@ -144,7 +156,7 @@ if [ -n "$COMPILER" ]; then
     [ -f "$src" ] || die "--with-compiler 指定的组件不存在：$src"
     comp_name="$(basename "$src")"
     comp_size="$(wc -c <"$src" | tr -d ' ')"
-    comp_sha="$(sha256sum "$src" | cut -d' ' -f1)"
+    comp_sha="$(sha256_of "$src")"
     say "== component: $comp_name（$comp_size B，sha256 ${comp_sha:0:16}…）"
 fi
 
@@ -158,36 +170,64 @@ esac
 tarball="rgx-v$ver-$os-$arch.tar.gz"
 
 say "== package: dist/$tarball"
-rm -rf dist
-mkdir -p dist/stage
-cp "$bin" dist/rgx
-cp "$bin" dist/stage/rgx
+rm -rf dist || die "cannot clean dist/"
+mkdir -p dist/stage || die "cannot create dist/stage"
+copy_or_die "$bin" dist/rgx
+copy_or_die "$bin" dist/stage/rgx
 if [ -n "$gui_bin" ]; then
-    cp "$gui_bin" dist/rgx-gui
-    cp "$gui_bin" dist/stage/rgx-gui
+    copy_or_die "$gui_bin" dist/rgx-gui
+    copy_or_die "$gui_bin" dist/stage/rgx-gui
 fi
-cp README.md dist/stage/
-cp LICENSE-APACHE dist/stage/
-cp LICENSE-MIT dist/stage/
+copy_or_die README.md dist/stage/
+copy_or_die LICENSE-APACHE dist/stage/
+copy_or_die LICENSE-MIT dist/stage/
 members=(rgx README.md LICENSE-APACHE LICENSE-MIT)
+required_tar=(rgx README.md LICENSE-APACHE LICENSE-MIT)
 if [ -n "$gui_bin" ]; then
     members+=(rgx-gui)
+    required_tar+=(rgx-gui)
 fi
 if [ -n "$comp_name" ]; then
-    mkdir -p dist/stage/tools
-    cp "$COMPILER" "dist/stage/tools/$comp_name"
+    mkdir -p dist/stage/tools || die "cannot create dist/stage/tools"
+    copy_or_die "$src" "dist/stage/tools/$comp_name"
     members+=(tools BUNDLED.txt)
+    required_tar+=("tools/$comp_name" BUNDLED.txt)
     {
-        printf '本包随带的外部组件（来源：本机构建机上的 %s）\n' "$COMPILER"
+        printf '本包随带的外部组件（来源：本机构建机上的 %s）\n' "$src"
         printf '  %s  %s bytes  sha256=%s\n' "$comp_name" "$comp_size" "$comp_sha"
         printf '\n用途：把 .KL 编成控制器可加载的程序（.pc），使没装 ROBOGUIDE 的机器也能离线编译。\n'
         printf '许可提醒：这是厂商专有二进制，随包再分发前请确认你的许可范围。\n'
-    } >dist/stage/BUNDLED.txt
+    } >dist/stage/BUNDLED.txt || die "cannot write BUNDLED.txt"
 fi
-tar -czf "dist/$tarball" -C dist/stage "${members[@]}"
-rm -rf dist/stage
 
-(cd dist && sha256sum rgx "$tarball" >SHA256SUMS)
+# ---- 4b. staged 组件核对：存在 + sha 与记录一致（防 cp 失败仍继续打空包）----
+[ -f dist/rgx ] && [ -f dist/stage/rgx ] || die "staged rgx missing"
+[ "$(sha256_of dist/rgx)" = "$bin_sha" ] || die "dist/rgx sha mismatch"
+[ "$(sha256_of dist/stage/rgx)" = "$bin_sha" ] || die "staged rgx sha mismatch"
+for doc in README.md LICENSE-APACHE LICENSE-MIT; do
+    [ -f "dist/stage/$doc" ] || die "staged $doc missing"
+done
+if [ -n "$gui_bin" ]; then
+    [ -f dist/rgx-gui ] && [ -f dist/stage/rgx-gui ] || die "staged rgx-gui missing"
+    [ "$(sha256_of dist/rgx-gui)" = "$gui_sha" ] || die "dist/rgx-gui sha mismatch"
+    [ "$(sha256_of dist/stage/rgx-gui)" = "$gui_sha" ] || die "staged rgx-gui sha mismatch"
+fi
+if [ -n "$comp_name" ]; then
+    staged_comp="dist/stage/tools/$comp_name"
+    [ -f "$staged_comp" ] || die "staged component missing: $staged_comp"
+    [ "$(sha256_of "$staged_comp")" = "$comp_sha" ] || die "staged component sha mismatch: $staged_comp"
+    [ -f dist/stage/BUNDLED.txt ] || die "staged BUNDLED.txt missing"
+    grep -q "$comp_sha" dist/stage/BUNDLED.txt || die "BUNDLED.txt missing component sha"
+fi
+
+tar -czf "dist/$tarball" -C dist/stage "${members[@]}" || die "tar failed"
+tar_list="$(tar -tzf "dist/$tarball")" || die "cannot list dist/$tarball"
+for m in "${required_tar[@]}"; do
+    printf '%s\n' "$tar_list" | grep -qxF "$m" || die "tarball missing member: $m"
+done
+rm -rf dist/stage || die "cannot clean dist/stage"
+
+(cd dist && sha256sum rgx "$tarball" >SHA256SUMS) || die "cannot write SHA256SUMS"
 say "== sha256sum -c"
 (cd dist && sha256sum -c SHA256SUMS) || die "SHA256SUMS verify failed"
 

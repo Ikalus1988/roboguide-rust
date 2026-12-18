@@ -23,7 +23,9 @@
 3. 产物交付：固定名 `rgx`（Windows 为 `rgx.exe`）+ SHA256 实测校验 + `--version` 冒烟。
    **产物位置不看写死的 `target/release`**：门禁侧真源是 `gate_core.py::_rgx_release_bin()`
    （`RGX_RELEASE_BIN` > `CARGO_TARGET_DIR/release` > 仓内 `target/release`）；
-   打包脚本不重写这套决议，而是 **`cargo build --message-format=json` 让 cargo 自己报可执行文件路径**。
+   `package-release.sh` 用 **`cargo build --message-format=json` 让 cargo 自己报可执行文件路径**
+   （cargo 未报时按上述优先级兜底）；`package-release.ps1` 不读 `RGX_RELEASE_BIN`、也不用
+   message-format，而是按 `CARGO_TARGET_DIR` > 仓内 `target` 直接拼 `release\rgx.exe` / `release\rgx-gui.exe`。
 4. GitHub Release：tag `v{X.Y.Z}` → 传 zip + SHA256SUMS + release notes
 5. 发版后自检：从 Release 页下载 zip，解压跑 `--version`，核对 hash 与版本号
    （防"下载页=旧窗旧代码"，先验产物再答疑，不一致先换 exe）
@@ -53,7 +55,10 @@
 | `bash scripts/package-release.sh` | Linux / macOS / WSL | `rgx` + `rgx-v<ver>-<os>-<arch>.tar.gz` + `SHA256SUMS`（**默认不含 `rgx-gui`**，`--with-gui` 才含） | 默认跑 `gate.sh`（同一份判据） |
 
 **产物集合不一致是已知未对齐，不是 bug**：ps1 侧无条件构建 `rgx-gui`（`--features workbench`，
-即 Bevy），在没有 ALSA/无显示环境的 Linux 上会直接失败 ⇒ sh 侧默认**不拉** workbench，需要时显式 `--with-gui`。
+即 Bevy）；sh 侧默认只打离线内核、**不拉** workbench（Bevy 构建重，需要时显式 `--with-gui`）。
+注：早先「无 ALSA 的 Linux 会失败」的理由已过期——`crates/rgx-viz/Cargo.toml` 已显式关闭 Bevy 的
+`audio`/`gilrs` feature（`cargo build --features workbench` 在 WSL 零 ALSA 可编），
+因此这是一项产物集合约定、而非编译障碍。
 要对齐两个入口的产物集合，必须同时动 Windows 发版面（另开一条，不混进本线）。
 
 两边都守同一条铁律：**能力指纹自检不过就不许发**（`rgx --version` 版本号对得上、命令/工具真的在产物里）。
