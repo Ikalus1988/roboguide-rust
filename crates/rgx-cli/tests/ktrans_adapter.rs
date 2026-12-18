@@ -42,14 +42,31 @@ impl Drop for TempDir {
 
 #[cfg(unix)]
 fn write_executable_script(path: &Path, body: &str) {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create script parent");
     }
-    fs::write(path, body).expect("write script");
-    let mut perms = fs::metadata(path).expect("stat script").permissions();
+    // 同目录临时文件 write + sync_all + chmod 0755 + drop + rename 原子发布，
+    // 避免多线程测试并发 fork 继承可写 fd 触发瞬态 ETXTBSY（os error 26）。
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let file_name = path
+        .file_name()
+        .expect("script path must have file name")
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .expect("create temp script");
+    file.write_all(body.as_bytes()).expect("write temp script");
+    file.sync_all().expect("sync temp script");
+    let mut perms = file.metadata().expect("stat temp script").permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod script");
+    file.set_permissions(perms).expect("chmod temp script");
+    drop(file);
+    fs::rename(&tmp, path).expect("publish script atomically");
 }
 
 #[cfg(unix)]
@@ -491,6 +508,91 @@ fn fake_ktrans_nonzero_exit_spawn_failure_and_timeout_are_graceful() {
         }
         other => panic!("expected SpawnFailed, got {other:?}"),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_output_is_bounded_drained_and_marked_truncated() {
+    let root = TempDir::new("flood");
+    let script = root.path().join("ktrans-flood");
+    write_executable_script(
+        &script,
+        "#!/bin/sh\n\
+         head -c 2500000 /dev/zero | tr '\\0' 'a'\n\
+         head -c 2500000 /dev/zero | tr '\\0' 'b' >&2\n\
+         exit 0\n",
+    );
+    let status = ktrans::invoke_with_timeout(&script, &[], None, Duration::from_secs(10));
+    match &status {
+        KtransRunStatus::Success {
+            code,
+            stdout,
+            stderr,
+        } => {
+            assert_eq!(*code, Some(0));
+            for (stream, text, expected_head) in
+                [("stdout", stdout, "aaaa"), ("stderr", stderr, "bbbb")]
+            {
+                assert!(
+                    text.contains(ktrans::OUTPUT_TRUNCATED_NOTICE),
+                    "{stream} missing truncation marker, len={}",
+                    text.len()
+                );
+                let bound = ktrans::MAX_CAPTURE_BYTES + ktrans::OUTPUT_TRUNCATED_NOTICE.len() + 8;
+                assert!(
+                    text.len() <= bound,
+                    "{stream} capture not bounded: len={} bound={bound}",
+                    text.len()
+                );
+                assert!(
+                    text.len() >= ktrans::MAX_CAPTURE_BYTES,
+                    "{stream} captured too little: len={}",
+                    text.len()
+                );
+                assert!(
+                    text.starts_with(expected_head),
+                    "{stream} unexpected head: {:?}",
+                    &text[..text.len().min(16)]
+                );
+            }
+        }
+        other => panic!("expected Success, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_with_grandchild_holding_pipes_returns_promptly() {
+    use std::time::Instant;
+
+    let root = TempDir::new("grandchild-pipe");
+    let script = root.path().join("ktrans-grandchild");
+    write_executable_script(
+        &script,
+        "#!/bin/sh\n\
+         sleep 2 &\n\
+         echo $! > \"$0.pid\"\n\
+         sleep 2\n",
+    );
+    let pid_file = script.with_extension("pid");
+    let started = Instant::now();
+    let status = ktrans::invoke_with_timeout(&script, &[], None, Duration::from_millis(100));
+    let elapsed = started.elapsed();
+    // 清掉持管孙进程，避免留下孤儿。
+    if let Ok(raw) = fs::read_to_string(&pid_file) {
+        let pid = raw.trim();
+        if !pid.is_empty() {
+            let _ = Command::new("kill").args(["-9", pid]).status();
+        }
+    }
+    match status {
+        KtransRunStatus::TimedOut { timeout_ms, .. } => assert_eq!(timeout_ms, 100),
+        other => panic!("expected TimedOut, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "timeout should not hang on grandchild-held pipes, elapsed={elapsed:?}"
+    );
 }
 
 #[cfg(unix)]

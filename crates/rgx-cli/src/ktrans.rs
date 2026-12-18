@@ -11,7 +11,8 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,15 @@ pub const ENV_KTRANS_BIN: &str = "RGX_KTRANS_BIN";
 pub const OFFLINE_LS_ONLY: &str = "未发现 ktrans，离线只能交付 .ls";
 /// 默认调用超时（毫秒）。
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// 单条输出流（stdout / stderr）的固定捕获上限（字节）。
+pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+/// 输出超过上限后附在末尾的明确截断提示（继续排干管道，不破坏 stdout/stderr 字符串契约）。
+pub const OUTPUT_TRUNCATED_NOTICE: &str = "\n[ktrans output truncated: exceeded 1048576 bytes]\n";
+/// 超时回收后等待读线程回传缓冲的有限宽限期（孙进程仍持管时不再无限等待）。
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
+/// Unix 瞬态 ETXTBSY 的短有界重试（最多 5 次，每次 8ms，总计 ≤ 50ms）。
+const ETXTBSY_MAX_RETRIES: usize = 5;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(8);
 
 /// 常见本机 WinOLPC 安装路径（只做存在性/可执行性检查，不执行、不递归扫盘）。
 pub const COMMON_KTRANS_PATHS: &[&str] = &[
@@ -334,6 +344,78 @@ pub fn discover() -> KtransDiscovery {
     )
 }
 
+/// 有界捕获单条输出流：超过 [`MAX_CAPTURE_BYTES`] 后只标记截断并继续排干管道
+/// （避免子进程因 EPIPE 异常失败），结束时通过 channel 回传缓冲与截断标记。
+fn capture_stream<R: Read>(pipe: Option<R>, tx: mpsc::Sender<(Vec<u8>, bool)>) {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    if let Some(mut pipe) = pipe {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_CAPTURE_BYTES {
+                        let room = MAX_CAPTURE_BYTES - captured.len();
+                        let take = room.min(n);
+                        captured.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = tx.send((captured, truncated));
+}
+
+fn finish_capture(bytes: Vec<u8>, truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str(OUTPUT_TRUNCATED_NOTICE);
+    }
+    text
+}
+
+/// Unix 下仅对瞬态 ETXTBSY（os error 26）做短有界重试；ENOENT/EACCES 等绝不重试。
+fn spawn_with_etxtbsy_retry(command: &mut Command) -> std::io::Result<Child> {
+    let mut attempt = 0usize;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e)
+                if cfg!(unix) && e.raw_os_error() == Some(26) && attempt < ETXTBSY_MAX_RETRIES =>
+            {
+                attempt += 1;
+                thread::sleep(ETXTBSY_RETRY_DELAY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn receive_bounded(
+    rx: &mpsc::Receiver<(Vec<u8>, bool)>,
+    grace_deadline: Option<Instant>,
+) -> String {
+    let received = match grace_deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remaining).ok()
+        }
+        None => rx.recv().ok(),
+    };
+    match received {
+        Some((bytes, truncated)) => finish_capture(bytes, truncated),
+        None => String::new(),
+    }
+}
+
 /// 受控调用：直接 `Command::new(exe).args(...)`，带超时与输出捕获，绝不经过 shell。
 pub fn invoke_with_timeout(
     exe: &Path,
@@ -351,7 +433,7 @@ pub fn invoke_with_timeout(
         command.current_dir(dir);
     }
 
-    let mut child = match command.spawn() {
+    let mut child = match spawn_with_etxtbsy_retry(&mut command) {
         Ok(child) => child,
         Err(e) => {
             return KtransRunStatus::SpawnFailed {
@@ -360,22 +442,12 @@ pub fn invoke_with_timeout(
         }
     };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    thread::spawn(move || capture_stream(stdout_pipe, stdout_tx));
+    thread::spawn(move || capture_stream(stderr_pipe, stderr_tx));
 
     let deadline = Instant::now().checked_add(timeout);
     let mut timed_out = false;
@@ -405,8 +477,15 @@ pub fn invoke_with_timeout(
         }
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
+    // 正常退出：等待读线程回传（EPIPE/EOF 后自然结束）；超时/等待异常：仅有限宽限，
+    // 若孙进程仍持管则立即返回而不无限阻塞。
+    let grace_deadline = if timed_out || wait_error.is_some() {
+        Some(Instant::now() + PIPE_DRAIN_GRACE)
+    } else {
+        None
+    };
+    let stdout = receive_bounded(&stdout_rx, grace_deadline);
+    let stderr = receive_bounded(&stderr_rx, grace_deadline);
 
     if let Some(message) = wait_error {
         return KtransRunStatus::SpawnFailed { message };
