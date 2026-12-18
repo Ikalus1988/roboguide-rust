@@ -97,6 +97,36 @@ impl Flight {
     }
 }
 
+/// leader 构建期间的 RAII 守卫：正常路径在返回前显式标记 `completed=true`；
+/// 若 leader 在构建中 panic/unwind，`Drop` 会清掉同一 `Arc` 指针的 `in_flight` 槽
+/// 并用错误唤醒所有等待者，避免同 key 的等待者与后续调用永久死锁。
+struct FlightGuard<'a> {
+    cache: &'a Mutex<ModelCache>,
+    key: CacheKey,
+    flight: Arc<Flight>,
+    completed: bool,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+            {
+                cache.in_flight.remove(&self.key);
+            }
+        }
+        self.flight
+            .complete(Err("model cache leader panicked".into()));
+    }
+}
+
 #[derive(Default)]
 struct ModelCache {
     /// 从最久未用到最近使用。
@@ -186,6 +216,12 @@ where
         cache.in_flight.insert(key.clone(), flight.clone());
         flight
     };
+    let mut guard = FlightGuard {
+        cache: cache_mutex,
+        key: key.clone(),
+        flight: flight.clone(),
+        completed: false,
+    };
 
     let built = (|| -> Result<Arc<ModelEntry>, String> {
         let model = build(spec)?;
@@ -222,6 +258,7 @@ where
         cache.in_flight.remove(&key);
         built
     };
+    guard.completed = true;
     flight.complete(result.clone());
     result
 }
@@ -1732,13 +1769,17 @@ mod tests {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
+                        // PreparedModel 构造计数是线程局部的：每个线程先清零，调用后各自读回。
+                        rgx_kin::fk::reset_prepared_model_test_counters();
                         barrier.wait();
-                        cached_model_in(&cache, &spec, |s| {
+                        let result = cached_model_in(&cache, &spec, |s| {
                             build_calls.fetch_add(1, Ordering::SeqCst);
                             // 放大 cold miss 窗口，确保其它线程在 leader 构建期间并发到达。
                             std::thread::sleep(Duration::from_millis(150));
                             crate::kin_resolve_model(s)
-                        })
+                        });
+                        let constructions = rgx_kin::fk::prepared_model_test_counters().0;
+                        (result, constructions)
                     })
                 })
                 .collect();
@@ -1753,15 +1794,20 @@ mod tests {
             1,
             "同一 key 只允许构建 1 次"
         );
-        for r in &results {
+        let constructions: usize = results.iter().map(|(_, c)| *c).sum();
+        assert_eq!(
+            constructions, 1,
+            "并发 cold miss 只应构造 1 次 PreparedModel"
+        );
+        for (r, _) in &results {
             assert!(
                 r.is_ok(),
                 "等待者必须拿到 leader 的成功结果：{:?}",
                 r.as_ref().err()
             );
         }
-        let first = results[0].as_ref().expect("entry");
-        for r in &results[1..] {
+        let first = results[0].0.as_ref().expect("entry");
+        for (r, _) in &results[1..] {
             assert!(
                 Arc::ptr_eq(first, r.as_ref().expect("entry")),
                 "等待者与 leader 必须共享同一个缓存条目"
@@ -1824,6 +1870,259 @@ mod tests {
         assert_eq!(cache.builds, 1);
         assert_eq!(cache.entries.len(), 1);
         drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_model_leader_panic_wakes_waiters_and_allows_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex as StdMutex, mpsc};
+        use std::time::Duration;
+
+        let dir = unique_test_dir("rgx-mcp-singleflight-panic");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir tmp");
+        let model = dir.join("synth6.def");
+        std::fs::copy(fixture("synth6-3d.def"), &model).expect("copy def");
+        let spec = model.to_string_lossy().into_owned();
+
+        let cache = Arc::new(Mutex::new(ModelCache::default()));
+        let waiters = 6usize;
+        let barrier = Arc::new(Barrier::new(waiters + 1));
+        // (leader_in_build, release_leader)：确保所有等待者都进入 Flight::wait 后 leader 才 panic。
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+
+        let leader_cache = Arc::clone(&cache);
+        let leader_barrier = Arc::clone(&barrier);
+        let leader_gate = Arc::clone(&gate);
+        let leader_builds = Arc::clone(&builds);
+        let leader_spec = spec.clone();
+        let leader = std::thread::spawn(move || {
+            leader_barrier.wait();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cached_model_in(&leader_cache, &leader_spec, |_| {
+                    assert_eq!(leader_builds.fetch_add(1, Ordering::SeqCst), 0);
+                    let (lock, cv) = &*leader_gate;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.0 = true;
+                    cv.notify_all();
+                    while !state.1 {
+                        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    panic!("boom");
+                })
+            }));
+            assert!(outcome.is_err(), "leader 必须按预期 panic");
+        });
+
+        let mut waiter_handles = Vec::new();
+        for _ in 0..waiters {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let gate = Arc::clone(&gate);
+            let spec = spec.clone();
+            let tx = tx.clone();
+            waiter_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let (lock, cv) = &*gate;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !state.0 {
+                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(state);
+                let result = cached_model_in(&cache, &spec, |_| {
+                    panic!("等待者不得重新进入 build");
+                });
+                let _ = tx.send(result);
+            }));
+        }
+        drop(tx);
+
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.0 {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(state);
+        // build 被 gate 卡住，等待者有充足时间进入 Flight::wait；稍等后放行 leader 触发 panic。
+        std::thread::sleep(Duration::from_millis(150));
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.1 = true;
+            cv.notify_all();
+        }
+
+        let mut results = Vec::with_capacity(waiters);
+        for i in 0..waiters {
+            let result = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+                panic!("等待者 {i} 在 2s 内未被唤醒（leader panic 后 singleflight 死锁）")
+            });
+            results.push(result);
+        }
+        leader.join().expect("leader 线程应正常收尾");
+        for h in waiter_handles {
+            h.join().expect("等待者线程不应 panic");
+        }
+
+        for (i, r) in results.iter().enumerate() {
+            let err = r.as_ref().err().expect("leader panic 后等待者必须收到 Err");
+            assert_eq!(err, "model cache leader panicked", "waiter {i}");
+        }
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "只应有一次 leader 构建尝试"
+        );
+        {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.in_flight.is_empty(), "panic 后必须清掉 in-flight 槽");
+            assert_eq!(cache.builds, 0, "panic 的构建不得计入成功构建");
+            assert!(cache.entries.is_empty(), "panic 不得污染缓存");
+        }
+
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let retry = cached_model_in(&cache, &spec, crate::kin_resolve_model);
+        let entry = retry.expect("leader panic 后同 key 用正常 loader 重试应成功");
+        assert_eq!(entry.model().name, "SYNTH 6AX");
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters().0,
+            1,
+            "重试构建只应构造 1 次 PreparedModel"
+        );
+        {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.builds, 1);
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.in_flight.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_model_concurrent_leader_error_wakes_all_waiters_and_allows_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex as StdMutex, mpsc};
+        use std::time::Duration;
+
+        let dir = unique_test_dir("rgx-mcp-singleflight-concurrent-error");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir tmp");
+        let model = dir.join("synth6.def");
+        std::fs::copy(fixture("synth6-3d.def"), &model).expect("copy def");
+        let spec = model.to_string_lossy().into_owned();
+
+        let cache = Arc::new(Mutex::new(ModelCache::default()));
+        let waiters = 6usize;
+        let barrier = Arc::new(Barrier::new(waiters + 1));
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+
+        let leader_cache = Arc::clone(&cache);
+        let leader_barrier = Arc::clone(&barrier);
+        let leader_gate = Arc::clone(&gate);
+        let leader_builds = Arc::clone(&builds);
+        let leader_spec = spec.clone();
+        let leader = std::thread::spawn(move || {
+            leader_barrier.wait();
+            cached_model_in(&leader_cache, &leader_spec, |_| {
+                leader_builds.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*leader_gate;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                Err("io fail".to_string())
+            })
+        });
+
+        let mut waiter_handles = Vec::new();
+        for _ in 0..waiters {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let gate = Arc::clone(&gate);
+            let spec = spec.clone();
+            let tx = tx.clone();
+            waiter_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let (lock, cv) = &*gate;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !state.0 {
+                    state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(state);
+                let result = cached_model_in(&cache, &spec, |_| {
+                    panic!("等待者不得重新进入 build");
+                });
+                let _ = tx.send(result);
+            }));
+        }
+        drop(tx);
+
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.0 {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(state);
+        std::thread::sleep(Duration::from_millis(150));
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.1 = true;
+            cv.notify_all();
+        }
+
+        let mut results = Vec::with_capacity(waiters);
+        for i in 0..waiters {
+            let result = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| {
+                panic!("等待者 {i} 在 2s 内未被唤醒（leader 返回 Err 后 singleflight 死锁）")
+            });
+            results.push(result);
+        }
+        let leader_result = leader.join().expect("leader 线程不应 panic");
+        for h in waiter_handles {
+            h.join().expect("等待者线程不应 panic");
+        }
+
+        assert_eq!(
+            leader_result.as_ref().err().expect("leader 应返回 Err"),
+            "io fail"
+        );
+        for (i, r) in results.iter().enumerate() {
+            let err = r.as_ref().err().expect("等待者必须收到 leader 的 Err");
+            assert_eq!(err, "io fail", "waiter {i} 必须收到同一错误");
+        }
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "只应有一次 leader 构建尝试"
+        );
+        {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.in_flight.is_empty(), "失败后 in_flight 必须归零");
+            assert_eq!(cache.builds, 0, "失败不得计入成功构建");
+            assert!(cache.entries.is_empty(), "失败不得污染缓存");
+        }
+
+        rgx_kin::fk::reset_prepared_model_test_counters();
+        let retry = cached_model_in(&cache, &spec, crate::kin_resolve_model);
+        let entry = retry.expect("并发失败后同 key 重试应成功");
+        assert_eq!(entry.model().name, "SYNTH 6AX");
+        assert_eq!(
+            rgx_kin::fk::prepared_model_test_counters().0,
+            1,
+            "重试构建只应构造 1 次 PreparedModel"
+        );
+        {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.builds, 1);
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.in_flight.is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
