@@ -214,6 +214,115 @@ f 2 3 4
 }
 
 #[test]
+fn huge_collinear_coordinates_are_detected_as_degenerate() {
+    // 1e200 共线点：原始叉积会算出 Inf - Inf = NaN，旧的 `c == 0.0` 判据漏判。
+    let obj = "\
+v 0 0 0
+v 1e200 1e200 0
+v 2e200 2e200 0
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+f 4 5 6
+";
+    let err = import_obj(obj, &ImportOptions::default())
+        .expect_err("1e200 collinear triangle must be rejected when drop_degenerate=false");
+    assert!(matches!(err, ImportError::Mesh(_)), "unexpected {err:?}");
+
+    let opts = ImportOptions {
+        drop_degenerate: true,
+        ..ImportOptions::default()
+    };
+    let r = import_obj(obj, &opts)
+        .expect("1e200 collinear triangle must be dropped when drop_degenerate=true");
+    assert_eq!(r.dropped_degenerate, 1);
+    assert_eq!(r.source_triangles, 2);
+    assert_eq!(
+        r.mesh.triangle_count(),
+        1,
+        "only the valid triangle survives"
+    );
+    assert_eq!(
+        r.mesh.triangle_vertices(0),
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    );
+}
+
+#[test]
+fn negative_zero_coordinates_are_accepted_as_finite() {
+    let obj = "\
+v -0 -0 -0
+v 1 -0 -0
+v -0 1 -0
+f 1 2 3
+";
+    let r = import_obj(obj, &ImportOptions::default()).expect("-0 coordinates are finite");
+    assert_eq!(r.mesh.triangle_count(), 1);
+    assert_eq!(
+        r.mesh.triangle_vertices(0),
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    );
+}
+
+#[test]
+fn weld_quantization_handles_i64_min_boundary_without_saturating() {
+    let obj = "\
+v -9223372036854775808 0 0
+v 0 1 0
+v 0 0 1
+v 1 0 0
+f 1 2 3
+f 1 4 2
+";
+    let opts = ImportOptions {
+        weld_tolerance: Some(1.0),
+        ..ImportOptions::default()
+    };
+    let r = import_obj(obj, &opts).expect("i64::MIN quantized boundary must not fail");
+    assert_eq!(r.mesh.triangle_count(), 2);
+    assert_eq!(
+        r.mesh.vertices().len(),
+        4,
+        "shared i64::MIN vertex welds; other vertices stay distinct"
+    );
+    assert_eq!(
+        r.mesh.vertices()[0],
+        [-9_223_372_036_854_775_808.0, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn polygon_face_with_out_of_range_fourth_vertex_is_rejected() {
+    let obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3 4
+";
+    let err = import_obj(obj, &ImportOptions::default())
+        .expect_err("fourth polygon vertex out of range must fail");
+    match err {
+        ImportError::BadFace { line, reason } => {
+            assert_eq!(line, 4);
+            assert!(reason.contains('4'), "{reason}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn binary_stl_with_solid_header_is_still_parsed_as_binary() {
+    let mut bytes = binary_stl(&tetra());
+    bytes[..6].copy_from_slice(b"solid ");
+    let r = import_stl(&bytes, &ImportOptions::default())
+        .expect("binary STL with 'solid' header must parse by exact length");
+    assert_eq!(r.mesh.triangle_count(), 4);
+    assert_eq!(r.source_triangles, 4);
+    assert_eq!(r.mesh.vertices().len(), 12);
+}
+
+#[test]
 fn huge_finite_coordinates_do_not_saturate_and_collapse_during_weld() {
     let obj = "\
 v 1e300 0 0
