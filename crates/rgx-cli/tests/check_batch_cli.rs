@@ -301,6 +301,7 @@ fn batch_multi_file_args_and_usage_errors() {
     assert_eq!(code, Some(2), "非法 --jobs 必须退出 2：{err}");
 }
 
+#[cfg(target_os = "linux")] // 仅被 /proc 线程数单线程测试使用（该测试本身 linux-only）
 fn multi_point_moves(move_count: usize) -> String {
     let mut moves = Vec::new();
     let mut prev = [0.0f64; 6];
