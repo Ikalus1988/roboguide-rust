@@ -72,7 +72,7 @@ impl Traj {
         let mut notes: Vec<String> = Vec::new();
         let mut skipped_lines = 0usize;
         let mut base = 0.0f64;
-        let mut cur_move = usize::MAX;
+        let mut cur_move: Option<usize> = None;
         let mut group_end = 0.0f64;
         let mut moves_seen: Vec<usize> = Vec::new();
         for line in text.lines() {
@@ -86,20 +86,31 @@ impl Traj {
             }
             let v: serde_json::Value =
                 serde_json::from_str(line).map_err(|e| format!("JSONL 行解析失败：{e}\n{line}"))?;
-            let move_index = v.get("move").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            let is_new_move = move_index != cur_move;
-            if is_new_move && cur_move != usize::MAX {
+            let move_raw = v.get("move").and_then(|x| x.as_u64()).unwrap_or(0);
+            let move_index = usize::try_from(move_raw)
+                .map_err(|_| format!("move 下标 {move_raw} 超出 usize 范围\n{line}"))?;
+            let is_new_move = cur_move != Some(move_index);
+            if is_new_move && cur_move.is_some() {
                 base = group_end; // 上一段结束时刻 = 下一段的起点
             }
             if is_new_move {
-                cur_move = move_index;
+                cur_move = Some(move_index);
                 group_end = 0.0;
                 moves_seen.push(move_index);
             }
             let t_s = v.get("t_s").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if !t_s.is_finite() || t_s < 0.0 {
+                return Err(format!(
+                    "JSONL 行 t_s={t_s} 非法（必须是有限的非负数）\n{line}"
+                ));
+            }
             group_end = group_end.max(t_s);
             let s = v.get("s").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            ensure_finite_values("s", &[s], line)?;
             let joints = v.get("joints").and_then(parse_joint_array);
+            if let Some(j) = joints {
+                ensure_finite_values("joints", &j, line)?;
+            }
             let (tcp, tcp_wpr) = match v.get("tcp").and_then(|t| t.as_object()) {
                 Some(t) => {
                     let g = |k: &str| t.get(k).and_then(|x| x.as_f64());
@@ -108,15 +119,26 @@ impl Traj {
                         g("p").unwrap_or(0.0),
                         g("r").unwrap_or(0.0),
                     ];
+                    ensure_finite_values("tcp 姿态", &wpr, line)?;
                     match (g("x"), g("y"), g("z")) {
-                        (Some(x), Some(y), Some(z)) => (Some([x, y, z]), Some(wpr)),
+                        (Some(x), Some(y), Some(z)) => {
+                            let xyz = [x, y, z];
+                            ensure_finite_values("tcp 位置", &xyz, line)?;
+                            (Some(xyz), Some(wpr))
+                        }
                         _ => (None, None),
                     }
                 }
                 None => (None, None),
             };
+            let global_t = base + t_s;
+            if !global_t.is_finite() {
+                return Err(format!(
+                    "JSONL 行全局时间 {base} + {t_s} 溢出为非有限值\n{line}"
+                ));
+            }
             points.push(TrajPoint {
-                t_s: base + t_s,
+                t_s: global_t,
                 s,
                 move_index,
                 joints,
@@ -840,6 +862,14 @@ pub fn rgx_available(explicit: Option<&Path>) -> bool {
     false
 }
 
+fn ensure_finite_values(label: &str, values: &[f64], line: &str) -> Result<(), String> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(format!("JSONL 行 {label} 含非有限值 {values:?}\n{line}"))
+    }
+}
+
 fn parse_joint_array(v: &serde_json::Value) -> Option<[f64; 6]> {
     let arr = v.as_array()?;
     if arr.len() != 6 {
@@ -962,6 +992,69 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("PR 位置寄存器"), "{err}");
+    }
+
+    #[test]
+    fn rejects_negative_and_overflowing_time() {
+        let neg = r#"{"move":0,"t_s":-1.0,"s":0.0,"joints":null,"tcp":null}"#;
+        let err = Traj::from_jsonl_str(neg, "neg")
+            .err()
+            .expect("负 t_s 必须拒绝");
+        assert!(err.contains("t_s"), "{err}");
+
+        let overflow = concat!(
+            r#"{"move":0,"t_s":1e308,"s":0.0,"joints":null,"tcp":null}"#,
+            "\n",
+            r#"{"move":1,"t_s":1e308,"s":0.0,"joints":null,"tcp":null}"#,
+            "\n"
+        );
+        let err = Traj::from_jsonl_str(overflow, "overflow")
+            .err()
+            .expect("累加溢出 Inf 必须拒绝");
+        assert!(err.contains("溢出") || err.contains("t_s"), "{err}");
+
+        // JSON 字面量本身拒绝 NaN/Inf（serde_json 报 range error），非有限分量这里
+        // 直接验证防线函数，确保绕过解析器时也不会写进轨迹。
+        let err = ensure_finite_values("s", &[f64::NAN], "x").expect_err("NaN s 必须拒绝");
+        assert!(err.contains("非有限"), "{err}");
+        let err = ensure_finite_values("joints", &[0.0, 0.0, 0.0, 0.0, 0.0, f64::INFINITY], "x")
+            .expect_err("Inf joints 必须拒绝");
+        assert!(err.contains("非有限"), "{err}");
+        let err = ensure_finite_values("tcp 位置", &[f64::NEG_INFINITY, 0.0, 0.0], "x")
+            .expect_err("Inf tcp 必须拒绝");
+        assert!(err.contains("非有限"), "{err}");
+        for bad in [
+            r#"{"move":0,"t_s":0.0,"s":1e400,"joints":null,"tcp":null}"#,
+            r#"{"move":0,"t_s":0.0,"s":0.0,"joints":[0,0,0,0,0,1e400],"tcp":null}"#,
+            r#"{"move":0,"t_s":0.0,"s":0.0,"joints":null,"tcp":{"x":1e400,"y":0,"z":0,"w":0,"p":0,"r":0}}"#,
+        ] {
+            assert!(Traj::from_jsonl_str(bad, "bad").is_err());
+        }
+    }
+
+    #[test]
+    fn max_u64_move_index_does_not_collide_with_any_sentinel() {
+        let text = concat!(
+            r#"{"move":18446744073709551615,"t_s":1.0,"s":0.0,"joints":[0,0,0,0,0,0],"tcp":null}"#,
+            "\n",
+            r#"{"move":18446744073709551615,"t_s":2.0,"s":0.0,"joints":[0,0,0,0,0,0],"tcp":null}"#,
+            "\n",
+            r#"{"move":0,"t_s":0.5,"s":0.0,"joints":[0,0,0,0,0,0],"tcp":null}"#,
+            "\n"
+        );
+        let t = Traj::from_jsonl_str(text, "max_move").expect("合法 u64::MAX move 必须能分组");
+        if usize::BITS >= 64 {
+            assert_eq!(t.move_count, 2);
+            assert_eq!(t.points[0].move_index, usize::MAX);
+            assert_eq!(t.points[1].move_index, usize::MAX);
+            assert_eq!(t.points[0].t_s, 1.0);
+            assert_eq!(t.points[1].t_s, 2.0);
+            assert_eq!(t.points[2].t_s, 2.5);
+            assert_eq!(t.duration_s, 2.5);
+        } else {
+            // 32 位 usize 下 u64::MAX 无法表示：必须显式报错而不是撞哨兵。
+            assert!(t.move_count >= 1);
+        }
     }
 
     fn program_synth_ls(motion: &str, positions: &str) -> String {
