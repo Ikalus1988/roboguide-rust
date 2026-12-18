@@ -1,0 +1,80 @@
+PROGRAM %%PROG%%
+%NOLOCKGROUP
+%NOABORT=ERROR+COMMAND
+%NOPAUSE=ERROR+COMMAND+TPENABLE
+--
+-- C2 reachability probe template (CHECK_EPOS, turn_grid_72).
+--
+-- Template only: scripts/c2_probe_any_config.py (--config-mode turn_grid_72)
+-- expands the placeholders from a dataset. C2CHK.kl (standard_8) is kept
+-- unchanged for compatibility.
+--
+-- Contract (docs/c2-reach-protocol.md section 2.2):
+--   * uframe / utool are identity (x/y/z/w/p/r = 0);
+--   * each point tries 72 configs = 8 standard bases {N,F} x {U,D} x {T,B}
+--     x turns (0, t5, t6) with t5, t6 in {-1, 0, 1}, built on-controller
+--     from config strings via CNV_STR_CONF + POS(..., cfg);
+--   * CHECK_EPOS(ep, uf, ut, status, 1); status == 0 means reachable;
+--   * any config returning 0 => REACHABLE; per-config statuses are logged;
+--   * Output format (KAREL WRITE has no newline; parser scans tokens):
+--       begin <prog> mode= turn_grid_72 base= <int> points= <n>
+--       cfg <j> cnv= <status> config_data= <int>
+--       p <i> c <j> s <status>       (i=point, j=config index 1..72)
+--       end <prog>
+--
+-- Run chain (verified in docs/rg-check-probe-plan.md P1-B):
+--   ktrans.exe compile -> FTP STOR MD:<prog>.PC -> TP CALL -> KCL RUN <tp>
+--   -> RETR FR:<prog>.TXT; before RUN set $KAREL_ENB=1 / $RMT_MASTER=1,
+--   restore $RMT_MASTER=2 afterwards.
+VAR
+  ep : XYZWPR
+  uf : XYZWPR
+  ut : XYZWPR
+  st : INTEGER
+  i : INTEGER
+  j : INTEGER
+  base : INTEGER
+  cst : INTEGER
+  cfg : ARRAY[72] OF CONFIG
+  cfgstr : ARRAY[72] OF STRING[32]
+  px : ARRAY[%%N%%] OF REAL
+  py : ARRAY[%%N%%] OF REAL
+  pz : ARRAY[%%N%%] OF REAL
+  pw : ARRAY[%%N%%] OF REAL
+  pp : ARRAY[%%N%%] OF REAL
+  pr : ARRAY[%%N%%] OF REAL
+  ff : FILE
+BEGIN
+  uf.x = 0.0
+  uf.y = 0.0
+  uf.z = 0.0
+  uf.w = 0.0
+  uf.p = 0.0
+  uf.r = 0.0
+  ut.x = 0.0
+  ut.y = 0.0
+  ut.z = 0.0
+  ut.w = 0.0
+  ut.p = 0.0
+  ut.r = 0.0
+  ep = CURPOS(0, 1)
+  base = ep.config_data
+%%CFG_STR_ASSIGN%%
+%%ARRAYS%%
+  OPEN FILE ff ('AP', 'FR:%%PROG%%.TXT')
+  WRITE ff ('begin %%PROG%% mode= turn_grid_72 base=', base, ' points=', %%N%%)
+  FOR j = 1 TO 72 DO
+    CNV_STR_CONF(cfgstr[j], cfg[j], cst)
+    ep = POS(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, cfg[j])
+    WRITE ff ('cfg', j, ' cnv=', cst, ' config_data=', ep.config_data)
+  ENDFOR
+  FOR i = 1 TO %%N%% DO
+    FOR j = 1 TO 72 DO
+      ep = POS(px[i], py[i], pz[i], pw[i], pp[i], pr[i], cfg[j])
+      CHECK_EPOS(ep, uf, ut, st, 1)
+      WRITE ff ('p', i, ' c', j, ' s', st)
+    ENDFOR
+  ENDFOR
+  WRITE ff ('end %%PROG%%')
+  CLOSE FILE ff
+END %%PROG%%

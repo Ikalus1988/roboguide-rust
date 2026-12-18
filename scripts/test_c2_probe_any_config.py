@@ -106,5 +106,72 @@ class TestGeneratedKarel(unittest.TestCase):
                                  "--out", str(d / "out")]), 2)
 
 
+class TestTurnGrid72(unittest.TestCase):
+    def test_72_configs_are_8_bases_x_turn5_turn6(self):
+        labels = G.TURN_GRID_72_CONFIGS
+        self.assertEqual(len(labels), 72)
+        self.assertEqual(len(set(labels)), 72)
+        self.assertEqual(len(G.STANDARD_CONFIGS), 8)
+        # turn1 is always 0; t5/t6 cover {-1,0,1} for every base.
+        self.assertTrue(all(lbl.split(", ")[1] == "0" for lbl in labels))
+        pairs = {(lbl.split(", ")[2], lbl.split(", ")[3]) for lbl in labels}
+        self.assertEqual(pairs, {("-1", "-1"), ("-1", "0"), ("-1", "1"),
+                                 ("0", "-1"), ("0", "0"), ("0", "1"),
+                                 ("1", "-1"), ("1", "0"), ("1", "1")})
+        self.assertIn("N U T, 0, 0, 0", labels)
+        self.assertIn("F D B, 0, 1, -1", labels)
+        # first 9 are NUT over all turn pairs, in C2ST553 order.
+        self.assertEqual(labels[:3], ("N U T, 0, -1, -1",
+                                      "N U T, 0, -1, 0",
+                                      "N U T, 0, -1, 1"))
+
+    def test_karel_turn_template_uses_72_loops_and_untouched_standard(self):
+        kl = G.render_karel(dataset(2)["points"], "C2T72B01", "turn_grid_72")
+        self.assertIn("mode= turn_grid_72", kl)
+        self.assertIn("cfg : ARRAY[72] OF CONFIG", kl)
+        self.assertIn("cfgstr : ARRAY[72] OF STRING[32]", kl)
+        self.assertIn("FOR j = 1 TO 72 DO", kl)
+        self.assertEqual(kl.count("cfgstr[") - 1, 72)  # exclude CNV_STR_CONF arg
+        for j, label in enumerate(G.TURN_GRID_72_CONFIGS, 1):
+            self.assertIn(f"cfgstr[{j}] = '{label}'", kl)
+        # Existing standard template stays on 8 configs.
+        std = G.render_karel(dataset(2)["points"], "C2STD01", "standard_8")
+        self.assertIn("mode= any_standard_config", std)
+        self.assertIn("FOR j = 1 TO 8 DO", std)
+        self.assertNotIn("C2CHK_TURN", G.TEMPLATE_PATH.read_text(encoding="utf-8"))
+
+    def test_turn_batches_manifest_and_points_metadata(self):
+        out = Path(tempfile.mkdtemp())
+        ds = dataset(30)
+        batches = G.write_batches(ds, out, 25, "C2T72B", "C2T72T",
+                                  config_mode="turn_grid_72")
+        self.assertEqual([(b["no"], b["first_idx"], b["last_idx"], b["check_epos_count"])
+                          for b in batches], [(1, 1, 25, 1800), (2, 26, 30, 360)])
+        manifest = json.loads((out / "batches.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["mode"], "turn_grid_72")
+        self.assertEqual(manifest["config_mode"], "turn_grid_72")
+        self.assertEqual(manifest["config_count"], 72)
+        self.assertEqual(manifest["config_labels"], list(G.TURN_GRID_72_CONFIGS))
+        self.assertEqual(manifest["total_points"], 30)
+        pdoc = json.loads((out / "c2_points.json").read_text(encoding="utf-8"))
+        self.assertEqual(pdoc["rg_config_mode"], "turn_grid_72")
+        self.assertEqual(pdoc["rg_config_count"], 72)
+
+    def test_cli_turn_grid_72(self):
+        d = Path(tempfile.mkdtemp())
+        ds = d / "ds.json"
+        ds.write_text(json.dumps(dataset(2)), encoding="utf-8")
+        rc = G.main(["--dataset", str(ds), "--out", str(d / "out"),
+                     "--prefix", "C2T72B", "--tp-prefix", "C2T72T",
+                     "--config-mode", "turn_grid_72"])
+        self.assertEqual(rc, 0)
+        kl = (d / "out" / "kl" / "C2T72B01.kl").read_text(encoding="utf-8")
+        self.assertIn("mode= turn_grid_72", kl)
+        with self.assertRaises(SystemExit) as ctx:
+            G.main(["--dataset", str(ds), "--out", str(d / "out"),
+                    "--config-mode", "bogus"])
+        self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
