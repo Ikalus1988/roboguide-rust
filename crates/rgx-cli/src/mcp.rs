@@ -33,9 +33,11 @@ const CALIBRATION_NOTE: &str = crate::check::CALIBRATION_NOTE;
 const MODEL_CACHE_CAPACITY: usize = 8;
 
 /// MCP 入口的数值防御上限（只限制非法/爆炸输入，不改合法调用的契约）。
-const MAX_MCP_SEEDS: usize = 256;
-const MIN_MCP_DT_MS: f64 = 0.5;
-const MAX_MCP_SAMPLES: usize = 100_000;
+pub(crate) const MAX_MCP_SEEDS: usize = 256;
+pub(crate) const MIN_MCP_DT_MS: f64 = 0.5;
+pub(crate) const MAX_MCP_SAMPLES: usize = 100_000;
+/// stdio 单行请求上限：超过即安全丢弃该行残余并回 -32600，绝不无限读整行。
+pub(crate) const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 缓存条目：模型 + 预编译链（`PreparedModel` 借用 `Box<RobotModel>` 的稳定堆地址）。
 ///
@@ -317,7 +319,7 @@ fn tool_specs() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "model": {"type": "string"},
                 "pose": {"type": "object", "description": "x/y/z/w/p/r，缺省 w/p/r 视为 0"},
-                "max_seeds": {"type": "integer", "minimum": 1, "default": 8},
+                "max_seeds": {"type": "integer", "minimum": 1, "maximum": 256, "default": 8},
                 "seed": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
                          "description": "可选：只从这一颗种子解（便于复现）"},
                 "config": {"type": "string", "description": "可选：想要的构型串，如 'N U T, 0, 0, 0'；给了就按解支筛解并报出被滤掉的解"},
@@ -336,7 +338,7 @@ fn tool_specs() -> Value {
             "description": "把 .ls 程序或指令 JSON 采样成轨迹摘要（段数/采样数/时长/TCP 包围盒）；不写文件。",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string"},
-                "dt_ms": {"type": "number", "default": 50},
+                "dt_ms": {"type": "number", "default": 50, "minimum": 0.5},
                 "model": {"type": "string", "description": "J 运动要 FK 时给机型"},
                 "cnt": {"type": "string", "enum": ["reject", "stop"], "default": "reject"},
                 "assume_seconds": {"type": "number", "description": "% 速度的替代：每段固定时长"}
@@ -348,7 +350,7 @@ fn tool_specs() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": ".ls 或指令 JSON"},
                 "obstacle": {"type": "string", "description": "障碍物网格 JSON（vertices+triangles 或 triangle_soup）"},
-                "dt_ms": {"type": "number", "default": 50},
+                "dt_ms": {"type": "number", "default": 50, "minimum": 0.5},
                 "model": {"type": "string"},
                 "tcp_radius_mm": {"type": "number", "default": 20},
                 "gap_mm": {"type": "number", "default": 0}
@@ -460,11 +462,45 @@ fn arg_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
     }
 }
 
-fn require_finite(key: &str, value: f64) -> Result<f64, String> {
+pub(crate) fn require_finite(key: &str, value: f64) -> Result<f64, String> {
     if value.is_finite() {
         Ok(value)
     } else {
         Err(format!("'{key}' must be a finite number"))
+    }
+}
+
+/// 严格读取有限浮点参数：缺省/null 用默认值；非数字或非有限一律报错。
+pub(crate) fn finite_f64_arg(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    require_finite(key, arg_f64(args, key, default)?)
+}
+
+/// 正有限浮点参数（用于半径等必须 > 0 的字段）。
+pub(crate) fn positive_f64_arg(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    let v = finite_f64_arg(args, key, default)?;
+    if v <= 0.0 {
+        return Err(format!("'{key}' must be > 0"));
+    }
+    Ok(v)
+}
+
+/// 非负有限浮点参数（用于 gap 等必须 >= 0 的字段）。
+pub(crate) fn non_negative_f64_arg(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    let v = finite_f64_arg(args, key, default)?;
+    if v < 0.0 {
+        return Err(format!("'{key}' must be >= 0"));
+    }
+    Ok(v)
+}
+
+/// 可选正有限浮点参数（null/缺省 = None；给了就必须是正有限数）。
+pub(crate) fn optional_positive_f64_arg(args: &Value, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => {
+            let v = positive_f64_arg(args, key, 0.0)?;
+            Ok(Some(v))
+        }
     }
 }
 
@@ -485,7 +521,7 @@ fn parse_max_seeds(args: &Value) -> Result<Option<usize>, String> {
 }
 
 /// 采样参数边界校验：dt_ms 不能过小（防 OOM），assume_seconds 必须正且有限。
-fn sample_params(args: &Value) -> Result<(f64, Option<f64>), String> {
+pub(crate) fn sample_params(args: &Value) -> Result<(f64, Option<f64>), String> {
     let dt_ms = require_finite("dt_ms", arg_f64(args, "dt_ms", 50.0)?)?;
     if dt_ms <= 0.0 {
         return Err("dt_ms must be a positive number".into());
@@ -560,16 +596,18 @@ fn tool_list_models(args: &Value) -> Result<Value, String> {
 
 fn tool_fk(args: &Value) -> Result<Value, String> {
     let model_spec = arg_str(args, "model")?;
-    let joints: Vec<f64> = args
+    let arr = args
         .get("joints")
         .and_then(|v| v.as_array())
-        .ok_or("missing 'joints' (array of 6 numbers)")?
-        .iter()
-        .map(|v| {
-            let x = v.as_f64().ok_or("joint value must be a number")?;
-            require_finite("joints", x)
-        })
-        .collect::<Result<_, _>>()?;
+        .ok_or("missing 'joints' (array of 6 numbers)")?;
+    if arr.len() != 6 {
+        return Err(format!("joints needs 6 values, got {}", arr.len()));
+    }
+    let mut joints: Vec<f64> = Vec::with_capacity(6);
+    for v in arr {
+        let x = v.as_f64().ok_or("joint value must be a number")?;
+        joints.push(require_finite("joints", x)?);
+    }
     let entry = cached_model(&model_spec)?;
     let model = entry.model();
     let chain = rgx_kin::fk::forward(model, &joints).map_err(|e| e.to_string())?;
@@ -670,17 +708,18 @@ fn tool_ik(args: &Value) -> Result<Value, String> {
         }));
     }
     if let Some(seed) = args.get("seed") {
-        let v: Vec<f64> = seed
+        let arr = seed
             .as_array()
-            .ok_or("seed must be an array of 6 numbers")?
-            .iter()
-            .map(|x| {
-                let x = x.as_f64().ok_or("seed value must be a number")?;
-                require_finite("seed", x)
-            })
-            .collect::<Result<_, _>>()?;
-        if v.len() != 6 {
-            return Err(format!("seed needs 6 values, got {}", v.len()));
+            .ok_or("seed must be an array of 6 numbers")?;
+        if arr.len() != 6 {
+            return Err(format!("seed needs 6 values, got {}", arr.len()));
+        }
+        let mut v: Vec<f64> = Vec::with_capacity(6);
+        for x in arr {
+            let Some(x) = x.as_f64() else {
+                return Err("seed value must be a number".into());
+            };
+            v.push(require_finite("seed", x)?);
         }
         let seed = [v[0], v[1], v[2], v[3], v[4], v[5]];
         return match rgx_kin::ik::solve_from_with_prepared(model, prepared, &target, &seed, &opts) {
@@ -771,37 +810,11 @@ struct SampleRun {
     points: Vec<[f64; 3]>,
 }
 
-/// 采样整段程序。
-fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, String> {
-    let path = arg_str(args, "path")?;
-    let (dt_ms, assume) = sample_params(args)?;
-    // 模型先解析：跨形态转换（J 到 XYZWPR / L 到关节表示）要用它做 FK/IK。
-    // 走进程内缓存（与 validate_chunk/check_program 同一份条目），不重复解析 def/重建预编译链。
-    let model_entry = match args.get("model").and_then(|v| v.as_str()) {
-        Some(m) => Some(cached_model(m)?),
-        None => None,
-    };
-    let model = model_entry.as_ref().map(|e| e.model());
-    let prepared = model_entry.as_ref().map(|e| e.prepared());
-    let (moves, notes, unresolved) = crate::load_moves_full_with_prepared(
-        std::path::Path::new(&path),
-        assume,
-        model,
-        None,
-        None,
-        prepared,
-    )?;
-    let cnt = match args.get("cnt").and_then(|v| v.as_str()).unwrap_or("reject") {
-        "stop" => rgx_kin::traj::CntPolicy::StopAtTarget,
-        "reject" => rgx_kin::traj::CntPolicy::Reject,
-        other => return Err(format!("cnt must be 'reject' or 'stop', got '{other}'")),
-    };
-
-    let mut rows = Vec::new();
-    let mut duration = 0.0;
-    let mut bbox_min = [f64::INFINITY; 3];
-    let mut bbox_max = [f64::NEG_INFINITY; 3];
-    let mut points = Vec::new();
+/// 采样前的总样本数 pre-pass：任何采样/分配之前先算完全部运动段的样本量。
+pub(crate) fn validate_sample_budget(
+    moves: &[rgx_kin::traj::Move],
+    dt_ms: f64,
+) -> Result<(), String> {
     let dt_s = dt_ms / 1000.0;
     let mut total_samples = 0usize;
     for (idx, mv) in moves.iter().enumerate() {
@@ -822,6 +835,72 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
                 "sample_program would produce too many samples ({total_samples}, limit {MAX_MCP_SAMPLES}); increase dt_ms"
             ));
         }
+    }
+    Ok(())
+}
+
+/// 已校验并完成 pre-pass 的采样计划（尚未调用 `sample_with`，尚未建任何 BVH）。
+struct SamplePlan {
+    moves: Vec<rgx_kin::traj::Move>,
+    notes: Vec<String>,
+    unresolved: Vec<crate::Unresolved>,
+    model_entry: Option<Arc<ModelEntry>>,
+    dt_s: f64,
+    cnt: rgx_kin::traj::CntPolicy,
+}
+
+fn prepare_sample(args: &Value) -> Result<SamplePlan, String> {
+    let path = arg_str(args, "path")?;
+    let (dt_ms, assume) = sample_params(args)?;
+    // 模型先解析：跨形态转换（J 到 XYZWPR / L 到关节表示）要用它做 FK/IK。
+    // 走进程内缓存（与 validate_chunk/check_program 同一份条目），不重复解析 def/重建预编译链。
+    let model_entry = match args.get("model").and_then(|v| v.as_str()) {
+        Some(m) => Some(cached_model(m)?),
+        None => None,
+    };
+    let model = model_entry.as_ref().map(|e| e.model());
+    let prepared = model_entry.as_ref().map(|e| e.prepared());
+    let (moves, notes, unresolved) = crate::load_moves_full_with_prepared(
+        Path::new(&path),
+        assume,
+        model,
+        None,
+        None,
+        prepared,
+    )?;
+    let cnt = match args.get("cnt").and_then(|v| v.as_str()).unwrap_or("reject") {
+        "stop" => rgx_kin::traj::CntPolicy::StopAtTarget,
+        "reject" => rgx_kin::traj::CntPolicy::Reject,
+        other => return Err(format!("cnt must be 'reject' or 'stop', got '{other}'")),
+    };
+    validate_sample_budget(&moves, dt_ms)?;
+    Ok(SamplePlan {
+        moves,
+        notes,
+        unresolved,
+        model_entry,
+        dt_s: dt_ms / 1000.0,
+        cnt,
+    })
+}
+
+fn finish_sample(plan: SamplePlan, need_collision: bool) -> Result<SampleRun, String> {
+    let SamplePlan {
+        moves,
+        notes,
+        unresolved,
+        model_entry,
+        dt_s,
+        cnt,
+    } = plan;
+    let model = model_entry.as_ref().map(|e| e.model());
+    let mut rows = Vec::new();
+    let mut duration = 0.0;
+    let mut bbox_min = [f64::INFINITY; 3];
+    let mut bbox_max = [f64::NEG_INFINITY; 3];
+    let mut points = Vec::new();
+    for (idx, mv) in moves.iter().enumerate() {
+        let move_duration = mv.duration_s().map_err(|e| format!("move {idx}: {e}"))?;
         let samples = mv
             .sample_with(model, dt_s, cnt)
             .map_err(|e| format!("move {idx}: {e}"))?;
@@ -856,6 +935,12 @@ fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, Strin
     })
 }
 
+/// 采样整段程序。
+fn sample_program(args: &Value, need_collision: bool) -> Result<SampleRun, String> {
+    let plan = prepare_sample(args)?;
+    finish_sample(plan, need_collision)
+}
+
 fn tool_sample_program(args: &Value) -> Result<Value, String> {
     let run = sample_program(args, false)?;
     Ok(json!({
@@ -876,19 +961,13 @@ fn tool_sample_program(args: &Value) -> Result<Value, String> {
 
 fn tool_check_collision(args: &Value) -> Result<Value, String> {
     let obstacle_path = arg_str(args, "obstacle")?;
-    let radius = require_finite("tcp_radius_mm", arg_f64(args, "tcp_radius_mm", 20.0)?)?;
-    if radius <= 0.0 {
-        return Err("tcp_radius_mm must be > 0".into());
-    }
-    let gap = require_finite("gap_mm", arg_f64(args, "gap_mm", 0.0)?)?;
-    if gap < 0.0 {
-        return Err("gap_mm must be >= 0".into());
-    }
-    // 先校验采样参数，避免非法 dt_ms/assume_seconds 在读完大障碍物后才被拒。
-    let _ = sample_params(args)?;
-    let (obs, obs_bvh) = crate::load_obstacle(std::path::Path::new(&obstacle_path))?;
+    let radius = positive_f64_arg(args, "tcp_radius_mm", 20.0)?;
+    let gap = non_negative_f64_arg(args, "gap_mm", 0.0)?;
+    // 先把参数/程序/采样预算全部校验并做完 pre-pass，再碰障碍物网格建 BVH。
+    let plan = prepare_sample(args)?;
+    let (obs, obs_bvh) = crate::load_obstacle(Path::new(&obstacle_path))?;
     let (mk, mk_bvh) = crate::tcp_marker(radius)?;
-    let run = sample_program(args, true)?;
+    let run = finish_sample(plan, true)?;
 
     let mut violations = Vec::new();
     for (row, p) in run.rows.iter().zip(run.points.iter()) {
@@ -1324,15 +1403,93 @@ pub fn serve() -> i32 {
     code
 }
 
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// 有界读一行：超过 `MAX_MCP_LINE_BYTES` 后丢弃该行剩余字节直到 `\n`，
+/// 绝不把整条超长行读进内存；返回时流已对齐到下一行开头。
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        let nl = available.iter().position(|&b| b == b'\n');
+        let content_len = nl.unwrap_or(available.len());
+        let consume = content_len + usize::from(nl.is_some());
+        if !too_long {
+            if buf.len().saturating_add(content_len) > MAX_MCP_LINE_BYTES {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..content_len]);
+            }
+        }
+        reader.consume(consume);
+        if nl.is_some() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+    }
+}
+
 fn serve_loop() -> i32 {
     let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        let line = match read_bounded_line(&mut reader) {
+            Ok(BoundedLine::Eof) => return 0,
+            Ok(BoundedLine::Line(bytes)) => bytes,
+            Ok(BoundedLine::TooLong) => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request line exceeds {MAX_MCP_LINE_BYTES} bytes")
+                    }
+                })
+                .to_string();
+                if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+                    return 1;
+                }
+                continue;
+            }
             Err(e) => {
                 eprintln!("stdin read error: {e}");
                 return 1;
+            }
+        };
+        let line = match String::from_utf8(line) {
+            Ok(l) => l,
+            Err(_) => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32700, "message": "parse error: invalid UTF-8"}
+                })
+                .to_string();
+                if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+                    return 1;
+                }
+                continue;
             }
         };
         if line.trim().is_empty() {
@@ -1344,7 +1501,6 @@ fn serve_loop() -> i32 {
             return 1;
         }
     }
-    0
 }
 
 #[cfg(test)]

@@ -560,6 +560,19 @@ fn same_kind(a: &PointKind, b: &PointKind) -> bool {
 
 // ---------------------------------------------------------------- MCP
 
+/// MCP 的 u32 参数：缺省/null 用默认；非无符号整数或超 u32 范围直接报错（禁止 `as u32` 截断）。
+fn mcp_u32_arg(args: &Value, key: &str, default: u32) -> Result<u32, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("'{key}' must be a non-negative integer"))?;
+            u32::try_from(n).map_err(|_| format!("'{key}' is out of range for u32 (got {n})"))
+        }
+    }
+}
+
 /// MCP 工具 `emit_ls`：与 CLI 同源（同一个 [`execute`] + [`build_request`]）。
 #[allow(dead_code)] // B3 接进 mcp.rs 的 tools/call 后就会被用到
 pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
@@ -577,12 +590,8 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         json: true,
         ..Opts::default()
     };
-    if let Some(v) = args.get("uf").and_then(|v| v.as_u64()) {
-        opts.uf = v as u32;
-    }
-    if let Some(v) = args.get("ut").and_then(|v| v.as_u64()) {
-        opts.ut = v as u32;
-    }
+    opts.uf = mcp_u32_arg(args, "uf", opts.uf)?;
+    opts.ut = mcp_u32_arg(args, "ut", opts.ut)?;
     opts.comment = args
         .get("comment")
         .and_then(|v| v.as_str())

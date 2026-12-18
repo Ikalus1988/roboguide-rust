@@ -630,6 +630,18 @@ pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
         .get("joints")
         .and_then(|v| v.as_array())
         .ok_or("missing 'joints' ([[j1..j6], ...])")?;
+    // 帧数上限与 mcp.rs 的 MAX_MCP_SAMPLES 同口径：超限在分配 Vec 之前就拒绝。
+    if frames.len() > crate::mcp::MAX_MCP_SAMPLES {
+        return Err(format!(
+            "too many frames in joints: {} (limit {})",
+            frames.len(),
+            crate::mcp::MAX_MCP_SAMPLES
+        ));
+    }
+    // 数值参数与其它 MCP 工具共用同一套严格校验：非法类型/非有限/负值不静默回落默认。
+    let max_jump_deg = crate::mcp::optional_positive_f64_arg(args, "max_jump_deg")?;
+    let gap = crate::mcp::non_negative_f64_arg(args, "gap", 0.0)?;
+    let tcp_radius = crate::mcp::positive_f64_arg(args, "tcp_radius_mm", 20.0)?;
     let mut joints: Vec<[f64; 6]> = Vec::with_capacity(frames.len());
     for (fi, f) in frames.iter().enumerate() {
         let vals = f.as_array().ok_or_else(|| format!("frame {fi} 不是数组"))?;
@@ -659,12 +671,9 @@ pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
             .get("obstacle")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        max_jump_deg: args.get("max_jump_deg").and_then(|v| v.as_f64()),
-        gap: args.get("gap").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        tcp_radius: args
-            .get("tcp_radius_mm")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(20.0),
+        max_jump_deg,
+        gap,
+        tcp_radius,
         json: true,
     };
     let report = validate(model, &joints, &opts)?;
