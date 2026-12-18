@@ -38,7 +38,46 @@ STANDARD_CONFIGS = tuple(
     for elbow in ("U", "D")
     for wrist in ("T", "B")
 )
+# 72 = 8 standard bases x turns=(0, t5, t6), t5/t6 in {-1, 0, 1}.
+# Order matches C2ST553's 216-config manifest filtered to turn1=0
+# (base outer, then t5, then t6).
+TURN_GRID_72_CONFIGS = tuple(
+    f"{arm} {elbow} {wrist}, 0, {t5}, {t6}"
+    for arm in ("N", "F")
+    for elbow in ("U", "D")
+    for wrist in ("T", "B")
+    for t5 in (-1, 0, 1)
+    for t6 in (-1, 0, 1)
+)
+CONFIG_MODES = {
+    "standard_8": {
+        "labels": STANDARD_CONFIGS,
+        "template": "C2CHK.kl",
+        "manifest_mode": "any_standard_config",
+    },
+    "turn_grid_72": {
+        "labels": TURN_GRID_72_CONFIGS,
+        "template": "C2CHK_TURN.kl",
+        "manifest_mode": "turn_grid_72",
+    },
+}
 TEMPLATE_PATH = Path(__file__).resolve().parent / "rg-probe" / "C2CHK.kl"
+
+
+def mode_spec(config_mode: str) -> dict:
+    """Return {labels, template, manifest_mode} for a supported config mode."""
+    try:
+        spec = CONFIG_MODES[config_mode]
+    except KeyError:
+        raise ValueError(
+            f"unknown config_mode {config_mode!r}; expected one of {list(CONFIG_MODES)}"
+        ) from None
+    labels = spec["labels"]
+    return {
+        "labels": labels,
+        "template": Path(__file__).resolve().parent / "rg-probe" / spec["template"],
+        "manifest_mode": spec["manifest_mode"],
+    }
 
 
 def load_dataset(path: Path) -> dict:
@@ -63,10 +102,11 @@ def load_dataset(path: Path) -> dict:
     return doc
 
 
-def render_karel(points: list[dict], prog: str) -> str:
-    tmpl = TEMPLATE_PATH.read_text(encoding="utf-8")
+def render_karel(points: list[dict], prog: str, config_mode: str = "standard_8") -> str:
+    spec = mode_spec(config_mode)
+    tmpl = spec["template"].read_text(encoding="utf-8")
     cfg_assign = "\n".join(
-        f"  cfgstr[{i}] = '{label}'" for i, label in enumerate(STANDARD_CONFIGS, 1))
+        f"  cfgstr[{i}] = '{label}'" for i, label in enumerate(spec["labels"], 1))
     arrays = []
     for key, arr in (("x", "px"), ("y", "py"), ("z", "pz"),
                      ("w", "pw"), ("p", "pp"), ("r", "pr")):
@@ -102,9 +142,13 @@ def render_tp(tp: str, karel: str) -> str:
 
 
 def write_batches(dataset: dict, out_dir: Path, batch_size: int,
-                  prefix: str, tp_prefix: str) -> list[dict]:
+                  prefix: str, tp_prefix: str,
+                  config_mode: str = "standard_8") -> list[dict]:
     if batch_size <= 0:
         raise ValueError("batch size must be positive")
+    spec = mode_spec(config_mode)
+    labels = spec["labels"]
+    mode = spec["manifest_mode"]
     pts = dataset["points"]
     (out_dir / "kl").mkdir(parents=True, exist_ok=True)
     (out_dir / "tp").mkdir(parents=True, exist_ok=True)
@@ -114,15 +158,21 @@ def write_batches(dataset: dict, out_dir: Path, batch_size: int,
         chunk = pts[b:b + batch_size]
         karel, tp = f"{prefix}{no:02d}", f"{tp_prefix}{no:02d}"
         (out_dir / "kl" / f"{karel}.kl").write_text(
-            render_karel(chunk, karel), encoding="ascii", newline="\n")
+            render_karel(chunk, karel, config_mode), encoding="ascii", newline="\n")
         (out_dir / "tp" / f"{tp}.LS").write_bytes(
             render_tp(tp, karel).replace("\n", "\r\n").encode("ascii"))
         batches.append({"no": no, "karel": karel, "tp": tp,
-                        "first_idx": b + 1, "last_idx": b + len(chunk)})
+                        "first_idx": b + 1, "last_idx": b + len(chunk),
+                        "point_ids": [p["id"] for p in chunk],
+                        "check_epos_count": len(chunk) * len(labels)})
     manifest = {
-        "mode": "any_standard_config",
+        "mode": mode,
+        "config_mode": config_mode,
         "batch_size": batch_size,
-        "config_labels": list(STANDARD_CONFIGS),
+        "config_count": len(labels),
+        "check_epos_per_point": len(labels),
+        "total_points": len(pts),
+        "config_labels": list(labels),
         "dataset_id": dataset.get("dataset_id"),
         "points_sha256": dataset.get("points_sha256"),
         "batches": batches,
@@ -133,8 +183,9 @@ def write_batches(dataset: dict, out_dir: Path, batch_size: int,
         "dataset_id": dataset.get("dataset_id"),
         "points_sha256": dataset.get("points_sha256"),
         "robot_model": dataset.get("robot_model"),
-        "rg_config_mode": "any_standard_config",
-        "rg_config_labels": list(STANDARD_CONFIGS),
+        "rg_config_mode": mode,
+        "rg_config_labels": list(labels),
+        "rg_config_count": len(labels),
         "points": [{"id": p["id"], "bucket": p.get("bucket"), "pose": p["pose"]} for p in pts],
     }
     (out_dir / "c2_points.json").write_text(
@@ -149,15 +200,21 @@ def main(argv=None) -> int:
     ap.add_argument("--batch", type=int, default=20)
     ap.add_argument("--prefix", default="C2D15B")
     ap.add_argument("--tp-prefix", default="C2D15T")
+    ap.add_argument("--config-mode", choices=list(CONFIG_MODES),
+                    default="standard_8",
+                    help="standard_8 (8 configs, C2CHK.kl) or "
+                         "turn_grid_72 (8 bases x turns=(0,t5,t6), C2CHK_TURN.kl)")
     a = ap.parse_args(argv)
     try:
         dataset = load_dataset(Path(a.dataset))
-        batches = write_batches(dataset, Path(a.out), a.batch, a.prefix, a.tp_prefix)
+        batches = write_batches(dataset, Path(a.out), a.batch, a.prefix,
+                                a.tp_prefix, a.config_mode)
     except (OSError, ValueError, json.JSONDecodeError) as e:
         print(f"INVALID: {e}", file=sys.stderr)
         return 2
-    print(f"mode=any_standard_config points={len(dataset['points'])} "
-          f"batches={len(batches)} -> {a.out}")
+    mode = mode_spec(a.config_mode)["manifest_mode"]
+    print(f"mode={mode} config_count={len(mode_spec(a.config_mode)['labels'])} "
+          f"points={len(dataset['points'])} batches={len(batches)} -> {a.out}")
     return 0
 
 
