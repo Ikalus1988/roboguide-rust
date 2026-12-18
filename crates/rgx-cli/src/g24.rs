@@ -169,31 +169,85 @@ impl Report {
     }
 }
 
-/// 把 Python 写出的 `NaN` 字面量换成 `null`（JSON 标准没有 NaN，但
+/// 把 Python 写出的非标准 JSON 字面量（裸 `NaN` / `Infinity` / `-Infinity` /
+/// `+Infinity`）换成 `null`（JSON 标准没有这些字面量，但
 /// `scripts/frw_frames_extract.py` 会写出 `NaN` ⇒ 标准 JSON 解析器读不了）。
 ///
-/// 只替换**独立 token**（前后不是字母/数字/下划线/点），免得误伤名字里的 `NaN`。
+/// - **只处理双引号字符串外**的裸 token：字符串内的 `"UF:NaN-JIG"`、说明文字等
+///   必须逐字保留（否则帧名会被静默篡改成 `UF:null-JIG`）。
+/// - 只替换**独立 token**（前后不是字母/数字/下划线/点），免得误伤名字里的片段。
+/// - 同时识别 `±Infinity`（`-Infinity` 必须整段吃掉，不能留下 `-null`）。
 fn sanitize_nan(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
     while i < bytes.len() {
-        if text[i..].starts_with("NaN") {
-            let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
-            let after = i + 3;
-            let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
-            if before_ok && after_ok {
-                out.push_str("null");
-                i = after;
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                let len = utf8_len(b);
+                out.push_str(&text[i..i + len]);
+                i += len;
+                escaped = false;
                 continue;
             }
+            match b {
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                    escaped = true;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                    in_string = false;
+                }
+                _ => {
+                    let len = utf8_len(b);
+                    out.push_str(&text[i..i + len]);
+                    i += len;
+                }
+            }
+            continue;
         }
-        // 逐字符推进（UTF-8 多字节按字节拷贝即可，NaN 是 ASCII）。
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            in_string = true;
+            continue;
+        }
+        if let Some(len) = nonfinite_literal_len(bytes, i) {
+            out.push_str("null");
+            i += len;
+            continue;
+        }
+        // 逐字符推进（UTF-8 多字节按字符长度整体拷贝）。
         let ch_len = utf8_len(bytes[i]);
         out.push_str(&text[i..i + ch_len]);
         i += ch_len;
     }
     out
+}
+
+/// 若 `bytes[i..]` 起始是一个独立的非有限字面量 token，返回其字节长度。
+fn nonfinite_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
+    const TOKENS: [&[u8]; 4] = [b"-Infinity", b"+Infinity", b"Infinity", b"NaN"];
+    let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+    if !before_ok {
+        return None;
+    }
+    for token in TOKENS {
+        if bytes[i..].starts_with(token) {
+            let after = i + token.len();
+            let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
+            if after_ok {
+                return Some(token.len());
+            }
+        }
+    }
+    None
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -255,9 +309,18 @@ pub fn load_frames(path: &Path) -> Result<FrameSet, String> {
 }
 
 /// 逐帧比较两份帧表。
-pub fn compare(a: &FrameSet, b: &FrameSet, gate_mm: f64, gate_deg: f64) -> Report {
-    let left: BTreeMap<&str, &Frame> = a.frames.iter().map(|f| (f.name.as_str(), f)).collect();
-    let right: BTreeMap<&str, &Frame> = b.frames.iter().map(|f| (f.name.as_str(), f)).collect();
+///
+/// 校验：`gate_mm`/`gate_deg` 必须是有限非负数；两份帧表里都不得有同名重复帧
+/// （重复帧必须显式报错，不能由 `BTreeMap::collect` 静默覆写掉一帧）。
+pub fn compare(a: &FrameSet, b: &FrameSet, gate_mm: f64, gate_deg: f64) -> Result<Report, String> {
+    if !gate_mm.is_finite() || gate_mm < 0.0 {
+        return Err(format!("gate_mm 必须是非负有限数（收到 {gate_mm}）"));
+    }
+    if !gate_deg.is_finite() || gate_deg < 0.0 {
+        return Err(format!("gate_deg 必须是非负有限数（收到 {gate_deg}）"));
+    }
+    let left = index_unique_frames(a)?;
+    let right = index_unique_frames(b)?;
     let mut rows: Vec<Row> = Vec::new();
     let mut worst_mm = 0.0f64;
     let mut worst_deg = 0.0f64;
@@ -277,13 +340,18 @@ pub fn compare(a: &FrameSet, b: &FrameSet, gate_mm: f64, gate_deg: f64) -> Repor
             });
             continue;
         };
-        if fa.xyzwpr.iter().chain(fb.xyzwpr.iter()).any(|v| v.is_nan()) {
+        if fa
+            .xyzwpr
+            .iter()
+            .chain(fb.xyzwpr.iter())
+            .any(|v| !v.is_finite())
+        {
             rows.push(Row {
                 name: name.to_string(),
                 status: Status::Partial,
                 d_mm: None,
                 d_deg: None,
-                detail: Some("记录含 NaN，不可比".to_string()),
+                detail: Some("记录含非有限值（NaN/Inf），不可比".to_string()),
             });
             continue;
         }
@@ -333,14 +401,36 @@ pub fn compare(a: &FrameSet, b: &FrameSet, gate_mm: f64, gate_deg: f64) -> Repor
     } else {
         Verdict::Pass
     };
-    Report {
+    Ok(Report {
         gate_mm,
         gate_deg,
         rows,
         worst_mm,
         worst_deg,
         verdict,
+    })
+}
+
+/// 建立按帧名索引的映射；同名重复帧显式报错，不静默覆写。
+fn index_unique_frames(set: &FrameSet) -> Result<BTreeMap<&str, &Frame>, String> {
+    let mut map: BTreeMap<&str, &Frame> = BTreeMap::new();
+    let mut duplicates: Vec<&str> = Vec::new();
+    for frame in &set.frames {
+        if map.insert(frame.name.as_str(), frame).is_some()
+            && !duplicates.contains(&frame.name.as_str())
+        {
+            duplicates.push(frame.name.as_str());
+        }
     }
+    if !duplicates.is_empty() {
+        duplicates.sort_unstable();
+        return Err(format!(
+            "帧表 {} 里有同名重复帧：{}（拒绝静默覆写）",
+            set.source,
+            duplicates.join("、")
+        ));
+    }
+    Ok(map)
 }
 
 /// `rgx g24 merge --layout <frames.json> --controller <mnuframe.json> --out <merged.json>`
@@ -650,7 +740,13 @@ pub fn run(args: &[&str]) -> ExitCode {
             return ExitCode::from(3);
         }
     };
-    let report = compare(&ours_set, &rg_set, gate_mm, gate_deg);
+    let report = match compare(&ours_set, &rg_set, gate_mm, gate_deg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("FAIL {e}");
+            return ExitCode::from(3);
+        }
+    };
     for row in &report.rows {
         match (row.d_mm, row.d_deg) {
             (Some(mm), Some(deg)) => println!(
@@ -710,7 +806,7 @@ mod tests {
     fn inside_gate_passes() {
         let a = set(&[("F", [0.4, 0.0, 0.0, 0.0, 0.0, 0.0])]);
         let b = set(&[("F", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]);
-        let r = compare(&a, &b, 0.5, 0.1);
+        let r = compare(&a, &b, 0.5, 0.1).expect("valid compare");
         assert_eq!(r.verdict, Verdict::Pass);
         assert!((r.worst_mm - 0.4).abs() < 1e-12);
     }
@@ -719,21 +815,27 @@ mod tests {
     fn position_over_gate_fails() {
         let a = set(&[("F", [0.6, 0.0, 0.0, 0.0, 0.0, 0.0])]);
         let b = set(&[("F", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]);
-        assert_eq!(compare(&a, &b, 0.5, 0.1).verdict, Verdict::Fail);
+        assert_eq!(
+            compare(&a, &b, 0.5, 0.1).expect("valid compare").verdict,
+            Verdict::Fail
+        );
     }
 
     #[test]
     fn angle_over_gate_fails() {
         let a = set(&[("F", [0.0, 0.0, 0.0, 0.0, 0.0, 0.2])]);
         let b = set(&[("F", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])]);
-        assert_eq!(compare(&a, &b, 0.5, 0.1).verdict, Verdict::Fail);
+        assert_eq!(
+            compare(&a, &b, 0.5, 0.1).expect("valid compare").verdict,
+            Verdict::Fail
+        );
     }
 
     #[test]
     fn missing_frame_fails() {
         let a = set(&[("A", [0.0; 6])]);
         let b = set(&[("B", [0.0; 6])]);
-        let r = compare(&a, &b, 0.5, 0.1);
+        let r = compare(&a, &b, 0.5, 0.1).expect("valid compare");
         assert_eq!(r.verdict, Verdict::Fail);
         assert_eq!(r.rows.len(), 2);
         assert!(r.rows.iter().all(|row| row.status == Status::Unmatched));
@@ -748,7 +850,7 @@ mod tests {
         }
         let a = set(&frames);
         let b = set(&frames);
-        let r = compare(&a, &b, 0.5, 0.1);
+        let r = compare(&a, &b, 0.5, 0.1).expect("valid compare");
         assert_eq!(r.verdict, Verdict::Incomplete);
         assert_eq!(
             r.rows
@@ -763,7 +865,10 @@ mod tests {
     fn no_comparable_frame_is_incomplete() {
         let a = set(&[("F", [f64::NAN; 6])]);
         let b = set(&[("F", [f64::NAN; 6])]);
-        assert_eq!(compare(&a, &b, 0.5, 0.1).verdict, Verdict::Incomplete);
+        assert_eq!(
+            compare(&a, &b, 0.5, 0.1).expect("valid compare").verdict,
+            Verdict::Incomplete
+        );
     }
 
     #[test]
@@ -772,7 +877,7 @@ mod tests {
         // 若把 W/R 写反，这两个数会互换 ⇒ 这个断言钉住“字母↔轴”的绑定。
         let a = set(&[("F", [0.0, 0.0, 0.0, 90.0, 0.0, 0.0])]);
         let b = set(&[("F", [0.0, 0.0, 0.0, 0.0, 0.0, 90.0])]);
-        let r = compare(&a, &b, 0.5, 0.1);
+        let r = compare(&a, &b, 0.5, 0.1).expect("valid compare");
         assert_eq!(r.verdict, Verdict::Fail);
         assert!((r.worst_deg - 120.0).abs() < 1e-9, "{}", r.worst_deg);
     }
@@ -784,7 +889,7 @@ mod tests {
         // ⚠ 这个数与 `scripts/g24_interop.py`（独立实现）算出来的一致 ⇒ 两套实现对拍过。
         let a = set(&[("F", [0.0, 0.0, 0.0, 30.0, 20.0, 10.0])]);
         let b = set(&[("F", [0.0, 0.0, 0.0, 10.0, 20.0, 30.0])]);
-        let r = compare(&a, &b, 0.5, 0.1);
+        let r = compare(&a, &b, 0.5, 0.1).expect("valid compare");
         assert_eq!(r.verdict, Verdict::Fail);
         assert!(
             (r.worst_deg - 32.71093106335815).abs() < 1e-9,
@@ -841,6 +946,59 @@ mod tests {
         assert_eq!(stats.filled, 0);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["name"], "TIPDRESS");
+    }
+
+    #[test]
+    fn duplicate_frame_names_are_rejected_not_overwritten() {
+        let a = set(&[("DUP", [0.0; 6]), ("DUP", [5.0, 0.0, 0.0, 0.0, 0.0, 0.0])]);
+        let b = set(&[("DUP", [0.0; 6])]);
+        let err = compare(&a, &b, 0.5, 0.1).expect_err("duplicate frame names must error");
+        assert!(err.contains("DUP") && err.contains("重复"), "{err}");
+    }
+
+    #[test]
+    fn infinite_components_are_partial_not_ok() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY] {
+            let mut pose = [0.0; 6];
+            pose[2] = bad;
+            let a = set(&[("F", pose)]);
+            let b = set(&[("F", [0.0; 6])]);
+            let r = compare(&a, &b, 0.5, 0.1).expect("valid compare");
+            assert_eq!(r.rows[0].status, Status::Partial);
+            assert_eq!(r.verdict, Verdict::Incomplete);
+        }
+    }
+
+    #[test]
+    fn non_finite_or_negative_gates_are_rejected() {
+        let a = set(&[("F", [0.0; 6])]);
+        let b = set(&[("F", [0.0; 6])]);
+        for gate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            assert!(compare(&a, &b, gate, 0.1).is_err(), "gate_mm={gate}");
+            assert!(compare(&a, &b, 0.5, gate).is_err(), "gate_deg={gate}");
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_tokens_inside_strings_and_handles_infinities() {
+        let raw = r#"{"name":"UF:NaN-JIG","note":"contains NaN Infinity -Infinity","xyzwpr":[0,0,NaN,Infinity,-Infinity,0]}"#;
+        let clean = sanitize_nan(raw);
+        let doc: serde_json::Value = serde_json::from_str(&clean).expect("sanitized JSON parses");
+        assert_eq!(doc["name"], "UF:NaN-JIG");
+        assert_eq!(doc["note"], "contains NaN Infinity -Infinity");
+        for k in [2, 3, 4] {
+            assert!(
+                doc["xyzwpr"][k].is_null(),
+                "component {k}: {}",
+                doc["xyzwpr"]
+            );
+        }
+        // 转义引号之后的字符串状态也必须正确。
+        let escaped = r#"{"note":"quote \" NaN still inside","xyzwpr":[NaN,0,0,0,0,0]}"#;
+        let clean = sanitize_nan(escaped);
+        let doc: serde_json::Value = serde_json::from_str(&clean).expect("escaped sanitized JSON");
+        assert_eq!(doc["note"], "quote \" NaN still inside");
+        assert!(doc["xyzwpr"][0].is_null());
     }
 
     #[test]
