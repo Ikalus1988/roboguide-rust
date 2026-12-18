@@ -92,6 +92,34 @@ impl Default for ChunkOpts {
     }
 }
 
+/// 入口参数校验（CLI 与 MCP 共用同一口径，避免无 mesh/obstacle 时非法数值被
+/// 静默跳过并返回 INCOMPLETE）：
+/// - `gap` 必须有限且 >= 0；
+/// - `tcp_radius` 必须有限且 > 0；
+/// - `max_jump_deg` 若给出必须有限且 > 0。
+fn validate_opts(opts: &ChunkOpts) -> Result<(), String> {
+    if !opts.gap.is_finite() || opts.gap < 0.0 {
+        return Err(format!(
+            "--gap 非法：必须是有限非负数（>= 0），收到 {}",
+            opts.gap
+        ));
+    }
+    if !opts.tcp_radius.is_finite() || opts.tcp_radius <= 0.0 {
+        return Err(format!(
+            "--tcp-radius 非法：必须是正有限数（> 0），收到 {}",
+            opts.tcp_radius
+        ));
+    }
+    if let Some(v) = opts.max_jump_deg
+        && (!v.is_finite() || v <= 0.0)
+    {
+        return Err(format!(
+            "--max-jump-deg 非法：必须是正有限数（> 0），收到 {v}"
+        ));
+    }
+    Ok(())
+}
+
 /// 核心判据：机型 + 关节序列 → [`ChunkReport`]。
 ///
 /// 输入错误（帧为空 / 非有限值 / 文件读不了 / 机型查不到 / FK 失败）一律 `Err`：
@@ -101,6 +129,7 @@ pub fn validate(
     joints: &[[f64; 6]],
     opts: &ChunkOpts,
 ) -> Result<ChunkReport, String> {
+    validate_opts(opts)?;
     if joints.is_empty() {
         return Err("需要至少一帧关节角（6 个数一组）".to_string());
     }
@@ -290,9 +319,6 @@ pub fn validate(
             detail: "缺 --max-jump-deg（相邻帧允许的最大单轴跳变）".to_string(),
         },
         Some(max) => {
-            if !max.is_finite() || max <= 0.0 {
-                return Err("--max-jump-deg 必须是正数".to_string());
-            }
             let start = issues.len();
             let mut worst = 0.0f64;
             for (i, pair) in joints.windows(2).enumerate() {
@@ -548,6 +574,7 @@ fn parse_args(args: &[&str]) -> Result<(String, Vec<[f64; 6]>, ChunkOpts), Strin
         (Some(s), None) => parse_inline_frames(&s)?,
         (None, Some(path)) => parse_frames_file(&path)?,
     };
+    validate_opts(&opts)?;
     Ok((model, joints, opts))
 }
 

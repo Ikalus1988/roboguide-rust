@@ -274,3 +274,39 @@ fn joints_file_and_inline_agree_field_by_field() {
         "{a} vs {b}"
     );
 }
+
+#[test]
+fn invalid_numeric_opts_rejected_with_exit_2_even_without_mesh_or_obstacle() {
+    // 反假绿：不带 --robot-mesh/--obstacle（原本会因碰撞段 SKIPPED 返回
+    // INCOMPLETE/3），非法数值必须在前置参数校验就拒绝，退出码 2 且 stderr 点名参数。
+    let cases: [(&str, &str, &str); 5] = [
+        ("--gap", "NaN", "--gap"),
+        ("--gap", "-1", "--gap"),
+        ("--tcp-radius", "0", "--tcp-radius"),
+        ("--tcp-radius", "-5", "--tcp-radius"),
+        ("--max-jump-deg", "NaN", "--max-jump-deg"),
+    ];
+    for (flag, value, expect_in_stderr) in cases {
+        let (code, stdout, stderr) = rgx(&[
+            "validate-chunk",
+            "--model",
+            &fixture("synth6-3d.def"),
+            "--joints",
+            "0,0,0,0,0,0",
+            flag,
+            value,
+        ]);
+        assert_eq!(
+            code, 2,
+            "{flag} {value} 必须退出码 2（绝不 INCOMPLETE/3）：stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains(expect_in_stderr) && stderr.contains("非法"),
+            "{flag} {value} 的 stderr 应明确提示非法参数：{stderr}"
+        );
+        assert!(
+            !stdout.contains("INCOMPLETE"),
+            "{flag} {value} 不应输出 INCOMPLETE 报告：{stdout}"
+        );
+    }
+}
