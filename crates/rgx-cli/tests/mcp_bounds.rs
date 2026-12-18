@@ -1,7 +1,8 @@
 //! `rgx mcp` 常驻服务数值边界与 DoS 防御回归。
 //!
 //! 通过真实 JSON-RPC stdio 子进程发 `tools/call`：
-//! - 非法/爆炸输入必须在 <100ms 内返回 `isError: true` 且错误文本点名对应字段；
+//! - 非法/爆炸输入必须快速返回 `isError: true` 且错误文本点名对应字段
+//!   （小请求走绝对耗时上限；100,001 帧大载荷相对同尺寸 JSON 解析基线判定）；
 //! - 合法参数（含边界值）行为保持兼容；
 //! - 正常模型缓存复用路径（W2 #115）不在本文件重复，由 `mcp_cache.rs` 覆盖。
 
@@ -348,8 +349,28 @@ fn validate_chunk_rejects_bad_params_and_oversize_frames_fast() {
         );
     }
     let frames = vec![json!([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]); MAX_MCP_SAMPLES + 1];
+    // 同尺寸 JSON-RPC 行先打到一个不存在的工具：服务端仍要完整读入并解析这条
+    // ~2.6MB 的 JSON（未优化测试构建里光 serde_json 就约 150–250ms），但不进入
+    // validate_chunk 的帧数边界校验。200ms 硬墙钟测到的主要是解析与机器调度抖动
+    // （workspace 负载下曾实测 206–265ms），因此改用同一子进程紧邻的解析基线做
+    // 相对判据：真正的超限拒绝只多做一次 len() 比较和错误格式化；若实现退化成
+    // 先分配/逐帧扫描/卡在循环里再拒绝，耗时就会明显超出「解析基线 + 150ms 容差」。
+    // isError 与字段文本断言仍保证拒绝语义不变。
+    let (baseline_resp, parse_baseline) =
+        mcp.call("__parse_baseline__", json!({"joints": frames.clone()}));
+    assert_eq!(
+        baseline_resp["result"]["isError"],
+        json!(true),
+        "parse baseline must go through unknown-tool error: {baseline_resp}"
+    );
     let (resp, elapsed) = mcp.call("validate_chunk", json!({"model": model, "joints": frames}));
-    expect_error_fast(&resp, elapsed, "frames", "validate_chunk frames over limit");
+    expect_error_within(
+        &resp,
+        elapsed,
+        "frames",
+        "validate_chunk frames over limit",
+        parse_baseline + Duration::from_millis(150),
+    );
     mcp.close();
 }
 
