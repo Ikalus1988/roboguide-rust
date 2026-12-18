@@ -38,6 +38,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::model::{Link, RobotModel};
 use crate::pose::{self, Mat4, Pose};
@@ -248,6 +249,11 @@ thread_local! {
     static PREPARED_MODEL_PROBE_FK_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// 跨线程可观测的进程级计数（仅测试使用）：worker 线程里重建 `PreparedModel`
+/// 时线程局部计数看不到，全局原子计数才能暴露这类盲区。
+static PREPARED_MODEL_CONSTRUCTIONS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+static PREPARED_MODEL_PROBE_FK_CALLS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+
 /// 测试/基准用计数器：(PreparedModel::new 构造次数, 构造期 FK 调用次数)。
 ///
 /// 计数按线程隔离（`thread_local`）：`cargo test` 会并行跑同一测试二进制里的其它
@@ -255,6 +261,8 @@ thread_local! {
 /// 构造方与断言方都在同一调用线程（批量热路径在起 worker 前构造一次），线程局部即真实口径。
 /// 生产路径只做两次 `Cell` 加（不按 FK 逐次加），不改变求解语义；
 /// 供防回归测试断言热路径复用（`reach` 批量 / `ik_live` 单帧）没有重复构造。
+///
+/// 需要观测 worker 线程是否重建时，用 [`prepared_model_test_global_counters`]。
 #[doc(hidden)]
 pub fn prepared_model_test_counters() -> (usize, usize) {
     (
@@ -263,11 +271,30 @@ pub fn prepared_model_test_counters() -> (usize, usize) {
     )
 }
 
-/// 重置测试/基准计数器（仅测试使用）。
+/// 重置测试/基准计数器（仅测试使用；只重置调用线程的线程局部计数）。
 #[doc(hidden)]
 pub fn reset_prepared_model_test_counters() {
     PREPARED_MODEL_CONSTRUCTIONS.with(|c| c.set(0));
     PREPARED_MODEL_PROBE_FK_CALLS.with(|c| c.set(0));
+}
+
+/// 跨线程可观测的测试/基准计数器：(全局 `PreparedModel::new` 构造次数,
+/// 全局构造期 FK 调用次数)。语义与 [`prepared_model_test_counters`] 相同，但覆盖
+/// 所有线程（含 `std::thread::scope` 的 worker）。测试并发共享该全局计数时，
+/// 调用方需自行串行化或按 delta 断言。
+#[doc(hidden)]
+pub fn prepared_model_test_global_counters() -> (usize, usize) {
+    (
+        PREPARED_MODEL_CONSTRUCTIONS_GLOBAL.load(Ordering::Relaxed),
+        PREPARED_MODEL_PROBE_FK_CALLS_GLOBAL.load(Ordering::Relaxed),
+    )
+}
+
+/// 重置跨线程全局测试/基准计数器（仅测试使用）。
+#[doc(hidden)]
+pub fn reset_prepared_model_test_global_counters() {
+    PREPARED_MODEL_CONSTRUCTIONS_GLOBAL.store(0, Ordering::Relaxed);
+    PREPARED_MODEL_PROBE_FK_CALLS_GLOBAL.store(0, Ordering::Relaxed);
 }
 
 /// 关节旋转（**待 S4 校准**：只认实测本体机型出现的 `5` = 绕该节 Z 轴）。
@@ -583,6 +610,7 @@ impl<'a> PreparedModel<'a> {
     /// [`crate::ik::solve_with_prepared`] / [`crate::ik::solve_early_with_prepared`].
     pub fn new(model: &'a RobotModel) -> Self {
         PREPARED_MODEL_CONSTRUCTIONS.with(|c| c.set(c.get() + 1));
+        PREPARED_MODEL_CONSTRUCTIONS_GLOBAL.fetch_add(1, Ordering::Relaxed);
         let mut links = Vec::with_capacity(model.links.len());
         let mut prev_zero = pose::IDENTITY;
         let mut prev_joint: Option<usize> = None;
@@ -621,6 +649,7 @@ impl<'a> PreparedModel<'a> {
         let base_offset = translation_mat4([-j1_zero[0], -j1_zero[1], -j1_zero[2]]);
         let (ambiguous_groups, probe_fk_calls) = indistinguishable_joint_groups_probe(model);
         PREPARED_MODEL_PROBE_FK_CALLS.with(|c| c.set(c.get() + probe_fk_calls));
+        PREPARED_MODEL_PROBE_FK_CALLS_GLOBAL.fetch_add(probe_fk_calls, Ordering::Relaxed);
         let outer_radius_mm = outer_radius_bound(model, &links, base_offset);
         PreparedModel {
             model,

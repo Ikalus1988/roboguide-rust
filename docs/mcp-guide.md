@@ -154,7 +154,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 - 逐文件结论除 `PASS/FAIL/INCOMPLETE` 外，单份读/解析失败记为 `ERROR`（`report: null` + `error` 文本），不 panic、不中断整批；
 - 汇总退出码优先级 **`FAIL/ERROR`（1）> `INCOMPLETE`（3）> `PASS`（0）**（全部 `ERROR` ⇒ 汇总 `FAIL` / exit 1；`INCOMPLETE` 绝不计入 `pass_count`）；无匹配文件、用法错或共享输入错 ⇒ exit 2 且无 stdout；
 - `--jobs N|auto` 默认 auto（`--jobs 1` 真单线程，且与 `auto` 的 JSON 输出逐字节一致）；`--pr-table <file>` / `--frames <file>` 提供 PR 表 / 用户工具帧表输入；
-- 可选 `--compat`（默认关，仅批量模式；单文件带 `--compat` 以 exit 2 拒绝）：对每份 `.ls` 联跑与 `rgx compat ls` 同源的 RG 装载器兼容判据，结果写入每条 `results[].compat{loadable,exit_code,program,codes,reasons}`（`moves.json` 为 `null`）与顶层 `compat{checked,loadable,not_loadable}`；任一份 `loadable=false` 把批总结论压成 `FAIL`、退出码 `1`，遵循 **`FAIL/ERROR`（1）> `INCOMPLETE`（3）> `PASS`（0）** 联动口径；默认关时旧 JSON 不含 `compat` 键；
+- 可选 `--compat`（默认关，仅批量模式；单文件带 `--compat` 以 exit 2 拒绝）：对每份 `.ls` 联跑与 `rgx compat ls` 同源的 RG 装载器兼容判据，结果写入每条 `results[].compat{loadable,exit_code,program,codes,reasons}`（`moves.json` 为 `null`；解析失败记为 `ERROR` 的 `.ls` 同样输出 `compat: null`，且不计入顶层 `compat.checked/loadable/not_loadable`）与顶层 `compat{checked,loadable,not_loadable}`；任一份 `loadable=false` 把批总结论压成 `FAIL`、退出码 `1`，遵循 **`FAIL/ERROR`（1）> `INCOMPLETE`（3）> `PASS`（0）** 联动口径；默认关时旧 JSON 不含 `compat` 键；
 - `rgx mcp check_program` 仍只做单文件三态体检，不暴露批量入口/逐文件 `ERROR`；批量体检走 CLI `rgx check <dir|files...>`。
 
 铁律：**没查 ≠ 没事**。缺输入项一律 `SKIPPED`，总判最高 `INCOMPLETE`（批量汇总同理，除非还有 `FAIL/ERROR`）。想拿 `PASS` 就把它要的输入都给它
