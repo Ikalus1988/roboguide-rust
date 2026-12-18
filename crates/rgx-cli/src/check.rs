@@ -1332,7 +1332,7 @@ fn canonical_dedup_key(path: &Path) -> PathBuf {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
-        return PathBuf::from(canon.to_string_lossy().replace('/', "\\").to_lowercase());
+        PathBuf::from(canon.to_string_lossy().replace('/', "\\").to_lowercase())
     }
     #[cfg(not(windows))]
     {
