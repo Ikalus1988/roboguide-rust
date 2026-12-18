@@ -38,7 +38,9 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
     }
     const WIN: usize = 4096;
     let mut window = vec![0u8; WIN];
-    let mut out = vec![0u8; declared_size];
+    // 动态增长：绝不按声明大小（最高 64 MiB）预分配，容量上界按输入规模钳制。
+    let cap = declared_size.min(stream.len().saturating_mul(16).max(4096));
+    let mut out = Vec::with_capacity(cap);
     let mut r = 4078usize;
     let mut p = 0usize;
     let mut written = 0usize;
@@ -54,7 +56,7 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
                 break;
             }
             guard += 1;
-            if guard > declared_size * 4 {
+            if guard > declared_size.saturating_mul(4) {
                 return Err("lzss: runaway loop".to_string());
             }
             if flags & (1 << bit) != 0 {
@@ -63,7 +65,7 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
                 }
                 let c = stream[p];
                 p += 1;
-                out[written] = c;
+                out.push(c);
                 written += 1;
                 window[r] = c;
                 r = (r + 1) & (WIN - 1);
@@ -79,7 +81,7 @@ pub fn decompress_lzss(stream: &[u8], declared_size: usize) -> Result<Vec<u8>, S
                         break;
                     }
                     let c = window[(pos + k) & (WIN - 1)];
-                    out[written] = c;
+                    out.push(c);
                     written += 1;
                     window[r] = c;
                     r = (r + 1) & (WIN - 1);

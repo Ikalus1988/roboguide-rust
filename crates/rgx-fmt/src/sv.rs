@@ -593,10 +593,30 @@ impl SvFile {
                         continue;
                     };
                     let base = p;
+                    // 循环前校验 cnt×size 与剩余体长，避免损坏记录触发溢出/无效长循环。
+                    let Some(total) = size.checked_mul(cnt).and_then(|n| base.checked_add(n))
+                    else {
+                        off = fc + 1;
+                        continue;
+                    };
+                    if size > 0 && total > body.len() {
+                        off = fc + 1;
+                        continue;
+                    }
                     let mut ok = true;
                     for i in 0..cnt {
                         let prefix = format!("{name}[{}]", i + 1);
-                        let start = if size > 0 { base + i * size } else { p };
+                        let start = if size > 0 {
+                            let Some(start) =
+                                i.checked_mul(size).and_then(|step| base.checked_add(step))
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            start
+                        } else {
+                            p
+                        };
                         match parse_instance(
                             body,
                             start,
@@ -618,7 +638,7 @@ impl SvFile {
                         }
                     }
                     if size > 0 {
-                        p = base + cnt * size;
+                        p = total;
                     }
                     if ok {
                         records.push(name.clone());
