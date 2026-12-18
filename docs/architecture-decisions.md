@@ -85,6 +85,14 @@
 7. **资产边界**：厂商连杆网格属 FANUC 版权数据（`Robot Library\*.csb` 为私有格式，
    本仓读不了）⇒ **不入仓**；开源仓只放引擎与合成夹具，真实机型由用户从自己合法安装的
    ROBOGUIDE 目录导入 ⇒ **引擎开源、资产用户自带**。
+8. **编译组件（`ktrans`）双轨与适配层边界（落实 Q3 双轨决议）**：
+   - **公网开源包零 FANUC 专有二进制**（不打包、不随包分发 `ktrans.exe`）；
+   - **内部/公司包**是否随包带 `ktrans.exe` **取决于许可**（须在 ROBOGUIDE 席位许可范围内确认），
+     组件仍不入本仓、不入 git；
+   - 本仓只做「**发现并调用本机已有 ktrans**」适配层（`crates/rgx-cli/src/ktrans.rs`：
+     `RGX_KTRANS_BIN` → 同目录随包组件 → 常见 WinOLPC 路径；直接 `Command::new` argv 传参、
+     禁 shell）；**无 ktrans 时优雅降级，明确返回「未发现 ktrans，离线只能交付 .ls」**，
+     不 panic、不依赖专有二进制。
 
 **怎么判（可机器判）**：
 - **内核零 Win-only 污染**：离线内核 crate 不得出现 Windows-only API（Win32/COM/注册表/盘符路径）；
@@ -94,6 +102,9 @@
 - **三端结果逐字段一致**：原生窗口与 CLI / `rgx mcp` 对同一输入产出逐字段一致的结论
   （复用既有 JSON 对拍机制；⚠ **JSON 键序不保证稳定** ⇒ 必须**解析后按字段比**，不得比原始字节）。
 - **IME 不自研**：窗口 crate 内不得引入自研输入法/候选窗/预编辑组件（PR 人工审查把关）。
+- **ktrans 边界**：公网开源包不含任何 FANUC 专有二进制；适配层只直接 argv 调用本机已有 ktrans，
+  缺 ktrans 时返回明确降级态「未发现 ktrans，离线只能交付 .ls」（回归见
+  `crates/rgx-cli/tests/ktrans_adapter.rs`）。
 - **可双击实体门槛**：Windows 产物可**双击打开、3 秒内出主界面**，无需敲命令行或安装
   Rust/Python（对应 `M1-Software` 判据 1）。
 - 新增 viz/窗口代码仍需说明「为什么不能由 `traj.jsonl` + 一个现成查看器承担」（旧判据保留），
