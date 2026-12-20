@@ -5,7 +5,7 @@
 //! - 往返：`positions_lost == 0`（读面数出来的，不是自说自话）；
 //! - `check` 两档：缺 mesh/obstacle ⇒ `INCOMPLETE`/exit 3；给全夹具 ⇒ `PASS`/exit 0。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn fixture(name: &str) -> String {
@@ -531,4 +531,315 @@ fn loop_flag_wraps_program_and_stays_loadable() {
     assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("compat json");
     assert_eq!(v["loadable"], serde_json::json!(true), "{v}");
+}
+
+fn emit_sidecar_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+        .collect();
+    names.sort();
+    names
+}
+
+fn assert_no_emit_sidecars(dirs: &[&Path]) {
+    for dir in dirs {
+        let leftovers = emit_sidecar_names(dir);
+        assert!(
+            leftovers.is_empty(),
+            "目录 {} 遗留临时/备份文件：{leftovers:?}",
+            dir.display()
+        );
+    }
+}
+
+fn dir_entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn second_output_directory_target_keeps_first_old_target_and_no_sidecars() {
+    let dir = tmp_dir("second_fail");
+    let out = dir.join("RGXDEMO01.LS");
+    std::fs::write(&out, b"OLD LS").expect("seed old ls");
+    let table_target = dir.join("table-is-dir");
+    std::fs::create_dir(&table_target).expect("create dir target");
+    let sentinel = table_target.join("sentinel.txt");
+    std::fs::write(&sentinel, b"KEEP").expect("seed dir sentinel");
+    let input = fixture("moves_synth.json");
+
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--positions-to-pr",
+        "--pr-table-out",
+        table_target.to_str().expect("utf8"),
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(stderr.contains("cannot write"), "{stderr}");
+    assert!(
+        stderr.contains(&table_target.display().to_string()),
+        "错误必须指明失败目标 {}：{stderr}",
+        table_target.display()
+    );
+    assert_eq!(
+        std::fs::read(&out).expect("read old ls"),
+        b"OLD LS",
+        "第二份失败不得覆盖第一份旧内容"
+    );
+    assert!(table_target.is_dir(), "原目录目标不应被替换");
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"KEEP",
+        "目录内用户文件不得被动"
+    );
+    assert_no_emit_sidecars(&[&dir]);
+    assert_eq!(
+        dir_entry_names(&dir),
+        vec!["RGXDEMO01.LS".to_string(), "table-is-dir".to_string()]
+    );
+}
+
+#[test]
+fn missing_parent_is_rejected_before_writing_first_target() {
+    let dir = tmp_dir("missing_parent");
+    let out = dir.join("RGXDEMO01.LS");
+    std::fs::write(&out, b"OLD LS").expect("seed old ls");
+    let missing = dir.join("missing-dir");
+    let table_target = missing.join("RGXDEMO01.va");
+    let input = fixture("moves_synth.json");
+
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--positions-to-pr",
+        "--pr-table-out",
+        table_target.to_str().expect("utf8"),
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(stderr.contains("cannot write"), "{stderr}");
+    assert!(
+        stderr.contains(&table_target.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&out).expect("read old ls"), b"OLD LS");
+    assert!(!missing.exists(), "父目录不存在时不得自动创建");
+    assert_no_emit_sidecars(&[&dir]);
+    assert_eq!(dir_entry_names(&dir), vec!["RGXDEMO01.LS".to_string()]);
+}
+
+#[test]
+fn parent_file_is_rejected_before_writing_first_target() {
+    let dir = tmp_dir("file_parent");
+    let out = dir.join("RGXDEMO01.LS");
+    std::fs::write(&out, b"OLD LS").expect("seed old ls");
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"NOT_A_DIR").expect("seed parent file");
+    let table_target = blocker.join("RGXDEMO01.va");
+    let input = fixture("moves_synth.json");
+
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--positions-to-pr",
+        "--pr-table-out",
+        table_target.to_str().expect("utf8"),
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(stderr.contains("cannot write"), "{stderr}");
+    assert!(
+        stderr.contains(&table_target.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&out).expect("read old ls"), b"OLD LS");
+    assert_eq!(std::fs::read(&blocker).expect("read blocker"), b"NOT_A_DIR");
+    assert_no_emit_sidecars(&[&dir]);
+    assert_eq!(
+        dir_entry_names(&dir),
+        vec!["RGXDEMO01.LS".to_string(), "blocker".to_string()]
+    );
+}
+
+#[test]
+fn atomic_success_replaces_both_targets_parses_ls_and_va_and_leaves_no_sidecars() {
+    let dir = tmp_dir("atomic_ok");
+    let out = dir.join("RGXDEMO01.ls");
+    let table = dir.join("RGXDEMO01.va");
+    std::fs::write(&out, b"OLD LS").expect("seed old ls");
+    std::fs::write(&table, b"OLD VA").expect("seed old va");
+    let input = fixture("moves_synth.json");
+
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--positions-to-pr",
+        "--pr-table-out",
+        table.to_str().expect("utf8"),
+        "--out",
+        out.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json summary");
+    assert_eq!(v["program"], "RGXDEMO01", "{v}");
+    assert_eq!(v["crlf"], serde_json::json!(true), "{v}");
+    assert_eq!(v["positions_lost"], 0, "{v}");
+    assert_eq!(v["positions_to_pr"], serde_json::json!(true), "{v}");
+    assert_eq!(v["pr_table"], serde_json::json!(true), "{v}");
+
+    let ls = std::fs::read(&out).expect("read new ls");
+    assert_ne!(ls, b"OLD LS", "旧 .ls 必须被替换");
+    assert_eq!(v["bytes"].as_u64(), Some(ls.len() as u64), "{v}");
+    let parsed_ls = rgx_fmt::ls::LsFile::parse_bytes(&ls).expect("emitted .ls 必须可解析");
+    assert_eq!(parsed_ls.program_name, "RGXDEMO01");
+    assert!(ls.windows(4).any(|w| w == b"J PR"), "运动行应引用 PR");
+
+    let va_text = std::fs::read_to_string(&table).expect("read new va");
+    assert_ne!(va_text, "OLD VA", "旧 .va 必须被替换");
+    let parsed_va = rgx_fmt::va::parse_table_text(&va_text).expect("emitted .va 必须可解析");
+    assert!(!parsed_va.is_empty(), "PR 表不能为空");
+    assert!(parsed_va.get(1).is_some(), "PR[1] 必须存在");
+
+    let (code, roundtrip_out, roundtrip_err) =
+        rgx(&["fmt", "roundtrip", out.to_str().expect("utf8")]);
+    assert_eq!(code, 0, "stdout={roundtrip_out}\nstderr={roundtrip_err}");
+    assert!(roundtrip_out.contains("ROUNDTRIP OK"), "{roundtrip_out}");
+
+    assert_no_emit_sidecars(&[&dir]);
+    assert_eq!(
+        dir_entry_names(&dir),
+        vec!["RGXDEMO01.ls".to_string(), "RGXDEMO01.va".to_string()]
+    );
+}
+
+#[test]
+fn only_out_only_stdout_and_require_rg_loadable_negative_unchanged() {
+    let input = fixture("moves_synth.json");
+
+    // 仅 stdout：程序正文走 stdout，notes 走 stderr，不写任何文件。
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.starts_with("/PROG  RGXDEMO01\r\n"), "{stdout}");
+    assert!(stdout.ends_with("/END\r\n"), "{stdout}");
+    assert!(!stdout.contains("姿态角"), "note 不能混进程序正文");
+    assert!(stderr.contains("姿态角"), "{stderr}");
+
+    // 仅 --out：只落 .ls，stdout 是 notes。
+    let dir = tmp_dir("only_out");
+    let out = dir.join("RGXDEMO01.ls");
+    let (code, out_stdout, out_stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 0, "stdout={out_stdout}\nstderr={out_stderr}");
+    assert!(out_stdout.contains("姿态角"), "{out_stdout}");
+    let ls = std::fs::read(&out).expect("read .ls");
+    assert_eq!(ls, stdout.as_bytes(), "仅落盘与纯 stdout 的 .ls 字节应一致");
+    assert_no_emit_sidecars(&[&dir]);
+    assert_eq!(dir_entry_names(&dir), vec!["RGXDEMO01.ls".to_string()]);
+
+    // --require-rg-loadable 负控：moves_synth 含圆弧 ⇒ 落盘前拒绝，旧目标分毫不动。
+    let dir = tmp_dir("require_loadable");
+    let out = dir.join("RGXDEMO01.LS");
+    let table = dir.join("RGXDEMO01.va");
+    std::fs::write(&out, b"OLD LS").expect("seed old ls");
+    std::fs::write(&table, b"OLD VA").expect("seed old va");
+    let (code, req_stdout, req_stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--positions-to-pr",
+        "--pr-table-out",
+        table.to_str().expect("utf8"),
+        "--out",
+        out.to_str().expect("utf8"),
+        "--require-rg-loadable",
+    ]);
+    assert_eq!(code, 2, "stdout={req_stdout}\nstderr={req_stderr}");
+    assert!(req_stderr.contains("--require-rg-loadable"), "{req_stderr}");
+    assert!(req_stderr.contains("错因码"), "{req_stderr}");
+    assert_eq!(std::fs::read(&out).expect("read old ls"), b"OLD LS");
+    assert_eq!(std::fs::read(&table).expect("read old va"), b"OLD VA");
+    assert_no_emit_sidecars(&[&dir]);
+    assert_eq!(
+        dir_entry_names(&dir),
+        vec!["RGXDEMO01.LS".to_string(), "RGXDEMO01.va".to_string()]
+    );
 }
