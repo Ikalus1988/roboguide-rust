@@ -12370,6 +12370,7 @@ dependencies = [
  "rgx-fmt",
  "rgx-geom",
  "rgx-kin",
+ "rgx-viz",
  "serde_json",
 ]
 

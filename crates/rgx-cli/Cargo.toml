@@ -16,4 +16,5 @@ rgx-drive = { path = "../rgx-drive" }
 rgx-fmt = { path = "../rgx-fmt" }
 rgx-kin = { path = "../rgx-kin" }
 rgx-geom = { path = "../rgx-geom" }
+rgx-viz = { path = "../rgx-viz", default-features = false }
 serde_json = "1"

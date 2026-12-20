@@ -190,7 +190,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 
 > 路径按你机器上 `CARGO_TARGET_DIR/release/rgx` 的真实位置改（本仓铁律把产物放仓外，不在 `./target`）。
 
-### 工具面（**当前 12 个**）
+### 工具面（**当前 13 个**）
 
 | 工具 | 干什么 | 关键输出 |
 |---|---|---|
@@ -205,9 +205,27 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
 | `diff_rg` | 与 RG 现场报告逐字段对拍（等价 `rgx diff-rg --json`） | `fields[]`（五态）、`gaps`、`fully_compared`、**`overall_verdict` / `success` / `c1_closed` / `exit_code_meaning`** |
+| `studio_apply_ops` | 受控 `StudioOp[]` 事务补丁（默认内置合成模型 `SYNTH 6AX`，或输入 `project_json`） | `project_json`（`StudioProjectV1` JSON 对象）、逐点 `reports[]`（`LiveIkReport`）、`collision_summary`、`overall_verdict`、可选 `ls` 文本 + `ls_meta` 与 `diff[]` |
 
 `compat_ls` / `diff_rg` 是 2026-12-09 补进来的（三端同源：`rgx check --json` / `rgx compat ls --json` /
 `rgx diff-rg --json` 与 MCP 工具逐字段一致，回归见 `crates/rgx-cli/tests/mcp_rg_tools.rs`）。
+
+`studio_apply_ops` 是 #148 新增的工作台事务入口：全部操作在**单事务**内 `apply_ops`（任一步失败整批回滚，
+不产生部分写入）；默认**纯内存**返回，不写磁盘、不内嵌网络/LLM 外发。任何校验 / IK / 碰撞
+`FAIL` 都返回 `isError: true` 并带逐点原因（例如「碰撞 hit」）；缺障碍模型时碰撞汇总给
+`INCOMPLETE`（`pass=false`），绝不冒充 `PASS`。`emit_ls: true` 时用 `rgx-fmt` 写面纯内存生成
+`.ls` 并在返回前重解析自检（`ls_meta.rg_loadable` 为 RG 装载器兼容判据，不等于「能跑」）。
+
+最小调用示例（建两个远处障碍 + 生成矩形路径 + 导出 `.ls`；可直接喂给 stdio `rgx mcp`）：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"studio_apply_ops","arguments":{"ops":[{"op":"AddBoxObstacle","center":[2500,2500,1500],"half_mm":25},{"op":"AddCylinderObstacle","center":[2500,-2500,1500],"radius_mm":15,"height_mm":40},{"op":"GenRectPath","center":[-300,0,200],"width_mm":100,"height_mm":100}],"emit_ls":true}}}
+```
+
+返回载荷的 `project_json` 是更新后的 `StudioProjectV1`（可直接作为下一次调用的 `project_json` 传入），
+`reports[]` 逐点给 `verdict`（`PASS`/`WARN`/`INCOMPLETE`/`FAIL`）、`collision`（`clear`/`hit`/
+`missing_model`/`not_checked`/`error`）与 FK/IK 残差；`diff[]` 是相对载入基线的逐行导出 diff。
+`project_json` 输入同时接受 JSON 字符串或对象；缺省时为内置 `SYNTH 6AX` + 零位起点 `START`。
 
 常驻 `rgx mcp` 进程内有界 LRU（容量 8，键 `(path, mtime, len)`）缓存 `RobotModel` + `PreparedModel`：
 `validate_chunk` / `check_program` 复用同一条目，不再每次重解析 `-3d.def` 或重建预编译链；

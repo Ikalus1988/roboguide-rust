@@ -383,8 +383,8 @@ fn mcp_stdio_lists_emit_ls_and_the_other_two() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    // 2026-12-09：装载兼容与 RG 对拍补进工具面（10 → 12），见 mcp_rg_tools.rs。
-    assert_eq!(names.len(), 12, "{names:?}");
+    // 2026-12-09：装载兼容与 RG 对拍补进工具面（10 → 12）；#148 新增 studio_apply_ops（12 → 13）。
+    assert_eq!(names.len(), 13, "{names:?}");
     for want in [
         "emit_ls",
         "check_program",
