@@ -21,6 +21,12 @@ pub mod replay;
 /// 无 feature 门 ⇒ 默认 `cargo test` 真跑 9 条离线契约测试。
 pub mod bench_core;
 
+/// G2.3 后半的**独立门禁层**（issue #6）：读 `rgx-bench` 的 JSONL 报告 →
+/// 判 PASS/FAIL/SKIP（口径漂移、零帧、fps 不足、软件渲染、机型指纹不同）。
+/// 零 Bevy、零 feature 门 ⇒ 判定逻辑可在**无显示**机器上单测，
+/// 且门禁快层照旧不拉 Bevy（本 bin 属慢层/独立门）。
+pub mod bench_gate;
+
 /// G2.3 后半判据工具的 Bevy 渲染循环（`workbench` feature）；`pub use crate::bench_core::*;`
 /// 保持原 `rgx_viz::bench::*` 公开 API 不变。
 #[cfg(feature = "workbench")]
