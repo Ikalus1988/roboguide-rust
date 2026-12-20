@@ -29,8 +29,10 @@
 //! 口径提醒：帧节点**必须是刚体**（不许带缩放/错切）——带了就报错，不许把
 //! 非刚体的原点当帧位姿。
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rgx_geom::gltf::{Affine, GltfScene, import_gltf_nodes_path};
 use rgx_kin::pose::{Mat4, Pose};
@@ -220,7 +222,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     if let Some(out) = out_path {
         let text =
             serde_json::to_string_pretty(&doc).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-        if let Err(e) = std::fs::write(out, format!("{text}\n")) {
+        if let Err(e) = atomic_write_file(Path::new(out), format!("{text}\n").as_bytes()) {
             eprintln!("FAIL 写 {out} 失败：{e}");
             return ExitCode::from(1);
         }
@@ -246,6 +248,107 @@ pub fn run(args: &[&str]) -> ExitCode {
         println!("frames={} scene={}", table.frames.len(), scene_path);
     }
     ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------- 原子落盘
+
+static SCENE_SIDECAR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// 同目录唯一临时文件路径（时间戳 + pid + 原子计数器，不覆盖现有文件）。
+fn unique_sidecar(dest: &Path, file_name: &str, stamp: u128) -> PathBuf {
+    loop {
+        let nonce = SCENE_SIDECAR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = dest.with_file_name(format!(
+            ".{file_name}.tmp-{stamp}-{}-{nonce}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
+/// 原子写单个文件：同目录唯一临时文件（`create_new` + 写入全量字节 + `sync_all`）
+/// → `rename` 替换目标。
+///
+/// - 目标不是常规文件（目录/符号链接等）⇒ 先拒，不动任何字节；
+/// - 写/同步/发布任一步失败 ⇒ 删掉本次临时文件并**保留旧目标字节**。
+///
+/// 返回的错误不重复带「写 <dest> 失败：」前缀（调用方统一打印）。
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_file_with(dest, bytes, |from, to| std::fs::rename(from, to))
+}
+
+/// `atomic_write_file` 的可注入版本（测试用：注入 `rename` 失败）。
+fn atomic_write_file_with<R>(dest: &Path, bytes: &[u8], mut rename: R) -> Result<(), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| format!("输出路径 {} 没有文件名", dest.display()))?
+        .to_string_lossy()
+        .into_owned();
+    // 预检 ①：父目录必须存在且是目录（不自动创建，与旧行为一致）。
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!("父路径 {} 不是目录", parent.display()));
+            }
+            Err(e) => {
+                return Err(format!("检查父目录 {} 失败：{e}", parent.display()));
+            }
+        }
+    }
+    // 预检 ②：目标要么不存在，要么是常规文件（目录等先拒）。
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "目标路径 {} 不是常规文件，拒绝覆盖",
+                dest.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("检查目标路径 {} 失败：{e}", dest.display()));
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // ① 同目录唯一临时文件（`create_new` 独占 ⇒ 同名绝不覆盖）。
+    let mut tmp = unique_sidecar(dest, &file_name, stamp);
+    let mut f = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = unique_sidecar(dest, &file_name, stamp);
+            }
+            Err(e) => {
+                return Err(format!("创建临时文件 {} 失败：{e}", tmp.display()));
+            }
+        }
+    };
+    // ② 写入全量字节并 `sync_all`；失败 ⇒ 删临时文件，旧目标原样保留。
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写临时文件 {} 失败：{e}", tmp.display()));
+    }
+    // ③ 发布：rename 替换目标；失败 ⇒ 删临时文件，旧目标字节原样保留。
+    if let Err(e) = rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("发布失败：{e}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,5 +449,233 @@ mod tests {
         let scene = rgx_geom::gltf::import_gltf_nodes_bytes(text.as_bytes(), None).expect("scene");
         let err = frames_from_scene(&scene).expect_err("no frame nodes");
         assert!(err.contains("UF:"), "{err}");
+    }
+
+    static TEST_DIR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nonce = TEST_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rgx_scene_{tag}_{}_{}-{nonce}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+        dir
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_only(dir: &Path, expected: &[&str]) {
+        let entries = dir_entries(dir);
+        let expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(entries, expected, "目录残留/缺项：{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|n| !n.contains(".tmp-") && !n.contains(".bak-")),
+            "不允许残留临时/备份文件：{entries:?}"
+        );
+    }
+
+    fn write_scene(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write scene");
+        path
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_and_leaves_no_temp_file() {
+        let dir = test_dir("atomic_ok");
+        let dest = dir.join("frames.json");
+        std::fs::write(&dest, b"old bytes").expect("seed");
+
+        atomic_write_file(&dest, b"new bytes\n").expect("write must succeed");
+        assert_eq!(std::fs::read_to_string(&dest).expect("read"), "new bytes\n");
+        assert_only(&dir, &["frames.json"]);
+
+        // 二次成功替换：旧字节被换掉且仍无任何残留。
+        atomic_write_file(&dest, b"newer bytes\n").expect("second write must succeed");
+        assert_eq!(
+            std::fs::read_to_string(&dest).expect("read"),
+            "newer bytes\n"
+        );
+        assert_only(&dir, &["frames.json"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_publish_failure_keeps_old_bytes_and_cleans_temp() {
+        let dir = test_dir("atomic_fail");
+        let dest = dir.join("frames.json");
+        std::fs::write(&dest, b"old frames bytes").expect("seed");
+
+        let err = atomic_write_file_with(&dest, b"new frames bytes", |_from, _to| {
+            Err(std::io::Error::other("injected publish failure"))
+        })
+        .expect_err("发布失败必须报错");
+        assert!(err.contains("发布失败"), "{err}");
+        assert_eq!(
+            std::fs::read(&dest).expect("read"),
+            b"old frames bytes",
+            "发布失败时旧目标字节必须原样保留"
+        );
+        assert_only(&dir, &["frames.json"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_refuses_a_directory_target() {
+        let dir = test_dir("atomic_dir");
+        let dest = dir.join("frames.json");
+        std::fs::create_dir_all(&dest).expect("mkdir target");
+        // 目录里放一个哨兵文件，确认拒绝时不改目录内容。
+        std::fs::write(dest.join("keep.txt"), b"keep").expect("seed sentinel");
+
+        let err = atomic_write_file(&dest, b"new frames bytes").expect_err("目录目标必须拒");
+        assert!(err.contains("不是常规文件"), "{err}");
+        assert!(dest.is_dir(), "目录目标必须原样保留");
+        assert_only(&dir, &["frames.json"]);
+        assert_only(&dest, &["keep.txt"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_scenes_fail_without_touching_existing_out_file() {
+        let dir = test_dir("invalid_no_write");
+        let old = b"existing old frames table\n";
+        let out = dir.join("existing_old.json");
+        std::fs::write(&out, old).expect("seed old");
+
+        // 重复帧名：FAIL exit 1。
+        let dup_scene = write_scene(
+            &dir,
+            "dup.gltf",
+            r#"{
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0, 1]}],
+                "nodes": [
+                    {"name": "UF:JIG01", "translation": [1.0, 0.0, 0.0]},
+                    {"name": "UF:JIG01", "translation": [2.0, 0.0, 0.0]}
+                ]
+            }"#,
+        );
+        let out_str = out.to_str().expect("utf8");
+        let code = run(&[
+            "--scene",
+            dup_scene.to_str().expect("utf8"),
+            "--out",
+            out_str,
+        ]);
+        assert_eq!(code, ExitCode::from(1), "重复帧名必须 FAIL exit 1");
+        assert_eq!(std::fs::read(&out).expect("read old"), old);
+        assert_only(&dir, &["dup.gltf", "existing_old.json"]);
+
+        // 累积平移溢出成 Inf（非有限）：FAIL exit 1。
+        let inf_scene = write_scene(
+            &dir,
+            "nonfinite.gltf",
+            r#"{
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [
+                    {"name": "UF:OVERFLOW", "translation": [1e308, 0.0, 0.0],
+                     "children": [1]},
+                    {"name": "UF:OVERFLOW_CHILD", "translation": [1e308, 0.0, 0.0]}
+                ]
+            }"#,
+        );
+        let code = run(&[
+            "--scene",
+            inf_scene.to_str().expect("utf8"),
+            "--out",
+            out_str,
+        ]);
+        assert_eq!(code, ExitCode::from(1), "非有限变换必须 FAIL exit 1");
+        assert_eq!(std::fs::read(&out).expect("read old"), old);
+        assert_only(&dir, &["dup.gltf", "existing_old.json", "nonfinite.gltf"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_out_to_directory_fails_and_directory_is_unchanged() {
+        let dir = test_dir("run_out_dir");
+        let scene = write_scene(
+            &dir,
+            "ok.gltf",
+            r#"{
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"name": "UF:JIG01", "translation": [1.0, 0.0, 0.0]}]
+            }"#,
+        );
+        let out_dir = dir.join("frames.json");
+        std::fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        let code = run(&[
+            "--scene",
+            scene.to_str().expect("utf8"),
+            "--out",
+            out_dir.to_str().expect("utf8"),
+        ]);
+        assert_eq!(code, ExitCode::from(1), "--out 指向目录必须失败");
+        assert!(out_dir.is_dir(), "目录目标必须原样保留");
+        assert_only(&dir, &["frames.json", "ok.gltf"]);
+        assert_only(&out_dir, &[]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_out_writes_successfully_without_leftover_temp() {
+        let dir = test_dir("run_out_ok");
+        let scene = write_scene(
+            &dir,
+            "ok.gltf",
+            r#"{
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"name": "UF:JIG01", "translation": [1.0, 2.0, 3.0]}]
+            }"#,
+        );
+        let out = dir.join("frames.json");
+        let out_str = out.to_str().expect("utf8");
+        let code = run(&[
+            "--scene",
+            scene.to_str().expect("utf8"),
+            "--out",
+            out_str,
+            "--json",
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = std::fs::read_to_string(&out).expect("read out");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("out json");
+        assert_eq!(doc["schema"], "rgx/g24-frames/v0.1");
+        assert_eq!(doc["frames"][0]["name"], "JIG01");
+        assert_eq!(doc["frames"][0]["xyzwpr"][0], 1.0);
+        assert!(text.ends_with('\n'), "写出格式保持 pretty + 结尾换行");
+        assert_only(&dir, &["frames.json", "ok.gltf"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
