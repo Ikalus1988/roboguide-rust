@@ -205,16 +205,41 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
 | `diff_rg` | 与 RG 现场报告逐字段对拍（等价 `rgx diff-rg --json`） | `fields[]`（五态）、`gaps`、`fully_compared`、**`overall_verdict` / `success` / `c1_closed` / `exit_code_meaning`** |
-| `studio_apply_ops` | 受控 `StudioOp[]` 事务补丁（默认内置合成模型 `SYNTH 6AX`，或输入 `project_json`） | `project_json`（`StudioProjectV1` JSON 对象）、逐点 `reports[]`（`LiveIkReport`）、`collision_summary`、`overall_verdict`、可选 `ls` 文本 + `ls_meta` 与 `diff[]` |
+| `studio_apply_ops` | 受控 `StudioOp[]` 事务补丁（默认内置合成模型 `SYNTH 6AX`，或输入 `project_json`）；与 CLI `rgx studio apply` 同源 | `project_json`（`StudioProjectV1` JSON 对象）、逐点 `reports[]`（`LiveIkReport`）、`collision_summary`、**段间轨迹 `segment_checks[]` / `segment_summary`**、`overall_verdict`、可选 `ls` 文本 + `ls_meta` 与 `diff[]` |
 
 `compat_ls` / `diff_rg` 是 2026-12-09 补进来的（三端同源：`rgx check --json` / `rgx compat ls --json` /
 `rgx diff-rg --json` 与 MCP 工具逐字段一致，回归见 `crates/rgx-cli/tests/mcp_rg_tools.rs`）。
 
-`studio_apply_ops` 是 #148 新增的工作台事务入口：全部操作在**单事务**内 `apply_ops`（任一步失败整批回滚，
-不产生部分写入）；默认**纯内存**返回，不写磁盘、不内嵌网络/LLM 外发。任何校验 / IK / 碰撞
-`FAIL` 都返回 `isError: true` 并带逐点原因（例如「碰撞 hit」）；缺障碍模型时碰撞汇总给
-`INCOMPLETE`（`pass=false`），绝不冒充 `PASS`。`emit_ls: true` 时用 `rgx-fmt` 写面纯内存生成
-`.ls` 并在返回前重解析自检（`ls_meta.rg_loadable` 为 RG 装载器兼容判据，不等于「能跑」）。
+`studio_apply_ops` 是 #148 新增的工作台事务入口，并与 #150 新增的 CLI 子命令
+`rgx studio apply` **共用同一份执行核**（`crates/rgx-cli/src/studio_cmd.rs`）：全部操作在**单事务**内
+`apply_ops`（任一步失败整批回滚，不产生部分写入）；默认**纯内存**返回，不写磁盘、不内嵌网络/LLM 外发。
+
+碰撞口径（#150 起）**逐顶点 + 段间插值轨迹全覆盖**：
+
+- 逐点 `reports[]`：沿用既有 `live_check_tcp_pose`（TCP 标记球 vs 全部障碍）；
+- 段间 `segment_checks[]`：对相邻点位 `P[i] → P[i+1]` 的关节运动段按默认 **32 等分（含起止，33 个采样点）**
+  采样（复用 `rgx-kin` 关节线性插值与 FK），每个采样点把所有 `Vec<ObstacleModel>` 逐个送
+  `rgx-geom::interference` 判定；段项字段：
+  `segment_index` / `from_index` / `to_index` / `from_name` / `to_name` / `subdivisions` /
+  `samples_total` / `samples_checked` / `verdict`（`clear`/`hit`/`missing_model`/`error`）/
+  `first_hit` / `first_error` / `detail`；`first_hit` 给段下标、采样点（`sample_index`、`s`、`joints`、`tcp`）
+  与首次干涉详情（`obstacle_index`、`obstacle_label`、`detail`）；`segment_summary` 汇总计数与
+  `first_hit` / `hit_segments` / `collision_checked` / `all_clear`。
+- **任一顶点或任一段间采样碰障都判 FAIL**：MCP 返回 `isError: true`，失败原因带段下标、采样点与首次干涉详情；
+  缺障碍模型时碰撞给 `INCOMPLETE`（`pass=false`），绝不冒充 `PASS`。`emit_ls: true` 时用 `rgx-fmt` 写面纯内存
+  生成 `.ls` 并在返回前重解析自检（`ls_meta.rg_loadable` 为 RG 装载器兼容判据，不等于「能跑」）。
+
+CLI 同源入口（`--ops -` 从 stdin 读 `StudioOp[]` JSON；`--json` 输出与 MCP 相同的载荷）：
+
+```bash
+rgx studio apply --ops ops.json [--project project.rgxproj.json] \
+    --out-project out.rgxproj.json --emit-ls RGXDEMO01.ls [--json]
+```
+
+- 退出码：`0` = 全部评估通过；`1` = 评估 `FAIL`（逐点或段间碰障，`--json` 时 stdout 仍给完整报告、
+  失败原因走 stderr）；`2` = 用法/输入/事务/导出错（不产生半份结论）。
+- `--out-project` / `--emit-ls` **只在全通过后原子写盘**（同目录临时文件 + rename）：任一顶点或段间采样
+  碰障时目标文件绝不创建/覆写；生成的 `.ls` 落盘前已由 `rgx-fmt` 读面重解析自检。
 
 最小调用示例（建两个远处障碍 + 生成矩形路径 + 导出 `.ls`；可直接喂给 stdio `rgx mcp`）：
 
@@ -226,6 +251,8 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 `reports[]` 逐点给 `verdict`（`PASS`/`WARN`/`INCOMPLETE`/`FAIL`）、`collision`（`clear`/`hit`/
 `missing_model`/`not_checked`/`error`）与 FK/IK 残差；`diff[]` 是相对载入基线的逐行导出 diff。
 `project_json` 输入同时接受 JSON 字符串或对象；缺省时为内置 `SYNTH 6AX` + 零位起点 `START`。
+返回载荷的 `segment_checks[]` 与 `segment_summary` 是 #150 新增的段间轨迹评估口径（逐点 `collision_summary`
+字段保持不变；`collision_summary.any_collision` / `all_clear` 也会把段间命中计入）。
 
 常驻 `rgx mcp` 进程内有界 LRU（容量 8，键 `(path, mtime, len)`）缓存 `RobotModel` + `PreparedModel`：
 `validate_chunk` / `check_program` 复用同一条目，不再每次重解析 `-3d.def` 或重建预编译链；

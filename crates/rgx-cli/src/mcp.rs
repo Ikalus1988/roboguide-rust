@@ -418,8 +418,8 @@ fn studio_apply_ops_tool_spec() -> Value {
     json!({
         "name": "studio_apply_ops",
         "description": "受控 StudioOp 事务补丁：在合成工作台（默认内置 SYNTH 6AX，或输入 project_json）上原子 apply_ops，\n            \
-            返回更新后的 StudioProjectV1 project_json、逐点 LiveIkReport / 碰撞汇总、可选 .ls 文本与导出 diff。\n            \
-            任何校验 / IK / 碰撞 FAIL 返回 isError=true 且明确原因；默认纯内存返回，不写磁盘、不联网。",
+            返回更新后的 StudioProjectV1 project_json、逐点 LiveIkReport / 碰撞汇总、段间轨迹评估 segment_checks / segment_summary、可选 .ls 文本与导出 diff。\n            \
+            逐顶点与相邻点位间段间采样（复用 rgx-kin 关节插值+FK 与 rgx-geom 干涉）任一碰障均判 FAIL 并返回 isError=true（附段下标、采样点与首次干涉详情）；默认纯内存返回，不写磁盘、不联网。",
         "inputSchema": {"type": "object", "properties": {
             "project_json": {"type": "string", "description": "可选：输入 StudioProjectV1 JSON 文本（缺省用内置合成模型 SYNTH 6AX）"},
             "ops": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 64,
@@ -1451,312 +1451,15 @@ fn diff_rg_payload(
     v
 }
 
-/// 默认合成工程：内置 SYNTH 6AX + 一个零位 START 点位（无外部文件依赖）。
-fn default_studio_project_json() -> Result<String, String> {
-    let model = rgx_viz::studio::template::builtin_model()?;
-    let chain = rgx_kin::fk::forward(&model.model, &[0.0; 6])
-        .map_err(|e| format!("内置合成模型 FK 失败：{e}"))?;
-    let tcp = chain.tcp_pose();
-    let project = rgx_viz::studio::StudioProjectV1 {
-        schema_version: rgx_viz::studio::STUDIO_PROJECT_SCHEMA_VERSION,
-        model_id: rgx_viz::studio::SYNTHETIC_MODEL_ID.to_string(),
-        program_name: "RGXDEMO01".to_string(),
-        obstacles: Vec::new(),
-        points: vec![rgx_viz::studio::PointRow {
-            name: "START".to_string(),
-            move_index: 0,
-            t_s: 0.0,
-            joints: [0.0; 6],
-            tcp: [tcp.x, tcp.y, tcp.z],
-            tcp_wpr: [tcp.w, tcp.p, tcp.r],
-            comment: "默认合成工程起点".to_string(),
-        }],
-    };
-    project.validate()?;
-    project.to_json()
-}
-
-fn studio_project_text_arg(args: &Value) -> Result<String, String> {
-    match args.get("project_json") {
-        None | Some(Value::Null) => default_studio_project_json(),
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(Value::Object(_)) => serde_json::to_string(&args["project_json"])
-            .map_err(|e| format!("'project_json' 序列化失败：{e}")),
-        Some(_) => Err("'project_json' 必须是 StudioProjectV1 JSON 字符串（或对象）".to_string()),
-    }
-}
-
-fn studio_collision_state_fields(
-    state: &rgx_viz::studio::CollisionState,
-) -> (&'static str, Option<String>) {
-    use rgx_viz::studio::CollisionState;
-    match state {
-        CollisionState::Clear => ("clear", None),
-        CollisionState::Hit => ("hit", None),
-        CollisionState::MissingModel => ("missing_model", None),
-        CollisionState::NotChecked => ("not_checked", None),
-        CollisionState::Error(e) => ("error", Some(e.clone())),
-    }
-}
-
-fn studio_report_json(index: usize, name: &str, report: &rgx_viz::studio::LiveIkReport) -> Value {
-    use rgx_viz::studio::LiveIkVerdict;
-    let verdict = match report.verdict {
-        LiveIkVerdict::Pass => "PASS",
-        LiveIkVerdict::Warn => "WARN",
-        LiveIkVerdict::Incomplete => "INCOMPLETE",
-        LiveIkVerdict::Fail => "FAIL",
-    };
-    let (collision, collision_error) = studio_collision_state_fields(&report.collision);
-    json!({
-        "index": index,
-        "name": name,
-        "verdict": verdict,
-        "verdict_label": report.verdict.label(),
-        "is_pass": report.is_pass(),
-        "target": {
-            "x": report.target.x, "y": report.target.y, "z": report.target.z,
-            "w": report.target.w, "p": report.target.p, "r": report.target.r,
-        },
-        "joints": report.joints.map(|j| j.to_vec()),
-        "ik_pos_err_mm": report.ik_pos_err_mm,
-        "ik_ori_err_deg": report.ik_ori_err_deg,
-        "fk_pos_err_mm": report.fk_pos_err_mm,
-        "fk_ori_err_deg": report.fk_ori_err_deg,
-        "outer_radius_mm": report.outer_radius_mm,
-        "outside_shell": report.outside_shell,
-        "near_singular": report.near_singular,
-        "singular_faces": report.singular_faces,
-        "joint_delta_deg": report.joint_delta_deg,
-        "config_changed": report.config_changed,
-        "collision": collision,
-        "collision_error": collision_error,
-        "elapsed_ms": report.elapsed_ms,
-        "summary": report.summary_line(),
-        "notes": report.notes,
-    })
-}
-
-/// 把当前点位表按关节段渲染为 `.ls`（纯内存，不写盘；写面与读面共用 `rgx-fmt`）。
-fn render_studio_ls(
-    program_name: &str,
-    rows: &[rgx_viz::studio::PointRow],
-) -> Result<(String, Value), String> {
-    use rgx_fmt::emit::{EmitPoint, EmitRequest, render};
-    use rgx_fmt::ls::{MotionStmt, MotionType, PosRef, Speed, Termination};
-    if rows.len() < 2 {
-        return Err("点位少于 2 个：一个运动段都构不出来".to_string());
-    }
-    let points: Vec<EmitPoint> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| EmitPoint::joint(i as u32 + 1, row.joints))
-        .collect();
-    let motions: Vec<MotionStmt> = (0..rows.len() - 1)
-        .map(|i| MotionStmt {
-            motion: MotionType::Joint,
-            pos_refs: vec![PosRef {
-                reg: false,
-                index: i as u32 + 2,
-            }],
-            speed: Speed::Percent(100.0),
-            termination: Termination::Fine,
-            options: Vec::new(),
-            rest: String::new(),
-        })
-        .collect();
-    let req = EmitRequest {
-        name: program_name.to_string(),
-        comment: None,
-        uf: rgx_fmt::emit::DEFAULT_UF,
-        ut: rgx_fmt::emit::DEFAULT_UT,
-        points,
-        motions,
-        positions_to_pr: false,
-        loop_forever: false,
-    };
-    let out = render(&req).map_err(|e| format!("渲染 .ls 失败：{e}"))?;
-    // 显式用读面重解析，保证返回的 `.ls` 确实可被 rgx-fmt 读回（不靠写面自证）。
-    let parsed = rgx_fmt::ls::LsFile::parse_bytes(&out.ls)
-        .map_err(|e| format!(".ls 生成后无法被 rgx-fmt 重解析：{e}"))?;
-    let compat = rgx_fmt::emit::rg_compat_bytes_named(&out.ls, Some(program_name));
-    let ls_text = String::from_utf8(out.ls.clone())
-        .map_err(|e| format!("生成的 .ls 不是合法 UTF-8/ASCII：{e}"))?;
-    let meta = json!({
-        "program": parsed.program_name,
-        "bytes": out.ls.len(),
-        "crlf_only": compat.crlf_only(),
-        "statements": parsed.statements.len(),
-        "positions": parsed.positions.len(),
-        "positions_lost": parsed.pos_blocks_seen.saturating_sub(parsed.positions.len()),
-        "rg_loadable": compat.loadable,
-        "codes": compat.codes,
-        "warnings": out.warnings,
-        "note": "纯内存生成，未写磁盘；ASCII 装载程序 RUN 即 ABORTED（见 emit_ls notes）",
-    });
-    Ok((ls_text, meta))
-}
-
 fn tool_studio_apply_ops(args: &Value) -> Result<Value, String> {
-    use rgx_kin::pose::Pose;
-    use rgx_viz::studio::{CollisionState, LiveIkVerdict, PointRow, Studio};
-
-    let project_text = studio_project_text_arg(args)?;
-    let ops_value = args.get("ops").ok_or("missing 'ops' (StudioOp[] array)")?;
-    if ops_value.is_null() {
-        return Err("'ops' 不能为空：需要 StudioOp[] 数组".to_string());
-    }
-    let ops_text = match ops_value {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).map_err(|e| format!("'ops' 序列化失败：{e}"))?,
-    };
-    let ops = rgx_viz::studio::ops_from_json(&ops_text).map_err(|e| {
-        format!(
-            "studio_apply_ops 校验失败（未执行任何操作）：{e}（所有数值必须有限；NaN/Inf 不允许）"
-        )
-    })?;
-    let emit_ls = match args.get("emit_ls") {
-        None | Some(Value::Null) => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| "'emit_ls' 必须是布尔值".to_string())?,
-    };
-
-    let mut studio = Studio::new();
-    studio
-        .load_project_json_text(&project_text)
-        .map_err(|e| format!("studio_apply_ops 载入工程失败（未执行任何操作）：{e}"))?;
-    let applied = studio
-        .apply_ops(&ops)
-        .map_err(|e| format!("studio_apply_ops 事务失败（原子回滚，无部分写入）：{e}"))?;
-
-    let rows: Vec<PointRow> = studio
-        .points
-        .as_ref()
-        .ok_or("studio_apply_ops：事务后缺少点位表")?
-        .rows
-        .clone();
-
-    let mut reports = Vec::with_capacity(rows.len());
-    let mut fail_reasons = Vec::new();
-    let mut pass = 0usize;
-    let mut warn = 0usize;
-    let mut incomplete = 0usize;
-    let mut fail = 0usize;
-    let mut clear = 0usize;
-    let mut hit = 0usize;
-    let mut missing_model = 0usize;
-    let mut not_checked = 0usize;
-    let mut collision_errors = 0usize;
-    let mut hit_points = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let target = Pose::new(
-            row.tcp[0],
-            row.tcp[1],
-            row.tcp[2],
-            row.tcp_wpr[0],
-            row.tcp_wpr[1],
-            row.tcp_wpr[2],
-        );
-        let report = studio
-            .live_check_tcp_pose(target, row.joints)
-            .map_err(|e| format!("studio_apply_ops：点位 {} 实时评估异常：{e}", row.name))?;
-        match report.verdict {
-            LiveIkVerdict::Pass => pass += 1,
-            LiveIkVerdict::Warn => warn += 1,
-            LiveIkVerdict::Incomplete => incomplete += 1,
-            LiveIkVerdict::Fail => fail += 1,
-        }
-        let (collision_code, _) = studio_collision_state_fields(&report.collision);
-        match &report.collision {
-            CollisionState::Clear => clear += 1,
-            CollisionState::Hit => {
-                hit += 1;
-                hit_points.push(json!({"index": i, "name": row.name}));
-            }
-            CollisionState::MissingModel => missing_model += 1,
-            CollisionState::NotChecked => not_checked += 1,
-            CollisionState::Error(_) => collision_errors += 1,
-        }
-        if report.verdict == LiveIkVerdict::Fail {
-            fail_reasons.push(format!(
-                "点位 {}（{}）判定 FAIL：{} · 碰撞={}",
-                row.name,
-                i,
-                report.summary_line(),
-                collision_code
-            ));
-        }
-        reports.push(studio_report_json(i, &row.name, &report));
-    }
-    if !fail_reasons.is_empty() {
-        return Err(format!(
-            "studio_apply_ops 失败（纯内存原子事务，未写磁盘，无部分写入）：逐点评估检出 FAIL（{} 个；碰撞 hit {} 个）——{}",
-            fail,
-            hit,
-            fail_reasons.join("；")
-        ));
-    }
-    let overall = if incomplete > 0 {
-        "INCOMPLETE"
-    } else if warn > 0 {
-        "WARN"
-    } else {
-        "PASS"
-    };
-
-    let project_text_out = studio
-        .export_project_json_text()
-        .map_err(|e| format!("studio_apply_ops 导出 project_json 失败：{e}"))?;
-    let project_json: Value = serde_json::from_str(&project_text_out)
-        .map_err(|e| format!("studio_apply_ops project_json 解析失败：{e}"))?;
-    let diff_lines = studio.export_diff_lines();
-    let diff_text = if diff_lines.is_empty() {
-        "（相对载入基线无变化）".to_string()
-    } else {
-        diff_lines.join("\n")
-    };
-    let program_name = studio
-        .points
-        .as_ref()
-        .map(|p| p.program_name.clone())
-        .unwrap_or_default();
-
-    let (ls_value, ls_meta_value) = if emit_ls {
-        let (ls_text, meta) = render_studio_ls(&program_name, &rows)
-            .map_err(|e| format!("studio_apply_ops 导出 .LS 失败（未写磁盘）：{e}"))?;
-        (Value::String(ls_text), meta)
-    } else {
-        (Value::Null, Value::Null)
-    };
-
-    Ok(json!({
-        "model_id": rgx_viz::studio::SYNTHETIC_MODEL_ID,
-        "program_name": program_name,
-        "applied_ops": applied,
-        "project_json": project_json,
-        "reports": reports,
-        "collision_summary": {
-            "points": rows.len(),
-            "verdict_counts": {
-                "pass": pass, "warn": warn, "incomplete": incomplete, "fail": fail
-            },
-            "collision_counts": {
-                "clear": clear, "hit": hit, "missing_model": missing_model,
-                "not_checked": not_checked, "error": collision_errors
-            },
-            "hit_points": hit_points,
-            "any_collision": hit > 0 || collision_errors > 0,
-            "all_clear": clear == rows.len(),
-            "collision_checked": missing_model == 0 && not_checked == 0 && !rows.is_empty(),
-        },
-        "overall_verdict": overall,
-        "pass": overall == "PASS",
-        "diff": diff_lines,
-        "diff_text": diff_text,
-        "ls": ls_value,
-        "ls_meta": ls_meta_value,
-    }))
+    // 与 `rgx studio apply` 共用同一个事务执行核（`studio_cmd.rs`）：
+    // 逐顶点 + 段间轨迹采样碰撞评估、返回载荷（含 segment_checks）100% 同源。
+    let project_text = crate::studio_cmd::studio_project_text_arg(args)?;
+    let ops_text = crate::studio_cmd::ops_text_arg(args)?;
+    let emit_ls = crate::studio_cmd::emit_ls_arg(args)?;
+    let outcome = crate::studio_cmd::apply_core(&project_text, &ops_text, emit_ls)
+        .map_err(|e| e.mcp_message())?;
+    Ok(outcome.payload)
 }
 
 /// stdio 主循环：逐行读请求、逐行回响应。
@@ -2025,6 +1728,81 @@ mod tests {
         assert!(!diff.is_empty(), "相对载入基线应有新增点位 diff");
         assert!(payload["reports"].as_array().unwrap().len() == 6);
         assert!(payload["reports"][0]["collision"] == "clear");
+    }
+
+    #[test]
+    fn studio_apply_ops_rejects_segment_only_collision_with_iserror() {
+        // 反假绿：先用无障矩形路径求出 P1→P2（行 1→2）的关节线性插值中点 TCP，
+        // 再把障碍盒卡在该中点；所有顶点均 Clear，但段间采样必须判 FAIL。
+        use rgx_viz::studio::{Studio, ops_from_json, template::builtin_model};
+        let model = builtin_model().expect("builtin model");
+        let mut probe = Studio::new();
+        probe
+            .load_project_json_text(
+                &crate::studio_cmd::default_studio_project_json().expect("default project"),
+            )
+            .expect("load default");
+        let rect_ops = r#"[{"op":"GenRectPath","center":[-300.0,0.0,200.0],"width_mm":100.0,"height_mm":100.0}]"#;
+        probe
+            .apply_ops(&ops_from_json(rect_ops).expect("rect ops"))
+            .expect("gen rect");
+        let rows = probe.points.as_ref().unwrap().rows.clone();
+        assert_eq!(rows.len(), 6);
+        let mut mid_j = [0.0; 6];
+        for (i, slot) in mid_j.iter_mut().enumerate() {
+            *slot = rows[1].joints[i] + (rows[2].joints[i] - rows[1].joints[i]) * 0.5;
+        }
+        let mid = rgx_kin::fk::forward(&model.model, &mid_j)
+            .expect("fk mid")
+            .tcp_pose();
+        let mid_ob = rgx_viz::studio::ObstacleModel::box_at([mid.x, mid.y, mid.z], 25.0)
+            .expect("mid obstacle");
+        for r in &rows {
+            assert!(!mid_ob.tcp_hits(r.tcp).expect("vertex clear"), "{}", r.name);
+        }
+        let mid_ops = json!([
+            {"op": "AddBoxObstacle", "center": [mid.x, mid.y, mid.z], "half_mm": 25.0},
+            {"op": "GenRectPath", "center": [-300.0, 0.0, 200.0], "width_mm": 100.0, "height_mm": 100.0}
+        ]);
+        let resp = call(
+            24,
+            "tools/call",
+            json!({"name": "studio_apply_ops", "arguments": {"ops": mid_ops}}),
+        );
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("FAIL"), "{text}");
+        assert!(
+            text.contains("段 1（R0[1]→R1[2]）采样 #"),
+            "必须附带段下标/采样点：{text}"
+        );
+        assert!(text.contains("s="), "{text}");
+        assert!(text.contains("障碍 #0"), "必须附首次干涉详情：{text}");
+
+        // 移开障碍后同一输入成功返回，segment_checks 全 Clear 且 .ls 可被 rgx-fmt 重解析。
+        let far_ops = json!([
+            {"op": "AddBoxObstacle", "center": [2500.0, 2500.0, 1500.0], "half_mm": 25.0},
+            {"op": "GenRectPath", "center": [-300.0, 0.0, 200.0], "width_mm": 100.0, "height_mm": 100.0}
+        ]);
+        let resp2 = call(
+            25,
+            "tools/call",
+            json!({"name": "studio_apply_ops", "arguments": {"ops": far_ops, "emit_ls": true}}),
+        );
+        assert_eq!(resp2["result"]["isError"], false, "{resp2}");
+        let payload: Value = serde_json::from_str(
+            resp2["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("payload json");
+        assert_eq!(payload["segment_summary"]["all_clear"], true);
+        assert_eq!(payload["segment_summary"]["verdict_counts"]["hit"], 0);
+        assert_eq!(payload["segment_checks"].as_array().unwrap().len(), 5);
+        let ls = payload["ls"].as_str().expect("ls text");
+        let parsed = rgx_fmt::ls::LsFile::parse_bytes(ls.as_bytes())
+            .expect("rgx-fmt must reparse generated ls");
+        assert_eq!(parsed.positions.len(), 6);
     }
 
     #[test]

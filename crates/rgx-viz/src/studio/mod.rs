@@ -47,6 +47,7 @@ pub mod ik_live;
 pub mod math;
 pub mod model;
 pub mod ops;
+pub mod path_check;
 pub mod playback;
 pub mod presets;
 pub mod project;
@@ -71,6 +72,10 @@ pub use ik_live::{
 pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};
 pub use ops::{StudioOp, ops_from_json, ops_to_json, validate_ops};
+pub use path_check::{
+    DEFAULT_PATH_SUBDIVISIONS, PathCheckReport, PathHit, SegmentCheck, SegmentVerdict,
+    evaluate_path_segments, evaluate_path_segments_default,
+};
 pub use playback::Playback;
 pub use presets::{QUICK_MODELS, QuickModel, QuickModelEntry, library_dir, scan_library};
 pub use project::{
