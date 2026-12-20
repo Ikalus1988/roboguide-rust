@@ -253,6 +253,8 @@ fn rejections_are_structured_for_coupling_limits_and_self_collision() {
         ),
     );
     let run = |limits: &PathBuf, rig: &str, tag: &str| -> (Value, String) {
+        let fdir = dir.join(format!("factory_{tag}"));
+        let fdir_s = fdir.to_string_lossy().to_string();
         let (code, stdout, stderr) = rgx(&[
             "kin",
             "augment",
@@ -268,6 +270,8 @@ fn rejections_are_structured_for_coupling_limits_and_self_collision() {
             &fixture(rig),
             "--out",
             &out.to_string_lossy(),
+            "--factory-out",
+            &fdir_s,
             "--max-seeds",
             "12",
             "--json",
@@ -292,6 +296,13 @@ fn rejections_are_structured_for_coupling_limits_and_self_collision() {
         );
         assert!(r["candidate_joints"].as_array().is_some(), "{r}");
     }
+    let coupling_rows =
+        read_jsonl_values(&dir.join("factory_coupling").join("filter_report.jsonl"));
+    assert_eq!(coupling_rows.len(), 3, "{coupling_rows:?}");
+    assert!(
+        coupling_rows.iter().all(|r| r["criterion"] == "coupling"),
+        "{coupling_rows:?}"
+    );
 
     // 2) 单轴限位：J1 只允许 0 附近 ⇒ J1=10 / J1=-15 的样本必须被 joint_limits 拒，
     //    并点名 J1 与越界值（零位样本在界内保留）。
@@ -309,6 +320,12 @@ fn rejections_are_structured_for_coupling_limits_and_self_collision() {
         assert!(r["frame"].as_u64().is_some(), "{r}");
         assert!(r["source_id"].as_str().is_some(), "{r}");
     }
+    let limit_rows = read_jsonl_values(&dir.join("factory_limits").join("filter_report.jsonl"));
+    assert_eq!(limit_rows.len(), 2, "{limit_rows:?}");
+    assert!(
+        limit_rows.iter().all(|r| r["criterion"] == "limit"),
+        "{limit_rows:?}"
+    );
 
     // 3) 本体自碰：可达/限位/耦合都过，`rig_synth_hit` 大盒必撞 ⇒ self_collision
     let (rep, _) = run(
@@ -327,6 +344,219 @@ fn rejections_are_structured_for_coupling_limits_and_self_collision() {
         assert!(r["detail"].as_str().unwrap().contains("link"), "{r}");
         assert!(r["candidate_joints"].as_array().is_some(), "{r}");
     }
+    let collision_rows = read_jsonl_values(
+        &dir.join("factory_self_collision")
+            .join("filter_report.jsonl"),
+    );
+    assert_eq!(collision_rows.len(), 3, "{collision_rows:?}");
+    assert!(
+        collision_rows.iter().all(|r| r["criterion"] == "collision"),
+        "{collision_rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_jsonl_values(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("jsonl row"))
+        .collect()
+}
+
+#[test]
+fn factory_out_writes_data_factory_contract_and_keeps_legacy_outputs_byte_identical() {
+    let dir = tmp_dir("factory_contract");
+    let out_path = dir.join("out.jsonl");
+    let legacy_saved = dir.join("legacy_saved.jsonl");
+    let factory_dir = dir.join("factory");
+    let factory_dir_s = factory_dir.to_string_lossy().to_string();
+
+    let run = |out: &str, with_factory: bool| -> (i32, String, String) {
+        let mut args = vec![
+            "kin".to_string(),
+            "augment".to_string(),
+            "--samples".into(),
+            fixture("mimic_samples_synth.jsonl"),
+            "--model".into(),
+            fixture("synth6-3d.def"),
+            "--transforms".into(),
+            fixture("mimic_transforms_synth.json"),
+            "--limits-file".into(),
+            fixture("limits_synth6.json"),
+            "--robot-mesh".into(),
+            fixture("rig_synth_clear.json"),
+            "--out".into(),
+            out.to_string(),
+            "--json".into(),
+        ];
+        if with_factory {
+            args.push("--factory-out".into());
+            args.push(factory_dir_s.clone());
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        rgx(&refs)
+    };
+
+    let out_s = out_path.to_string_lossy().to_string();
+    let (code1, stdout1, stderr1) = run(&out_s, false);
+    assert_eq!(code1, 0, "stdout={stdout1}\nstderr={stderr1}");
+    let legacy_bytes = std::fs::read(&out_path).expect("legacy out");
+    std::fs::write(&legacy_saved, &legacy_bytes).expect("save legacy out");
+    let (code2, stdout2, stderr2) = run(&out_s, true);
+    assert_eq!(code2, 0, "stdout={stdout2}\nstderr={stderr2}");
+
+    // 默认行为 / 既有 JSON 报告 / 既有 kin_calib 输出逐字节不变（同参数、同 --out 路径）。
+    assert_eq!(stdout1, stdout2, "报告 JSON 输出必须逐字节不变");
+    assert_eq!(
+        legacy_bytes,
+        std::fs::read(&out_path).expect("factory run out"),
+        "既有 --out JSONL 必须逐字节不变"
+    );
+
+    let legacy_rows = read_jsonl_values(&legacy_saved);
+    assert_eq!(legacy_rows.len(), 12);
+
+    // variants.jsonl：全部尝试变体（12 接受 + 3 可达拒绝），按 variant_id 升序且唯一。
+    let variants_path = factory_dir.join("variants.jsonl");
+    let variant_rows = read_jsonl_values(&variants_path);
+    assert_eq!(variant_rows.len(), 15, "12 accepted + 3 rejected");
+    let mut ids: Vec<String> = Vec::new();
+    let source_ids: std::collections::HashSet<&str> =
+        ["MIMIC01", "MIMIC02", "MIMIC03"].into_iter().collect();
+    for row in &variant_rows {
+        let vid = row["variant_id"].as_str().expect("variant_id");
+        assert!(
+            !vid.is_empty()
+                && vid
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+            "variant_id 只允许 [A-Za-z0-9._-]：{vid:?}"
+        );
+        ids.push(vid.to_string());
+        assert_eq!(row["schema_version"], "rgx-golden/v0.1", "{row}");
+        assert!(
+            row["program"].as_str().is_some_and(|p| !p.is_empty()),
+            "{row}"
+        );
+        assert!(
+            row["robot_model"].as_str().is_some_and(|p| !p.is_empty()),
+            "{row}"
+        );
+        let samples = row["samples"].as_array().expect("samples");
+        assert!(!samples.is_empty(), "{row}");
+        let mut prev_t: Option<f64> = None;
+        for s in samples {
+            let t = s["t_ms"].as_f64().expect("t_ms");
+            assert!(t.is_finite(), "{row}");
+            if let Some(prev) = prev_t {
+                assert!(t > prev, "t_ms 必须严格递增：{row}");
+            }
+            prev_t = Some(t);
+            let j = s["j_deg"].as_array().expect("j_deg");
+            assert_eq!(j.len(), 6, "{row}");
+            assert!(
+                j.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)),
+                "{row}"
+            );
+        }
+        let lineage = row["lineage"].as_object().expect("lineage");
+        let sid = lineage["source_id"].as_str().expect("source_id");
+        assert!(source_ids.contains(sid), "source_id 要对上源节目：{sid}");
+        assert!(
+            lineage["generator"].as_str().is_some_and(|g| !g.is_empty()),
+            "{row}"
+        );
+        assert!(lineage["seed"].as_i64().is_some(), "seed 必须是整数：{row}");
+        let tr = lineage["transform"].as_object().expect("transform");
+        let kind = tr["kind"].as_str().expect("kind");
+        assert!(kind == "rigid" || kind == "task-space", "{kind}");
+        assert!(tr["params"].is_object(), "{row}");
+        let params = tr["params"].as_object().unwrap();
+        assert!(params["frame"].as_str().is_some(), "{row}");
+        assert!(params["transform_id"].as_str().is_some(), "{row}");
+        assert_eq!(
+            params["translate"].as_array().map(Vec::len),
+            Some(3),
+            "{row}"
+        );
+        assert_eq!(
+            params["rotate_wpr_deg"].as_array().map(Vec::len),
+            Some(3),
+            "{row}"
+        );
+    }
+    let unique: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), ids.len(), "variant_id 必须全文件唯一");
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "variants.jsonl 按 variant_id 升序");
+
+    // filter_report.jsonl：拒绝行契约 + 与变体集交叉对账。
+    let filter_rows = read_jsonl_values(&factory_dir.join("filter_report.jsonl"));
+    assert_eq!(filter_rows.len(), 3, "3 条可达拒绝");
+    let variant_by_id: std::collections::HashMap<&str, &Value> = variant_rows
+        .iter()
+        .map(|r| (r["variant_id"].as_str().unwrap(), r))
+        .collect();
+    let mut filter_vids = Vec::new();
+    for row in &filter_rows {
+        assert_eq!(
+            row["schema_version"], "roboguide-mcp/filter-report/v0.1",
+            "{row}"
+        );
+        let vid = row["variant_id"].as_str().expect("variant_id");
+        filter_vids.push(vid.to_string());
+        let target = variant_by_id
+            .get(vid)
+            .unwrap_or_else(|| panic!("拒绝行 variant_id {vid} 不在变体集里"));
+        let fi = row["frame_index"].as_u64().expect("frame_index");
+        assert!(
+            (fi as usize) < target["samples"].as_array().unwrap().len(),
+            "frame_index 必须落在变体 samples 下标内：{row}"
+        );
+        assert_eq!(row["criterion"], "reach", "{row}");
+        assert!(
+            row["detail"].as_str().is_some_and(|d| !d.is_empty()),
+            "{row}"
+        );
+        assert_eq!(row["verdict"], "reject", "{row}");
+    }
+    let mut filter_sorted = filter_vids.clone();
+    filter_sorted.sort();
+    assert_eq!(
+        filter_vids, filter_sorted,
+        "filter_report.jsonl 按 variant_id 升序"
+    );
+    assert_eq!(
+        filter_vids.len(),
+        filter_vids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        "每条拒绝单帧只有一行"
+    );
+
+    // 接受变体在 legacy 输出与 factory variants.jsonl 中的 j_deg 一致。
+    let legacy_by_id: std::collections::HashMap<&str, &Value> = legacy_rows
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap(), r))
+        .collect();
+    for (vid, row) in &variant_by_id {
+        if let Some(legacy) = legacy_by_id.get(*vid) {
+            assert_eq!(row["samples"][0]["j_deg"], legacy["j_deg"], "{vid}");
+            assert!(!filter_vids.contains(&(*vid).to_string()));
+        } else {
+            assert!(
+                filter_vids.contains(&(*vid).to_string()),
+                "非接受变体应对应拒绝行：{vid}"
+            );
+        }
+    }
+    assert_eq!(legacy_by_id.len(), 12);
+    assert_eq!(filter_vids.len(), 3);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -27,8 +27,12 @@ use crate::selfcheck::{clone_mesh, load_rig};
 
 const USAGE: &str = "usage: rgx kin augment --samples <kin_calib.jsonl> --model <label|def> \
     --transforms <transforms.json> --limits-file <limits.json> --robot-mesh <rig.json> \
-    --out <variants.jsonl> [--report <report.json>] [--convention <json>] \
+    --out <variants.jsonl> [--report <report.json>] [--factory-out <dir>] [--convention <json>] \
     [--max-seeds N] [--gap mm] [--json]";
+
+const GOLDEN_SCHEMA: &str = "rgx-golden/v0.1";
+const FILTER_REPORT_SCHEMA: &str = "roboguide-mcp/filter-report/v0.1";
+const MIMIC_GENERATOR: &str = "rgx-kin-mimic/v0.1";
 
 struct Args {
     samples: String,
@@ -38,6 +42,7 @@ struct Args {
     robot_mesh: String,
     out: String,
     report: Option<String>,
+    factory_out: Option<String>,
     convention: Option<String>,
     max_seeds: Option<usize>,
     gap: f64,
@@ -52,6 +57,7 @@ fn parse_args(args: &[&str]) -> Result<Option<Args>, String> {
     let mut robot_mesh = None;
     let mut out = None;
     let mut report = None;
+    let mut factory_out = None;
     let mut convention = None;
     let mut max_seeds = None;
     let mut gap = 0.0f64;
@@ -92,6 +98,10 @@ fn parse_args(args: &[&str]) -> Result<Option<Args>, String> {
             }
             "--report" => {
                 report = Some(need(args, i, "--report")?);
+                i += 1;
+            }
+            "--factory-out" => {
+                factory_out = Some(need(args, i, "--factory-out")?);
                 i += 1;
             }
             "--convention" => {
@@ -138,6 +148,7 @@ fn parse_args(args: &[&str]) -> Result<Option<Args>, String> {
         robot_mesh: robot_mesh.ok_or_else(|| missing("--robot-mesh"))?,
         out: out.ok_or_else(|| missing("--out"))?,
         report,
+        factory_out,
         convention,
         max_seeds,
         gap,
@@ -178,6 +189,12 @@ pub fn run(args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if parsed.factory_out.is_some() && samples.iter().any(|s| s.id.trim().is_empty()) {
+        eprintln!(
+            "--factory-out requires every sample to have a non-empty id (lineage.source_id must match ingest program)"
+        );
+        return ExitCode::from(2);
+    }
 
     let transforms_text = match std::fs::read_to_string(&parsed.transforms) {
         Ok(t) => t,
@@ -341,12 +358,194 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     }
 
+    if let Some(factory_dir) = &parsed.factory_out
+        && let Err(e) = write_factory_out(factory_dir, &model, &spec, &samples, &result)
+    {
+        eprintln!("factory-out failed: {e}");
+        return ExitCode::from(2);
+    }
+
     if parsed.json {
         println!("{}", report);
     } else {
         print_human(&report, &result);
     }
     ExitCode::SUCCESS
+}
+
+/// `rgx-kin::mimic::Criterion` → `roboguide-mcp` filter-report 开放词表口径。
+///
+/// 映射固定并文档化（`docs/handoff-2026-12-20.md`）：
+/// `reachability → reach`、`joint_limits → limit`、`coupling → coupling`、
+/// `acceptance_surface → acceptance`、`self_collision → collision`。
+fn factory_criterion(criterion: Criterion) -> &'static str {
+    match criterion {
+        Criterion::Reachability => "reach",
+        Criterion::JointLimits => "limit",
+        Criterion::Coupling => "coupling",
+        Criterion::AcceptanceSurface => "acceptance",
+        Criterion::SelfCollision => "collision",
+    }
+}
+
+fn factory_transform_json(
+    spec: &TransformSpec,
+    transform_id: &str,
+    source_frame: usize,
+    source_line: Option<usize>,
+) -> Value {
+    let tf = spec.transforms.iter().find(|t| t.id == transform_id);
+    let translate = tf
+        .map(|t| [t.delta.x, t.delta.y, t.delta.z])
+        .unwrap_or([0.0; 3]);
+    let rotate = tf
+        .map(|t| [t.delta.w, t.delta.p, t.delta.r])
+        .unwrap_or([0.0; 3]);
+    let mut params = json!({
+        "frame": spec.frame.as_str(),
+        "transform_id": transform_id,
+        "translate": translate,
+        "rotate_wpr_deg": rotate,
+        "user_frame": [
+            spec.user_frame.x,
+            spec.user_frame.y,
+            spec.user_frame.z,
+            spec.user_frame.w,
+            spec.user_frame.p,
+            spec.user_frame.r,
+        ],
+        "source_frame": source_frame,
+    });
+    if let Some(line) = source_line {
+        params["source_line"] = json!(line);
+    }
+    json!({
+        "kind": "rigid",
+        "params": params,
+    })
+}
+
+/// 生成 data factory 契约文件内容：`(variants_jsonl, filter_report_jsonl)`。
+///
+/// - `variants.jsonl` 覆盖全部尝试过的变体（接受 + 拒绝）：拒绝行也必须有变体记录，
+///   `filter_report.jsonl` 的 `variant_id`/`frame_index` 才能通过 `validate_filter_report`
+///   的交叉对账（每条变体单帧 `t_ms=0.0`，故拒绝行恒为 `frame_index=0`）。
+/// - 行序固定按 `variant_id` 升序，保证同输入双跑逐字节可复现。
+/// - 拒绝行的 `j_deg` 取最深失败候选解（`candidate_joints`），无可达候选解时回落
+///   源样本教点关节角（仅作契约占位，拒绝结论由 `filter_report.jsonl` 表达）。
+fn build_factory_jsonl(
+    model: &rgx_kin::model::RobotModel,
+    spec: &TransformSpec,
+    samples: &[KinCalibSample],
+    result: &AugmentResult,
+) -> (String, String) {
+    let mut rows: Vec<(String, Value)> = Vec::new();
+    for v in &result.variants {
+        let source_line = samples.get(v.source_frame).map(|s| s.line);
+        let row = json!({
+            "variant_id": v.id,
+            "schema_version": GOLDEN_SCHEMA,
+            "program": format!("{}_{}", v.source_id, v.id),
+            "robot_model": model.name,
+            "samples": [{"t_ms": 0.0, "j_deg": v.j_deg}],
+            "lineage": {
+                "source_id": v.source_id,
+                "transform": factory_transform_json(
+                    spec,
+                    &v.transform_id,
+                    v.source_frame,
+                    source_line,
+                ),
+                "generator": MIMIC_GENERATOR,
+                "seed": 0,
+            },
+        });
+        rows.push((v.id.clone(), row));
+    }
+    for r in &result.rejections {
+        let src = samples.get(r.source_frame);
+        let fallback = src.map(|s| s.j_deg).unwrap_or([0.0; 6]);
+        let j_deg = r.candidate_joints.unwrap_or(fallback);
+        let row = json!({
+            "variant_id": r.variant_id,
+            "schema_version": GOLDEN_SCHEMA,
+            "program": format!("{}_{}", r.source_id, r.variant_id),
+            "robot_model": model.name,
+            "samples": [{"t_ms": 0.0, "j_deg": j_deg}],
+            "lineage": {
+                "source_id": r.source_id,
+                "transform": factory_transform_json(
+                    spec,
+                    &r.transform_id,
+                    r.source_frame,
+                    Some(r.source_line),
+                ),
+                "generator": MIMIC_GENERATOR,
+                "seed": 0,
+            },
+        });
+        rows.push((r.variant_id.clone(), row));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut variants_jsonl = String::new();
+    for (_, row) in rows {
+        variants_jsonl.push_str(&row.to_string());
+        variants_jsonl.push('\n');
+    }
+
+    let mut reject_rows: Vec<Value> = result
+        .rejections
+        .iter()
+        .map(|r| {
+            let detail = if r.detail.trim().is_empty() {
+                "rejected by mimic filter".to_string()
+            } else {
+                r.detail.clone()
+            };
+            json!({
+                "schema_version": FILTER_REPORT_SCHEMA,
+                "variant_id": r.variant_id,
+                "frame_index": 0,
+                "criterion": factory_criterion(r.criterion),
+                "detail": detail,
+                "verdict": "reject",
+            })
+        })
+        .collect();
+    reject_rows.sort_by(|a, b| {
+        let key = |v: &Value| {
+            (
+                v["variant_id"].as_str().unwrap_or("").to_string(),
+                v["frame_index"].as_u64().unwrap_or(0),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    let mut filter_jsonl = String::new();
+    for row in reject_rows {
+        filter_jsonl.push_str(&row.to_string());
+        filter_jsonl.push('\n');
+    }
+    (variants_jsonl, filter_jsonl)
+}
+
+fn write_factory_out(
+    dir: &str,
+    model: &rgx_kin::model::RobotModel,
+    spec: &TransformSpec,
+    samples: &[KinCalibSample],
+    result: &AugmentResult,
+) -> Result<(), String> {
+    let root = Path::new(dir);
+    std::fs::create_dir_all(root).map_err(|e| format!("cannot create {dir}: {e}"))?;
+    let (variants_jsonl, filter_jsonl) = build_factory_jsonl(model, spec, samples, result);
+    let variants_path = root.join("variants.jsonl");
+    let filter_path = root.join("filter_report.jsonl");
+    std::fs::write(&variants_path, variants_jsonl)
+        .map_err(|e| format!("cannot write {}: {e}", variants_path.display()))?;
+    std::fs::write(&filter_path, filter_jsonl)
+        .map_err(|e| format!("cannot write {}: {e}", filter_path.display()))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -482,4 +681,21 @@ fn print_human(report: &Value, result: &AugmentResult) {
         "  note: 判据1（仿真侧摆姿回读）需实机/仿真器；本次仅离线 FK/IK 等价替代（pending_real_readback=true）"
     );
     println!("  note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 结论只在这套运动学下成立");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_criterion_mapping_covers_all_mimic_criteria() {
+        assert_eq!(factory_criterion(Criterion::Reachability), "reach");
+        assert_eq!(factory_criterion(Criterion::JointLimits), "limit");
+        assert_eq!(factory_criterion(Criterion::Coupling), "coupling");
+        assert_eq!(
+            factory_criterion(Criterion::AcceptanceSurface),
+            "acceptance"
+        );
+        assert_eq!(factory_criterion(Criterion::SelfCollision), "collision");
+    }
 }
