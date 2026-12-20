@@ -246,7 +246,11 @@ fn tools_list_含_compat_ls_与_diff_rg_共十二个() {
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"compat_ls"), "{names:?}");
     assert!(names.contains(&"diff_rg"), "{names:?}");
-    assert_eq!(tools.len(), 12, "工具面应为 12 个：{names:?}");
+    assert_eq!(
+        tools.len(),
+        13,
+        "工具面应为 13 个（#148 新增 studio_apply_ops）：{names:?}"
+    );
     // 两个新工具必须声明成 object 输入面（宿主会按 schema 校验）。
     for t in tools
         .iter()
