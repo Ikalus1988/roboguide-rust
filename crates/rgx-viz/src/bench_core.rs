@@ -214,6 +214,142 @@ pub fn cells_for_tris(tris: usize) -> usize {
     ((tris as f64 / 2.0).sqrt().ceil() as usize).max(1)
 }
 
+/// 报告 schema（写出方）。
+///
+/// v0.2 = 加尖刺归因字段（原始墙钟帧时 + 停顿归因 + 窗口焦点/遮挡）。
+/// v0.1 = 加字段之前的旧报告（`rgx-bench-gate` 仍认，见 `bench_gate`）。
+pub const REPORT_SCHEMA: &str = "rgx/viz-bench/v0.2";
+
+/// 停顿判定阈值（毫秒）：原始墙钟单帧时长超过它算一次「停顿」。
+pub const DEFAULT_STALL_THRESHOLD_MS: f64 = 100.0;
+
+/// 尖刺归因（issue #6 G2.3 待办 1）：单帧停顿的**真值** + 当时的窗口状态。
+///
+/// **为什么必须另测一遍**（2026-12-20 实测归因）：Bevy 的 `Time<Virtual>` 把每帧
+/// delta 按 `max_delta`（默认 **250ms**）截断 ⇒ 报告里 `frame_ms_max` 恒为
+/// `250.00` 时，那是**测量上限**，不是实测停顿长度（本机五跑恒定 250.00 即此因）。
+/// 本结构改用**原始墙钟**（Bevy `Time<Real>`）重测每帧时长 ⇒ 停顿真值不被截断，
+/// 并记下停顿发生时窗口是否聚焦/被遮挡 ⇒ 尖刺归因有判据（不是推测）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpikeProbe {
+    /// 停顿判定阈值（毫秒，原始墙钟 delta 超过它算一次「停顿」）。
+    pub stall_threshold_ms: f64,
+    /// 停顿帧数（原始墙钟 delta > 阈值）。
+    pub stall_frames: u64,
+    /// 停顿帧中「窗口有焦点」的帧数。
+    pub stall_frames_focused: u64,
+    /// 停顿帧中「窗口被遮挡」的帧数。
+    pub stall_frames_occluded: u64,
+    /// 原始墙钟的最大单帧时长（毫秒，**不被 250ms 上限截断**）。
+    pub raw_frame_ms_max: f64,
+    /// 原始最大帧在测量窗内的序号（0 基）。
+    pub spike_frame_idx: u64,
+    /// 该帧窗口是否有焦点（窗口状态未知时恒 false）。
+    pub spike_focused: bool,
+    /// 该帧窗口是否被遮挡（窗口状态未知时恒 false）。
+    pub spike_occluded: bool,
+    /// 原始墙钟 p50 / p95（毫秒）。
+    pub raw_frame_ms_p50: f64,
+    pub raw_frame_ms_p95: f64,
+    /// 原始墙钟 fps（帧数 ÷ 原始墙钟总时长）——不被 250ms 截断污染的那一版。
+    pub fps_raw_mean: f64,
+    /// 测量窗内「有焦点」帧占比（0..=1；窗口状态未知时 0）。
+    pub focused_ratio: f64,
+    /// 测量窗内「被遮挡」帧数（窗口状态未知时 0）。
+    pub occluded_frames: u64,
+    /// 窗口状态是否取到真值（false = 非 Windows / 找不到窗口 ⇒ 焦点/遮挡字段未知）。
+    pub window_state_known: bool,
+}
+
+impl Default for SpikeProbe {
+    fn default() -> Self {
+        Self {
+            stall_threshold_ms: DEFAULT_STALL_THRESHOLD_MS,
+            stall_frames: 0,
+            stall_frames_focused: 0,
+            stall_frames_occluded: 0,
+            raw_frame_ms_max: 0.0,
+            spike_frame_idx: 0,
+            spike_focused: false,
+            spike_occluded: false,
+            raw_frame_ms_p50: 0.0,
+            raw_frame_ms_p95: 0.0,
+            fps_raw_mean: 0.0,
+            focused_ratio: 0.0,
+            occluded_frames: 0,
+            window_state_known: false,
+        }
+    }
+}
+
+/// 由**原始墙钟**逐帧时长 + 每帧窗口状态汇总尖刺归因（纯函数，无 Bevy ⇒ 可单测）。
+///
+/// `focused` / `occluded` 与 `raw_ms` 同序（短了按 false 补齐）；
+/// `window_state_known=false`（非 Windows / 找不到窗口）时焦点/遮挡类字段恒为
+/// 0/false，并在报告里显式标「未知」——不许拿 false 当「没被遮挡」。
+pub fn summarize_spike(
+    raw_ms: &[f64],
+    focused: &[bool],
+    occluded: &[bool],
+    window_state_known: bool,
+) -> SpikeProbe {
+    let n = raw_ms.len();
+    if n == 0 {
+        return SpikeProbe::default();
+    }
+    let mut sorted = raw_ms.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let sum: f64 = sorted.iter().sum();
+    let elapsed_s = sum / 1000.0;
+    let raw_max = sorted[n - 1];
+    let idx = raw_ms.iter().position(|v| *v == raw_max).unwrap_or(0);
+
+    let mut stall_frames = 0u64;
+    let mut stall_focused = 0u64;
+    let mut stall_occluded = 0u64;
+    let mut focused_count = 0u64;
+    let mut occluded_count = 0u64;
+    for (i, &raw) in raw_ms.iter().enumerate() {
+        let f = window_state_known && focused.get(i).copied().unwrap_or(false);
+        let o = window_state_known && occluded.get(i).copied().unwrap_or(false);
+        if f {
+            focused_count += 1;
+        }
+        if o {
+            occluded_count += 1;
+        }
+        if raw > DEFAULT_STALL_THRESHOLD_MS {
+            stall_frames += 1;
+            if f {
+                stall_focused += 1;
+            }
+            if o {
+                stall_occluded += 1;
+            }
+        }
+    }
+    SpikeProbe {
+        stall_threshold_ms: DEFAULT_STALL_THRESHOLD_MS,
+        stall_frames,
+        stall_frames_focused: stall_focused,
+        stall_frames_occluded: stall_occluded,
+        raw_frame_ms_max: raw_max,
+        spike_frame_idx: idx as u64,
+        spike_focused: window_state_known && focused.get(idx).copied().unwrap_or(false),
+        spike_occluded: window_state_known && occluded.get(idx).copied().unwrap_or(false),
+        raw_frame_ms_p50: percentile(&sorted, 0.50),
+        raw_frame_ms_p95: percentile(&sorted, 0.95),
+        fps_raw_mean: if elapsed_s > 0.0 {
+            n as f64 / elapsed_s
+        } else {
+            0.0
+        },
+        focused_ratio: focused_count as f64 / n as f64,
+        occluded_frames: occluded_count,
+        window_state_known,
+    }
+}
+
 /// 稳态段帧时统计。`frame_ms` 为逐帧 delta（毫秒），不含 warmup。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BenchStats {
@@ -393,6 +529,8 @@ pub struct BenchOutcome {
     /// 渲染真正在用的 GPU（Bevy `RenderAdapterInfo`，非 WMI 第一块——
     /// 远程桌面/虚拟显示驱动会霸占 WMI 首位，2026-11-27 实测抓错成 OrayIddDriver）。
     pub gpu: String,
+    /// 尖刺归因（原始墙钟真值 + 窗口焦点/遮挡状态）。
+    pub spike: SpikeProbe,
 }
 
 /// 判定：稳态 fps ≥ 门限 → PASS。
@@ -407,18 +545,30 @@ pub fn exit_code_for_outcome(out: &BenchOutcome) -> i32 {
 
 /// JSONL 一行（agent 腿）。手工格式化——报告是扁平标量表，不引序列化依赖。
 /// `gpu` 取 [`BenchOutcome::gpu`]（渲染实际适配器）。
+///
+/// schema `rgx/viz-bench/v0.2`：在 v0.1 字段后追加尖刺归因字段（原始墙钟
+/// 帧时 + 停顿帧数/焦点遮挡 + 尖刺帧序号）。`rgx-bench-gate` 同时认 v0.1/v0.2。
 pub fn report_jsonl(out: &BenchOutcome, cpu: &str) -> String {
     let c = &out.cfg;
+    let sp = &out.spike;
     format!(
         concat!(
-            "{{\"schema\":\"rgx/viz-bench/v0.1\",\"ts\":\"{ts}\",",
+            "{{\"schema\":\"{schema}\",\"ts\":\"{ts}\",",
             "\"scene\":\"{scene}\",\"tris\":{tris},\"verts\":{verts},\"frames\":{frames},",
             "\"warmup_s\":{warmup:.1},\"measure_s\":{measure:.1},",
             "\"fps_mean\":{fps:.2},\"frame_ms_p50\":{p50:.2},\"frame_ms_p95\":{p95:.2},",
             "\"frame_ms_max\":{max:.2},\"gate_fps\":{gate:.0},\"verdict\":\"{verdict}\",",
             "\"width\":{w},\"height\":{h},\"vsync\":{vsync},\"present_mode\":\"{pm}\",",
-            "\"gpu\":\"{gpu}\",\"cpu\":\"{cpu}\",\"os\":\"{os}\"}}"
+            "\"gpu\":\"{gpu}\",\"cpu\":\"{cpu}\",\"os\":\"{os}\",",
+            "\"stall_threshold_ms\":{stall_thr:.2},\"stall_frames\":{stall_frames},",
+            "\"stall_frames_focused\":{stall_focused},\"stall_frames_occluded\":{stall_occluded},",
+            "\"raw_frame_ms_max\":{raw_max:.2},\"raw_frame_ms_p50\":{raw_p50:.2},",
+            "\"raw_frame_ms_p95\":{raw_p95:.2},\"fps_raw_mean\":{fps_raw:.2},",
+            "\"spike_frame_idx\":{spike_idx},\"spike_focused\":{spike_focused},",
+            "\"spike_occluded\":{spike_occluded},\"focused_ratio\":{focused_ratio:.4},",
+            "\"occluded_frames\":{occluded_frames},\"window_state_known\":{ws_known}}}"
         ),
+        schema = REPORT_SCHEMA,
         ts = chrono_like_ts(),
         scene = out.cfg.scene.as_str(),
         tris = out.tris,
@@ -443,6 +593,20 @@ pub fn report_jsonl(out: &BenchOutcome, cpu: &str) -> String {
             std::env::consts::OS,
             std::env::consts::ARCH
         )),
+        stall_thr = sp.stall_threshold_ms,
+        stall_frames = sp.stall_frames,
+        stall_focused = sp.stall_frames_focused,
+        stall_occluded = sp.stall_frames_occluded,
+        raw_max = sp.raw_frame_ms_max,
+        raw_p50 = sp.raw_frame_ms_p50,
+        raw_p95 = sp.raw_frame_ms_p95,
+        fps_raw = sp.fps_raw_mean,
+        spike_idx = sp.spike_frame_idx,
+        spike_focused = sp.spike_focused,
+        spike_occluded = sp.spike_occluded,
+        focused_ratio = sp.focused_ratio,
+        occluded_frames = sp.occluded_frames,
+        ws_known = sp.window_state_known,
     )
 }
 
@@ -529,6 +693,46 @@ mod tests {
     }
 
     #[test]
+    fn summarize_spike_records_raw_unclamped_max_and_window_state() {
+        // 100 帧：第 7 帧 480ms（超 Bevy Time<Virtual> 250ms 上限），其余 4ms
+        let mut raw = vec![4.0; 100];
+        raw[7] = 480.0;
+        let mut focused = vec![true; 100];
+        let mut occluded = vec![false; 100];
+        focused[7] = false;
+        occluded[7] = true;
+        let sp = summarize_spike(&raw, &focused, &occluded, true);
+        assert_eq!(sp.stall_frames, 1);
+        assert_eq!(sp.stall_frames_occluded, 1);
+        assert_eq!(sp.stall_frames_focused, 0);
+        assert_eq!(sp.spike_frame_idx, 7);
+        assert!(!sp.spike_focused);
+        assert!(sp.spike_occluded);
+        assert!(
+            (sp.raw_frame_ms_max - 480.0).abs() < 1e-9,
+            "原始墙钟不得被 250ms 截断: {}",
+            sp.raw_frame_ms_max
+        );
+        assert!(sp.fps_raw_mean > 0.0);
+        assert!(sp.window_state_known);
+        assert!((sp.focused_ratio - 0.99).abs() < 1e-9);
+        assert_eq!(sp.occluded_frames, 1);
+
+        // 窗口状态未知：焦点/遮挡不得被当成「没遮挡」
+        let sp_unknown = summarize_spike(&raw, &focused, &occluded, false);
+        assert!(!sp_unknown.window_state_known);
+        assert_eq!(sp_unknown.stall_frames, 1, "停顿帧数仍要统计");
+        assert_eq!(sp_unknown.stall_frames_occluded, 0);
+        assert!(!sp_unknown.spike_occluded);
+        assert!(!sp_unknown.spike_focused);
+        assert_eq!(sp_unknown.focused_ratio, 0.0);
+        assert_eq!(sp_unknown.occluded_frames, 0);
+
+        // 空样本 → 默认值（不 panic）
+        assert_eq!(summarize_spike(&[], &[], &[], true), SpikeProbe::default());
+    }
+
+    #[test]
     fn compute_stats_percentiles_and_fps() {
         // 10 帧 × 10ms + 1 帧 × 20ms：elapsed=0.12s，fps=11/0.12
         let mut frames = vec![10.0; 10];
@@ -559,6 +763,7 @@ mod tests {
                 verts: 0,
                 cfg,
                 gpu: String::new(),
+                spike: SpikeProbe::default(),
             }
         };
         assert!(verdict(&mk(59.9)));
@@ -574,10 +779,11 @@ mod tests {
             verts: 251_001,
             cfg,
             gpu: "GPU \"X\"\\Y".to_string(),
+            spike: SpikeProbe::default(),
         };
         let line = report_jsonl(&out, "CPU");
         assert!(!line.contains('\n'));
-        assert!(line.contains("\"schema\":\"rgx/viz-bench/v0.1\""));
+        assert!(line.contains(&format!("\"schema\":\"{REPORT_SCHEMA}\"")));
         assert!(line.contains("GPU \\\"X\\\"\\\\Y"), "转义必须正确: {line}");
     }
 
@@ -633,6 +839,21 @@ mod tests {
             "gpu",
             "cpu",
             "os",
+            // v0.2 尖刺归因字段
+            "stall_threshold_ms",
+            "stall_frames",
+            "stall_frames_focused",
+            "stall_frames_occluded",
+            "raw_frame_ms_max",
+            "raw_frame_ms_p50",
+            "raw_frame_ms_p95",
+            "fps_raw_mean",
+            "spike_frame_idx",
+            "spike_focused",
+            "spike_occluded",
+            "focused_ratio",
+            "occluded_frames",
+            "window_state_known",
         ];
         let cases = [
             (true, 60.0, "PASS", "Fifo"),
@@ -657,6 +878,7 @@ mod tests {
                 verts: 251_001,
                 cfg,
                 gpu: "gpu-\"quoted\"".to_string(),
+                spike: summarize_spike(&[1000.0 / fps; 10], &[true; 10], &[false; 10], true),
             };
             let line = report_jsonl(&out, "cpu-X");
             assert_eq!(line.lines().count(), 1, "JSONL 必须单行: {line}");
@@ -666,7 +888,7 @@ mod tests {
             for key in required {
                 assert!(obj.contains_key(key), "缺 schema 字段 {key}: {line}");
             }
-            assert_eq!(obj["schema"], "rgx/viz-bench/v0.1");
+            assert_eq!(obj["schema"], REPORT_SCHEMA);
             assert!(!obj["ts"].as_str().unwrap_or("").is_empty());
             assert_eq!(obj["scene"], "links");
             assert_eq!(obj["tris"], 500_000);
@@ -704,6 +926,7 @@ mod tests {
                     ..Default::default()
                 },
                 gpu: "gpu".to_string(),
+                spike: SpikeProbe::default(),
             }
         };
         assert_eq!(exit_code_for_outcome(&mk(60.0)), EXIT_PASS);

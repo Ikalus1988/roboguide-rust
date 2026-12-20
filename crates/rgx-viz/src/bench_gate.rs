@@ -18,13 +18,19 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use crate::bench_core::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE};
+pub use crate::bench_core::{EXIT_FAIL, EXIT_PASS, EXIT_USAGE, SpikeProbe};
 
 /// SKIP 专用退出码（≠ PASS；仓内铁律「SKIP ≠ PASS」）。
 pub const EXIT_SKIP: i32 = 3;
 
-/// 报告 schema（与 `rgx-bench` 写出的一致）。
-pub const REPORT_SCHEMA: &str = "rgx/viz-bench/v0.1";
+/// 报告 schema（与 `rgx-bench` 写出的一致：v0.2 = v0.1 + 尖刺归因字段）。
+pub const REPORT_SCHEMA: &str = crate::bench_core::REPORT_SCHEMA;
+
+/// 旧报告 schema（v0.1，没有尖刺归因字段）：门禁仍认（兼容旧归档报告）。
+pub const REPORT_SCHEMA_V01: &str = "rgx/viz-bench/v0.1";
+
+/// 门禁认的报告 schema（v0.2 当前口径 + v0.1 历史兼容）。
+pub const SUPPORTED_SCHEMAS: &[&str] = &[REPORT_SCHEMA, REPORT_SCHEMA_V01];
 
 /// 门禁摘要 schema（本模块写出的机器腿）。
 pub const GATE_SCHEMA: &str = "rgx/viz-gate/v0.1";
@@ -56,6 +62,8 @@ pub struct BenchReport {
     pub gpu: String,
     pub cpu: String,
     pub os: String,
+    /// 尖刺归因（schema v0.2）；v0.1 旧报告为 None。
+    pub spike: Option<SpikeProbe>,
 }
 
 impl BenchReport {
@@ -71,7 +79,7 @@ impl BenchReport {
     /// 手工序列化回 JSONL 一行（与 `bench_core::report_jsonl` 同风格：
     /// 扁平标量表，不引序列化依赖；字段集合与写出一致 ⇒ 往返可测）。
     pub fn to_json_line(&self) -> String {
-        format!(
+        let base = format!(
             concat!(
                 "{{\"schema\":\"{schema}\",\"ts\":\"{ts}\",\"scene\":\"{scene}\",",
                 "\"tris\":{tris},\"verts\":{verts},\"frames\":{frames},",
@@ -79,7 +87,7 @@ impl BenchReport {
                 "\"fps_mean\":{fps:.2},\"frame_ms_p50\":{p50:.2},\"frame_ms_p95\":{p95:.2},",
                 "\"frame_ms_max\":{max:.2},\"gate_fps\":{gate:.0},\"verdict\":\"{verdict}\",",
                 "\"width\":{w},\"height\":{h},\"vsync\":{vsync},\"present_mode\":\"{pm}\",",
-                "\"gpu\":\"{gpu}\",\"cpu\":\"{cpu}\",\"os\":\"{os}\"}}"
+                "\"gpu\":\"{gpu}\",\"cpu\":\"{cpu}\",\"os\":\"{os}\""
             ),
             schema = json_escape(&self.schema),
             ts = json_escape(&self.ts),
@@ -102,7 +110,36 @@ impl BenchReport {
             gpu = json_escape(&self.gpu),
             cpu = json_escape(&self.cpu),
             os = json_escape(&self.os),
-        )
+        );
+        match &self.spike {
+            Some(sp) => format!(
+                concat!(
+                    "{base},\"stall_threshold_ms\":{thr:.2},\"stall_frames\":{sf},",
+                    "\"stall_frames_focused\":{sff},\"stall_frames_occluded\":{sfo},",
+                    "\"raw_frame_ms_max\":{rmax:.2},\"raw_frame_ms_p50\":{rp50:.2},",
+                    "\"raw_frame_ms_p95\":{rp95:.2},\"fps_raw_mean\":{fraw:.2},",
+                    "\"spike_frame_idx\":{sidx},\"spike_focused\":{sfoc},",
+                    "\"spike_occluded\":{socc},\"focused_ratio\":{frat:.4},",
+                    "\"occluded_frames\":{of},\"window_state_known\":{ws}}}"
+                ),
+                base = base,
+                thr = sp.stall_threshold_ms,
+                sf = sp.stall_frames,
+                sff = sp.stall_frames_focused,
+                sfo = sp.stall_frames_occluded,
+                rmax = sp.raw_frame_ms_max,
+                rp50 = sp.raw_frame_ms_p50,
+                rp95 = sp.raw_frame_ms_p95,
+                fraw = sp.fps_raw_mean,
+                sidx = sp.spike_frame_idx,
+                sfoc = sp.spike_focused,
+                socc = sp.spike_occluded,
+                frat = sp.focused_ratio,
+                of = sp.occluded_frames,
+                ws = sp.window_state_known,
+            ),
+            None => format!("{base}}}"),
+        }
     }
 }
 
@@ -207,6 +244,26 @@ pub fn parse_report(line: &str) -> Result<BenchReport, String> {
         gpu: s("gpu")?,
         cpu: s("cpu")?,
         os: s("os")?,
+        spike: if s("schema")? == REPORT_SCHEMA {
+            Some(SpikeProbe {
+                stall_threshold_ms: n("stall_threshold_ms")?,
+                stall_frames: u("stall_frames")?,
+                stall_frames_focused: u("stall_frames_focused")?,
+                stall_frames_occluded: u("stall_frames_occluded")?,
+                raw_frame_ms_max: n("raw_frame_ms_max")?,
+                spike_frame_idx: u("spike_frame_idx")?,
+                spike_focused: b("spike_focused")?,
+                spike_occluded: b("spike_occluded")?,
+                raw_frame_ms_p50: n("raw_frame_ms_p50")?,
+                raw_frame_ms_p95: n("raw_frame_ms_p95")?,
+                fps_raw_mean: n("fps_raw_mean")?,
+                focused_ratio: n("focused_ratio")?,
+                occluded_frames: u("occluded_frames")?,
+                window_state_known: b("window_state_known")?,
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -506,9 +563,9 @@ pub fn evaluate(report: &BenchReport, opts: &GateOptions) -> GateOutcome {
     let mut notes = Vec::new();
     let mut mismatch = false;
 
-    if report.schema != REPORT_SCHEMA {
+    if !SUPPORTED_SCHEMAS.contains(&report.schema.as_str()) {
         hard.push(format!(
-            "报告 schema 不认: {}（期望 {REPORT_SCHEMA}）",
+            "报告 schema 不认: {}（期望 {REPORT_SCHEMA}，兼容 {REPORT_SCHEMA_V01}）",
             report.schema
         ));
     }
@@ -542,6 +599,18 @@ pub fn evaluate(report: &BenchReport, opts: &GateOptions) -> GateOutcome {
     }
     if unknown_gpu {
         env.push("GPU 指纹未知：无法确认是不是显卡渲染".to_string());
+    }
+
+    if let Some(sp) = &report.spike {
+        notes.push(format!(
+            "尖刺归因: raw_frame_ms_max={:.2}ms spike_frame_idx={} spike_focused={} spike_occluded={} stall_frames={} window_state_known={}",
+            sp.raw_frame_ms_max,
+            sp.spike_frame_idx,
+            sp.spike_focused,
+            sp.spike_occluded,
+            sp.stall_frames,
+            sp.window_state_known
+        ));
     }
 
     // 机型指纹 vs 基线（防两机两数）。
@@ -836,7 +905,52 @@ mod tests {
             gpu: gpu.to_string(),
             cpu: "i7".to_string(),
             os: "windows-x86_64".to_string(),
+            spike: Some(SpikeProbe {
+                stall_threshold_ms: crate::bench_core::DEFAULT_STALL_THRESHOLD_MS,
+                stall_frames: 1,
+                stall_frames_focused: 0,
+                stall_frames_occluded: 1,
+                raw_frame_ms_max: 480.0,
+                spike_frame_idx: 7,
+                spike_focused: false,
+                spike_occluded: true,
+                raw_frame_ms_p50: 8.3,
+                raw_frame_ms_p95: 10.5,
+                fps_raw_mean: fps,
+                focused_ratio: 0.99,
+                occluded_frames: 1,
+                window_state_known: true,
+            }),
         }
+    }
+
+    #[test]
+    fn parses_and_accepts_legacy_v01_reports_without_spike_fields() {
+        let v02 = sample_report(60.0, "NVIDIA RTX 4060", "PASS");
+        let mut v01 = v02.clone();
+        v01.schema = REPORT_SCHEMA_V01.to_string();
+        v01.spike = None;
+        let line = v01.to_json_line();
+        assert!(
+            !line.contains("spike_frame_idx"),
+            "v0.1 不带尖刺字段: {line}"
+        );
+        let got = parse_report(&line).expect("v0.1 旧报告仍须能解析");
+        assert_eq!(got.schema, REPORT_SCHEMA_V01);
+        assert!(got.spike.is_none());
+        assert_eq!(got, v01);
+        let out = evaluate(&got, &GateOptions::default());
+        assert_eq!(
+            out.status,
+            GateStatus::Pass,
+            "v0.1 不得因 schema 漂移判 FAIL: {:?}",
+            out.reasons
+        );
+
+        // v0.2 缺尖刺字段 ⇒ 严格解析报错（口径漂移）
+        let v02_line = v02.to_json_line();
+        let missing = v02_line.replace("\"spike_frame_idx\":7,", "");
+        assert!(parse_report(&missing).is_err(), "v0.2 缺字段必须报错");
     }
 
     #[test]

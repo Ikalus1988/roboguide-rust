@@ -12405,6 +12405,7 @@ version = "0.2.1"
 dependencies = [
  "bevy",
  "bevy_egui",
+ "raw-window-handle",
  "rerun",
  "rfd",
  "rgx-drive",
