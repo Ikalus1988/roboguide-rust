@@ -17,6 +17,7 @@
 //! 记的调用形态）。`rgx emit` 目前**不在本 worktree 的 `rgx-cli` 里**（在 DS worker 的分支）
 //! ⇒ 调用失败时把 CLI 原话报回去，不吞。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rgx_kin::pose::Pose;
@@ -662,21 +663,35 @@ impl PointTable {
         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
     }
 
-    /// 写 `moves.json` 到指定路径。
+    /// 写 `moves.json` 到指定路径（**原子替换**）。
+    ///
+    /// 写盘走「同目录唯一临时文件 → 写入 → `sync_all` → `rename`」：中途失败（写/同步/
+    /// 替换）会清理临时文件并**保留旧目标原字节**；目标已存在但不是常规文件（目录等）
+    /// 先拒、不碰它。成功时输出字节与 `to_moves_json_text` 完全一致。
     pub fn export_moves(&self, path: &Path, seconds_per_hop: f64) -> Result<(), String> {
+        self.export_moves_with_rename(path, seconds_per_hop, |from, to| std::fs::rename(from, to))
+    }
+
+    /// `export_moves` 的可注入 `rename` 版本（测试用：验证替换失败时旧文件原样保留）。
+    fn export_moves_with_rename(
+        &self,
+        path: &Path,
+        seconds_per_hop: f64,
+        rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         self.ensure_valid_program_name()?;
         if self.rows.len() < 2 {
             return Err("点位少于 2 个：一个运动段都构不出来".to_string());
         }
         let text = self.to_moves_json_text(seconds_per_hop);
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("建目录 {} 失败：{e}", dir.display()))?;
-        }
-        std::fs::write(path, text).map_err(|e| format!("写 {} 失败：{e}", path.display()))
+        write_file_atomic_with(path, text.as_bytes(), rename)
     }
 
-    /// 导出 `.ls`：先写 `moves.json`，再调 `rgx emit ls`。
+    /// 导出 `.ls`：先写**本次调用专属**的临时 `moves.json`，再调 `rgx emit ls`。
+    ///
+    /// 临时 moves 每次调用唯一（pid + 纳秒 + 进程内原子序号，`create_new` 独占创建）
+    /// ⇒ 多实例/并发导出不会互相覆盖中间 moves；无论 emit 成功还是失败，返回前都会
+    /// 清理本次临时文件（不再留残留在 temp 里）。
     ///
     /// 返回 CLI 的 stdout（调用方原样展示，例如「wrote … .ls」）。
     pub fn export_ls_via_cli(
@@ -685,14 +700,56 @@ impl PointTable {
         out: &Path,
         seconds_per_hop: f64,
     ) -> Result<String, String> {
-        self.ensure_valid_program_name()?;
-        let tmp = temp_moves_path(&self.program_name);
-        self.export_moves(&tmp, seconds_per_hop)?;
+        self.export_ls_via_cli_traced(rgx_bin, out, seconds_per_hop)
+            .0
+    }
+
+    /// 同 `export_ls_via_cli`，额外把本次用的临时 moves 路径带出来（供测试断言「已清理」）。
+    ///
+    /// 返回 `(结果, 本次临时 moves 路径)`；路径为 `None` 表示还没建临时文件就被拒
+    /// （程序名不合规 / 临时文件建不出来）。
+    fn export_ls_via_cli_traced(
+        &self,
+        rgx_bin: Option<&Path>,
+        out: &Path,
+        seconds_per_hop: f64,
+    ) -> (Result<String, String>, Option<PathBuf>) {
+        if let Err(e) = self.ensure_valid_program_name() {
+            return (Err(e), None);
+        }
+        let tmp = match reserve_temp_moves_file(&self.program_name) {
+            Ok(p) => p,
+            Err(e) => return (Err(e), None),
+        };
+        let outcome = self.emit_ls_with_moves(&tmp, rgx_bin, out, seconds_per_hop);
+        let cleanup = cleanup_temp_moves_file(&tmp);
+        let result = match (outcome, cleanup) {
+            (Ok(stdout), Ok(())) => Ok(stdout),
+            (Ok(_), Err(e)) => Err(format!(
+                "rgx emit ls 已完成，但本次临时 moves 清理失败：{e}"
+            )),
+            (Err(e), Ok(())) => Err(e),
+            (Err(e), Err(ce)) => Err(format!("{e}\n（临时 moves 清理失败：{ce}）")),
+        };
+        (result, Some(tmp))
+    }
+
+    /// 用给定临时 moves 调 `rgx emit ls`。
+    ///
+    /// 参数契约固定：`emit ls <moves.json> --name <程序名> --out <ls>`（不改）。
+    fn emit_ls_with_moves(
+        &self,
+        tmp: &Path,
+        rgx_bin: Option<&Path>,
+        out: &Path,
+        seconds_per_hop: f64,
+    ) -> Result<String, String> {
+        self.export_moves(tmp, seconds_per_hop)?;
         let bin = rgx_path(rgx_bin);
         let output = rgx_command(&bin)
             .arg("emit")
             .arg("ls")
-            .arg(&tmp)
+            .arg(tmp)
             .arg("--name")
             .arg(&self.program_name)
             .arg("--out")
@@ -700,7 +757,8 @@ impl PointTable {
             .output()
             .map_err(|e| {
                 format!(
-                    "调不起 rgx（{}）：{e}\n把 rgx 放进 PATH，或设 RGX_BIN=/path/to/rgx",
+                    "调不起 rgx（{}）：{e}\n把 rgx 放进 PATH，或设 RGX_BIN=/path/to/rgx\n\
+                     （本次临时 moves 已清理）",
                     bin.display()
                 )
             })?;
@@ -714,10 +772,9 @@ impl PointTable {
                 ""
             };
             return Err(format!(
-                "rgx emit ls 失败（退出码 {:?}）：{}\n（中间产物留在 {}）{}",
+                "rgx emit ls 失败（退出码 {:?}）：{}\n（本次临时 moves 已清理）{}",
                 output.status.code(),
                 stderr.trim(),
-                tmp.display(),
                 hint
             ));
         }
@@ -873,12 +930,152 @@ fn fmt_joints(j: &[f64; 6]) -> String {
     )
 }
 
-fn temp_moves_path(program: &str) -> PathBuf {
-    let safe: String = program
+/// 原子写：同目录唯一临时文件 → 写入 → `sync_all` → `rename` 替换目标。
+///
+/// - 目标已存在但不是常规文件（目录/符号链接等）⇒ 先拒，不碰它；
+/// - 中途失败（写 / 同步 / 替换）⇒ 清理临时文件、**保留旧目标字节不变**；
+/// - `rename` 可注入（测试用），用于验证替换失败路径。
+fn write_file_atomic_with(
+    out: &Path,
+    bytes: &[u8],
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(out) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "目标 {} 已存在但不是常规文件，拒绝覆盖",
+                out.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("检查目标 {} 失败：{e}", out.display())),
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+    let base = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("moves.json");
+    let (tmp, mut file) = create_unique_tmp_file(parent, base)?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写临时文件 {} 失败：{e}", tmp.display()));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("同步临时文件 {} 失败：{e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换目标 {} 失败：{e}", out.display()));
+    }
+    Ok(())
+}
+
+/// 在 `dir` 里独占创建 `.<base>.tmp-<pid>-<纳秒>-<序号>` 临时文件，返回 `(路径, 文件句柄)`。
+///
+/// `create_new` ⇒ 同名绝不覆盖（哪怕别人先占了名字）。
+fn create_unique_tmp_file(dir: &Path, base: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for attempt in 0..16u64 {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".{base}.tmp-{pid}-{nanos}-{attempt}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时文件 {} 失败：{e}", tmp.display())),
+        }
+    }
+    Err(format!("无法在 {} 创建唯一临时文件", dir.display()))
+}
+
+/// 临时 moves 路径里的程序名净化（只留 ASCII 字母数字，其余换 `_`）。
+fn safe_program_tag(program: &str) -> String {
+    program
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    std::env::temp_dir().join(format!("rgx-studio-{safe}.moves.json"))
+        .collect()
+}
+
+/// 进程内原子序号（每次调用都不同 ⇒ 临时路径互不共享）。
+fn next_temp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 本次调用专属的临时 moves 路径：
+/// `<temp>/rgx-studio-<程序名>-<pid>-<纳秒>-<序号>.moves.json`。
+///
+/// 序号来自进程内原子计数器 ⇒ 同进程内并发调用互不共享；pid + 纳秒 ⇒ 跨进程也不撞。
+fn temp_moves_path(program: &str) -> PathBuf {
+    temp_moves_path_with(program, next_temp_seq())
+}
+
+/// 带显式种子的唯一临时 moves 路径（测试用：种子不同 ⇒ 路径必不同）。
+fn temp_moves_path_with(program: &str, seed: u64) -> PathBuf {
+    let safe = safe_program_tag(program);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("rgx-studio-{safe}-{pid}-{nanos}-{seed}.moves.json"))
+}
+
+/// 独占创建本次调用专属的临时 moves 文件（`create_new`），返回路径。
+///
+/// 同名已存在（名字带 pid+纳秒+序号，理论上不会）⇒ 换名重试。
+fn reserve_temp_moves_file(program: &str) -> Result<PathBuf, String> {
+    for _ in 0..16 {
+        let candidate = temp_moves_path(program);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "创建临时 moves 文件 {} 失败：{e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "无法在 {} 创建唯一的临时 moves 文件",
+        std::env::temp_dir().display()
+    ))
+}
+
+/// 清理本次调用的临时 moves 文件（删不掉就报出来，不吞错；已不存在算成功）。
+fn cleanup_temp_moves_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理临时 moves {} 失败：{e}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -957,6 +1154,168 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text).expect("必须是合法 JSON");
         assert!(v.get("moves").is_some());
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// 每个测试一个独立临时目录（pid + 序号命名 ⇒ 并行测试互不踩）。
+    fn temp_dir_163(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rgx-edit-163-{tag}-{}-{}",
+            std::process::id(),
+            next_temp_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 目录里的原子写临时文件残留（名字含 `.tmp-`）。
+    fn tmp_residue(dir: &Path) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.contains(".tmp-") {
+                    v.push(name);
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn export_moves_is_atomic_and_replaces_old_target() {
+        let t = table();
+        let dir = temp_dir_163("atomic-ok");
+        let out = dir.join("moves.json");
+        std::fs::write(&out, "OLD-BYTES").expect("预置旧目标");
+
+        t.export_moves(&out, 1.0).expect("原子导出");
+
+        let text = std::fs::read_to_string(&out).expect("读回");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("必须是合法 JSON");
+        assert!(v.get("moves").is_some(), "导出件必须有 moves");
+        assert_eq!(
+            text,
+            t.to_moves_json_text(1.0),
+            "成功输出字节必须与 to_moves_json_text 完全一致"
+        );
+        assert_ne!(text, "OLD-BYTES", "旧目标必须被替换掉");
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "不得残留临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_moves_keeps_old_bytes_when_replace_fails() {
+        let t = table();
+        let dir = temp_dir_163("atomic-fail");
+        let out = dir.join("moves.json");
+        let old = "OLD-BYTES-KEEP-ME";
+        std::fs::write(&out, old).expect("预置旧目标");
+
+        let err = t
+            .export_moves_with_rename(&out, 1.0, |_, _| {
+                Err(std::io::Error::other("injected rename failure"))
+            })
+            .expect_err("注入的 rename 失败必须报错");
+        assert!(err.contains("替换目标"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("读回旧目标"),
+            old,
+            "替换失败时旧目标字节必须原样保留"
+        );
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "替换失败后不得残留临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_moves_rejects_directory_target_without_touching_it() {
+        let t = table();
+        let dir = temp_dir_163("atomic-dir");
+        let out = dir.join("moves.json");
+        std::fs::create_dir_all(&out).expect("预置目录目标");
+
+        let err = t
+            .export_moves(&out, 1.0)
+            .expect_err("目录目标必须先拒，不许覆盖");
+        assert!(
+            err.contains("不是常规文件") && err.contains("拒绝"),
+            "{err}"
+        );
+        assert!(out.is_dir(), "目录目标不得被动过");
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "拒绝后不得残留临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_moves_paths_are_unique_per_call_and_across_threads() {
+        let a = temp_moves_path("RGXDEMO01");
+        let b = temp_moves_path("RGXDEMO01");
+        assert_ne!(a, b, "连续两次必须给出不同路径");
+        assert_ne!(
+            temp_moves_path_with("RGXDEMO01", 1),
+            temp_moves_path_with("RGXDEMO01", 2),
+            "不同种子必须给出不同路径"
+        );
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| temp_moves_path("RGXDEMO01")))
+            .collect();
+        let mut all: Vec<PathBuf> = handles
+            .into_iter()
+            .map(|h| h.join().expect("线程必须正常结束"))
+            .collect();
+        all.push(a);
+        all.push(b);
+        let mut uniq = all.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), all.len(), "并发调用不得共享同一路径：{all:?}");
+        for p in &all {
+            assert!(
+                p.starts_with(std::env::temp_dir()),
+                "临时 moves 必须落在系统临时目录：{}",
+                p.display()
+            );
+            let name = p.file_name().expect("文件名").to_string_lossy().to_string();
+            assert!(name.starts_with("rgx-studio-RGXDEMO01-"), "{name}");
+            assert!(name.ends_with(".moves.json"), "{name}");
+        }
+    }
+
+    #[test]
+    fn export_ls_via_cli_cleans_up_its_temp_moves_when_rgx_is_missing() {
+        let t = table();
+        let dir = temp_dir_163("ls-cleanup");
+        let out = dir.join("out.ls");
+
+        let (result, tmp) = t.export_ls_via_cli_traced(
+            Some(Path::new("/nonexistent/rgx-definitely-absent")),
+            &out,
+            1.0,
+        );
+        let err = result.expect_err("没有 rgx 必须失败");
+        assert!(err.contains("调不起 rgx"), "{err}");
+        let tmp = tmp.expect("本次临时 moves 路径");
+        assert!(
+            !tmp.exists(),
+            "失败后本次临时 moves 必须被清理：{}",
+            tmp.display()
+        );
+        assert!(!out.exists(), "没有 rgx 时不该产出 .ls");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1082,6 +1441,15 @@ mod tests {
             )
             .expect_err("invalid name must be blocked before spawning rgx");
         assert!(err_ls.contains("RGXDEMO01"), "{err_ls}");
+        // 非法程序名必须在建任何临时文件之前被拒。
+        let (err_ls2, tmp_ls) = t.export_ls_via_cli_traced(
+            Some(Path::new("/nonexistent/rgx")),
+            Path::new("/tmp/x.ls"),
+            1.0,
+        );
+        let err_ls2 = err_ls2.expect_err("invalid name must be blocked before spawning rgx");
+        assert!(err_ls2.contains("RGXDEMO01"), "{err_ls2}");
+        assert!(tmp_ls.is_none(), "非法程序名不得创建任何临时 moves 文件");
         assert!(t.apply_suggested_name());
         assert_eq!(t.program_name, "RGXDEMO01");
         assert!(validate_program_name(&t.program_name).valid);
