@@ -59,6 +59,28 @@ fn main() {
         "  fps mean={:.2}  frame_ms p50={:.2} p95={:.2} max={:.2} (frames={})",
         s.fps_mean, s.frame_ms_p50, s.frame_ms_p95, s.frame_ms_max, s.frames
     );
+    // 尖刺归因（v0.2）：Bevy Time<Virtual> 把 >250ms 帧截到 250ms ⇒ frame_ms_max
+    // 到 250.00 时是测量上限不是真值；原始墙钟与窗口状态另测。
+    let sp = &out.spike;
+    println!(
+        "  尖刺归因：原始墙钟 p50={:.2} p95={:.2} max={:.2}ms（未被 250ms 上限截断）spike_frame_idx={} focused={} occluded={} window_state_known={}",
+        sp.raw_frame_ms_p50,
+        sp.raw_frame_ms_p95,
+        sp.raw_frame_ms_max,
+        sp.spike_frame_idx,
+        sp.spike_focused,
+        sp.spike_occluded,
+        sp.window_state_known
+    );
+    println!(
+        "  停顿(>{:.0}ms)：{} 帧（有焦点 {} / 被遮挡 {}）focused_ratio={:.4} occluded_frames={}",
+        sp.stall_threshold_ms,
+        sp.stall_frames,
+        sp.stall_frames_focused,
+        sp.stall_frames_occluded,
+        sp.focused_ratio,
+        sp.occluded_frames
+    );
     let pass = bench_core::verdict(&out);
     println!(
         "  verdict: {} (fps_mean {:.2} {} gate {})",

@@ -221,11 +221,11 @@ end C2FP137
 
 ```bash
 # 0) 起控制器（只开目标工位，不动其它工位）
-cd C:/Users/Eric Jia/roboguide-mcp
+cd <roboguide-mcp>
 python tools/restart_workcell.py RGXCRX02HandlingPRO1 --relaunch
 
 # 1) 认领控制器租约（独占运动位）
-cd C:/Users/Eric Jia/roboguide-rust/.cindy-worktrees/vibrant-fermi
+cd <repo>
 python scripts/rg_lease.py take --owner cindy-issue137 --mode motion --minutes 240 \
   --purpose "#137 C2 phase1/phase2"
 
@@ -243,7 +243,7 @@ python run_probe.py --probe-dir phase1/probe_turn72 --n-configs 72
 python run_probe.py --probe-dir phase2/probe --n-configs 72
 
 # 4) 汇总 + 门禁 + 端点审计
-cd C:/Users/Eric Jia/roboguide-rust/.cindy-worktrees/vibrant-fermi
+cd <repo>
 python scripts/c2_rg_from_probe.py --manifest <probe>/batches.json --raw-dir <probe>/raw \
   --points <probe>/c2_points.json --out <probe>/c2_rg.json
 python scripts/c2_rg_from_probe.py --probe <probe>/c2_rg.json --out <probe>/rg_points.json

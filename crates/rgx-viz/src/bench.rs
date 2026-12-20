@@ -17,9 +17,107 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy::render::{Render, RenderApp};
+use bevy::time::Real;
 use bevy::window::PresentMode;
+use bevy::window::{PrimaryWindow, RawHandleWrapper};
 
 pub use crate::bench_core::*;
+
+/// Win32 窗口状态探测（尖刺归因：窗口是否被遮挡/最小化）。
+/// 仅 Windows 有；非 Windows 平台不编这段，窗口状态一律标未知。
+#[cfg(target_os = "windows")]
+mod win32 {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn GetForegroundWindow() -> *mut c_void;
+        pub fn IsIconic(hwnd: *mut c_void) -> i32;
+        pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        pub fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        pub fn WindowFromPoint(point: Point) -> *mut c_void;
+        pub fn GetAncestor(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+    }
+}
+
+/// 取窗口的 Win32 HWND（raw-window-handle 0.6 的 `hwnd` 是 NonZeroIsize）。
+#[cfg(target_os = "windows")]
+fn raw_window_hwnd(h: &RawHandleWrapper) -> Option<isize> {
+    match h.get_window_handle() {
+        raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// 探测窗口焦点与遮挡，返回 `(focused, occluded)`；`None` = 探测不可用
+/// （非 Windows / 无 HWND）。
+///
+/// - **焦点**以 Win32 `GetForegroundWindow() == hwnd` 为准：Bevy `Window::focused`
+///   初值 true，窗口**从未拿到焦点**时 winit 不发 Focused 事件 ⇒ 该字段会假报 true
+///   （2026-12-20 本机实测：前台是 ROBOGUIDE，`Window.focused` 仍为 true）。
+/// - **遮挡**：最小化 / 不可见 / 中心点不属于本窗且四角内点也不属于
+///   （即被其他顶层窗完全盖住）。Bevy/winit 不提供遮挡事件。
+#[cfg(target_os = "windows")]
+fn probe_window_state(h: &RawHandleWrapper) -> Option<(bool, bool)> {
+    use core::ffi::c_void;
+    let hwnd = raw_window_hwnd(h)? as *mut c_void;
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        let focused = win32::GetForegroundWindow() == hwnd;
+        if win32::IsIconic(hwnd) != 0 || win32::IsWindowVisible(hwnd) == 0 {
+            return Some((focused, true));
+        }
+        let mut rect = win32::Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if win32::GetWindowRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        let w = rect.right - rect.left;
+        let hgt = rect.bottom - rect.top;
+        if w <= 0 || hgt <= 0 {
+            return Some((focused, true));
+        }
+        let owned_by_us = |px: i32, py: i32| -> bool {
+            let x = rect.left + (w * px) / 100;
+            let y = rect.top + (hgt * py) / 100;
+            let below = win32::WindowFromPoint(win32::Point { x, y });
+            if below.is_null() {
+                return false;
+            }
+            // GA_ROOT = 2：把子窗口归到顶层窗口再比本窗口 HWND
+            win32::GetAncestor(below, 2) == hwnd
+        };
+        if owned_by_us(50, 50) {
+            return Some((focused, false));
+        }
+        // 中心点不是本窗 ⇒ 再查四个内点；全被别人的顶窗盖住才判完全遮挡
+        let any_own = owned_by_us(25, 25)
+            || owned_by_us(75, 25)
+            || owned_by_us(25, 75)
+            || owned_by_us(75, 75);
+        Some((focused, !any_own))
+    }
+}
 
 #[derive(Resource, Clone, Default)]
 pub struct BenchShared(pub Arc<Mutex<Option<BenchOutcome>>>);
@@ -50,6 +148,16 @@ struct BenchState {
     /// 场景资产就绪后才开始计 warmup（glTF 装载时间不许污染统计）。
     ready: bool,
     load_waited_ms: f64,
+    /// 尖刺归因：原始墙钟逐帧时长（毫秒，不被 `Time<Virtual>` 250ms 上限截断）。
+    raw_frames: Vec<f64>,
+    /// 每帧窗口焦点（Bevy `Window::focused`）。
+    frame_focused: Vec<bool>,
+    /// 每帧窗口是否被遮挡（Win32 探测；非 Windows 恒 false + 状态标未知）。
+    frame_occluded: Vec<bool>,
+    /// 是否至少有一帧取到窗口状态真值。
+    window_state_known: bool,
+    /// 测量窗内是否有帧没取到窗口状态（此时整体标未知，不把 false 当「没遮挡」）。
+    window_state_missing_any: bool,
 }
 
 /// 跑一趟 bench：开窗渲染合成场景，warmup 后测稳态段，返回结果。
@@ -135,6 +243,11 @@ pub fn run_app(cfg: BenchConfig) -> Option<BenchOutcome> {
         scene_handle: None,
         ready: cfg.scene != SceneKind::GltfArm,
         load_waited_ms: 0.0,
+        raw_frames: Vec::new(),
+        frame_focused: Vec::new(),
+        frame_occluded: Vec::new(),
+        window_state_known: false,
+        window_state_missing_any: false,
     })
     .add_systems(
         Startup,
@@ -285,15 +398,20 @@ fn orbit_camera(time: Res<Time>, mut q: Query<&mut Transform, With<Camera3d>>) {
 
 fn tick_measure(
     time: Res<Time>,
+    real_time: Res<Time<Real>>,
     mut state: ResMut<BenchState>,
     shared: Res<BenchShared>,
     scenes: Res<Assets<bevy::world_serialization::WorldAsset>>,
+    primary_window: Query<(&Window, Option<&RawHandleWrapper>), With<PrimaryWindow>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if state.done {
         return;
     }
     let dt_ms = time.delta_secs_f64() * 1000.0;
+    // 原始墙钟 delta：Bevy `Time<Virtual>` 会把 >250ms 的帧截到 250ms（max_delta），
+    // 尖刺真值必须从 Time<Real> 取（2026-12-20 归因：五跑恒定 250.00 是上限不是真值）。
+    let raw_dt_ms = real_time.delta_secs_f64() * 1000.0;
     if !state.ready {
         // glTF 装载等待：装载完成才开 warmup（装载时间不许污染统计）；
         // 超时如实失败（不测空场景——空场景的高 fps 是假绿）。
@@ -318,15 +436,45 @@ fn tick_measure(
         return;
     }
     state.frames.push(dt_ms);
+    state.raw_frames.push(raw_dt_ms);
+    // 每帧采窗口焦点/遮挡：遮挡探针需要带 RawHandleWrapper 的窗口实体。
+    let mut focused = false;
+    let mut occluded = false;
+    let mut known = false;
+    if let Ok((w, handle)) = primary_window.single() {
+        focused = w.focused;
+        #[cfg(target_os = "windows")]
+        if let Some(h) = handle
+            && let Some((f, occ)) = probe_window_state(h)
+        {
+            focused = f;
+            occluded = occ;
+            known = true;
+        }
+    }
+    state.frame_focused.push(focused);
+    state.frame_occluded.push(occluded);
+    if known {
+        state.window_state_known = true;
+    } else {
+        state.window_state_missing_any = true;
+    }
     state.measured_ms += dt_ms;
     if state.measured_ms >= state.cfg.measure_s * 1000.0 {
         let stats = compute_stats(&state.frames);
+        let spike = summarize_spike(
+            &state.raw_frames,
+            &state.frame_focused,
+            &state.frame_occluded,
+            state.window_state_known && !state.window_state_missing_any,
+        );
         *shared.0.lock().unwrap() = Some(BenchOutcome {
             stats,
             tris: state.tris,
             verts: state.verts,
             cfg: state.cfg.clone(),
             gpu: String::new(), // run_app 收尾时从 GpuNameSlot 填真值
+            spike,
         });
         state.done = true;
         exit.write(AppExit::Success);
