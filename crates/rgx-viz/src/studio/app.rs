@@ -14,6 +14,7 @@ use super::ik_live::{
     LiveIkOptions, LiveIkReport, LivePreparedModel, ObstacleModel, evaluate_live_ik_with_prepared,
 };
 use super::model::{StudioModel, import_mesh};
+use super::ops::StudioOpCheckpoint;
 use super::playback::Playback;
 use super::scene::{Frame, frame_of};
 use super::template::{
@@ -44,7 +45,10 @@ pub struct Studio {
     pub ls_compat: Option<LsCompatReport>,
     /// 最近一次载入的教学场景判定（红/黄/绿；切走模型/轨迹时清空）。
     pub template_report: Option<TemplateReport>,
-    /// 可选障碍模型（缺它时实时碰撞项 = 黄灯 INCOMPLETE，绝不冒充 PASS）。
+    /// 障碍模型列表（空 = 缺障碍模型 ⇒ 实时碰撞项黄灯 INCOMPLETE，绝不冒充 PASS）。
+    pub obstacles: Vec<ObstacleModel>,
+    /// 兼容旧工作台壳（`bin/rgx-gui.rs`，不在本次 studio 范围内）的镜像字段：
+    /// 始终等于 `obstacles.first().cloned()`；新代码请用 [`Studio::obstacles`]。
     pub obstacle: Option<ObstacleModel>,
     /// 最近一次 TCP 实时快 IK 反馈（GUI 着色展示）。
     pub live_ik: Option<LiveIkReport>,
@@ -59,11 +63,14 @@ pub struct Studio {
     /// 每次换模型/轨迹 +1（窗口据此重新取景）。
     pub version: u64,
     /// 当前拖拽合并事务指向的点位下标（连续改动只压一次 Undo 快照）。
-    point_drag_open: Option<(u8, usize)>,
+    pub(super) point_drag_open: Option<(u8, usize)>,
     /// `begin_point_drag` 后强制下一次改动开启新的撤销步。
-    point_drag_force_new: bool,
+    pub(super) point_drag_force_new: bool,
     /// 最近一次被编辑的点位下标（Undo/Redo 后把 3D 关节角同步回该行）。
-    last_edit_point: Option<usize>,
+    pub(super) last_edit_point: Option<usize>,
+    /// 受控 `StudioOp` 事务撤销/重做栈（每次 `apply_ops` 最多压 1 条快照）。
+    pub(super) op_undo_stack: Vec<StudioOpCheckpoint>,
+    pub(super) op_redo_stack: Vec<StudioOpCheckpoint>,
 }
 
 impl Default for Studio {
@@ -87,6 +94,7 @@ impl Studio {
             health: None,
             ls_compat: None,
             template_report: None,
+            obstacles: Vec::new(),
             obstacle: None,
             live_ik: None,
             live_options: LiveIkOptions::default(),
@@ -97,6 +105,8 @@ impl Studio {
             point_drag_open: None,
             point_drag_force_new: false,
             last_edit_point: None,
+            op_undo_stack: Vec::new(),
+            op_redo_stack: Vec::new(),
         }
     }
 
@@ -125,11 +135,14 @@ impl Studio {
         self.health = None;
         self.ls_compat = None;
         self.template_report = None;
+        self.obstacles.clear();
         self.obstacle = None;
         self.live_ik = None;
         self.point_drag_open = None;
         self.point_drag_force_new = false;
         self.last_edit_point = None;
+        self.op_undo_stack.clear();
+        self.op_redo_stack.clear();
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -356,11 +369,14 @@ impl Studio {
         self.health = None;
         self.ls_compat = None;
         self.template_report = None;
+        self.obstacles.clear();
         self.obstacle = None;
         self.live_ik = None;
         self.point_drag_open = None;
         self.point_drag_force_new = false;
         self.last_edit_point = None;
+        self.op_undo_stack.clear();
+        self.op_redo_stack.clear();
         self.playback.t_s = 0.0;
         self.playback.playing = false;
         self.follow_traj = false;
@@ -487,37 +503,74 @@ impl Studio {
         changed
     }
 
-    /// 设置一个轴对齐立方体障碍（教学/自测用）；随后实时反馈会做碰撞检查。
+    /// 让旧兼容镜像与 `obstacles[0]` 保持一致。
+    pub(super) fn sync_legacy_obstacle_mirror(&mut self) {
+        self.obstacle = self.obstacles.first().cloned();
+    }
+
+    /// 设置一个轴对齐立方体障碍（替换现有障碍；教学/自测兼容入口）。
     pub fn set_obstacle_box(&mut self, center: [f64; 3], half_mm: f64) -> Result<(), String> {
         let ob = ObstacleModel::box_at(center, half_mm)?;
-        self.obstacle = Some(ob);
+        self.obstacles = vec![ob];
+        self.sync_legacy_obstacle_mirror();
         self.live_ik = None;
         Ok(())
     }
 
-    /// 用任意三角网格设置障碍模型。
+    /// 向多障碍列表追加一个轴对齐立方体障碍。
+    pub fn add_obstacle_box(&mut self, center: [f64; 3], half_mm: f64) -> Result<(), String> {
+        let ob = ObstacleModel::box_at(center, half_mm)?;
+        self.obstacles.push(ob);
+        self.sync_legacy_obstacle_mirror();
+        self.live_ik = None;
+        Ok(())
+    }
+
+    /// 向多障碍列表追加一个轴对齐圆柱体障碍。
+    pub fn add_obstacle_cylinder(
+        &mut self,
+        center: [f64; 3],
+        radius_mm: f64,
+        height_mm: f64,
+    ) -> Result<(), String> {
+        let ob = ObstacleModel::cylinder_at(center, radius_mm, height_mm)?;
+        self.obstacles.push(ob);
+        self.sync_legacy_obstacle_mirror();
+        self.live_ik = None;
+        Ok(())
+    }
+
+    /// 用任意三角网格设置障碍模型（替换现有障碍）。
     pub fn set_obstacle_mesh(
         &mut self,
         label: impl Into<String>,
         mesh: rgx_geom::TriMesh,
     ) -> Result<(), String> {
         let ob = ObstacleModel::from_mesh(label, mesh)?;
-        self.obstacle = Some(ob);
+        self.obstacles = vec![ob];
+        self.sync_legacy_obstacle_mirror();
         self.live_ik = None;
         Ok(())
     }
 
-    /// 清除障碍模型：之后实时碰撞项是黄灯 INCOMPLETE（不算 PASS）。
-    pub fn clear_obstacle(&mut self) {
+    /// 清除全部障碍模型：之后实时碰撞项是黄灯 INCOMPLETE（不算 PASS）。
+    pub fn clear_obstacles(&mut self) {
+        self.obstacles.clear();
         self.obstacle = None;
         self.live_ik = None;
     }
 
-    /// 纯检查：给定目标位姿与当前关节角，返回实时快 IK 反馈（不改任何状态）。
-    pub fn live_check_tcp_pose(
+    /// 旧接口别名：清除全部障碍模型。
+    pub fn clear_obstacle(&mut self) {
+        self.clear_obstacles();
+    }
+
+    /// 以指定障碍列表做一次纯实时检查（供受控 `StudioOp` 事务在提交前验证工作副本）。
+    pub(crate) fn live_check_tcp_pose_against(
         &self,
         target: Pose,
         current_joints: [f64; 6],
+        obstacles: &[ObstacleModel],
     ) -> Result<LiveIkReport, String> {
         let prepared = self
             .prepared
@@ -526,11 +579,20 @@ impl Studio {
         evaluate_live_ik_with_prepared(
             prepared.model(),
             prepared.prepared(),
-            self.obstacle.as_ref(),
+            obstacles,
             &target,
             current_joints,
             &self.live_options,
         )
+    }
+
+    /// 纯检查：给定目标位姿与当前关节角，返回实时快 IK 反馈（不改任何状态）。
+    pub fn live_check_tcp_pose(
+        &self,
+        target: Pose,
+        current_joints: [f64; 6],
+    ) -> Result<LiveIkReport, String> {
+        self.live_check_tcp_pose_against(target, current_joints, &self.obstacles)
     }
 
     /// TCP 编辑：快 IK 选就近支并改写点位表（`tcp` / `tcp_wpr` / 可达时的 `joints`），
@@ -549,7 +611,7 @@ impl Studio {
             evaluate_live_ik_with_prepared(
                 prepared.model(),
                 prepared.prepared(),
-                self.obstacle.as_ref(),
+                &self.obstacles,
                 &target,
                 row.joints,
                 &self.live_options,
@@ -660,6 +722,8 @@ impl Studio {
         self.point_drag_open = None;
         self.point_drag_force_new = false;
         self.last_edit_point = None;
+        self.op_undo_stack.clear();
+        self.op_redo_stack.clear();
         self.follow_traj = true;
         let first_joints = traj.points.first().and_then(|p| p.joints);
         if let Some(j) = first_joints {

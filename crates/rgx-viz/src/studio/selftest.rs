@@ -17,6 +17,7 @@
 //! | 11 教学场景三态 | 正常搬运绿 PASS / 碰障碍红 FAIL / 越界黄 WARN+FAIL；INCOMPLETE 黄灯绝不冒充 PASS |
 //! | 12 渲染出图 | 软光栅 480×360：非背景像素 > 3000；首帧 vs 差异最大帧**图像不同**；写出 PPM |
 //! | 13 快 IK 实时反馈 | 可达 TCP 编辑绿 PASS + FK 残差 <0.1mm；球壳外 (5000,0,0) 红 FAIL；障碍碰撞红 FAIL；缺障碍模型黄 INCOMPLETE（`!is_pass()`）；TCP 编辑 → Undo 逐字段复原；Release 中位 ≤2.5ms / 球壳外 ≤1ms |
+//! | 14 StudioOp 事务补丁 | 单事务建双障碍（盒 + 圆柱）+ 生成闭合矩形点位；`evaluate_live_ik_with_prepared` 检出任一障碍碰撞；1 次 `undo_ops` 完整回滚；非法 NaN/超大尺寸/不可达中途失败被原子拒绝且状态零污染 |
 //!
 //! 第 9 条是「窗口未在真显示器验证」的替代证据：把「能看见」降级成像素数与差异像素数
 //! 两个数字（口径边界见 [`super::raster`] 模块头）。
@@ -110,14 +111,14 @@ pub fn run(
                 None => (String::new(), 0, 0),
             };
             r.check(
-                "1/13 载入模型",
+                "1/14 载入模型",
                 joints == 6 && links > 0,
                 format!("name={name:?} links={links} joints={joints}"),
                 format!("机型不可用：links={links} joints={joints}"),
             );
         }
         Err(e) => {
-            r.fail("1/13 载入模型", e);
+            r.fail("1/14 载入模型", e);
             println!();
             println!("模型都载不进来，后面无从谈起。先确认 def 路径。");
             return 1;
@@ -134,7 +135,7 @@ pub fn run(
         (m.links.len(), tris, empty)
     };
     r.check(
-        "2/13 占位连杆几何",
+        "2/14 占位连杆几何",
         tris > 100 && empty.is_empty(),
         format!("{link_count} 节 / {tris} 个三角面（程序生成，非厂商 CAD）"),
         format!("三角形 {tris} / 无面节 {empty:?}"),
@@ -151,7 +152,7 @@ pub fn run(
         Ok((z, p)) => {
             let d = dist(z.tcp, p.tcp);
             r.check(
-                "3/13 真实 FK",
+                "3/14 真实 FK",
                 z.tcp.iter().chain(p.tcp.iter()).all(|v| v.is_finite()) && d > 50.0,
                 format!(
                     "零位 TCP=({:.3}, {:.3}, {:.3})；关节 {posed:?} 时 TCP=({:.3}, {:.3}, {:.3})；位移 {d:.2}mm",
@@ -161,12 +162,12 @@ pub fn run(
             );
             if !z.unmodeled.is_empty() {
                 r.note(
-                    "3/13 真实 FK",
+                    "3/14 真实 FK",
                     format!("FK 自己点名的未建模项：{:?}", z.unmodeled),
                 );
             }
         }
-        Err(e) => r.fail("3/13 真实 FK", e),
+        Err(e) => r.fail("3/14 真实 FK", e),
     }
 
     // ④ `.ls` 导入 → FK 轨迹回放（零外部子进程依赖：共享 rgx-fmt 解析器 + FK/IK）
@@ -246,19 +247,19 @@ pub fn run(
                 }
             }
             r.check(
-                "4/13 载入 .ls → FK 轨迹回放",
+                "4/14 载入 .ls → FK 轨迹回放",
                 ok,
                 format!("{how} ⇒ {moves} 段 / {pts} 采样 / {dur:.2}s{extra}"),
                 format!("采样不足或端点不符：{pts} 点 / {dur:.2}s（{how}）{bad}"),
             );
         }
-        Err(e) => r.fail("4/13 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
+        Err(e) => r.fail("4/14 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
     }
 
     // ⑤ 逐帧连杆世界变换（这条就是 Lead 点名要证的链）
     let frames: Vec<super::scene::Frame> = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("5/13 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
+            r.fail("5/14 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let n = 20usize;
@@ -277,7 +278,7 @@ pub fn run(
             ) {
                 Ok(f) => out.push(f),
                 Err(e) => {
-                    r.fail("5/13 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
+                    r.fail("5/14 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
                     out.clear();
                     break;
                 }
@@ -316,7 +317,7 @@ pub fn run(
         .unwrap_or(0);
     let wire = frames.first().map(|f| f.wire.len()).unwrap_or(0);
     r.check(
-        "5/13 逐帧连杆世界变换",
+        "5/14 逐帧连杆世界变换",
         frames.len() == 20 && moved >= 3 && wire > 0,
         format!(
             "{} 帧全部摆出；首帧 vs 差异最大帧（第 {best_idx} 帧，关节偏差 {:.3}°）：{moved}/{} 节世界原点位移 > 1mm；线框 {wire} 条边",
@@ -333,7 +334,7 @@ pub fn run(
     // ⑥ TCP 轨迹点（幽灵线）+ 同源校验
     let (trail, dev) = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("6/13 TCP 轨迹点", "没有轨迹");
+            r.fail("6/14 TCP 轨迹点", "没有轨迹");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let with_tcp = traj.points.iter().filter(|p| p.tcp.is_some()).count();
@@ -357,7 +358,7 @@ pub fn run(
     let (with_tcp, trail, total, dur) = trail;
     let same_source = dev < 0.01;
     r.check(
-        "6/13 TCP 轨迹点",
+        "6/14 TCP 轨迹点",
         with_tcp > 10 && trail.len() == with_tcp && same_source,
         format!(
             "幽灵线 {} 点（= 有 tcp 的采样数 {with_tcp}/{total}）；与本地 FK 最大偏差 {dev:.6}mm",
@@ -393,7 +394,7 @@ pub fn run(
     studio.step(1.0 / 60.0);
     let wrapped = studio.playback.t_s < t_after_play.max(dur);
     r.check(
-        "7/13 时间轴",
+        "7/14 时间轴",
         jmove > 1.0 && wrapped,
         format!(
             "播 1.0s 后最大关节变化 {jmove:.3}°（t={t_after_play:.3}s）；从 {:.3}s 越过末尾后回到 {:.3}s（循环生效）",
@@ -421,7 +422,7 @@ pub fn run(
             let _ = std::fs::remove_file(&out);
             let traj_moves = studio.traj.as_ref().map(|t| t.move_count).unwrap_or(0);
             r.check(
-                "8/13 点位表 + 导出",
+                "8/14 点位表 + 导出",
                 rows == traj_moves + 1 && moves_in_json == traj_moves && exported,
                 format!(
                     "{} 个点位（= 起始点 + {traj_moves} 段）；导出 moves.json {moves_in_json} 段；可回读 = {exported}",
@@ -434,7 +435,7 @@ pub fn run(
             Some(p.summary())
         }
         None => {
-            r.fail("8/13 点位表 + 导出", "点位表没建出来");
+            r.fail("8/14 点位表 + 导出", "点位表没建出来");
             None
         }
     };
@@ -444,7 +445,7 @@ pub fn run(
         } else {
             "找不到 rgx：moves.json 导出可用，`.ls` 导出要 `rgx emit`（界面会如实报错）"
         };
-        r.note("8/13 点位表 + 导出", msg);
+        r.note("8/14 点位表 + 导出", msg);
     }
 
     // ⑨ 点位编辑 Undo/Redo + 导出前 .ls diff（逻辑全在无头 Studio/PointTable）
@@ -491,7 +492,7 @@ pub fn run(
         } else {
             bad = "没有点位表（第 4/8 步失败）".to_string();
         }
-        r.check("9/13 编辑 Undo/Redo + .ls diff", ok, msg, bad);
+        r.check("9/14 编辑 Undo/Redo + .ls diff", ok, msg, bad);
     }
 
     // ⑩ 程序名规范：非法自动拦并建议 RGXDEMO01（实时检查与导出拦截同判据）
@@ -525,7 +526,7 @@ pub fn run(
         }
         ok = ok && blocked_ok && suggestion_ok;
         r.check(
-            "10/13 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
+            "10/14 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
             ok,
             format!(
                 "非法名三例全拦（{}）；导出拦截={blocked_ok}；建议名 RGXDEMO01 可一键采用={suggestion_ok}",
@@ -584,7 +585,7 @@ pub fn run(
             && super::HealthVerdict::Pass.is_pass();
         ok = ok && incomplete_ok;
         r.check(
-            "11/13 三套零依赖教学场景（红/黄/绿三态）",
+            "11/14 三套零依赖教学场景（红/黄/绿三态）",
             ok,
             format!(
                 "{}；INCOMPLETE 黄灯 != PASS（文案含不等于 PASS）={incomplete_ok}",
@@ -628,7 +629,7 @@ pub fn run(
                 let diff = i0.diff_count(&i1);
                 let written = std::fs::write(&shot_ppm, i1.to_ppm()).is_ok();
                 r.check(
-                    "12/13 渲染出图（软光栅 480×360）",
+                    "12/14 渲染出图（软光栅 480×360）",
                     n > 3000 && diff > 0 && written,
                     format!(
                         "首帧非背景像素 {n}（{:.1}%）；首帧 vs 第 {best_idx} 帧差异 {diff} 个像素；PPM → {}",
@@ -639,13 +640,13 @@ pub fn run(
                 );
             }
             (a, b) => r.fail(
-                "12/13 渲染出图（软光栅 480×360）",
+                "12/14 渲染出图（软光栅 480×360）",
                 format!("渲染失败：{:?}", a.err().or(b.err())),
             ),
         }
     } else {
         r.fail(
-            "12/13 渲染出图（软光栅 480×360）",
+            "12/14 渲染出图（软光栅 480×360）",
             "没有可用帧（第 5 步失败）",
         );
     }
@@ -948,7 +949,7 @@ pub fn run(
             && med_reach.is_finite()
             && med_shell.is_finite();
         r.check(
-            "13/13 快 IK 实时反馈（红/黄/绿 + Undo）",
+            "13/14 快 IK 实时反馈（红/黄/绿 + Undo）",
             ok,
             format!(
                 "{}；可达中位 {:.3}ms；球壳外中位 {:.3}ms{}",
@@ -962,6 +963,229 @@ pub fn run(
                 }
             ),
             format!("{} {}", details.join("；"), bads.join("；")),
+        );
+    }
+
+    // ⑭ 受控 StudioOp 事务补丁（双障碍 + 矩形点位 + 碰撞检出 + 单次 undo 完整回滚 + 非法拒绝零污染）
+    {
+        use super::ik_live::{CollisionState, LiveIkOptions, LiveIkVerdict};
+        use super::ops::{MAX_OBSTACLE_DIM_MM, StudioOp};
+        use rgx_kin::pose::Pose;
+
+        let mut ts = Studio::new();
+        let mut ok = false;
+        let mut msg = String::new();
+        let mut bad = String::new();
+        match ts.load_template(super::TeachingTemplateId::SafeHandling) {
+            Ok(_) => {
+                let before_points = ts.point_snapshot();
+                let before_labels: Vec<String> =
+                    ts.obstacles.iter().map(|o| o.label().to_string()).collect();
+                let before_joints = ts.joints.clone();
+                let before_rows = ts.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                let before_diff = ts.export_diff_lines();
+                let rect_center = [-300.0, 0.0, 200.0];
+                let rect_w = 100.0;
+                let rect_h = 100.0;
+                let corner0 = [
+                    rect_center[0] - rect_w / 2.0,
+                    rect_center[1] - rect_h / 2.0,
+                    rect_center[2],
+                ];
+                let corner1 = [
+                    rect_center[0] + rect_w / 2.0,
+                    rect_center[1] - rect_h / 2.0,
+                    rect_center[2],
+                ];
+                let ops = vec![
+                    StudioOp::ClearObstacles,
+                    StudioOp::AddBoxObstacle {
+                        center: corner0,
+                        half_mm: 25.0,
+                    },
+                    StudioOp::AddCylinderObstacle {
+                        center: corner1,
+                        radius_mm: 15.0,
+                        height_mm: 80.0,
+                    },
+                    StudioOp::GenRectPath {
+                        center: rect_center,
+                        width_mm: rect_w,
+                        height_mm: rect_h,
+                    },
+                ];
+                match ts.apply_ops(&ops) {
+                    Ok(applied) => {
+                        let rows = ts
+                            .points
+                            .as_ref()
+                            .map(|p| p.rows.clone())
+                            .unwrap_or_default();
+                        let generated = rows.get(before_rows..).unwrap_or(&[]).to_vec();
+                        let obstacles_ok = ts.obstacles.len() == 2
+                            && ts.obstacles.iter().any(|o| o.label().contains("box@"))
+                            && ts.obstacles.iter().any(|o| o.label().contains("cylinder@"));
+                        let rows_ok = generated.len() == 5
+                            && generated
+                                .iter()
+                                .all(|r| r.tcp_wpr == super::edit::TOOL_DOWN_WPR)
+                            && generated.first().map(|r| r.tcp) == Some(corner0)
+                            && generated.get(1).map(|r| r.tcp) == Some(corner1)
+                            && generated.first().map(|r| r.tcp) == generated.get(4).map(|r| r.tcp);
+                        let depth_after_apply = ts.op_undo_depth();
+                        let applied_obstacles = ts.obstacles.len();
+                        let applied_rows = generated.len();
+
+                        // 直接触发 evaluate_live_ik_with_prepared 验证双障碍各自检出碰撞。
+                        let collision_ok = match ts.model.as_ref() {
+                            Some(m) if generated.len() == 5 => {
+                                let prepared = rgx_kin::fk::PreparedModel::new(&m.model);
+                                let r0 = &generated[0];
+                                let r1 = &generated[1];
+                                let p0 = Pose::new(
+                                    r0.tcp[0],
+                                    r0.tcp[1],
+                                    r0.tcp[2],
+                                    r0.tcp_wpr[0],
+                                    r0.tcp_wpr[1],
+                                    r0.tcp_wpr[2],
+                                );
+                                let p1 = Pose::new(
+                                    r1.tcp[0],
+                                    r1.tcp[1],
+                                    r1.tcp[2],
+                                    r1.tcp_wpr[0],
+                                    r1.tcp_wpr[1],
+                                    r1.tcp_wpr[2],
+                                );
+                                let rep0 = super::evaluate_live_ik_with_prepared(
+                                    &m.model,
+                                    &prepared,
+                                    &ts.obstacles,
+                                    &p0,
+                                    r0.joints,
+                                    &LiveIkOptions::default(),
+                                );
+                                let rep1 = super::evaluate_live_ik_with_prepared(
+                                    &m.model,
+                                    &prepared,
+                                    &ts.obstacles,
+                                    &p1,
+                                    r1.joints,
+                                    &LiveIkOptions::default(),
+                                );
+                                match (rep0, rep1) {
+                                    (Ok(a), Ok(b)) => {
+                                        a.collision == CollisionState::Hit
+                                            && b.collision == CollisionState::Hit
+                                            && a.verdict == LiveIkVerdict::Fail
+                                            && b.verdict == LiveIkVerdict::Fail
+                                            && !a.is_pass()
+                                            && !b.is_pass()
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        };
+
+                        // 1 次 undo 完整回滚障碍物 + 点位表 + 摆位 + 事务栈。
+                        let undo_once = ts.undo_ops();
+                        let restored = ts.point_snapshot() == before_points
+                            && ts
+                                .obstacles
+                                .iter()
+                                .map(|o| o.label().to_string())
+                                .collect::<Vec<_>>()
+                                == before_labels
+                            && ts.joints == before_joints
+                            && ts.export_diff_lines() == before_diff
+                            && ts.op_undo_depth() == 0
+                            && ts.op_redo_depth() == 1;
+
+                        // 非法输入（NaN / 超大尺寸 / 中途不可达）原子拒绝且零污染。
+                        let stable_points = ts.point_snapshot();
+                        let stable_labels: Vec<String> =
+                            ts.obstacles.iter().map(|o| o.label().to_string()).collect();
+                        let stable_joints = ts.joints.clone();
+                        let stable_diff = ts.export_diff_lines();
+                        let stable_undo = ts.op_undo_depth();
+                        let stable_redo = ts.op_redo_depth();
+                        let mut nan_center = [0.0; 3];
+                        nan_center[0] = f64::NAN;
+                        let reject_nan = ts
+                            .apply_ops(&[StudioOp::AddBoxObstacle {
+                                center: nan_center,
+                                half_mm: 10.0,
+                            }])
+                            .is_err();
+                        let reject_huge = ts
+                            .apply_ops(&[StudioOp::AddBoxObstacle {
+                                center: [0.0, 0.0, 0.0],
+                                half_mm: MAX_OBSTACLE_DIM_MM + 1.0,
+                            }])
+                            .is_err();
+                        let reject_mid_fail = ts
+                            .apply_ops(&[
+                                StudioOp::AddBoxObstacle {
+                                    center: [1000.0, 0.0, 0.0],
+                                    half_mm: 50.0,
+                                },
+                                StudioOp::MoveTcp {
+                                    point_index: 0,
+                                    target: Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                                },
+                            ])
+                            .is_err();
+                        let rejected = reject_nan && reject_huge && reject_mid_fail;
+                        let zero_pollution = ts.point_snapshot() == stable_points
+                            && ts.obstacles.len() == stable_labels.len()
+                            && ts
+                                .obstacles
+                                .iter()
+                                .map(|o| o.label().to_string())
+                                .collect::<Vec<_>>()
+                                == stable_labels
+                            && ts.joints == stable_joints
+                            && ts.export_diff_lines() == stable_diff
+                            && ts.op_undo_depth() == stable_undo
+                            && ts.op_redo_depth() == stable_redo;
+
+                        ok = applied == 4
+                            && depth_after_apply == 1
+                            && obstacles_ok
+                            && rows_ok
+                            && collision_ok
+                            && undo_once
+                            && restored
+                            && rejected
+                            && zero_pollution;
+                        msg = format!(
+                            "apply_ops 4 条 → 障碍 {}/2 + 矩形闭路 {} 点 → evaluate_live_ik_with_prepared 双障碍碰撞检出={} → 1 次 undo 回滚（栈 {}→0）={} → NaN/超大/中途不可达拒绝={} 零污染={}",
+                            applied_obstacles,
+                            applied_rows,
+                            collision_ok,
+                            depth_after_apply,
+                            restored,
+                            rejected,
+                            zero_pollution
+                        );
+                        if !ok {
+                            bad = format!(
+                                "applied={applied} depth={depth_after_apply} obstacles={obstacles_ok} rows={rows_ok} collision={collision_ok} undo={undo_once} restored={restored} rejected={rejected} zero={zero_pollution}"
+                            );
+                        }
+                    }
+                    Err(e) => bad = format!("apply_ops 失败：{e}"),
+                }
+            }
+            Err(e) => bad = format!("教学场景载入失败：{e}"),
+        }
+        r.check(
+            "14/14 StudioOp 事务补丁（双障碍 + 矩形点位 + 碰撞 + 单次 undo + 非法拒绝零污染）",
+            ok,
+            msg,
+            bad,
         );
     }
 
