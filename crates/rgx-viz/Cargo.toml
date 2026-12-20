@@ -141,3 +141,11 @@ required-features = ["workbench"]
 name = "rgx-bench"
 path = "src/bin/rgx-bench.rs"
 required-features = ["workbench"]
+
+# G2.3 后半的**独立门禁命令**（issue #6）：起 `rgx-bench` → 读它的 JSONL 报告
+# → 判 PASS/FAIL/SKIP（口径漂移 / 零帧 / fps 不足 / 软件渲染 / 机型指纹不同）。
+# **零 Bevy、零 feature 门** ⇒ 门禁快层照旧不拉 Bevy；被测的 rgx-bench 是
+# workbench ⇒ 本命令属慢层/独立门（章程 §六「CI 分层：gate 快层 / viz 慢层」）。
+[[bin]]
+name = "rgx-bench-gate"
+path = "src/bin/rgx-bench-gate.rs"
