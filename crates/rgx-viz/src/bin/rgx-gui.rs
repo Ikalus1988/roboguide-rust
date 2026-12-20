@@ -18,7 +18,7 @@ use egui::{LayerId, Ui, UiBuilder};
 use rgx_drive::golden::GoldenReport;
 use rgx_kin::pose::Pose;
 use rgx_viz::studio::{
-    HealthVerdict, LiveIkVerdict, OrbitCam, QuickModelEntry, Studio, TeachingTemplateId,
+    HealthVerdict, LiveIkVerdict, OrbitCam, QuickModelEntry, Studio, StudioOp, TeachingTemplateId,
     TemplateVerdict, library_dir, scan_library, validate_program_name,
 };
 
@@ -111,6 +111,7 @@ struct StudioPaths {
     traj: String,
     mesh: String,
     rig: String,
+    project: String,
 }
 
 /// 常用机型扫描缓存（启动首帧扫一次 Robot Library，不在每帧刷盘）。
@@ -128,6 +129,44 @@ struct ExportDialog {
     is_ls: bool,
     path: String,
     error: Option<String>,
+}
+
+/// 事务操作（障碍物 / 示教快捷）控件输入缓存。
+struct OpInputs {
+    obstacle_center: [f64; 3],
+    half_mm: f64,
+    radius_mm: f64,
+    height_mm: f64,
+    path_center: [f64; 3],
+    rect_w_mm: f64,
+    rect_h_mm: f64,
+    circle_r_mm: f64,
+    circle_points: usize,
+    teach_name: String,
+}
+
+impl Default for OpInputs {
+    fn default() -> Self {
+        Self {
+            obstacle_center: [0.0, 0.0, 200.0],
+            half_mm: 25.0,
+            radius_mm: 35.0,
+            height_mm: 60.0,
+            path_center: [0.0, 0.0, 250.0],
+            rect_w_mm: 100.0,
+            rect_h_mm: 80.0,
+            circle_r_mm: 50.0,
+            circle_points: 8,
+            teach_name: "T1".to_owned(),
+        }
+    }
+}
+
+/// 统一走 `Studio::apply_ops`：错误如实写进 `st.note`，不静默吞掉。
+fn apply_studio_ops(st: &mut Studio, label: &str, ops: &[StudioOp]) {
+    if let Err(e) = st.apply_ops(ops) {
+        st.note(format!("{label}失败：{e}"));
+    }
 }
 
 fn verdict_color(v: HealthVerdict) -> egui::Color32 {
@@ -615,6 +654,7 @@ fn ui_layout(
     mut focus_note: Local<bool>,
     mut quick: Local<QuickScan>,
     mut export_dialog: Local<ExportDialog>,
+    mut op_in: Local<OpInputs>,
     mut orbit: ResMut<OrbitRes>,
     mut q_cam: Query<&mut Transform, (With<Camera3d>, Without<CursorMarker>)>,
 ) -> Result {
@@ -718,6 +758,212 @@ fn ui_layout(
                             );
                         }
                     }
+                    ui.separator();
+                    ui.label("合成工程（*.rgxproj.json）:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut paths.project)
+                            .hint_text("工程快照 .rgxproj.json")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("打开工程…").clicked()
+                            && let Some(p) = open_file_dialog(
+                                &paths.project,
+                                "打开合成工程 .rgxproj.json",
+                                &[
+                                    ("合成工程 (*.rgxproj.json)", &["json"]),
+                                    ("所有文件 (*.*)", &["*"]),
+                                ],
+                            )
+                        {
+                            paths.project = p.display().to_string();
+                            match st.load_project_json(&p) {
+                                Ok(()) => *sel = 0,
+                                Err(e) => st.note(format!("工程载入失败：{e}")),
+                            }
+                        }
+                        if ui.button("保存工程…").clicked()
+                            && let Some(p) = save_file_dialog(
+                                if paths.project.trim().is_empty() {
+                                    "robot.rgxproj.json"
+                                } else {
+                                    paths.project.as_str()
+                                },
+                                "保存合成工程 .rgxproj.json",
+                                "合成工程 (*.rgxproj.json)",
+                                "json",
+                            )
+                        {
+                            paths.project = p.display().to_string();
+                            match st.export_project_json(&p) {
+                                Ok(()) => st.note(format!("合成工程已保存：{}", p.display())),
+                                Err(e) => st.note(format!("工程保存失败：{e}")),
+                            }
+                        }
+                        if ui.button("载入取放演示").clicked() {
+                            apply_studio_ops(st, "载入取放演示", &[StudioOp::LoadPickPlaceDemo]);
+                        }
+                    });
+
+                    ui.separator();
+                    ui.label(format!("障碍物（{} 个）:", st.obstacles.len()));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("中心 X/Y/Z mm");
+                        for v in &mut op_in.obstacle_center {
+                            ui.add(egui::DragValue::new(v).speed(5.0));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("盒半边长");
+                        ui.add(egui::DragValue::new(&mut op_in.half_mm).speed(1.0));
+                        ui.label("圆柱半径");
+                        ui.add(egui::DragValue::new(&mut op_in.radius_mm).speed(1.0));
+                        ui.label("圆柱高");
+                        ui.add(egui::DragValue::new(&mut op_in.height_mm).speed(1.0));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("增盒").clicked() {
+                            apply_studio_ops(
+                                st,
+                                "增盒",
+                                &[StudioOp::AddBoxObstacle {
+                                    center: op_in.obstacle_center,
+                                    half_mm: op_in.half_mm,
+                                }],
+                            );
+                        }
+                        if ui.button("增圆柱").clicked() {
+                            apply_studio_ops(
+                                st,
+                                "增圆柱",
+                                &[StudioOp::AddCylinderObstacle {
+                                    center: op_in.obstacle_center,
+                                    radius_mm: op_in.radius_mm,
+                                    height_mm: op_in.height_mm,
+                                }],
+                            );
+                        }
+                        if ui.button("清空障碍物").clicked() {
+                            apply_studio_ops(st, "清空障碍物", &[StudioOp::ClearObstacles]);
+                        }
+                    });
+                    for (i, ob) in st.obstacles.iter().enumerate() {
+                        ui.small(format!("  #{i} {}", ob.label()));
+                    }
+
+                    ui.separator();
+                    ui.label("示教快捷（StudioOp 事务）:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("新点名称");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut op_in.teach_name).desired_width(90.0),
+                        );
+                        let row_count = st.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                        let idx = (*sel).min(row_count.saturating_sub(1));
+                        if ui
+                            .button("工具朝下")
+                            .on_hover_text("把当前选中点位姿态设为工具朝下（IK 重解）")
+                            .clicked()
+                        {
+                            apply_studio_ops(
+                                st,
+                                "工具朝下",
+                                &[StudioOp::ToolDown { point_index: idx }],
+                            );
+                        }
+                        if ui
+                            .button("示教当前 TCP")
+                            .on_hover_text("把当前 TCP 位姿追加为新点位")
+                            .clicked()
+                        {
+                            apply_studio_ops(
+                                st,
+                                "示教当前 TCP",
+                                &[StudioOp::TeachCurrentTcp {
+                                    name: op_in.teach_name.clone(),
+                                    insert_at: None,
+                                }],
+                            );
+                        }
+                        if ui.button("删点").clicked() {
+                            apply_studio_ops(
+                                st,
+                                "删点",
+                                &[StudioOp::DeletePoint { point_index: idx }],
+                            );
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("路径中心 X/Y/Z mm");
+                        for v in &mut op_in.path_center {
+                            ui.add(egui::DragValue::new(v).speed(5.0));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("矩形宽/高");
+                        ui.add(egui::DragValue::new(&mut op_in.rect_w_mm).speed(1.0));
+                        ui.add(egui::DragValue::new(&mut op_in.rect_h_mm).speed(1.0));
+                        ui.label("圆半径");
+                        ui.add(egui::DragValue::new(&mut op_in.circle_r_mm).speed(1.0));
+                        ui.label("采样点");
+                        ui.add(egui::DragValue::new(&mut op_in.circle_points).speed(1.0));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("生成矩形").clicked() {
+                            apply_studio_ops(
+                                st,
+                                "生成矩形",
+                                &[StudioOp::GenRectPath {
+                                    center: op_in.path_center,
+                                    width_mm: op_in.rect_w_mm,
+                                    height_mm: op_in.rect_h_mm,
+                                }],
+                            );
+                        }
+                        if ui.button("生成圆形").clicked() {
+                            apply_studio_ops(
+                                st,
+                                "生成圆形",
+                                &[StudioOp::GenCirclePath {
+                                    center: op_in.path_center,
+                                    radius_mm: op_in.circle_r_mm,
+                                    points: op_in.circle_points,
+                                }],
+                            );
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let can_undo = st.op_undo_depth() > 0;
+                        let can_redo = st.op_redo_depth() > 0;
+                        if ui
+                            .add_enabled(can_undo, egui::Button::new("事务撤销"))
+                            .clicked()
+                        {
+                            if st.undo_ops() {
+                                st.note("StudioOp 事务：撤销");
+                            } else {
+                                st.note("StudioOp 事务：无可撤销");
+                            }
+                        }
+                        if ui
+                            .add_enabled(can_redo, egui::Button::new("事务重做"))
+                            .clicked()
+                        {
+                            if st.redo_ops() {
+                                st.note("StudioOp 事务：重做");
+                            } else {
+                                st.note("StudioOp 事务：无可重做");
+                            }
+                        }
+                        ui.label(format!(
+                            "撤销 {} / 重做 {}",
+                            st.op_undo_depth(),
+                            st.op_redo_depth()
+                        ));
+                        let len = st.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
+                        *sel = (*sel).min(len.saturating_sub(1));
+                    });
+
                     ui.separator();
                     ui.label("常用机型（自动扫描本地 Robot Library）：");
                     let mut load_def: Option<std::path::PathBuf> = None;
@@ -1150,25 +1396,22 @@ fn ui_layout(
                         ui.separator();
                         ui.label("TCP 拖动（X/Y/Z/W/P/R，快 IK 实时反馈）：");
                         ui.horizontal_wrapped(|ui| {
-                            match &st.obstacle {
-                                Some(ob) => {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(90, 200, 120),
-                                        format!("障碍模型：{}（已查 TCP r=20mm 球 vs 障碍；不查连杆/自碰撞）", ob.label()),
-                                    );
-                                }
-                                None => {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(230, 190, 70),
-                                        "障碍模型：缺（碰撞未查 ⇒ 黄 INCOMPLETE）",
-                                    );
-                                }
-                            }
-                            if ui.button("教学障碍盒（远处）").clicked() {
-                                let _ = st.set_obstacle_box([10000.0, 10000.0, 10000.0], 10.0);
-                            }
-                            if ui.button("清除障碍").clicked() {
-                                st.clear_obstacle();
+                            if st.obstacles.is_empty() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(230, 190, 70),
+                                    "障碍模型：缺（碰撞未查 ⇒ 黄 INCOMPLETE）",
+                                );
+                            } else {
+                                let labels: Vec<&str> =
+                                    st.obstacles.iter().map(|ob| ob.label()).collect();
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(90, 200, 120),
+                                    format!(
+                                        "障碍模型：{} 个（{}）（已查 TCP r=20mm 球 vs 障碍；不查连杆/自碰撞）",
+                                        st.obstacles.len(),
+                                        labels.join("；")
+                                    ),
+                                );
                             }
                         });
                         let row_count = st.points.as_ref().map(|p| p.rows.len()).unwrap_or(0);
@@ -1507,6 +1750,24 @@ fn studio_tick(time: Res<Time>, mut studio: ResMut<StudioRes>) {
 
 /// 画连杆线框 + 骨架 + **TCP 空间**幽灵线 + TCP 十字。
 fn studio_gizmos(mut gizmos: Gizmos, studio: Res<StudioRes>, framing: Res<Framing>) {
+    // 障碍物：逐项遍历 `Studio::obstacles` 渲染三角网格线框（兼容镜像 `obstacle` 不再读）。
+    for (i, ob) in studio.0.obstacles.iter().enumerate() {
+        let color = if i % 2 == 0 {
+            Color::srgb(0.95, 0.35, 0.25)
+        } else {
+            Color::srgb(0.95, 0.70, 0.25)
+        };
+        let mesh = ob.mesh();
+        let verts = mesh.vertices();
+        for tri in mesh.triangles() {
+            let a = v3f(verts[tri[0] as usize]);
+            let b = v3f(verts[tri[1] as usize]);
+            let c = v3f(verts[tri[2] as usize]);
+            gizmos.line(a, b, color);
+            gizmos.line(b, c, color);
+            gizmos.line(c, a, color);
+        }
+    }
     let Ok(frame) = studio.0.frame() else {
         return;
     };
