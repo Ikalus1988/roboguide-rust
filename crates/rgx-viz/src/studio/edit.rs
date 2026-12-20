@@ -135,6 +135,51 @@ pub struct PointTable {
 }
 
 impl PointTable {
+    /// 从一组已校验点位重建干净的点位表（工程快照载入/合成演示用）。
+    ///
+    /// `baseline = 当前快照`（导出 diff 为空），`undo/redo` 栈为空，`dirty = false`。
+    pub(crate) fn from_rows(
+        program_name: impl Into<String>,
+        rows: Vec<PointRow>,
+    ) -> Result<PointTable, String> {
+        let program_name = program_name.into();
+        let name_check = validate_program_name(&program_name);
+        if !name_check.valid {
+            return Err(format!(
+                "程序名 {program_name:?} 不合规：{}；建议改为 {SUGGESTED_PROGRAM_NAME}",
+                name_check.issues.join("；")
+            ));
+        }
+        if rows.is_empty() {
+            return Err("点位表至少需要 1 行".to_string());
+        }
+        if rows.len() > MAX_POINTS {
+            return Err(format!("点位数量 {} 超过上限 {MAX_POINTS}", rows.len()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            validate_point_row(row).map_err(|e| format!("第 {i} 行点位非法：{e}"))?;
+            if !seen.insert(row.name.clone()) {
+                return Err(format!("点位名 {:?} 重复", row.name));
+            }
+        }
+        let mut table = PointTable {
+            program_name,
+            rows,
+            notes: Vec::new(),
+            dirty: false,
+            baseline: PointTableSnapshot {
+                program_name: String::new(),
+                rows: Vec::new(),
+                dirty: false,
+            },
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+        table.baseline = table.snapshot();
+        Ok(table)
+    }
+
     /// 从轨迹的**段末采样**取点位。
     pub fn from_traj(traj: &Traj, program_name: &str) -> Result<PointTable, String> {
         let mut rows: Vec<PointRow> = Vec::new();

@@ -16,6 +16,7 @@ use super::ik_live::{
 use super::model::{StudioModel, import_mesh};
 use super::ops::StudioOpCheckpoint;
 use super::playback::Playback;
+use super::project::StudioProjectV1;
 use super::scene::{Frame, frame_of};
 use super::template::{
     TEMPLATE_OBSTACLE_HALF_MM, TeachingTemplateId, TemplateReport, builtin_model,
@@ -731,6 +732,86 @@ impl Studio {
         }
         self.traj = Some(traj);
         self.version += 1;
+        Ok(())
+    }
+
+    /// 导出合成工程快照文本（`*.rgxproj.json` 内容，不写盘）。
+    pub fn export_project_json_text(&self) -> Result<String, String> {
+        StudioProjectV1::from_studio(self)?.to_json()
+    }
+
+    /// 把当前合成工程快照写入单文件 `*.rgxproj.json`（校验/序列化失败时不写盘）。
+    pub fn export_project_json(&self, out: &Path) -> Result<(), String> {
+        let json = self.export_project_json_text()?;
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+        }
+        std::fs::write(out, json).map_err(|e| format!("写 {} 失败：{e}", out.display()))?;
+        Ok(())
+    }
+
+    /// 从 `*.rgxproj.json` 文件载入工程快照；解析/校验/还原任一步失败都保持原状态零污染。
+    pub fn load_project_json(&mut self, path: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("读不到项目文件 {}：{e}", path.display()))?;
+        self.load_project_json_text(&text)
+    }
+
+    /// 从 JSON 文本载入工程快照（事务化：全部验证/构造成功后才替换 `self`）。
+    pub fn load_project_json_text(&mut self, text: &str) -> Result<(), String> {
+        // 所有可失败步骤都先在工作副本上完成；失败时 `self` 一字不改。
+        let project = StudioProjectV1::from_json(text)?;
+        let model = builtin_model()?;
+        if model.model.name != project.model_id {
+            return Err(format!(
+                "工程 model_id {:?} 与内置合成模型 {:?} 不一致",
+                project.model_id, model.model.name
+            ));
+        }
+        if model.model.joint_count() != 6 {
+            return Err(format!(
+                "内置合成模型应为 6 轴，实得 {} 轴",
+                model.model.joint_count()
+            ));
+        }
+        let obstacles = project.to_obstacles()?;
+        let points = project.to_point_table()?;
+        let prepared = LivePreparedModel::new(&model.model);
+        let first_joints = points
+            .rows
+            .first()
+            .map(|r| r.joints.to_vec())
+            .unwrap_or_else(|| vec![0.0; 6]);
+        let obstacle_count = obstacles.len();
+        let point_count = points.rows.len();
+        let program_name = points.program_name.clone();
+
+        // 提交：此后不再有可失败分支。
+        self.joints = first_joints;
+        self.traj = None;
+        self.playback = Playback::default();
+        self.follow_traj = false;
+        self.program_path = None;
+        self.health = None;
+        self.ls_compat = None;
+        self.template_report = None;
+        self.obstacles = obstacles;
+        self.sync_legacy_obstacle_mirror();
+        self.live_ik = None;
+        self.points = Some(points);
+        self.point_drag_open = None;
+        self.point_drag_force_new = false;
+        self.last_edit_point = None;
+        self.op_undo_stack.clear();
+        self.op_redo_stack.clear();
+        self.prepared = None;
+        self.model = Some(model);
+        self.prepared = Some(prepared);
+        self.version += 1;
+        self.note(format!(
+            "已载入合成工程快照：{obstacle_count} 个障碍物 / {point_count} 个点位 / 程序 {program_name}"
+        ));
         Ok(())
     }
 
