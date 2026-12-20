@@ -43,6 +43,33 @@ fn read_json(path: &PathBuf) -> Value {
         .expect("json must parse")
 }
 
+fn assert_no_sidecars(dirs: &[&std::path::Path]) {
+    for dir in dirs {
+        let mut leftovers: Vec<String> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read dir {}: {e}", dir.display()))
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        leftovers.sort();
+        assert!(
+            leftovers.is_empty(),
+            "目录 {} 遗留临时/备份文件：{leftovers:?}",
+            dir.display()
+        );
+    }
+}
+
+fn fold(args: &[String]) -> (i32, String, String) {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    rgx(&refs)
+}
+
 #[test]
 fn augments_synth_fixture_writes_kin_calib_jsonl_and_reproducible_coverage() {
     let dir = tmp_dir("contract");
@@ -616,6 +643,167 @@ fn tool_and_user_frames_are_wired_from_json() {
         assert!(row["pos_err_mm"].as_f64().unwrap() <= 0.05, "{row}");
         assert!(pos.iter().all(|v| v.is_finite()), "{row}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn factory_second_file_failure_keeps_first_old_variant_and_leaves_no_residuals() {
+    let dir = tmp_dir("factory_second_fail");
+    let out = dir.join("out.jsonl");
+    let report = dir.join("report.json");
+    let factory_dir = dir.join("factory");
+    std::fs::create_dir_all(&factory_dir).expect("factory dir");
+    let variants = factory_dir.join("variants.jsonl");
+    let filter = factory_dir.join("filter_report.jsonl");
+    std::fs::write(&out, b"OLD OUT").expect("seed old out");
+    std::fs::write(&report, b"OLD REPORT").expect("seed old report");
+    std::fs::write(&variants, b"OLD VARIANTS").expect("seed old variants");
+    std::fs::create_dir(&filter).expect("filter target as dir");
+
+    let args = vec![
+        "kin".to_string(),
+        "augment".to_string(),
+        "--samples".into(),
+        fixture("mimic_samples_synth.jsonl"),
+        "--model".into(),
+        fixture("synth6-3d.def"),
+        "--transforms".into(),
+        fixture("mimic_transforms_synth.json"),
+        "--limits-file".into(),
+        fixture("limits_synth6.json"),
+        "--robot-mesh".into(),
+        fixture("rig_synth_clear.json"),
+        "--out".into(),
+        out.to_string_lossy().to_string(),
+        "--report".into(),
+        report.to_string_lossy().to_string(),
+        "--factory-out".into(),
+        factory_dir.to_string_lossy().to_string(),
+        "--json".into(),
+    ];
+    let (code, stdout, stderr) = fold(&args);
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains(&filter.to_string_lossy().to_string()),
+        "错误信息必须指明失败目标：{stderr}"
+    );
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    assert_eq!(std::fs::read(&out).expect("out"), b"OLD OUT");
+    assert_eq!(std::fs::read(&report).expect("report"), b"OLD REPORT");
+    assert_eq!(std::fs::read(&variants).expect("variants"), b"OLD VARIANTS");
+    assert!(filter.is_dir(), "目录目标不应被替换");
+    assert!(
+        std::fs::read_dir(&filter)
+            .expect("read filter dir")
+            .next()
+            .is_none(),
+        "目录目标内不得写入内容"
+    );
+    assert_no_sidecars(&[&dir, &factory_dir]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_target_failure_does_not_pollute_out_and_leaves_no_residuals() {
+    let dir = tmp_dir("report_fail");
+    let out = dir.join("out.jsonl");
+    let report_dir = dir.join("report.json");
+    std::fs::write(&out, b"OLD OUT BYTES").expect("seed old out");
+    std::fs::create_dir(&report_dir).expect("report target as dir");
+
+    let args = vec![
+        "kin".to_string(),
+        "augment".to_string(),
+        "--samples".into(),
+        fixture("mimic_samples_synth.jsonl"),
+        "--model".into(),
+        fixture("synth6-3d.def"),
+        "--transforms".into(),
+        fixture("mimic_transforms_synth.json"),
+        "--limits-file".into(),
+        fixture("limits_synth6.json"),
+        "--robot-mesh".into(),
+        fixture("rig_synth_clear.json"),
+        "--out".into(),
+        out.to_string_lossy().to_string(),
+        "--report".into(),
+        report_dir.to_string_lossy().to_string(),
+        "--json".into(),
+    ];
+    let (code, stdout, stderr) = fold(&args);
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains(&report_dir.to_string_lossy().to_string()),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    assert_eq!(std::fs::read(&out).expect("out"), b"OLD OUT BYTES");
+    assert!(report_dir.is_dir(), "目录目标不应被替换");
+    assert_no_sidecars(&[&dir]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn all_three_outputs_succeed_atomically_with_parsable_contents_and_no_residuals() {
+    let dir = tmp_dir("all_three_ok");
+    let out = dir.join("out.jsonl");
+    let report = dir.join("report.json");
+    let factory_dir = dir.join("factory");
+    let base_args = |with_extra: bool| -> Vec<String> {
+        let mut args = vec![
+            "kin".to_string(),
+            "augment".to_string(),
+            "--samples".into(),
+            fixture("mimic_samples_synth.jsonl"),
+            "--model".into(),
+            fixture("synth6-3d.def"),
+            "--transforms".into(),
+            fixture("mimic_transforms_synth.json"),
+            "--limits-file".into(),
+            fixture("limits_synth6.json"),
+            "--robot-mesh".into(),
+            fixture("rig_synth_clear.json"),
+            "--out".into(),
+            out.to_string_lossy().to_string(),
+            "--json".into(),
+        ];
+        if with_extra {
+            args.extend([
+                "--report".into(),
+                report.to_string_lossy().to_string(),
+                "--factory-out".into(),
+                factory_dir.to_string_lossy().to_string(),
+            ]);
+        }
+        args
+    };
+
+    let (code1, stdout1, stderr1) = fold(&base_args(false));
+    assert_eq!(code1, 0, "stdout={stdout1}\nstderr={stderr1}");
+    let legacy_out = std::fs::read(&out).expect("baseline out");
+
+    let (code2, stdout2, stderr2) = fold(&base_args(true));
+    assert_eq!(code2, 0, "stdout={stdout2}\nstderr={stderr2}");
+    assert_eq!(stdout1, stdout2, "stdout JSON 报告必须逐字节不变");
+    assert_eq!(
+        legacy_out,
+        std::fs::read(&out).expect("all-three out"),
+        "--out 内容必须与仅 --out 运行逐字节一致"
+    );
+
+    let report_value = read_json(&report);
+    let stdout_value: Value = serde_json::from_str(stdout2.trim()).expect("stdout json");
+    assert_eq!(
+        report_value, stdout_value,
+        "--report 文件与 --json stdout 同内容"
+    );
+    assert_eq!(report_value["schema_version"], "rgx/mimic-augment/v0.1");
+
+    let variants = read_jsonl_values(&factory_dir.join("variants.jsonl"));
+    let filter = read_jsonl_values(&factory_dir.join("filter_report.jsonl"));
+    assert_eq!(variants.len(), 15);
+    assert_eq!(filter.len(), 3);
+    assert_no_sidecars(&[&dir, &factory_dir]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
