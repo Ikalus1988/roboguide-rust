@@ -13,7 +13,7 @@
 //! | --- | --- |
 //! | GLB 容器（`glTF` magic + JSON chunk + BIN chunk） | ✅ 支持；未知 chunk 跳过并**记入 `warnings`** |
 //! | `.gltf` JSON + 内嵌 `data:` base64 buffer | ✅ 支持 |
-//! | `.gltf` JSON + 相对路径外部 `.bin` | ✅ 支持（相对 `.gltf` 所在目录） |
+//! | `.gltf` JSON + 相对路径外部 `.bin` | ✅ 支持（限制在 `.gltf` 所在目录内，拒绝绝对路径/`..` 逃逸） |
 //! | 节点层级 `children` / `matrix` / TRS（含**非均匀 scale**） | ✅ 支持（累积变换见 [`GltfScene::node_world_transforms`]） |
 //! | **关节驱动**（节点 ↔ 关节轴绑定，`joints[]` → 各节点世界变换） | ✅ 支持（[`GltfRig`]；场景图关节，**不做**机器人运动学） |
 //! | `POSITION` / `NORMAL` / `indices`，`byteStride` 交错布局 | ✅ 支持；`NORMAL` 缺失时为空表（不编造法线） |
@@ -1100,11 +1100,11 @@ fn read_buffers(
                             "buffers[{index}] points at external file '{uri}' but no base directory is known"
                         ))
                     })?;
-                    let path = dir.join(uri);
+                    let path = resolve_external_buffer(index, uri, dir)?;
                     std::fs::read(&path).map_err(|e| {
                         bad(format!(
-                            "buffers[{index}] cannot read '{}': {e}",
-                            path.display()
+                            "buffers[{index}] cannot read external file '{uri}' relative to base directory '{}': {e}",
+                            dir.display()
                         ))
                     })?
                 }
@@ -1129,6 +1129,62 @@ fn read_buffers(
         out.push(data);
     }
     Ok(out)
+}
+
+/// 校验并解析 glTF 外部 buffer URI：只允许 `base_dir` 内的相对路径。
+///
+/// 先在词法层拒绝空 URI、NUL、URL scheme、绝对路径/Windows 前缀（含 UNC）与
+/// 任一 `..` 路径组件（`/` 与 `\\` 都按分隔符处理，`foo..bar.bin` 不受影响），
+/// 再对 `base_dir` 与目标文件 canonicalize 后检查 `starts_with` 防符号链接逃逸。
+fn resolve_external_buffer(
+    index: usize,
+    uri: &str,
+    dir: &Path,
+) -> Result<std::path::PathBuf, ImportError> {
+    let rejected = |reason: &str| {
+        bad(format!(
+            "buffers[{index}] external uri '{uri}' escapes base directory: only relative paths inside the base directory are allowed ({reason})"
+        ))
+    };
+    if uri.is_empty() {
+        return Err(rejected("empty URI"));
+    }
+    if uri.contains('\0') {
+        return Err(rejected("URI contains NUL"));
+    }
+    if uri.contains("://") {
+        return Err(rejected("URL scheme is not allowed"));
+    }
+    if uri.starts_with('/') || uri.starts_with('\\') {
+        return Err(rejected("absolute path/root or UNC is not allowed"));
+    }
+    let bytes = uri.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(rejected("Windows drive prefix is not allowed"));
+    }
+    if uri.split(['/', '\\']).any(|part| part == "..") {
+        return Err(rejected("parent-directory '..' component is not allowed"));
+    }
+
+    let canonical_base = std::fs::canonicalize(dir).map_err(|e| {
+        bad(format!(
+            "buffers[{index}] external uri '{uri}' cannot resolve base directory '{}' for relative path lookup: {e}",
+            dir.display()
+        ))
+    })?;
+    let path = dir.join(uri);
+    let canonical_target = std::fs::canonicalize(&path).map_err(|e| {
+        bad(format!(
+            "buffers[{index}] cannot resolve external file '{uri}' relative to base directory '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    if !canonical_target.starts_with(&canonical_base) {
+        return Err(rejected(
+            "resolved path is outside base directory (possible symlink escape)",
+        ));
+    }
+    Ok(canonical_target)
 }
 
 #[derive(Debug, Clone)]

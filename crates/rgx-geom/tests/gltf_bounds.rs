@@ -72,6 +72,45 @@ fn minimal_glb_json(byte_length: usize) -> String {
     )
 }
 
+fn json_escape(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\u0000"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+struct TempTree {
+    root: std::path::PathBuf,
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn temp_tree(tag: &str) -> TempTree {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root =
+        std::env::temp_dir().join(format!("rgx-gltf-uri-{tag}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("create temp fixture root");
+    TempTree { root }
+}
+
 fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
     let mut json_bytes = json.as_bytes().to_vec();
     while !json_bytes.len().is_multiple_of(4) {
@@ -211,6 +250,109 @@ fn non_finite_position_or_normal_fails_at_load() {
     assert!(
         matches!(err, ImportError::NonFiniteCoordinate(_)),
         "unexpected {err:?}"
+    );
+}
+
+#[test]
+fn external_buffer_uri_stays_inside_base_dir() {
+    let data = positions_bytes([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let tree = temp_tree("external-uri");
+    let base = tree.root.join("base");
+    std::fs::create_dir_all(base.join("sub")).expect("create base/sub");
+    let outside = tree.root.join("outside.bin");
+    std::fs::write(&outside, &data).expect("write existing outside file");
+    std::fs::write(base.join("sub").join("data.bin"), &data).expect("write nested data.bin");
+    std::fs::write(base.join("foo..bar.bin"), &data).expect("write foo..bar.bin");
+
+    let import_uri = |uri: &str| {
+        let suffix = format!(", \"uri\": {}", json_escape(uri));
+        let text = minimal_gltf_with_uri(&suffix, data.len());
+        import_gltf_bytes(text.as_bytes(), Some(&base), &ImportOptions::default())
+    };
+
+    // 正控：base_dir 内相对路径（含 `..` 只是文件名字面量的一部分）。
+    for uri in ["sub/data.bin", "foo..bar.bin"] {
+        let imported =
+            import_uri(uri).unwrap_or_else(|e| panic!("relative uri {uri:?} must load, got {e:?}"));
+        assert_eq!(imported.union.mesh.triangle_count(), 1);
+    }
+
+    // 穿越/绝对/协议：即使 base 外文件真实存在，也必须 Err 且给出清晰诊断。
+    let absolute_outside = outside.to_string_lossy().into_owned();
+    let cases = [
+        ("../outside.bin", "parent traversal"),
+        ("sub/../../outside.bin", "nested parent traversal"),
+        ("..\\outside.bin", "backslash parent traversal"),
+        ("/tmp/rgx_outside.bin", "Unix absolute"),
+        ("C:\\outside.bin", "Windows drive backslash"),
+        ("C:/outside.bin", "Windows drive slash"),
+        ("\\\\server\\share\\outside.bin", "UNC backslash"),
+        ("//server/share/outside.bin", "UNC slash"),
+        ("file:///tmp/rgx_outside.bin", "file scheme"),
+        ("", "empty"),
+        ("sub/data.bin\0.png", "NUL"),
+    ];
+    for (uri, label) in cases {
+        let err = import_uri(uri)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: uri {uri:?} must be rejected"));
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("escape") && msg.contains("base") && msg.contains("relative"),
+            "{label}: expected escape/base/relative diagnostic, got {msg}"
+        );
+    }
+    // 运行时绝对路径（base 外已存在的真实文件）同样被拒。
+    if !absolute_outside.is_empty() {
+        let err = import_uri(&absolute_outside).expect_err("existing absolute outside path");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("escape") && msg.contains("base") && msg.contains("relative"),
+            "existing absolute outside path: {msg}"
+        );
+    }
+
+    // 回归：data: base64 与 GLB BIN 块仍正常。
+    let data_uri = format!(
+        ", \"uri\": \"data:application/octet-stream;base64,{}\"",
+        base64(&data)
+    );
+    let text = minimal_gltf_with_uri(&data_uri, data.len());
+    let imported = import_gltf_bytes(text.as_bytes(), Some(&base), &ImportOptions::default())
+        .expect("data URI base64 must still load");
+    assert_eq!(imported.union.mesh.triangle_count(), 1);
+
+    let imported = import_gltf_bytes(
+        &glb(&minimal_glb_json(data.len()), &data),
+        Some(&base),
+        &ImportOptions::default(),
+    )
+    .expect("GLB BIN chunk must still load");
+    assert_eq!(imported.union.mesh.triangle_count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_buffer_uri_rejects_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let data = positions_bytes([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let tree = temp_tree("symlink-uri");
+    let base = tree.root.join("base");
+    std::fs::create_dir_all(&base).expect("create base");
+    let outside = tree.root.join("outside.bin");
+    std::fs::write(&outside, &data).expect("write outside file");
+    symlink(&outside, base.join("link.bin")).expect("create escaping symlink");
+
+    let uri = "link.bin";
+    let suffix = format!(", \"uri\": {}", json_escape(uri));
+    let text = minimal_gltf_with_uri(&suffix, data.len());
+    let err = import_gltf_bytes(text.as_bytes(), Some(&base), &ImportOptions::default())
+        .expect_err("symlink escaping base_dir must be rejected");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("escape") && msg.contains("base") && msg.contains("relative"),
+        "expected escape/base/relative diagnostic, got {msg}"
     );
 }
 
