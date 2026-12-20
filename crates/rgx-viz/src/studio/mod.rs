@@ -46,6 +46,7 @@ pub mod health;
 pub mod ik_live;
 pub mod math;
 pub mod model;
+pub mod ops;
 pub mod playback;
 pub mod presets;
 pub mod raster;
@@ -68,6 +69,7 @@ pub use ik_live::{
 };
 pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};
+pub use ops::{StudioOp, validate_ops};
 pub use playback::Playback;
 pub use presets::{QUICK_MODELS, QuickModel, QuickModelEntry, library_dir, scan_library};
 pub use raster::Image;

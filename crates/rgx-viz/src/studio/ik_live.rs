@@ -101,6 +101,7 @@ impl CollisionState {
 /// 障碍模型：一个三角网格 + BVH + TCP 标记网格（半径 20mm）。
 ///
 /// 克隆只是为了放进 `Studio` 状态；BVH 与网格一起克隆。
+/// `Studio` 持有 `Vec<ObstacleModel>`（多障碍）；单个模型仍是不可变的 BVH 包装。
 #[derive(Debug, Clone)]
 pub struct ObstacleModel {
     label: String,
@@ -138,6 +139,27 @@ impl ObstacleModel {
         }
         let mesh = box_mesh(center, half_mm)?;
         Self::from_mesh(format!("box@{center:?}±{half_mm}mm"), mesh)
+    }
+
+    /// 轴对齐圆柱体障碍（中心 + 半径 + 高度 mm，轴向沿 Z）。
+    ///
+    /// 与盒体一样生成标准封闭三角网格（24 段侧面 + 上下盖）再走现有 `rgx-geom`
+    /// BVH/干涉判定；不做对方那种 40mm 采样球近似。
+    pub fn cylinder_at(center: [f64; 3], radius_mm: f64, height_mm: f64) -> Result<Self, String> {
+        if !center.iter().all(|v| v.is_finite()) {
+            return Err(format!("障碍圆柱中心必须是有限值：{center:?}"));
+        }
+        if !radius_mm.is_finite() || radius_mm <= 0.0 {
+            return Err(format!("障碍圆柱半径必须 > 0 且有限，实得 {radius_mm}"));
+        }
+        if !height_mm.is_finite() || height_mm <= 0.0 {
+            return Err(format!("障碍圆柱高度必须 > 0 且有限，实得 {height_mm}"));
+        }
+        let mesh = cylinder_mesh(center, radius_mm, height_mm, 24)?;
+        Self::from_mesh(
+            format!("cylinder@{center:?}r{radius_mm}h{height_mm}mm"),
+            mesh,
+        )
     }
 
     pub fn label(&self) -> &str {
@@ -195,6 +217,42 @@ fn box_mesh(center: [f64; 3], half: f64) -> Result<TriMesh, String> {
         [3, 4, 7],
     ];
     TriMesh::new(verts, tris).map_err(|e| format!("障碍盒网格非法：{e}"))
+}
+
+fn cylinder_mesh(
+    center: [f64; 3],
+    radius: f64,
+    height: f64,
+    segments: usize,
+) -> Result<TriMesh, String> {
+    let seg = segments.max(3);
+    let (cx, cy, cz) = (center[0], center[1], center[2]);
+    let z0 = cz - height * 0.5;
+    let z1 = cz + height * 0.5;
+    let mut verts: Vec<[f64; 3]> = Vec::with_capacity(seg * 2 + 2);
+    for k in 0..seg {
+        let th = std::f64::consts::TAU * (k as f64) / (seg as f64);
+        let (c, s) = (th.cos(), th.sin());
+        verts.push([cx + radius * c, cy + radius * s, z0]);
+        verts.push([cx + radius * c, cy + radius * s, z1]);
+    }
+    let cap_bottom = verts.len() as u32;
+    verts.push([cx, cy, z0]);
+    let cap_top = verts.len() as u32;
+    verts.push([cx, cy, z1]);
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(seg * 4);
+    for k in 0..seg {
+        let k2 = (k + 1) % seg;
+        let lo = (2 * k) as u32;
+        let hi = (2 * k + 1) as u32;
+        let lo2 = (2 * k2) as u32;
+        let hi2 = (2 * k2 + 1) as u32;
+        tris.push([lo, lo2, hi2]);
+        tris.push([lo, hi2, hi]);
+        tris.push([cap_bottom, lo2, lo]);
+        tris.push([cap_top, hi, hi2]);
+    }
+    TriMesh::new(verts, tris).map_err(|e| format!("障碍圆柱网格非法：{e}"))
 }
 
 fn tcp_marker(radius: f64) -> Result<TriMesh, String> {
@@ -374,15 +432,22 @@ pub fn evaluate_live_ik(
 ) -> Result<LiveIkReport, String> {
     validate_live_inputs(model, target)?;
     let prepared = PreparedModel::new(model);
-    evaluate_live_ik_with_prepared(model, &prepared, obstacle, target, current_joints, options)
+    let obstacles: &[ObstacleModel] = match obstacle {
+        Some(ob) => std::slice::from_ref(ob),
+        None => &[],
+    };
+    evaluate_live_ik_with_prepared(model, &prepared, obstacles, target, current_joints, options)
 }
 
 /// 与 [`evaluate_live_ik`] 同判据，但复用调用方预构造的 [`PreparedModel`]
 /// （Studio 模型装载期缓存 ⇒ 连续拖拽 0 次 `PreparedModel::new`）。
+///
+/// `obstacles` 为多障碍列表（空 = 缺障碍模型 ⇒ 黄灯 INCOMPLETE）；任一障碍与
+/// TCP 标记球干涉即 `Hit`。
 pub fn evaluate_live_ik_with_prepared(
     model: &RobotModel,
     prepared: &PreparedModel<'_>,
-    obstacle: Option<&ObstacleModel>,
+    obstacles: &[ObstacleModel],
     target: &Pose,
     current_joints: [f64; 6],
     options: &LiveIkOptions,
@@ -576,13 +641,27 @@ pub fn evaluate_live_ik_with_prepared(
     let joint_delta_deg = max_joint_delta_deg(&current_joints, &joints);
     let config_changed = joint_delta_deg > options.config_change_deg;
 
-    let collision = match obstacle {
-        None => CollisionState::MissingModel,
-        Some(ob) => match ob.tcp_hits([target.x, target.y, target.z]) {
-            Ok(true) => CollisionState::Hit,
-            Ok(false) => CollisionState::Clear,
-            Err(e) => CollisionState::Error(e),
-        },
+    let collision = if obstacles.is_empty() {
+        CollisionState::MissingModel
+    } else {
+        let mut hit = false;
+        let mut first_error: Option<String> = None;
+        for ob in obstacles {
+            match ob.tcp_hits([target.x, target.y, target.z]) {
+                Ok(true) => hit = true,
+                Ok(false) => {}
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        match (hit, first_error) {
+            (_, Some(e)) => CollisionState::Error(e),
+            (true, None) => CollisionState::Hit,
+            (false, None) => CollisionState::Clear,
+        }
     };
 
     if near_singular {
@@ -595,10 +674,14 @@ pub fn evaluate_live_ik_with_prepared(
         ));
     }
     match &collision {
-        CollisionState::Clear => notes.push("障碍碰撞：未命中".to_string()),
+        CollisionState::Clear => notes.push(format!(
+            "障碍碰撞：未命中（检查 {} 个障碍模型）",
+            obstacles.len()
+        )),
         CollisionState::Hit => notes.push(format!(
-            "障碍碰撞：TCP 标记球（r={:.0}mm）与障碍干涉",
-            ObstacleModel::TCP_MARKER_RADIUS_MM
+            "障碍碰撞：TCP 标记球（r={:.0}mm）与 {} 个障碍模型之一干涉",
+            ObstacleModel::TCP_MARKER_RADIUS_MM,
+            obstacles.len()
         )),
         CollisionState::MissingModel => {
             notes.push("缺障碍模型：碰撞未查（黄灯 INCOMPLETE，不等于 PASS）".to_string())
@@ -650,6 +733,64 @@ mod tests {
             .join("../../tests/fixtures/synth6-3d.def");
         let text = std::fs::read_to_string(&p).expect("读 synth def");
         rgx_kin::model::parse_robot_def(&text).expect("解析 synth def")
+    }
+
+    #[test]
+    fn obstacle_cylinder_detects_containment_and_rejects_bad_dims() {
+        let ob = ObstacleModel::cylinder_at([0.0, 0.0, 100.0], 30.0, 120.0).expect("cylinder");
+        assert!(ob.tcp_hits([0.0, 0.0, 100.0]).unwrap(), "圆柱中心必命中");
+        assert!(
+            !ob.tcp_hits([500.0, 0.0, 100.0]).unwrap(),
+            "径向远处必不命中"
+        );
+        assert!(ObstacleModel::cylinder_at([0.0, 0.0, 0.0], 0.0, 10.0).is_err());
+        assert!(ObstacleModel::cylinder_at([0.0, 0.0, 0.0], 10.0, f64::NAN).is_err());
+        assert!(ObstacleModel::cylinder_at([f64::INFINITY, 0.0, 0.0], 10.0, 10.0).is_err());
+    }
+
+    #[test]
+    fn multi_obstacle_eval_hits_either_and_reports_missing_only_when_empty() {
+        let model = synth_model();
+        let cur = [35.0, 18.0, -20.0, 0.0, 42.0, 0.0];
+        let pose = rgx_kin::fk::forward(&model, &[36.0, 18.5, -20.0, 2.0, 42.0, 1.0])
+            .expect("fk")
+            .tcp_pose();
+        let far = ObstacleModel::box_at([2500.0, 2500.0, 1500.0], 40.0).unwrap();
+        let at = ObstacleModel::cylinder_at([pose.x, pose.y, pose.z], 25.0, 80.0).unwrap();
+        let prepared = PreparedModel::new(&model);
+        let empty = evaluate_live_ik_with_prepared(
+            &model,
+            &prepared,
+            &[],
+            &pose,
+            cur,
+            &LiveIkOptions::default(),
+        )
+        .expect("empty");
+        assert_eq!(empty.collision, CollisionState::MissingModel);
+        assert_eq!(empty.verdict, LiveIkVerdict::Incomplete);
+        let clear = evaluate_live_ik_with_prepared(
+            &model,
+            &prepared,
+            std::slice::from_ref(&far),
+            &pose,
+            cur,
+            &LiveIkOptions::default(),
+        )
+        .expect("clear");
+        assert_eq!(clear.collision, CollisionState::Clear);
+        assert_eq!(clear.verdict, LiveIkVerdict::Pass);
+        let hit = evaluate_live_ik_with_prepared(
+            &model,
+            &prepared,
+            &[far, at],
+            &pose,
+            cur,
+            &LiveIkOptions::default(),
+        )
+        .expect("hit");
+        assert_eq!(hit.collision, CollisionState::Hit);
+        assert_eq!(hit.verdict, LiveIkVerdict::Fail);
     }
 
     #[test]

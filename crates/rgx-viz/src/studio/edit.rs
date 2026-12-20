@@ -19,7 +19,17 @@
 
 use std::path::{Path, PathBuf};
 
+use rgx_kin::pose::Pose;
+
 use super::traj::{Traj, rgx_command, rgx_path};
+
+/// 点位表行数硬上限（受控事务和手工编辑共用）。
+pub const MAX_POINTS: usize = 256;
+/// 点位名最大字符数（防止巨大名字污染导出/diff）。
+pub const MAX_POINT_NAME_CHARS: usize = 32;
+/// 「工具朝下」预设姿态（FANUC XYZWPR 口径）：绕 X 转 180°、P=0°、R=0°。
+/// 对默认工具 +Z 轴而言，旋转后工具指向世界 -Z（朝下）。
+pub const TOOL_DOWN_WPR: [f64; 3] = [180.0, 0.0, 0.0];
 
 /// 一个可编辑点位。
 #[derive(Debug, Clone, PartialEq)]
@@ -222,6 +232,151 @@ impl PointTable {
     /// 可重做步数。
     pub fn redo_depth(&self) -> usize {
         self.redo_stack.len()
+    }
+
+    /// 追加一个点位（可撤销；校验有限数/名字/数量上限/重名）。
+    pub fn append_point(&mut self, row: PointRow) -> Result<usize, String> {
+        let before = self.snapshot();
+        let idx = self.append_point_raw(row)?;
+        self.record_edit(before);
+        Ok(idx)
+    }
+
+    /// 在下标 `index` 前插入一个点位（可撤销；`index == rows.len()` 等价追加）。
+    pub fn insert_point(&mut self, index: usize, row: PointRow) -> Result<usize, String> {
+        let before = self.snapshot();
+        let idx = self.insert_point_raw(index, row)?;
+        self.record_edit(before);
+        Ok(idx)
+    }
+
+    /// 删除一个点位（可撤销；至少保留一行，越界/最后一行的删除被拒绝）。
+    pub fn delete_point(&mut self, index: usize) -> Result<PointRow, String> {
+        let before = self.snapshot();
+        let removed = self.delete_point_raw(index)?;
+        self.record_edit(before);
+        Ok(removed)
+    }
+
+    /// 重命名一个点位（可撤销；空名/超长/控制字符/与其他行重名被拒绝）。
+    pub fn rename_point(&mut self, index: usize, name: impl Into<String>) -> Result<bool, String> {
+        let name = name.into();
+        let before = self.snapshot();
+        let changed = self.rename_point_raw(index, &name)?;
+        if changed {
+            self.record_edit(before);
+        }
+        Ok(changed)
+    }
+
+    /// 事务内无逐条撤销栈的原始追加（由 `Studio::apply_ops` 统一压 1 条事务快照）。
+    pub(crate) fn append_point_raw(&mut self, row: PointRow) -> Result<usize, String> {
+        validate_point_row(&row)?;
+        self.ensure_name_free(&row.name, None)?;
+        if self.rows.len() >= MAX_POINTS {
+            return Err(format!(
+                "点位数量已达上限 {MAX_POINTS}，不能再追加（共 {} 行）",
+                self.rows.len()
+            ));
+        }
+        let idx = self.rows.len();
+        self.rows.push(row);
+        self.mark_transaction_changed();
+        Ok(idx)
+    }
+
+    /// 事务内无逐条撤销栈的原始插入。
+    pub(crate) fn insert_point_raw(
+        &mut self,
+        index: usize,
+        row: PointRow,
+    ) -> Result<usize, String> {
+        if index > self.rows.len() {
+            return Err(format!(
+                "插入下标 {index} 越界（共 {} 行，可插 0..={}）",
+                self.rows.len(),
+                self.rows.len()
+            ));
+        }
+        validate_point_row(&row)?;
+        self.ensure_name_free(&row.name, None)?;
+        if self.rows.len() >= MAX_POINTS {
+            return Err(format!(
+                "点位数量已达上限 {MAX_POINTS}，不能插入（共 {} 行）",
+                self.rows.len()
+            ));
+        }
+        self.rows.insert(index, row);
+        self.mark_transaction_changed();
+        Ok(index)
+    }
+
+    /// 事务内无逐条撤销栈的原始删除（仍保留至少一行，避免导出空程序）。
+    pub(crate) fn delete_point_raw(&mut self, index: usize) -> Result<PointRow, String> {
+        self.check_index(index)?;
+        if self.rows.len() <= 1 {
+            return Err("点位表至少保留 1 行，不能删除最后一个点位".to_string());
+        }
+        let removed = self.rows.remove(index);
+        self.mark_transaction_changed();
+        Ok(removed)
+    }
+
+    /// 事务内无逐条撤销栈的原始重命名。
+    pub(crate) fn rename_point_raw(&mut self, index: usize, name: &str) -> Result<bool, String> {
+        self.check_index(index)?;
+        validate_point_name(name)?;
+        if self.rows[index].name == name {
+            return Ok(false);
+        }
+        self.ensure_name_free(name, Some(index))?;
+        self.rows[index].name = name.to_string();
+        self.mark_transaction_changed();
+        Ok(true)
+    }
+
+    /// 被事务改过：标脏并清空仅针对旧行的 redo（undo 栈由事务层合并为 1 条）。
+    pub(crate) fn mark_transaction_changed(&mut self) {
+        self.dirty = true;
+        self.redo_stack.clear();
+    }
+
+    /// 事务提交后丢弃细粒度撤销历史（整批由 `Studio::undo_ops` 回滚）。
+    pub(crate) fn clear_edit_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    fn ensure_name_free(&self, name: &str, except_index: Option<usize>) -> Result<(), String> {
+        if let Some((i, _)) = self
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(i, r)| Some(*i) != except_index && r.name == name)
+        {
+            return Err(format!("点位名 {name:?} 已被第 {i} 行占用"));
+        }
+        Ok(())
+    }
+
+    /// 「工具朝下」预设姿态：保持行内的 TCP 位置，姿态设为 [`TOOL_DOWN_WPR`]。
+    pub fn tool_down_pose(tcp: [f64; 3]) -> Result<Pose, String> {
+        check_finite_values("tcp", &tcp)?;
+        Ok(Pose::new(
+            tcp[0],
+            tcp[1],
+            tcp[2],
+            TOOL_DOWN_WPR[0],
+            TOOL_DOWN_WPR[1],
+            TOOL_DOWN_WPR[2],
+        ))
+    }
+
+    /// 某一行的「工具朝下」目标位姿（位置取该行当前 TCP）。
+    pub fn tool_down_pose_for_row(&self, index: usize) -> Result<Pose, String> {
+        self.check_index(index)?;
+        let row = &self.rows[index];
+        Self::tool_down_pose(row.tcp)
     }
 
     /// 把 `before` 快照压入撤销栈并标记脏（若内容没变则不动返回 false）。
@@ -642,6 +797,30 @@ fn validate_pose_values(
     check_finite_values("tcp_wpr", tcp_wpr)
 }
 
+pub(crate) fn validate_point_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("点位名不能为空".to_string());
+    }
+    if name.trim() != name {
+        return Err(format!("点位名首尾不能有空白：{name:?}"));
+    }
+    if name.chars().count() > MAX_POINT_NAME_CHARS {
+        return Err(format!("点位名超过 {MAX_POINT_NAME_CHARS} 字符：{name:?}"));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(format!("点位名不能含控制字符：{name:?}"));
+    }
+    Ok(())
+}
+
+fn validate_point_row(row: &PointRow) -> Result<(), String> {
+    validate_point_name(&row.name)?;
+    if !row.t_s.is_finite() {
+        return Err(format!("点位 {} 的 t_s 不是有限值：{}", row.name, row.t_s));
+    }
+    validate_pose_values(&row.joints, &row.tcp, &row.tcp_wpr)
+}
+
 fn fmt_joints(j: &[f64; 6]) -> String {
     format!(
         "[{:.3}, {:.3}, {:.3}, {:.3}, {:.3}, {:.3}]",
@@ -930,5 +1109,97 @@ mod tests {
         assert!(t.set_row_joints(1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap());
         assert_eq!(t.undo_depth(), 1);
         assert!(t.dirty);
+    }
+
+    #[test]
+    fn point_table_append_insert_delete_rename_are_validated_and_undoable() {
+        let mut t = table();
+        let base = t.rows.clone();
+        let base_len = base.len();
+        let mk = |name: &str| PointRow {
+            name: name.to_string(),
+            move_index: 99,
+            t_s: 12.5,
+            joints: [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            tcp: [100.0, 200.0, 300.0],
+            tcp_wpr: [180.0, 0.0, 0.0],
+            comment: "manual".to_string(),
+        };
+        // append
+        assert_eq!(t.append_point(mk("TAIL")).unwrap(), base_len);
+        assert_eq!(t.rows.len(), base_len + 1);
+        assert_eq!(t.rows.last().unwrap().name, "TAIL");
+        assert!(t.undo());
+        assert_eq!(t.rows, base);
+        // insert at middle
+        assert!(t.insert_point(1, mk("MID")).is_ok());
+        assert_eq!(t.rows[1].name, "MID");
+        assert_eq!(t.rows.len(), base_len + 1);
+        assert!(t.undo());
+        assert_eq!(t.rows, base);
+        // delete
+        let deleted = t.delete_point(1).unwrap();
+        assert_eq!(deleted, base[1]);
+        assert!(!t.rows.iter().any(|r| r.name == base[1].name));
+        assert!(t.undo());
+        assert_eq!(t.rows, base);
+        // rename
+        assert!(t.rename_point(1, "HOME").unwrap());
+        assert_eq!(t.rows[1].name, "HOME");
+        assert!(!t.rename_point(1, "HOME").unwrap());
+        assert!(t.undo());
+        assert_eq!(t.rows, base);
+
+        // 非法输入拒绝且零污染（不压撤销/不改行/不标脏）
+        let snap = t.snapshot();
+        let depth = t.undo_depth();
+        let mut bad_row = mk("BAD_NAN");
+        bad_row.joints[2] = f64::NAN;
+        assert!(t.append_point(bad_row.clone()).is_err());
+        assert!(t.insert_point(0, bad_row).is_err());
+        assert!(t.rename_point(1, " ").is_err());
+        assert!(
+            t.rename_point(1, "X".repeat(MAX_POINT_NAME_CHARS + 1))
+                .is_err()
+        );
+        assert!(t.rename_point(1, &base[0].name).is_err(), "重名必须拒绝");
+        assert!(t.delete_point(999).is_err());
+        assert!(t.insert_point(base_len + 10, mk("OOB")).is_err());
+        assert_eq!(t.snapshot(), snap);
+        assert_eq!(t.undo_depth(), depth);
+        assert!(!t.dirty);
+
+        // 最后一行的删除被拒绝（至少保留一行）
+        let mut one = PointTable {
+            program_name: "P01".to_string(),
+            rows: vec![base[0].clone()],
+            notes: Vec::new(),
+            dirty: false,
+            baseline: PointTableSnapshot {
+                program_name: "P01".to_string(),
+                rows: vec![base[0].clone()],
+                dirty: false,
+            },
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+        assert!(one.delete_point(0).is_err());
+        assert_eq!(one.rows.len(), 1);
+    }
+
+    #[test]
+    fn tool_down_preset_pose_keeps_tcp_and_forces_wpr() {
+        let t = table();
+        let row = &t.rows[1];
+        let pose = t.tool_down_pose_for_row(1).expect("row pose");
+        assert_eq!(
+            [pose.x, pose.y, pose.z, pose.w, pose.p, pose.r],
+            [row.tcp[0], row.tcp[1], row.tcp[2], 180.0, 0.0, 0.0]
+        );
+        assert_eq!(TOOL_DOWN_WPR, [180.0, 0.0, 0.0]);
+        let direct = PointTable::tool_down_pose([1.0, 2.0, 3.0]).unwrap();
+        assert_eq!([direct.w, direct.p, direct.r], TOOL_DOWN_WPR);
+        assert!(PointTable::tool_down_pose([f64::NAN, 0.0, 0.0]).is_err());
+        assert!(t.tool_down_pose_for_row(999).is_err());
     }
 }
