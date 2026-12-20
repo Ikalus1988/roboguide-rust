@@ -26,10 +26,22 @@
 //! ⚠ 为什么要有 `INCOMPLETE`：RG 侧 `.frw` 的 `UserFrame` 有半值记录（只填了
 //! `FrameX..FrameR` 的一部分）。若把 `PARTIAL` 当成「通过」，那么「7 帧里只有 1 帧
 //! 可比」也会报 PASS —— 那是假绿（12-13 实测正是这个形态：6 帧半值、1 帧完整）。
+//!
+//! ## 加固（issue #172）
+//!
+//! - **`--tol` 必须非负有限**：`NaN`/`±inf` 会让 `delta > tol` 恒假 ⇒ 差异被静默放过
+//!   （exit 0 假绿）；负容差没有意义 ⇒ 一律 `exit 3`，且**在读输入之前**就拒。
+//!   `merge_layers` 入口同样防御（直接调 API 也拒）。
+//! - **布局层帧名唯一**：同名重复帧（以及空名）必须显式报错，不许静默进 `merged.json`。
+//! - **原子落盘**：`merge --out` 与 `interop --json` 走「同目录唯一临时文件 → 写入 →
+//!   `sync_all` → `rename` 替换」；失败删临时文件并**保留旧目标字节**，目标不是常规
+//!   文件（目录等）先拒。成功路径的 JSON 字节、退出码、stdout 文案不变。
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rgx_kin::pose::{Pose, rotation_angle_deg};
 
@@ -487,13 +499,20 @@ pub fn run_merge(args: &[&str]) -> ExitCode {
             }
             "--tol" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => tol = v,
-                    None => {
-                        eprintln!("--tol needs a number");
-                        return ExitCode::from(3);
-                    }
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--tol needs a number");
+                    return ExitCode::from(3);
+                };
+                let Ok(v) = raw.parse::<f64>() else {
+                    eprintln!("FAIL --tol 必须是一个数字（收到 {raw}）");
+                    return ExitCode::from(3);
+                };
+                // 非负有限：NaN/±inf 会让冲突判定恒假（假绿），负容差无意义。
+                if !v.is_finite() || v < 0.0 {
+                    eprintln!("FAIL --tol 必须是非负有限数（收到 {raw}）");
+                    return ExitCode::from(3);
                 }
+                tol = v;
             }
             other => {
                 eprintln!("unknown argument {other}");
@@ -540,8 +559,19 @@ pub fn run_merge(args: &[&str]) -> ExitCode {
         eprintln!("FAIL {layout} 里没有 frames 数组");
         return ExitCode::from(3);
     };
+    // 布局层帧名必须唯一（与 `index_unique_frames` 同口径）：空名/同名重复帧不许进 merged。
+    if let Err(e) = check_layout_frame_names(&layout_raw, layout) {
+        eprintln!("FAIL {e}");
+        return ExitCode::from(3);
+    }
 
-    let (merged, stats, conflicts) = merge_layers(&layout_raw, &ctrl_doc, tol);
+    let (merged, stats, conflicts) = match merge_layers(&layout_raw, &ctrl_doc, tol) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("FAIL {e}");
+            return ExitCode::from(3);
+        }
+    };
     if !conflicts.is_empty() {
         for c in &conflicts {
             eprintln!("FAIL {c}");
@@ -558,8 +588,8 @@ pub fn run_merge(args: &[&str]) -> ExitCode {
     if let Some(path) = out {
         let text =
             serde_json::to_string_pretty(&doc).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-        if let Err(e) = std::fs::write(path, format!("{text}\n")) {
-            eprintln!("FAIL 写 {path} 失败：{e}");
+        if let Err(e) = atomic_write_file(Path::new(path), format!("{text}\n").as_bytes()) {
+            eprintln!("FAIL {e}");
             return ExitCode::from(3);
         }
     }
@@ -590,11 +620,17 @@ pub struct MergeStats {
 /// - 布局层独有（控制器层没有该帧号）的帧：原样保留。
 ///
 /// 返回 `(合并后的帧, 统计, 冲突列表)`；冲突非空 ⇒ 调用方必须判 FAIL。
+///
+/// `tol` 必须是非负有限数：直接调本函数（绕过 CLI 参数校验）时也拒，
+/// 否则 `NaN`/`±inf` 会让 `delta > tol` 恒假 ⇒ 差异被静默放过（假绿）。
 pub fn merge_layers(
     layout_raw: &[serde_json::Value],
     ctrl_doc: &serde_json::Value,
     tol: f64,
-) -> (Vec<serde_json::Value>, MergeStats, Vec<String>) {
+) -> Result<(Vec<serde_json::Value>, MergeStats, Vec<String>), String> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(format!("tol 必须是非负有限数（收到 {tol}）"));
+    }
     let mut merged: Vec<serde_json::Value> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
     let mut stats = MergeStats::default();
@@ -638,7 +674,154 @@ pub fn merge_layers(
         merged.push(obj);
     }
     stats.frames = merged.len();
-    (merged, stats, conflicts)
+    Ok((merged, stats, conflicts))
+}
+
+/// 布局层帧名唯一性校验（与 `index_unique_frames` 同口径，外加空名）。
+///
+/// 同名重复帧必须显式报错：它们会静默进入 `merged.json`，违反帧名唯一口径。
+fn check_layout_frame_names(layout_raw: &[serde_json::Value], source: &str) -> Result<(), String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut duplicates: Vec<&str> = Vec::new();
+    let mut empty = 0usize;
+    for frame in layout_raw {
+        let name = frame.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            empty += 1;
+            continue;
+        }
+        if !seen.insert(name) && !duplicates.contains(&name) {
+            duplicates.push(name);
+        }
+    }
+    if empty > 0 {
+        return Err(format!(
+            "{source} 里有 {empty} 个空名帧（拒绝：帧名必须唯一且非空）"
+        ));
+    }
+    if !duplicates.is_empty() {
+        duplicates.sort_unstable();
+        return Err(format!(
+            "{source} 里有同名重复帧：{}（拒绝静默覆写）",
+            duplicates.join("、")
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 原子落盘
+
+static G24_SIDECAR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// 同目录唯一临时文件路径（时间戳 + pid + 原子计数器，不覆盖现有文件）。
+fn unique_sidecar(dest: &Path, file_name: &str, stamp: u128) -> PathBuf {
+    loop {
+        let nonce = G24_SIDECAR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = dest.with_file_name(format!(
+            ".{file_name}.tmp-{stamp}-{}-{nonce}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
+/// 原子写单个文件：同目录唯一临时文件（`create_new` + 写入全量字节 + `sync_all`）
+/// → `rename` 替换目标。
+///
+/// - 目标不是常规文件（目录/符号链接等）⇒ 先拒，不动任何字节；
+/// - 写/同步/发布任一步失败 ⇒ 删掉本次临时文件并**保留旧目标字节**。
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_file_with(dest, bytes, |from, to| std::fs::rename(from, to))
+}
+
+/// `atomic_write_file` 的可注入版本（测试用：注入 `rename` 失败）。
+fn atomic_write_file_with<R>(dest: &Path, bytes: &[u8], mut rename: R) -> Result<(), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| format!("写 {} 失败：输出路径没有文件名", dest.display()))?
+        .to_string_lossy()
+        .into_owned();
+    // 预检 ①：父目录必须存在且是目录（不自动创建，与旧行为一致）。
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "写 {} 失败：父路径 {} 不是目录",
+                    dest.display(),
+                    parent.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "写 {} 失败：检查父目录 {} 失败：{e}",
+                    dest.display(),
+                    parent.display()
+                ));
+            }
+        }
+    }
+    // 预检 ②：目标要么不存在，要么是常规文件（目录等先拒）。
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "写 {} 失败：目标路径不是常规文件，拒绝覆盖",
+                dest.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("写 {} 失败：检查目标路径失败：{e}", dest.display()));
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // ① 同目录唯一临时文件（`create_new` 独占 ⇒ 同名绝不覆盖）。
+    let mut tmp = unique_sidecar(dest, &file_name, stamp);
+    let mut f = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = unique_sidecar(dest, &file_name, stamp);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "写 {} 失败：创建临时文件 {} 失败：{e}",
+                    dest.display(),
+                    tmp.display()
+                ));
+            }
+        }
+    };
+    // ② 写入全量字节并 `sync_all`；失败 ⇒ 删临时文件，旧目标原样保留。
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "写 {} 失败：写临时文件 {} 失败：{e}",
+            dest.display(),
+            tmp.display()
+        ));
+    }
+    // ③ 发布：rename 替换目标；失败 ⇒ 删临时文件，旧目标字节原样保留。
+    if let Err(e) = rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写 {} 失败：发布失败：{e}", dest.display()));
+    }
+    Ok(())
 }
 
 /// 读布局层帧表的**原始 JSON 帧**（保留 `id`/`frame_num`/`group` 等附加字段）。
@@ -777,8 +960,8 @@ pub fn run(args: &[&str]) -> ExitCode {
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
         let mut text = line;
         text.push('\n');
-        if let Err(e) = std::fs::write(path, text) {
-            eprintln!("FAIL 写 {path} 失败：{e}");
+        if let Err(e) = atomic_write_file(Path::new(path), text.as_bytes()) {
+            eprintln!("FAIL {e}");
             return ExitCode::from(3);
         }
     }
@@ -908,7 +1091,7 @@ mod tests {
         let ctrl = serde_json::json!({
             "1": {"X": -2091.8, "Y": -664.58, "Z": -75.8, "W": 89.93, "P": 0.0, "R": -0.06}
         });
-        let (merged, stats, conflicts) = merge_layers(&layout, &ctrl, 1e-6);
+        let (merged, stats, conflicts) = merge_layers(&layout, &ctrl, 1e-6).expect("tol 合法");
         assert!(conflicts.is_empty(), "{conflicts:?}");
         assert_eq!(stats.filled, 1, "只补 P 一个分量");
         assert_eq!(stats.checked, 5, "其余五个分量两侧都有 ⇒ 都要比");
@@ -927,7 +1110,7 @@ mod tests {
         let ctrl = serde_json::json!({
             "1": {"X": -2091.9, "Y": -664.58, "Z": -75.8, "W": 89.93, "P": 0.0, "R": -0.06}
         });
-        let (_merged, _stats, conflicts) = merge_layers(&layout, &ctrl, 1e-6);
+        let (_merged, _stats, conflicts) = merge_layers(&layout, &ctrl, 1e-6).expect("tol 合法");
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].contains('X'), "{}", conflicts[0]);
     }
@@ -941,7 +1124,7 @@ mod tests {
         })];
         let ctrl =
             serde_json::json!({"1": {"X": 0.0, "Y": 0.0, "Z": 0.0, "W": 0.0, "P": 0.0, "R": 0.0}});
-        let (merged, stats, conflicts) = merge_layers(&layout, &ctrl, 1e-6);
+        let (merged, stats, conflicts) = merge_layers(&layout, &ctrl, 1e-6).expect("tol 合法");
         assert!(conflicts.is_empty());
         assert_eq!(stats.filled, 0);
         assert_eq!(merged.len(), 1);
@@ -1014,5 +1197,120 @@ mod tests {
         assert!(set.frames[0].xyzwpr[4].is_nan());
         assert!(!set.frames[1].xyzwpr[4].is_nan());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn merge_layers_rejects_non_finite_or_negative_tol() {
+        // 直接调 API（绕过 CLI 参数校验）也必须拒：NaN/±inf 会让冲突判定恒假（假绿）。
+        let layout = vec![serde_json::json!({
+            "name": "JIG01_LH", "frame_num": 1,
+            "xyzwpr": [-2091.8, -664.58, -75.8, 89.93, 0.0, -0.06]
+        })];
+        let ctrl = serde_json::json!({
+            "1": {"X": 0.0, "Y": -664.58, "Z": -75.8, "W": 89.93, "P": 0.0, "R": -0.06}
+        });
+        for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-6] {
+            let err = merge_layers(&layout, &ctrl, tol).expect_err("tol 必须是非负有限数");
+            assert!(err.contains("tol") && err.contains("非负有限"), "{err}");
+        }
+    }
+
+    #[test]
+    fn merge_layers_with_zero_tol_flags_every_difference() {
+        // tol=0 合法 ⇒ 任何非零差异都是冲突。
+        let layout = vec![serde_json::json!({
+            "name": "JIG01_LH", "frame_num": 1,
+            "xyzwpr": [-2091.8, -664.58, -75.8, 89.93, 0.0, -0.06]
+        })];
+        let ctrl = serde_json::json!({
+            "1": {"X": -2091.9, "Y": -664.58, "Z": -75.8, "W": 89.93, "P": 0.0, "R": -0.06}
+        });
+        let (_merged, _stats, conflicts) = merge_layers(&layout, &ctrl, 0.0).expect("tol=0 合法");
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    }
+
+    #[test]
+    fn layout_frame_names_must_be_unique_and_non_empty() {
+        let dup = vec![
+            serde_json::json!({"name": "DUP", "xyzwpr": [0, 0, 0, 0, 0, 0]}),
+            serde_json::json!({"name": "DUP", "xyzwpr": [1, 0, 0, 0, 0, 0]}),
+        ];
+        let err = check_layout_frame_names(&dup, "layout.json").expect_err("重复帧名必须拒");
+        assert!(err.contains("DUP") && err.contains("重复"), "{err}");
+
+        let empty = vec![serde_json::json!({"name": "", "xyzwpr": [0, 0, 0, 0, 0, 0]})];
+        let err = check_layout_frame_names(&empty, "layout.json").expect_err("空名必须拒");
+        assert!(err.contains("空名"), "{err}");
+
+        let ok = vec![
+            serde_json::json!({"name": "A", "xyzwpr": [0, 0, 0, 0, 0, 0]}),
+            serde_json::json!({"name": "B", "xyzwpr": [0, 0, 0, 0, 0, 0]}),
+        ];
+        assert!(check_layout_frame_names(&ok, "layout.json").is_ok());
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_target_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join("rgx_g24_atomic_ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("merged.json");
+        std::fs::write(&dest, b"old bytes").expect("seed");
+
+        atomic_write_file(&dest, b"new bytes").expect("write must succeed");
+        assert_eq!(std::fs::read_to_string(&dest).expect("read"), "new bytes");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "merged.json")
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_keeps_old_bytes_when_publish_fails() {
+        let dir = std::env::temp_dir().join("rgx_g24_atomic_fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("merged.json");
+        std::fs::write(&dest, b"old bytes").expect("seed");
+
+        let err = atomic_write_file_with(&dest, b"new bytes", |_from, _to| {
+            Err(std::io::Error::other("injected publish failure"))
+        })
+        .expect_err("发布失败必须报错");
+        assert!(err.contains("merged.json"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&dest).expect("read"),
+            "old bytes",
+            "发布失败时旧目标字节必须原样保留"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "merged.json")
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_refuses_a_directory_target() {
+        let dir = std::env::temp_dir().join("rgx_g24_atomic_dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("merged.json");
+        std::fs::create_dir_all(&dest).expect("mkdir target");
+
+        let err = atomic_write_file(&dest, b"new bytes").expect_err("目录目标必须拒");
+        assert!(err.contains("不是常规文件"), "{err}");
+        assert!(dest.is_dir(), "目录目标必须原样保留");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
