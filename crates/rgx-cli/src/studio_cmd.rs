@@ -13,8 +13,9 @@
 //!   再重命名到目标（原子替换）；评估 FAIL（含任一顶点或段间采样碰障）绝不创建/覆写目标文件。
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
@@ -632,62 +633,243 @@ fn read_text_input(path: &str, what: &str) -> Result<String, String> {
     }
 }
 
-/// 同目录临时文件 + 重命名的原子批量写盘；任何一步失败清理未提交临时文件。
+static SIDECAR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// 为同目录临时/备份文件生成不撞车且不覆盖已有文件的唯一路径（时间戳+pid+idx+counter）。
+fn unique_sidecar(dest: &Path, file_name: &str, kind: &str, stamp: u128, idx: usize) -> PathBuf {
+    loop {
+        let nonce = SIDECAR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = dest.with_file_name(format!(
+            ".{file_name}.{kind}-{stamp}-{}-{idx}-{nonce}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        // 极端情况下（用户恰好创建了同名文件）继续拿下一个 counter。
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删除 {} 失败：{e}", path.display())),
+    }
+}
+
+fn cleanup_staged_temps(staged: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    staged
+        .iter()
+        .filter_map(|(tmp, _)| remove_if_exists(tmp).err())
+        .collect()
+}
+
+fn append_cleanup_errors(msg: &mut String, errors: Vec<String>) {
+    if !errors.is_empty() {
+        msg.push_str("；回滚/清理错误：");
+        msg.push_str(&errors.join("；"));
+    }
+}
+
+/// 发布前预检：所有目标要么不存在，要么是常规文件；目录/符号链接/设备一律拒绝，不动任何目标。
+fn precheck_destinations(outputs: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    for (dest, _) in outputs {
+        if dest.file_name().is_none() {
+            return Err(format!("输出路径没有文件名：{}", dest.display()));
+        }
+        match std::fs::symlink_metadata(dest) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "目标路径不是常规文件，拒绝覆盖：{}",
+                    dest.display()
+                ));
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::NotADirectory => {}
+            Err(e) => return Err(format!("检查目标路径 {} 失败：{e}", dest.display())),
+        }
+    }
+    Ok(())
+}
+
+/// 回滚已发布目标（删除新内容并按备份恢复旧内容），清理未发布临时文件并恢复其余备份。
+/// 返回所有回滚/清理错误，调用方必须保留原始错误并一并报告，不能吞错。
+fn rollback_and_cleanup<R>(
+    staged: &[(PathBuf, PathBuf)],
+    backups: &mut [Option<PathBuf>],
+    published_count: usize,
+    rename: &mut R,
+) -> Vec<String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let mut errors = Vec::new();
+    for (idx, (tmp, dest)) in staged.iter().enumerate() {
+        if idx < published_count {
+            // 已发布的新目标必须删掉，旧目标若存在则由备份恢复。
+            if let Err(e) = remove_if_exists(dest) {
+                errors.push(e);
+            }
+        } else if let Err(e) = remove_if_exists(tmp) {
+            errors.push(e);
+        }
+        if let Some(backup) = backups[idx].take()
+            && let Err(e) = rename(&backup, dest)
+        {
+            errors.push(format!(
+                "恢复旧目标 {}（备份 {}）失败：{e}",
+                dest.display(),
+                backup.display()
+            ));
+        }
+    }
+    errors
+}
+
+/// 同目录临时文件 + 两阶段备份/发布 + 失败回滚的原子批量写盘。
+///
+/// 1. 发布前预检所有目标均为普通文件或不存在；
+/// 2. 全部临时文件写完并 `sync_all`；
+/// 3. 先把已存在旧目标改名为同目录唯一备份，再逐个 rename 发布；
+/// 4. 任一步失败：删除已发布新目标、恢复旧备份、清理所有临时/备份文件并返回 Err；
+/// 5. 全部成功后才删除备份。
 fn atomic_write_batch(outputs: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    atomic_write_batch_with(outputs, |from, to| std::fs::rename(from, to))
+}
+
+fn atomic_write_batch_with<R>(outputs: &[(PathBuf, Vec<u8>)], mut rename: R) -> Result<(), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     if outputs.is_empty() {
         return Ok(());
     }
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len());
+    precheck_destinations(outputs)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let cleanup = |staged: &[(PathBuf, PathBuf)]| {
-        for (tmp, _) in staged {
-            let _ = std::fs::remove_file(tmp);
-        }
-    };
+
+    // Phase 0：写全部同目录临时文件并 fsync，任何失败清理已写临时文件。
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len());
     for (idx, (dest, bytes)) in outputs.iter().enumerate() {
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty())
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            cleanup(&staged);
-            return Err(format!("创建目录 {} 失败：{e}", parent.display()));
-        }
         let file_name = dest
             .file_name()
             .ok_or_else(|| format!("输出路径没有文件名：{}", dest.display()))?
-            .to_string_lossy();
-        let tmp = dest.with_file_name(format!(
-            ".{file_name}.tmp-{}-{stamp}-{idx}",
-            std::process::id()
-        ));
-        let mut f = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+            .to_string_lossy()
+            .into_owned();
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Err(e) = std::fs::create_dir_all(parent)
         {
-            Ok(f) => f,
-            Err(e) => {
-                cleanup(&staged);
-                return Err(format!("创建临时文件 {} 失败：{e}", tmp.display()));
+            let mut msg = format!(
+                "为输出 {} 创建目录 {} 失败：{e}",
+                dest.display(),
+                parent.display()
+            );
+            append_cleanup_errors(&mut msg, cleanup_staged_temps(&staged));
+            return Err(msg);
+        }
+        let mut tmp = unique_sidecar(dest, &file_name, "tmp", stamp, idx);
+        let mut f = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => break f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    tmp = unique_sidecar(dest, &file_name, "tmp", stamp, idx);
+                }
+                Err(e) => {
+                    let mut msg = format!(
+                        "为输出 {} 创建临时文件 {} 失败：{e}",
+                        dest.display(),
+                        tmp.display()
+                    );
+                    append_cleanup_errors(&mut msg, cleanup_staged_temps(&staged));
+                    return Err(msg);
+                }
             }
         };
         let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
         drop(f);
         if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            cleanup(&staged);
-            return Err(format!("写临时文件 {} 失败：{e}", tmp.display()));
+            let mut errors = Vec::new();
+            if let Err(re) = remove_if_exists(&tmp) {
+                errors.push(re);
+            }
+            errors.extend(cleanup_staged_temps(&staged));
+            let mut msg = format!(
+                "为输出 {} 写临时文件 {} 失败：{e}",
+                dest.display(),
+                tmp.display()
+            );
+            append_cleanup_errors(&mut msg, errors);
+            return Err(msg);
         }
         staged.push((tmp, dest.clone()));
     }
-    for i in 0..staged.len() {
-        let (tmp, dest) = &staged[i];
-        if let Err(e) = std::fs::rename(tmp, dest) {
-            cleanup(&staged[i..]);
-            return Err(format!("原子替换 {} 失败：{e}", dest.display()));
+
+    // Phase A：把已存在的旧目标搬到同目录唯一备份（先全部备份再发布）。
+    let mut backups: Vec<Option<PathBuf>> = vec![None; staged.len()];
+    for idx in 0..staged.len() {
+        let dest = &staged[idx].1;
+        let file_name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match std::fs::symlink_metadata(dest) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let backup = unique_sidecar(dest, &file_name, "bak", stamp, idx);
+                if let Err(e) = rename(dest, &backup) {
+                    let errors = rollback_and_cleanup(&staged, &mut backups, 0, &mut rename);
+                    let mut msg = format!("备份旧目标 {} 失败：{e}", dest.display());
+                    append_cleanup_errors(&mut msg, errors);
+                    return Err(msg);
+                }
+                backups[idx] = Some(backup);
+            }
+            Ok(_) => {
+                let errors = rollback_and_cleanup(&staged, &mut backups, 0, &mut rename);
+                let mut msg = format!("目标路径不是常规文件，拒绝覆盖：{}", dest.display());
+                append_cleanup_errors(&mut msg, errors);
+                return Err(msg);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let errors = rollback_and_cleanup(&staged, &mut backups, 0, &mut rename);
+                let mut msg = format!("检查目标路径 {} 失败：{e}", dest.display());
+                append_cleanup_errors(&mut msg, errors);
+                return Err(msg);
+            }
         }
+    }
+
+    // Phase B：发布全部临时文件；任一 rename 失败则回滚已发布目标并清理全部残留。
+    for idx in 0..staged.len() {
+        let (tmp, dest) = &staged[idx];
+        if let Err(e) = rename(tmp, dest) {
+            let errors = rollback_and_cleanup(&staged, &mut backups, idx, &mut rename);
+            let mut msg = format!("原子替换 {} 失败：{e}", dest.display());
+            append_cleanup_errors(&mut msg, errors);
+            return Err(msg);
+        }
+    }
+
+    // 全部成功后才删除备份；清理失败必须报 Err，不能静默遗留备份。
+    let mut errors = Vec::new();
+    for backup in backups.into_iter().flatten() {
+        if let Err(e) = remove_if_exists(&backup) {
+            errors.push(e);
+        }
+    }
+    if !errors.is_empty() {
+        let mut msg = "原子批量写盘完成但清理备份失败".to_string();
+        append_cleanup_errors(&mut msg, errors);
+        return Err(msg);
     }
     Ok(())
 }
@@ -909,5 +1091,195 @@ mod tests {
         let parsed = rgx_fmt::ls::LsFile::parse_bytes(ls.as_bytes()).expect("rgx-fmt reparse");
         assert_eq!(parsed.program_name, "RGXDEMO01");
         assert_eq!(parsed.positions.len(), 6);
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let nonce = SIDECAR_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rgx-studio-atomic-{name}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sidecar_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_no_sidecars(dirs: &[&Path]) {
+        for dir in dirs {
+            let leftovers = sidecar_names(dir);
+            assert!(
+                leftovers.is_empty(),
+                "目录 {} 遗留临时/备份文件：{leftovers:?}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_batch_rolls_back_and_cleans_up_when_second_publish_rename_fails() {
+        let dir = TestDir::new("rollback");
+        let dest1 = dir.path().join("a.json");
+        let dest2 = dir.path().join("b.ls");
+        std::fs::write(&dest1, b"OLD1").expect("seed old 1");
+        std::fs::write(&dest2, b"OLD2").expect("seed old 2");
+        let outputs = vec![
+            (dest1.clone(), b"NEW1".to_vec()),
+            (dest2.clone(), b"NEW2".to_vec()),
+        ];
+        let mut publish_renames = 0usize;
+        let err = atomic_write_batch_with(&outputs, |from, to| {
+            let from_name = from.file_name().unwrap_or_default().to_string_lossy();
+            if from_name.contains(".tmp-") {
+                publish_renames += 1;
+                if publish_renames == 2 {
+                    return Err(std::io::Error::other(
+                        "injected second publish rename failure",
+                    ));
+                }
+            }
+            std::fs::rename(from, to)
+        })
+        .expect_err("第二个目标发布 rename 失败必须返回 Err");
+        assert_eq!(publish_renames, 2, "应实际执行到第二次发布 rename：{err}");
+        assert!(
+            err.contains(&dest2.display().to_string()),
+            "错误信息必须指明失败目标 {}：{err}",
+            dest2.display()
+        );
+        assert!(
+            err.contains("injected second publish rename failure"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&dest1).expect("read dest1"), b"OLD1");
+        assert_eq!(std::fs::read(&dest2).expect("read dest2"), b"OLD2");
+        assert_no_sidecars(&[dir.path()]);
+    }
+
+    #[test]
+    fn atomic_write_batch_rejects_directory_destination_before_touching_other_target() {
+        let dir = TestDir::new("precheck");
+        let dest1 = dir.path().join("a.json");
+        let dest2 = dir.path().join("target-dir");
+        std::fs::write(&dest1, b"OLD1").expect("seed old 1");
+        std::fs::create_dir(&dest2).expect("create dir target");
+        let outputs = vec![
+            (dest1.clone(), b"NEW1".to_vec()),
+            (dest2.clone(), b"NEW2".to_vec()),
+        ];
+        let err = atomic_write_batch(&outputs).expect_err("目标为目录必须返回 Err");
+        assert!(
+            err.contains(&dest2.display().to_string()),
+            "错误信息必须指明非常规目标 {}：{err}",
+            dest2.display()
+        );
+        assert!(err.contains("不是常规文件"), "{err}");
+        assert_eq!(std::fs::read(&dest1).expect("read dest1"), b"OLD1");
+        assert!(dest2.is_dir(), "原目录目标不应被替换");
+        assert_no_sidecars(&[dir.path()]);
+    }
+
+    #[test]
+    fn atomic_write_batch_cleans_up_staged_temps_when_second_parent_creation_fails() {
+        let dir = TestDir::new("staging-fail");
+        let dest1 = dir.path().join("a.json");
+        let blocker = dir.path().join("blocker");
+        let dest2 = blocker.join("child.ls");
+        std::fs::write(&dest1, b"OLD1").expect("seed old 1");
+        std::fs::write(&blocker, b"NOT_A_DIR").expect("seed parent blocker file");
+        let outputs = vec![
+            (dest1.clone(), b"NEW1".to_vec()),
+            (dest2.clone(), b"NEW2".to_vec()),
+        ];
+        let err = atomic_write_batch(&outputs).expect_err("第二目标父路径不可创建必须返回 Err");
+        assert!(
+            err.contains(&dest2.display().to_string()),
+            "错误信息必须指明失败目标 {}：{err}",
+            dest2.display()
+        );
+        assert!(err.contains("创建目录"), "{err}");
+        assert_eq!(std::fs::read(&dest1).expect("read dest1"), b"OLD1");
+        assert_eq!(std::fs::read(&blocker).expect("read blocker"), b"NOT_A_DIR");
+        assert!(!dest2.exists(), "失败目标不应被创建");
+        assert_no_sidecars(&[dir.path()]);
+    }
+
+    #[test]
+    fn atomic_write_batch_success_writes_nested_targets_replaces_old_and_handles_empty() {
+        let dir = TestDir::new("success");
+        let dest1 = dir.path().join("existing.json");
+        std::fs::write(&dest1, b"OLD1").expect("seed old 1");
+        let dest2 = dir.path().join("nested/deep/new.ls");
+        let outputs = vec![
+            (dest1.clone(), b"NEW1".to_vec()),
+            (dest2.clone(), b"NEW2".to_vec()),
+        ];
+        atomic_write_batch(&outputs).expect("批量写盘应成功");
+        assert_eq!(std::fs::read(&dest1).expect("read dest1"), b"NEW1");
+        assert_eq!(std::fs::read(&dest2).expect("read dest2"), b"NEW2");
+        assert_no_sidecars(&[dir.path(), dest2.parent().expect("dest2 parent")]);
+        atomic_write_batch(&[]).expect("空 inputs 必须返回 Ok");
+    }
+
+    #[test]
+    fn atomic_write_batch_rolls_back_newly_created_target_removing_new_file() {
+        let dir = TestDir::new("rollback-new");
+        let dest1 = dir.path().join("new.json");
+        let dest2 = dir.path().join("old.ls");
+        std::fs::write(&dest2, b"OLD2").expect("seed old 2");
+        let outputs = vec![
+            (dest1.clone(), b"NEW1".to_vec()),
+            (dest2.clone(), b"NEW2".to_vec()),
+        ];
+        let mut publish_renames = 0usize;
+        let err = atomic_write_batch_with(&outputs, |from, to| {
+            let from_name = from.file_name().unwrap_or_default().to_string_lossy();
+            if from_name.contains(".tmp-") {
+                publish_renames += 1;
+                if publish_renames == 2 {
+                    return Err(std::io::Error::other("injected second publish failure"));
+                }
+            }
+            std::fs::rename(from, to)
+        })
+        .expect_err("第二个目标发布 rename 失败必须返回 Err");
+        assert_eq!(publish_renames, 2, "{err}");
+        assert!(
+            err.contains(&dest2.display().to_string()),
+            "错误信息必须指明失败目标 {}：{err}",
+            dest2.display()
+        );
+        assert!(!dest1.exists(), "原本不存在的新目标在回滚后必须被删除");
+        assert_eq!(std::fs::read(&dest2).expect("read dest2"), b"OLD2");
+        assert_no_sidecars(&[dir.path()]);
     }
 }
