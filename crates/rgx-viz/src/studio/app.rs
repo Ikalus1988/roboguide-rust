@@ -3,6 +3,7 @@
 //! `bin/rgx-gui.rs` 只做两件事：把这个对象包成 Bevy `Resource`，再把它的结果画成图。
 //! 这样「载入 / 回放 / 摆位 / 点位」每条逻辑都能在 `rgx-studio-selftest` 里无头跑一遍。
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use rgx_kin::pose::Pose;
@@ -16,7 +17,7 @@ use super::ik_live::{
 use super::model::{StudioModel, import_mesh};
 use super::ops::StudioOpCheckpoint;
 use super::playback::Playback;
-use super::project::StudioProjectV1;
+use super::project::{MAX_PROJECT_JSON_BYTES, StudioProjectV1};
 use super::scene::{Frame, frame_of};
 use super::template::{
     TEMPLATE_OBSTACLE_HALF_MM, TeachingTemplateId, TemplateReport, builtin_model,
@@ -741,20 +742,45 @@ impl Studio {
     }
 
     /// 把当前合成工程快照写入单文件 `*.rgxproj.json`（校验/序列化失败时不写盘）。
+    ///
+    /// 写盘走同目录唯一临时文件 + `sync_all` + 原子 `rename`：中途失败会清理临时
+    /// 文件且保留旧目标；目标已存在但不是常规文件时拒绝覆盖。
     pub fn export_project_json(&self, out: &Path) -> Result<(), String> {
         let json = self.export_project_json_text()?;
-        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
-        }
-        std::fs::write(out, json).map_err(|e| format!("写 {} 失败：{e}", out.display()))?;
-        Ok(())
+        write_project_json_atomic_with(out, &json, |from, to| std::fs::rename(from, to))
     }
 
     /// 从 `*.rgxproj.json` 文件载入工程快照；解析/校验/还原任一步失败都保持原状态零污染。
+    ///
+    /// 打开后先看文件大小（上限 `MAX_PROJECT_JSON_BYTES`），超限立即报错不整读；
+    /// 实际读取最多 `MAX_PROJECT_JSON_BYTES + 1` 字节，防元数据与内容竞态。
     pub fn load_project_json(&mut self, path: &Path) -> Result<(), String> {
-        let text = std::fs::read_to_string(path)
+        let file = std::fs::File::open(path)
             .map_err(|e| format!("读不到项目文件 {}：{e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("读不到项目文件 {} 的大小：{e}", path.display()))?;
+        let limit = MAX_PROJECT_JSON_BYTES;
+        if meta.len() > limit as u64 {
+            return Err(format!(
+                "工程文件 {} 过大：{} 字节（上限 {limit} 字节）",
+                path.display(),
+                meta.len()
+            ));
+        }
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(limit));
+        let mut reader = file.take(limit as u64 + 1);
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取项目文件 {} 失败：{e}", path.display()))?;
+        if bytes.len() > limit {
+            return Err(format!(
+                "工程文件 {} 过大：内容超过上限 {limit} 字节",
+                path.display()
+            ));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("项目文件 {} 不是合法 UTF-8：{e}", path.display()))?;
         self.load_project_json_text(&text)
     }
 
@@ -879,6 +905,79 @@ impl Studio {
     pub fn tcp_wpr(&self) -> Option<[f64; 3]> {
         self.frame().ok().map(|f| f.tcp_wpr)
     }
+}
+
+/// 把已序列化的工程 JSON 原子写入目标：同目录唯一临时文件 → `write_all`/
+/// `sync_all` → `rename`。`rename` 可注入（测试用）以验证替换失败时旧目标原样
+/// 保留且临时文件被清理。
+fn write_project_json_atomic_with(
+    out: &Path,
+    json: &str,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(out) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "目标 {} 已存在但不是常规文件，拒绝覆盖",
+                out.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("检查目标 {} 失败：{e}", out.display())),
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+    let base = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.rgxproj.json");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut opened = None;
+    for attempt in 0..16u64 {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base}.tmp-{pid}-{nanos}-{attempt}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                opened = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时文件 {} 失败：{e}", tmp.display())),
+        }
+    }
+    let Some((tmp, mut file)) = opened else {
+        return Err(format!("无法在 {} 创建唯一临时文件", parent.display()));
+    };
+    if let Err(e) = file.write_all(json.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写临时文件 {} 失败：{e}", tmp.display()));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("同步临时文件 {} 失败：{e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换目标 {} 失败：{e}", out.display()));
+    }
+    Ok(())
 }
 
 /// 从数据源路径推程序名，并归一成 FANUC 可写面合法的名字。
@@ -1542,5 +1641,226 @@ mod tests {
 
         assert!(s.redo_point_edit(), "重做恢复最终值");
         assert_eq!(s.points.as_ref().unwrap().rows[1], final_row);
+    }
+
+    fn temp_dir_159(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rgx-issue159-app-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn tmp_residue(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read temp dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect()
+    }
+
+    fn project_ready_studio() -> Studio {
+        let mut s = Studio::new();
+        s.load_template(TeachingTemplateId::SafeHandling)
+            .expect("template studio");
+        s
+    }
+
+    #[test]
+    fn project_json_export_is_atomic_and_roundtrips() {
+        let dir = temp_dir_159("atomic-ok");
+        let target = dir.join("project.rgxproj.json");
+        let src = project_ready_studio();
+        let expected = src.export_project_json_text().expect("export text");
+        src.export_project_json(&target).expect("atomic export");
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .expect("target metadata")
+                .file_type()
+                .is_file()
+        );
+        let written =
+            String::from_utf8(std::fs::read(&target).expect("read target")).expect("utf8 target");
+        assert_eq!(
+            written, expected,
+            "写出文本必须与 export_project_json_text 一致"
+        );
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "成功写盘后不得残留临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+
+        let mut loaded = Studio::new();
+        loaded
+            .load_project_json(&target)
+            .expect("load written project");
+        let reexport_text = loaded.export_project_json_text().expect("re-export text");
+        let original = StudioProjectV1::from_json(&expected).expect("parse original");
+        let reparsed = StudioProjectV1::from_json(&reexport_text).expect("parse re-export");
+        assert!(
+            reparsed.is_approx_equal(&original),
+            "载入后再次导出往返一致（浮点 ±1ulp 容差）"
+        );
+        let roundtrip = StudioProjectV1::from_studio(&loaded).expect("project from loaded");
+        assert!(roundtrip.is_approx_equal(&original));
+        assert_eq!(roundtrip.program_name, original.program_name);
+        assert_eq!(roundtrip.obstacles.len(), original.obstacles.len());
+        assert_eq!(roundtrip.points.len(), original.points.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_export_failure_keeps_old_target_and_cleans_temp() {
+        let dir = temp_dir_159("atomic-fail");
+        let target = dir.join("project.rgxproj.json");
+        let old = b"OLD PROJECT BYTES\n";
+        std::fs::write(&target, old).expect("seed old target");
+
+        // 序列化/校验失败：早于任何写盘，旧目标字节不变。
+        let mut invalid = project_ready_studio();
+        invalid.points.as_mut().unwrap().program_name = "BAD_NAME".to_string();
+        assert!(invalid.export_project_json_text().is_err());
+        assert!(invalid.export_project_json(&target).is_err());
+        assert_eq!(std::fs::read(&target).expect("read old target"), old);
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "失败后不得残留临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+
+        // 目标已存在且是目录：明确报错、目录原样、不残留临时文件。
+        let dir_target = dir.join("as-dir.rgxproj.json");
+        std::fs::create_dir(&dir_target).expect("create directory target");
+        let valid = project_ready_studio();
+        let err = valid
+            .export_project_json(&dir_target)
+            .expect_err("directory target must fail");
+        assert!(
+            err.contains("常规文件") || err.contains("目录"),
+            "目录目标错误要明确：{err}"
+        );
+        assert!(dir_target.is_dir());
+        assert!(std::fs::read_dir(&dir_target).unwrap().next().is_none());
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "目录目标不得产生临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+
+        // 注入 rename 失败：旧目标保持原字节、临时文件清理。
+        let json = valid.export_project_json_text().expect("valid json");
+        let err = write_project_json_atomic_with(&target, &json, |_, _| {
+            Err(std::io::Error::other("injected rename failure"))
+        })
+        .expect_err("injected rename failure");
+        assert!(err.contains("替换目标"), "{err}");
+        assert_eq!(std::fs::read(&target).expect("read old target"), old);
+        assert!(
+            tmp_residue(&dir).is_empty(),
+            "rename 失败后不得残留临时文件：{:?}",
+            tmp_residue(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_load_rejects_oversize_bad_inputs_and_keeps_state() {
+        use crate::studio::StudioOp;
+        let dir = temp_dir_159("bounded-load");
+        let mut s = project_ready_studio();
+        s.apply_ops(&[StudioOp::AddBoxObstacle {
+            center: [10000.0, 10000.0, 10000.0],
+            half_mm: 10.0,
+        }])
+        .expect("seed undo stack");
+        assert_eq!(s.op_undo_depth(), 1);
+        let before_text = s.export_project_json_text().expect("before text");
+        let before_log = s.log.clone();
+        let before_version = s.version;
+        let before_undo = s.op_undo_depth();
+        let before_redo = s.op_redo_depth();
+
+        let big = dir.join("too-big.rgxproj.json");
+        std::fs::write(&big, vec![b' '; MAX_PROJECT_JSON_BYTES + 1]).expect("write big");
+        let err = s.load_project_json(&big).expect_err("oversize must fail");
+        assert!(
+            err.contains("过大") && err.contains("上限"),
+            "超限错误必须含过大/上限语义：{err}"
+        );
+        assert!(!err.contains("解析失败"), "不应落到泛化解析错误：{err}");
+        assert_eq!(s.export_project_json_text().unwrap(), before_text);
+        assert_eq!(s.log, before_log, "失败载入不得写日志");
+        assert_eq!(s.version, before_version, "失败载入不得改 version");
+        assert_eq!(s.op_undo_depth(), before_undo);
+        assert_eq!(s.op_redo_depth(), before_redo);
+
+        let bad = dir.join("bad.rgxproj.json");
+        std::fs::write(&bad, "{not valid json").unwrap();
+        assert!(s.load_project_json(&bad).is_err());
+        assert_eq!(s.export_project_json_text().unwrap(), before_text);
+        assert_eq!(s.log, before_log);
+
+        let future = dir.join("future.rgxproj.json");
+        let future_text = before_text.replacen("\"schema_version\": 1", "\"schema_version\": 2", 1);
+        assert_ne!(future_text, before_text);
+        std::fs::write(&future, &future_text).unwrap();
+        let err = s.load_project_json(&future).expect_err("future version");
+        assert!(err.contains("schema_version"), "{err}");
+        assert_eq!(s.export_project_json_text().unwrap(), before_text);
+        assert_eq!(s.log, before_log);
+        assert_eq!(s.op_undo_depth(), before_undo);
+
+        let bad_utf8 = dir.join("bad-utf8.rgxproj.json");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd, 0x00]).unwrap();
+        let err = s.load_project_json(&bad_utf8).expect_err("bad utf8");
+        assert!(err.contains("UTF-8"), "{err}");
+        assert_eq!(s.export_project_json_text().unwrap(), before_text);
+        assert_eq!(s.log, before_log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_json_load_accepts_exact_limit_and_rejects_one_byte_over() {
+        let dir = temp_dir_159("exact-limit");
+        let src = project_ready_studio();
+        let base = src.export_project_json_text().expect("base json");
+        assert!(base.len() < MAX_PROJECT_JSON_BYTES);
+        let at_limit = format!("{base}{}", " ".repeat(MAX_PROJECT_JSON_BYTES - base.len()));
+        assert_eq!(at_limit.len(), MAX_PROJECT_JSON_BYTES);
+
+        let ok_path = dir.join("at-limit.rgxproj.json");
+        std::fs::write(&ok_path, &at_limit).unwrap();
+        let mut loaded = Studio::new();
+        loaded
+            .load_project_json(&ok_path)
+            .expect("正好等于上限的工程仍应载入");
+        let expected = StudioProjectV1::from_studio(&src).unwrap();
+        let got = StudioProjectV1::from_studio(&loaded).unwrap();
+        assert!(got.is_approx_equal(&expected));
+
+        let over_path = dir.join("one-over.rgxproj.json");
+        std::fs::write(&over_path, format!("{at_limit} ")).unwrap();
+        let mut untouched = project_ready_studio();
+        let before = untouched.export_project_json_text().unwrap();
+        let err = untouched
+            .load_project_json(&over_path)
+            .expect_err("上限+1 字节必须拒绝");
+        assert!(
+            err.contains("过大") && err.contains("上限"),
+            "边界超一字节错误含过大/上限：{err}"
+        );
+        assert_eq!(untouched.export_project_json_text().unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
