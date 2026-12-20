@@ -49,6 +49,10 @@ pub const DEFAULT_UT: u32 = 1;
 pub const MAX_PROG_NAME_LEN: usize = 12;
 /// `/POS` 数值小数位（0.001 mm / 0.001 deg，与 `make_tp_ls.py::joint_point` 一致）。
 pub const POS_DECIMALS: usize = 3;
+/// COMMENT 上限（ASCII 可见字符数）。
+pub const MAX_COMMENT_LEN: usize = 128;
+/// CONFIG 上限（ASCII 可见单行字符数）。
+pub const MAX_CONFIG_LEN: usize = 64;
 
 /// 写面错误。**一条都不许静默兜底**：要么产出完整 `.ls`，要么带原因的 `Err`。
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +100,25 @@ pub enum EmitError {
     NoMotionRefs { motion: usize },
     /// 速度串不在三种合法形态里（`100%` / `200mm/sec` / `0.5sec`）。
     BadSpeedSpec { spec: String, why: &'static str },
+    /// 点位数值不是有限数（NaN / ±Inf）；拒绝写入 `.ls` / `.va`。
+    NonFinite {
+        index: u32,
+        field: &'static str,
+        value: f64,
+    },
+    /// COMMENT 含非法字符（引号/反斜杠/控制字符/DEL）或超长。
+    BadComment {
+        field: &'static str,
+        index: Option<u32>,
+        value: String,
+        why: &'static str,
+    },
+    /// CONFIG 含非法字符（引号/控制字符/DEL/非 ASCII）或为空/超长。
+    BadConfig {
+        index: u32,
+        value: String,
+        why: &'static str,
+    },
     /// 写面自检失败：产出的字节读不回来（内部一致性 bug，不是用户输入问题）。
     InternalRoundTrip(&'static str),
 }
@@ -170,6 +193,26 @@ impl std::fmt::Display for EmitError {
                 f,
                 "速度 {spec:?} 不合口径：{why}（需要 100% / 200mm/sec / 0.5sec 三选一）"
             ),
+            EmitError::NonFinite {
+                index,
+                field,
+                value,
+            } => write!(
+                f,
+                "P[{index}] 的 {field} 不是有限数（{value}）；拒绝写入 NaN / ±Inf"
+            ),
+            EmitError::BadComment {
+                field,
+                index,
+                value,
+                why,
+            } => match index {
+                Some(index) => write!(f, "P[{index}] 的 {field} {value:?} 不合口径：{why}"),
+                None => write!(f, "{field} {value:?} 不合口径：{why}"),
+            },
+            EmitError::BadConfig { index, value, why } => {
+                write!(f, "P[{index}] 的 CONFIG {value:?} 不合口径：{why}")
+            }
             EmitError::InternalRoundTrip(what) => {
                 write!(f, "写面自检失败：{what}（这是实现 bug，不是输入问题）")
             }
@@ -445,6 +488,108 @@ fn num(v: f64) -> String {
     if s == "-0" { "0".to_string() } else { s }
 }
 
+// ---------------------------------------------------------------- 集中输入校验
+
+const JOINT_AXES: [&str; 6] = ["J1", "J2", "J3", "J4", "J5", "J6"];
+const CARTESIAN_AXES: [&str; 6] = ["X", "Y", "Z", "W", "P", "R"];
+
+/// COMMENT / CONFIG 只允许 ASCII 可见字符（0x20..=0x7E），控制字符与 DEL 全拒。
+fn is_visible_ascii(c: char) -> bool {
+    c.is_ascii_graphic() || c == ' '
+}
+
+fn validate_comment(field: &'static str, index: Option<u32>, value: &str) -> Result<(), EmitError> {
+    if !value.is_ascii() {
+        return Err(EmitError::NonAscii {
+            field,
+            value: value.to_string(),
+        });
+    }
+    let bad = |why: &'static str| EmitError::BadComment {
+        field,
+        index,
+        value: value.to_string(),
+        why,
+    };
+    if value.len() > MAX_COMMENT_LEN {
+        return Err(bad("长度超过 128 字符"));
+    }
+    if value.contains('"') || value.contains('\'') || value.contains('\\') {
+        return Err(bad(
+            "不能含引号或反斜杠（双引号包裹 /ATTR 与 /POS 注释，单引号包裹 PR 表注释）",
+        ));
+    }
+    if value.chars().any(|c| !is_visible_ascii(c)) {
+        return Err(bad("含控制字符或 DEL（只允许 ASCII 可见字符）"));
+    }
+    Ok(())
+}
+
+fn validate_config(index: u32, value: &str) -> Result<(), EmitError> {
+    let bad = |why: &'static str| EmitError::BadConfig {
+        index,
+        value: value.to_string(),
+        why,
+    };
+    if value.is_empty() {
+        return Err(bad("不能为空"));
+    }
+    if !value.is_ascii() {
+        return Err(bad("含非 ASCII 字符"));
+    }
+    if value.len() > MAX_CONFIG_LEN {
+        return Err(bad("长度超过 64 字符"));
+    }
+    if value.contains('\'') || value.contains('"') {
+        return Err(bad("不能含引号"));
+    }
+    if value.chars().any(|c| !is_visible_ascii(c)) {
+        return Err(bad("含控制字符或 DEL（只允许 ASCII 可见单行字符）"));
+    }
+    Ok(())
+}
+
+/// 集中校验一个点：6 个数值有限、COMMENT / CONFIG 合法、关节点不带 CONFIG。
+///
+/// `render`、[`render_position_block`] 与 [`render_pr_table_va`] 共用这一入口，
+/// 保证不存在绕过校验的 public 写出路径。
+fn validate_point(p: &EmitPoint) -> Result<(), EmitError> {
+    match p.kind {
+        PointKind::Joint(v) => {
+            for (i, val) in v.iter().enumerate() {
+                if !val.is_finite() {
+                    return Err(EmitError::NonFinite {
+                        index: p.index,
+                        field: JOINT_AXES[i],
+                        value: *val,
+                    });
+                }
+            }
+        }
+        PointKind::Cartesian(v) => {
+            for (i, val) in v.iter().enumerate() {
+                if !val.is_finite() {
+                    return Err(EmitError::NonFinite {
+                        index: p.index,
+                        field: CARTESIAN_AXES[i],
+                        value: *val,
+                    });
+                }
+            }
+        }
+    }
+    if p.is_joint() && p.config.is_some() {
+        return Err(EmitError::ConfigOnJointPoint { index: p.index });
+    }
+    if let Some(c) = &p.comment {
+        validate_comment("点位 COMMENT", Some(p.index), c)?;
+    }
+    if let Some(cfg) = &p.config {
+        validate_config(p.index, cfg)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 渲染
 
 /// 生成 `.ls`。
@@ -456,13 +601,8 @@ fn num(v: f64) -> String {
 /// 自检不是装饰：它把「写出来的自己读不回」挡在函数内，而不是留给调用方去猜。
 pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     check_program_name(&req.name)?;
-    if let Some(c) = &req.comment
-        && !c.is_ascii()
-    {
-        return Err(EmitError::NonAscii {
-            field: "COMMENT",
-            value: c.clone(),
-        });
+    if let Some(c) = &req.comment {
+        validate_comment("COMMENT", None, c)?;
     }
     if req.ut == 0 {
         return Err(EmitError::BadUt(req.ut));
@@ -498,6 +638,7 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
         if p.is_joint() && p.config.is_some() {
             return Err(EmitError::ConfigOnJointPoint { index: p.index });
         }
+        validate_point(p)?;
         if matches!(p.kind, PointKind::Cartesian(_)) && p.config.is_none() {
             warnings.push(format!(
                 "P[{}] 是笛卡尔点但没有 CONFIG：离线可往返，控制器装载行为未核实（FANUC 的 CONFIG 属解支语义，本层无运动学，不代编）",
@@ -614,7 +755,7 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     out.push_str("/POS\r\n");
     if !req.positions_to_pr {
         for p in &req.points {
-            out.push_str(&render_position_block(p));
+            out.push_str(&render_position_block(p)?);
             // 每个 `/POS` 块后面跟一个空行（与实测能被装载器接受的参照文件同形）。
             // ⚠ **空行本身不是要求**（2026-12-08 实测：有空行/没空行都收，工位真实程序
             // `T3A.LS` 也没有空行）——这里跟参照同形只是为了少一次意外。
@@ -640,7 +781,7 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
 
     let pr_table = if req.positions_to_pr {
         // PR 号 = 点索引（引用关系一一对应，不重新编号）。
-        Some(render_pr_table_va(&req.points))
+        Some(render_pr_table_va(&req.points)?)
     } else {
         None
     };
@@ -719,7 +860,8 @@ fn render_motion_line(mi: usize, m: &MotionStmt, req: &EmitRequest) -> Result<St
 /// 笛卡尔块：`GP1:` + `UF/UT` + 可选 `CONFIG` + `X/Y/Z/W/P/R`；口径是
 /// 「**给了 CONFIG 就原样写；没给就不写且必须带 warning**」——写面无运动学，
 /// 代编解支会把机器人送到同一姿态的另一个关节解上。
-pub fn render_position_block(p: &EmitPoint) -> String {
+pub fn render_position_block(p: &EmitPoint) -> Result<String, EmitError> {
+    validate_point(p)?;
     let mut s = String::new();
     let name = p
         .comment
@@ -762,7 +904,7 @@ pub fn render_position_block(p: &EmitPoint) -> String {
     }
     s.push('}');
     s.push(';');
-    s
+    Ok(s)
 }
 
 /// ROBOGUIDE ASCII `.LS` 装载器的**兼容判定**（2026-12-08 真机实测规则）。
@@ -1469,14 +1611,16 @@ fn index_list(labels: &[String]) -> String {
 /// 形态对齐控制器 `read_reg(n,'PR')` 原样回读（见 `va` 模块文档）：
 /// 直角块 `Group/Config/X/Y/Z/W/P/R`；关节块 `Group/J1..J6 deg` 且不带 `Config`。
 /// 名字取点的 `comment`（小写化成 ASCII 安全形式），没有就省略名字行前缀。
-pub fn render_pr_table_va(points: &[EmitPoint]) -> String {
+pub fn render_pr_table_va(points: &[EmitPoint]) -> Result<String, EmitError> {
+    for p in points {
+        validate_point(p)?;
+    }
     let mut out = String::new();
     for p in points {
         out.push_str(&format!("PR[{}]\r\n", p.index));
         let name = p
             .comment
             .as_deref()
-            .filter(|c| c.is_ascii())
             .map(|c| format!("'{c}'  "))
             .unwrap_or_default();
         match &p.kind {
@@ -1504,7 +1648,7 @@ pub fn render_pr_table_va(points: &[EmitPoint]) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2133,5 +2277,156 @@ mod tests {
         assert!(text.contains("C P[2]\r\n"), "中点行应无 `;`：{text}");
         assert!(!text.contains("C P[2]    ;"), "中点行不许带 `;`：{text}");
         assert!(text.contains("C P[3] 100mm/sec FINE"), "{text}");
+    }
+
+    #[test]
+    fn non_finite_point_values_rejected_by_all_render_paths() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..6 {
+                let mut j = [0.0; 6];
+                j[axis] = bad;
+                let jp = EmitPoint::joint(1, j);
+                let mut req = joint_req();
+                req.points[0] = jp.clone();
+                assert!(matches!(
+                    render(&req),
+                    Err(EmitError::NonFinite { index: 1, .. })
+                ));
+                assert!(matches!(
+                    render_position_block(&jp),
+                    Err(EmitError::NonFinite { index: 1, .. })
+                ));
+                assert!(matches!(
+                    render_pr_table_va(std::slice::from_ref(&jp)),
+                    Err(EmitError::NonFinite { index: 1, .. })
+                ));
+
+                let mut x = [0.0; 6];
+                x[axis] = bad;
+                let xp = EmitPoint::cartesian(1, x);
+                let mut req = cartesian_req();
+                req.points[0] = xp.clone();
+                assert!(matches!(
+                    render(&req),
+                    Err(EmitError::NonFinite { index: 1, .. })
+                ));
+                assert!(matches!(
+                    render_position_block(&xp),
+                    Err(EmitError::NonFinite { index: 1, .. })
+                ));
+                assert!(matches!(
+                    render_pr_table_va(std::slice::from_ref(&xp)),
+                    Err(EmitError::NonFinite { index: 1, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn comment_and_config_bounds_are_checked_before_output() {
+        for bad in [
+            "OK\";\r\n/END",
+            "A\"B",
+            "A\rB",
+            "A\nB",
+            "A\0B",
+            "A\\B",
+            "A'B",
+        ] {
+            let mut req = joint_req();
+            req.comment = Some(bad.to_string());
+            assert!(matches!(render(&req), Err(EmitError::BadComment { .. })));
+
+            let mut p = EmitPoint::joint(1, [0.0; 6]);
+            p.comment = Some(bad.to_string());
+            assert!(matches!(
+                render_position_block(&p),
+                Err(EmitError::BadComment { .. })
+            ));
+            assert!(matches!(
+                render_pr_table_va(&[p]),
+                Err(EmitError::BadComment { .. })
+            ));
+        }
+        let too_long = "A".repeat(MAX_COMMENT_LEN + 1);
+        let mut p = EmitPoint::joint(1, [0.0; 6]);
+        p.comment = Some(too_long);
+        assert!(matches!(
+            render_position_block(&p),
+            Err(EmitError::BadComment { .. })
+        ));
+        let non_ascii = "焊";
+        let mut p = EmitPoint::joint(1, [0.0; 6]);
+        p.comment = Some(non_ascii.to_string());
+        assert!(matches!(
+            render_position_block(&p),
+            Err(EmitError::NonAscii { .. })
+        ));
+
+        for bad_cfg in [
+            "N U T, 0, 0, 0'",
+            "N U T, 0, 0, 0\"",
+            "N U T, 0, 0, 0\r\n",
+            "N U T\0",
+            "N U T, 0, 0, 0\u{7f}",
+            "N U T, 0, 焊",
+            "",
+        ] {
+            let mut p = EmitPoint::cartesian(1, [0.0; 6]);
+            p.config = Some(bad_cfg.to_string());
+            assert!(matches!(
+                render_position_block(&p),
+                Err(EmitError::BadConfig { .. })
+            ));
+            assert!(matches!(
+                render_pr_table_va(&[p]),
+                Err(EmitError::BadConfig { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_comment_is_allowed_and_valid_config_roundtrips() {
+        let mut req = joint_req();
+        req.comment = Some(String::new());
+        let out = render(&req).expect("空 comment 允许");
+        assert!(
+            String::from_utf8(out.ls)
+                .expect("ascii")
+                .contains("COMMENT\t\t= \"\";")
+        );
+
+        let mut p = EmitPoint::cartesian(1, [0.0; 6]);
+        p.comment = Some(String::new());
+        p.config = Some("N U T, 0, 0, 0".to_string());
+        let block = render_position_block(&p).expect("空点位 comment 允许");
+        assert!(block.contains("CONFIG : 'N U T, 0, 0, 0',"), "{block}");
+        let table = render_pr_table_va(std::slice::from_ref(&p)).expect("PR 表");
+        assert!(table.contains("Config: N U T, 0, 0, 0"), "{table}");
+    }
+
+    #[test]
+    fn helpers_reject_bad_point_directly() {
+        let mut p = EmitPoint::cartesian(1, [0.0; 6]);
+        p.config = Some("N U T' , 0".to_string());
+        assert!(matches!(
+            render_position_block(&p),
+            Err(EmitError::BadConfig { .. })
+        ));
+        assert!(matches!(
+            render_pr_table_va(&[p]),
+            Err(EmitError::BadConfig { .. })
+        ));
+
+        let mut jp = EmitPoint::joint(2, [0.0; 6]);
+        jp.config = Some("N U T, 0, 0, 0".to_string());
+        assert_eq!(
+            render_position_block(&jp),
+            Err(EmitError::ConfigOnJointPoint { index: 2 })
+        );
+        assert_eq!(
+            render_pr_table_va(&[jp]),
+            Err(EmitError::ConfigOnJointPoint { index: 2 })
+        );
     }
 }
