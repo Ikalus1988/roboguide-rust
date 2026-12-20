@@ -49,6 +49,7 @@ pub mod model;
 pub mod ops;
 pub mod playback;
 pub mod presets;
+pub mod project;
 pub mod raster;
 pub mod scene;
 pub mod selftest;
@@ -69,9 +70,12 @@ pub use ik_live::{
 };
 pub use math::{M4, V3};
 pub use model::{StudioModel, import_mesh, placeholder_links};
-pub use ops::{StudioOp, validate_ops};
+pub use ops::{StudioOp, ops_from_json, ops_to_json, validate_ops};
 pub use playback::Playback;
 pub use presets::{QUICK_MODELS, QuickModel, QuickModelEntry, library_dir, scan_library};
+pub use project::{
+    ProjectObstacle, STUDIO_PROJECT_SCHEMA_VERSION, SYNTHETIC_MODEL_ID, StudioProjectV1,
+};
 pub use raster::Image;
 pub use scene::{Frame, frame_of};
 pub use template::{TeachingTemplateId, TemplateCheck, TemplateReport, TemplateVerdict};

@@ -31,6 +31,10 @@ pub const MAX_PATH_DIM_MM: f64 = 5_000.0;
 pub const MAX_ANGLE_DEG: f64 = 3_600.0;
 /// 事务撤销栈深度上限。
 pub const MAX_OP_UNDO_DEPTH: usize = 100;
+/// 圆形路径最少采样点数（3 点成圆）。
+pub const MIN_CIRCLE_POINTS: usize = 3;
+/// 圆形路径最多采样点数（防炸点位表/数值循环）。
+pub const MAX_CIRCLE_POINTS: usize = 64;
 
 /// 受控工作台原子操作（供人类快捷指令/未来 `rgx mcp` 共用）。
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +66,16 @@ pub enum StudioOp {
     },
     /// 重命名一个点位。
     RenamePoint { point_index: usize, name: String },
+    /// 删除一个点位（越界/删到空表则整批失败回滚）。
+    DeletePoint { point_index: usize },
+    /// 在 XY 平面沿圆采样生成闭合圆弧点位（`points` 个等分采样 + 回到起点，工具朝下）。
+    GenCirclePath {
+        center: [f64; 3],
+        radius_mm: f64,
+        points: usize,
+    },
+    /// 载入纯合成「箱体 + 托盘 + 6 点位」取放搬运演示（真实 IK + 碰撞判定）。
+    LoadPickPlaceDemo,
 }
 
 impl StudioOp {
@@ -76,6 +90,9 @@ impl StudioOp {
             Self::TeachCurrentTcp { .. } => "TeachCurrentTcp",
             Self::GenRectPath { .. } => "GenRectPath",
             Self::RenamePoint { .. } => "RenamePoint",
+            Self::DeletePoint { .. } => "DeletePoint",
+            Self::GenCirclePath { .. } => "GenCirclePath",
+            Self::LoadPickPlaceDemo => "LoadPickPlaceDemo",
         }
     }
 
@@ -117,8 +134,57 @@ impl StudioOp {
                 validate_positive_dim("GenRectPath.height_mm", *height_mm, MAX_PATH_DIM_MM)
             }
             Self::RenamePoint { name, .. } => validate_name(name),
+            Self::DeletePoint { .. } | Self::LoadPickPlaceDemo => Ok(()),
+            Self::GenCirclePath {
+                center,
+                radius_mm,
+                points,
+            } => {
+                validate_center("GenCirclePath", *center)?;
+                validate_positive_dim("GenCirclePath.radius_mm", *radius_mm, MAX_PATH_DIM_MM)?;
+                if *points < MIN_CIRCLE_POINTS {
+                    return Err(format!(
+                        "GenCirclePath.points={points} 少于下界 {MIN_CIRCLE_POINTS}"
+                    ));
+                }
+                if *points > MAX_CIRCLE_POINTS {
+                    return Err(format!(
+                        "GenCirclePath.points={points} 超过上界 {MAX_CIRCLE_POINTS}"
+                    ));
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// `StudioOp` 批次 → pretty JSON 数组文本（纯 `serde_json::Value`，零新增 crate 依赖）。
+pub fn ops_to_json(ops: &[StudioOp]) -> Result<String, String> {
+    validate_ops(ops)?;
+    let items: Vec<serde_json::Value> = ops.iter().map(op_to_json_value).collect();
+    serde_json::to_string_pretty(&serde_json::Value::Array(items))
+        .map_err(|e| format!("StudioOp JSON 序列化失败：{e}"))
+}
+
+/// JSON 数组文本 → `StudioOp` 批次（严格：未知 op/未知字段/缺字段/错类型/越界一律拒绝）。
+pub fn ops_from_json(text: &str) -> Result<Vec<StudioOp>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("StudioOp JSON 解析失败：{e}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "StudioOp JSON 必须是操作数组".to_string())?;
+    if arr.len() > MAX_OPS_PER_TRANSACTION {
+        return Err(format!(
+            "StudioOp 事务操作数 {} 超过上限 {MAX_OPS_PER_TRANSACTION}",
+            arr.len()
+        ));
+    }
+    let mut ops = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        ops.push(op_from_json_value(item, i)?);
+    }
+    validate_ops(&ops)?;
+    Ok(ops)
 }
 
 /// 校验一整批操作（静态层；动态越界/不可达由 `apply_ops` 原子拒绝）。
@@ -333,6 +399,27 @@ fn apply_one(studio: &Studio, st: &mut WorkingState, op: &StudioOp) -> Result<bo
             }
             Ok(changed)
         }
+        StudioOp::DeletePoint { point_index } => {
+            let points = st
+                .points
+                .as_mut()
+                .ok_or("没有点位表：先载入轨迹再删除点位")?;
+            points.delete_point_raw(*point_index)?;
+            st.live_ik = None;
+            if st
+                .last_edit_point
+                .is_some_and(|idx| idx >= points.rows.len())
+            {
+                st.last_edit_point = None;
+            }
+            Ok(true)
+        }
+        StudioOp::GenCirclePath {
+            center,
+            radius_mm,
+            points,
+        } => apply_gen_circle_path(studio, st, *center, *radius_mm, *points),
+        StudioOp::LoadPickPlaceDemo => apply_load_pick_place_demo(studio, st),
     }
 }
 
@@ -554,6 +641,152 @@ fn apply_gen_rect_path(
     Ok(true)
 }
 
+fn apply_gen_circle_path(
+    studio: &Studio,
+    st: &mut WorkingState,
+    center: [f64; 3],
+    radius_mm: f64,
+    samples: usize,
+) -> Result<bool, String> {
+    if studio.model.is_none() {
+        return Err("先载入模型（.def）".to_string());
+    }
+    let (seed, base_t, base_move, existing_names, existing_count) = {
+        let points = st.points.as_ref().ok_or("没有点位表：先载入轨迹")?;
+        let seed = points.rows.last().map(|r| r.joints).unwrap_or_else(|| {
+            let mut s = [0.0; 6];
+            if st.joints.len() == 6 {
+                for (i, v) in st.joints.iter().enumerate() {
+                    s[i] = *v;
+                }
+            }
+            s
+        });
+        let base_t = points
+            .rows
+            .last()
+            .map(|r| r.t_s)
+            .filter(|t| t.is_finite())
+            .unwrap_or(0.0);
+        let base_move = points.rows.iter().map(|r| r.move_index).max().unwrap_or(0) + 1;
+        let names: HashSet<String> = points.rows.iter().map(|r| r.name.clone()).collect();
+        (seed, base_t, base_move, names, points.rows.len())
+    };
+    // `samples` 个圆周采样 + 1 个回到起点的闭合点。
+    let needed = samples + 1;
+    if existing_count + needed > MAX_POINTS {
+        return Err(format!(
+            "点位数量 {} + {needed} 超过上限 {MAX_POINTS}",
+            existing_count
+        ));
+    }
+    let mut planned_names = existing_names;
+    let mut rows: Vec<PointRow> = Vec::with_capacity(needed);
+    let mut next_seed = seed;
+    for k in 0..=samples {
+        let angle = std::f64::consts::TAU * (k as f64) / (samples as f64);
+        let (sin, cos) = angle.sin_cos();
+        let target = Pose::new(
+            center[0] + radius_mm * cos,
+            center[1] + radius_mm * sin,
+            center[2],
+            TOOL_DOWN_WPR[0],
+            TOOL_DOWN_WPR[1],
+            TOOL_DOWN_WPR[2],
+        );
+        let report = studio.live_check_tcp_pose_against(target, next_seed, &st.obstacles)?;
+        let joints = report
+            .joints
+            .ok_or_else(|| format!("圆弧采样点 #{k} 不可达：{}", report.summary_line()))?;
+        check_ik_residual(&report)?;
+        let name = next_prefixed_name(&mut planned_names, "C");
+        rows.push(PointRow {
+            name,
+            move_index: base_move + k,
+            t_s: base_t + 1.0 + k as f64,
+            joints,
+            tcp: [target.x, target.y, target.z],
+            tcp_wpr: TOOL_DOWN_WPR,
+            comment: "StudioOp::GenCirclePath".to_string(),
+        });
+        next_seed = joints;
+    }
+    let points = st.points.as_mut().ok_or("没有点位表：先载入轨迹")?;
+    for row in rows {
+        points.append_point_raw(row)?;
+    }
+    st.live_ik = None;
+    Ok(true)
+}
+
+fn apply_load_pick_place_demo(studio: &Studio, st: &mut WorkingState) -> Result<bool, String> {
+    studio.model.as_ref().ok_or("先载入模型（.def）")?;
+    // 纯合成箱体（Box）+ 托盘（Cylinder），全部走现有 `rgx-geom` BVH 构造。
+    let obstacles = vec![
+        ObstacleModel::box_at([-380.0, 0.0, 150.0], 25.0)?,
+        ObstacleModel::cylinder_at([-240.0, 0.0, 140.0], 45.0, 12.0)?,
+    ];
+    let demo_poses: [(&str, [f64; 3]); 6] = [
+        ("PICK_HOVER", [-380.0, 0.0, 260.0]),
+        ("PICK_DOWN", [-380.0, 0.0, 200.0]),
+        ("PICK_LIFT", [-380.0, 0.0, 240.0]),
+        ("PLACE_HOVER", [-240.0, 0.0, 260.0]),
+        ("PLACE_DOWN", [-240.0, 0.0, 200.0]),
+        ("PLACE_RETREAT", [-240.0, 0.0, 240.0]),
+    ];
+    let mut seed: [f64; 6] = [0.0; 6];
+    if st.joints.len() == 6 {
+        for (i, v) in st.joints.iter().enumerate() {
+            seed[i] = *v;
+        }
+    }
+    let mut rows: Vec<PointRow> = Vec::with_capacity(demo_poses.len());
+    let mut last_joints = seed;
+    for (k, (name, pos)) in demo_poses.iter().enumerate() {
+        let target = Pose::new(
+            pos[0],
+            pos[1],
+            pos[2],
+            TOOL_DOWN_WPR[0],
+            TOOL_DOWN_WPR[1],
+            TOOL_DOWN_WPR[2],
+        );
+        let report = studio.live_check_tcp_pose_against(target, seed, &obstacles)?;
+        let joints = report
+            .joints
+            .ok_or_else(|| format!("取放演示点 {name} 不可达：{}", report.summary_line()))?;
+        check_ik_residual(&report)?;
+        if !report.collision.is_clear() {
+            return Err(format!(
+                "取放演示点 {name} 与合成障碍碰撞（{:?}）：{}",
+                report.collision,
+                report.summary_line()
+            ));
+        }
+        rows.push(PointRow {
+            name: (*name).to_string(),
+            move_index: k,
+            t_s: 1.0 + k as f64,
+            joints,
+            tcp: [target.x, target.y, target.z],
+            tcp_wpr: TOOL_DOWN_WPR,
+            comment: "StudioOp::LoadPickPlaceDemo".to_string(),
+        });
+        seed = joints;
+        last_joints = joints;
+    }
+    let table = PointTable::from_rows("PICKPLACE01", rows)?;
+    st.obstacles = obstacles;
+    st.points = Some(table);
+    st.joints = last_joints.to_vec();
+    st.follow_traj = false;
+    st.live_ik = None;
+    st.last_edit_point = Some(5);
+    st.point_drag_open = None;
+    st.point_drag_force_new = false;
+    Ok(true)
+}
+
 fn current_joints(studio: &Studio, st: &WorkingState) -> Vec<f64> {
     if st.follow_traj {
         studio
@@ -580,9 +813,13 @@ fn check_ik_residual(report: &LiveIkReport) -> Result<(), String> {
 }
 
 fn next_rect_name(used: &mut HashSet<String>) -> String {
+    next_prefixed_name(used, "R")
+}
+
+fn next_prefixed_name(used: &mut HashSet<String>, prefix: &str) -> String {
     let mut k = 0usize;
     loop {
-        let candidate = format!("R{k}");
+        let candidate = format!("{prefix}{k}");
         if !used.contains(&candidate) {
             used.insert(candidate.clone());
             return candidate;
@@ -650,6 +887,278 @@ fn validate_name(name: &str) -> Result<(), String> {
     validate_point_name(name)
 }
 
+fn op_to_json_value(op: &StudioOp) -> serde_json::Value {
+    use serde_json::json;
+    match op {
+        StudioOp::AddBoxObstacle { center, half_mm } => json!({
+            "op": "AddBoxObstacle",
+            "center": center,
+            "half_mm": half_mm,
+        }),
+        StudioOp::AddCylinderObstacle {
+            center,
+            radius_mm,
+            height_mm,
+        } => json!({
+            "op": "AddCylinderObstacle",
+            "center": center,
+            "radius_mm": radius_mm,
+            "height_mm": height_mm,
+        }),
+        StudioOp::ClearObstacles => json!({ "op": "ClearObstacles" }),
+        StudioOp::MoveTcp {
+            point_index,
+            target,
+        } => json!({
+            "op": "MoveTcp",
+            "point_index": point_index,
+            "target": {
+                "x": target.x,
+                "y": target.y,
+                "z": target.z,
+                "w": target.w,
+                "p": target.p,
+                "r": target.r,
+            },
+        }),
+        StudioOp::ToolDown { point_index } => json!({
+            "op": "ToolDown",
+            "point_index": point_index,
+        }),
+        StudioOp::TeachCurrentTcp { name, insert_at } => json!({
+            "op": "TeachCurrentTcp",
+            "name": name,
+            "insert_at": match insert_at {
+                Some(i) => serde_json::Value::from(*i as u64),
+                None => serde_json::Value::Null,
+            },
+        }),
+        StudioOp::GenRectPath {
+            center,
+            width_mm,
+            height_mm,
+        } => json!({
+            "op": "GenRectPath",
+            "center": center,
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+        }),
+        StudioOp::RenamePoint { point_index, name } => json!({
+            "op": "RenamePoint",
+            "point_index": point_index,
+            "name": name,
+        }),
+        StudioOp::DeletePoint { point_index } => json!({
+            "op": "DeletePoint",
+            "point_index": point_index,
+        }),
+        StudioOp::GenCirclePath {
+            center,
+            radius_mm,
+            points,
+        } => json!({
+            "op": "GenCirclePath",
+            "center": center,
+            "radius_mm": radius_mm,
+            "points": points,
+        }),
+        StudioOp::LoadPickPlaceDemo => json!({ "op": "LoadPickPlaceDemo" }),
+    }
+}
+
+fn op_from_json_value(value: &serde_json::Value, index: usize) -> Result<StudioOp, String> {
+    let label = format!("第 {} 条 StudioOp", index + 1);
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("{label} 必须是 JSON 对象"))?;
+    let op_name = obj
+        .get("op")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{label} 缺字符串字段 op"))?;
+    let allowed: &[&str] = match op_name {
+        "AddBoxObstacle" => &["op", "center", "half_mm"],
+        "AddCylinderObstacle" => &["op", "center", "radius_mm", "height_mm"],
+        "ClearObstacles" => &["op"],
+        "MoveTcp" => &["op", "point_index", "target"],
+        "ToolDown" => &["op", "point_index"],
+        "TeachCurrentTcp" => &["op", "name", "insert_at"],
+        "GenRectPath" => &["op", "center", "width_mm", "height_mm"],
+        "RenamePoint" => &["op", "point_index", "name"],
+        "DeletePoint" => &["op", "point_index"],
+        "GenCirclePath" => &["op", "center", "radius_mm", "points"],
+        "LoadPickPlaceDemo" => &["op"],
+        other => {
+            return Err(format!("{label} 未知 op {other:?}"));
+        }
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{label} 含未知字段 {key:?}"));
+        }
+    }
+    for key in allowed {
+        if !obj.contains_key(*key) {
+            return Err(format!("{label} 缺字段 {key:?}"));
+        }
+    }
+    let op = match op_name {
+        "AddBoxObstacle" => StudioOp::AddBoxObstacle {
+            center: req_center(obj, "center", &label)?,
+            half_mm: req_f64(obj, "half_mm", &label)?,
+        },
+        "AddCylinderObstacle" => StudioOp::AddCylinderObstacle {
+            center: req_center(obj, "center", &label)?,
+            radius_mm: req_f64(obj, "radius_mm", &label)?,
+            height_mm: req_f64(obj, "height_mm", &label)?,
+        },
+        "ClearObstacles" => StudioOp::ClearObstacles,
+        "MoveTcp" => StudioOp::MoveTcp {
+            point_index: req_usize(obj, "point_index", &label)?,
+            target: req_pose(obj, "target", &label)?,
+        },
+        "ToolDown" => StudioOp::ToolDown {
+            point_index: req_usize(obj, "point_index", &label)?,
+        },
+        "TeachCurrentTcp" => {
+            let name = req_string(obj, "name", &label)?;
+            let insert_at = match obj.get("insert_at") {
+                Some(serde_json::Value::Null) => None,
+                Some(v) => Some(req_usize_value(v, &format!("{label}.insert_at"))?),
+                None => return Err(format!("{label} 缺字段 \"insert_at\"")),
+            };
+            StudioOp::TeachCurrentTcp { name, insert_at }
+        }
+        "GenRectPath" => StudioOp::GenRectPath {
+            center: req_center(obj, "center", &label)?,
+            width_mm: req_f64(obj, "width_mm", &label)?,
+            height_mm: req_f64(obj, "height_mm", &label)?,
+        },
+        "RenamePoint" => StudioOp::RenamePoint {
+            point_index: req_usize(obj, "point_index", &label)?,
+            name: req_string(obj, "name", &label)?,
+        },
+        "DeletePoint" => StudioOp::DeletePoint {
+            point_index: req_usize(obj, "point_index", &label)?,
+        },
+        "GenCirclePath" => StudioOp::GenCirclePath {
+            center: req_center(obj, "center", &label)?,
+            radius_mm: req_f64(obj, "radius_mm", &label)?,
+            points: req_usize(obj, "points", &label)?,
+        },
+        "LoadPickPlaceDemo" => StudioOp::LoadPickPlaceDemo,
+        other => return Err(format!("{label} 未知 op {other:?}")),
+    };
+    op.validate()
+        .map_err(|e| format!("{label} {} 非法：{e}", op.kind()))?;
+    Ok(op)
+}
+
+fn req_f64_value(value: &serde_json::Value, label: &str) -> Result<f64, String> {
+    let x = value
+        .as_f64()
+        .ok_or_else(|| format!("{label} 必须是数字"))?;
+    if !x.is_finite() {
+        return Err(format!("{label} 必须是有限数（NaN/Inf 不允许）"));
+    }
+    Ok(x)
+}
+
+fn req_f64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<f64, String> {
+    req_f64_value(
+        obj.get(key)
+            .ok_or_else(|| format!("{label} 缺字段 {key:?}"))?,
+        &format!("{label}.{key}"),
+    )
+}
+
+fn req_usize_value(value: &serde_json::Value, label: &str) -> Result<usize, String> {
+    let n = value
+        .as_u64()
+        .ok_or_else(|| format!("{label} 必须是非负整数"))?;
+    usize::try_from(n).map_err(|_| format!("{label}={n} 超出 usize 范围"))
+}
+
+fn req_usize(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<usize, String> {
+    req_usize_value(
+        obj.get(key)
+            .ok_or_else(|| format!("{label} 缺字段 {key:?}"))?,
+        &format!("{label}.{key}"),
+    )
+}
+
+fn req_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<String, String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{label}.{key} 必须是字符串"))
+}
+
+fn req_center(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<[f64; 3], String> {
+    let value = obj
+        .get(key)
+        .ok_or_else(|| format!("{label} 缺字段 {key:?}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| format!("{label}.{key} 必须是 3 元数组"))?;
+    if arr.len() != 3 {
+        return Err(format!("{label}.{key} 长度必须为 3，实得 {}", arr.len()));
+    }
+    let mut out = [0.0f64; 3];
+    for (i, item) in arr.iter().enumerate() {
+        out[i] = req_f64_value(item, &format!("{label}.{key}[{i}]"))?;
+    }
+    Ok(out)
+}
+
+fn req_pose(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    label: &str,
+) -> Result<Pose, String> {
+    let value = obj
+        .get(key)
+        .ok_or_else(|| format!("{label} 缺字段 {key:?}"))?;
+    let target = value
+        .as_object()
+        .ok_or_else(|| format!("{label}.{key} 必须是对象"))?;
+    let keys = ["x", "y", "z", "w", "p", "r"];
+    for k in target.keys() {
+        if !keys.contains(&k.as_str()) {
+            return Err(format!("{label}.{key} 含未知字段 {k:?}"));
+        }
+    }
+    for k in keys {
+        if !target.contains_key(k) {
+            return Err(format!("{label}.{key} 缺字段 {k:?}"));
+        }
+    }
+    let v = |k: &str| req_f64(target, k, &format!("{label}.{key}"));
+    Ok(Pose::new(
+        v("x")?,
+        v("y")?,
+        v("z")?,
+        v("w")?,
+        v("p")?,
+        v("r")?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +1181,7 @@ mod tests {
         s.obstacles.iter().map(|o| o.label().to_string()).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assert_same_visible_state(
         s: &Studio,
         points: &Option<PointTableSnapshot>,
@@ -1019,5 +1529,482 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn ops_json_roundtrip_covers_all_variants() {
+        let ops = vec![
+            StudioOp::AddBoxObstacle {
+                center: RECT_CENTER,
+                half_mm: 25.0,
+            },
+            StudioOp::AddCylinderObstacle {
+                center: [-250.0, -50.0, 200.0],
+                radius_mm: 15.0,
+                height_mm: 80.0,
+            },
+            StudioOp::ClearObstacles,
+            StudioOp::MoveTcp {
+                point_index: 1,
+                target: Pose::new(
+                    -413.188232,
+                    308.232,
+                    326.808,
+                    180.123456,
+                    -15.942293,
+                    52.503461,
+                ),
+            },
+            StudioOp::ToolDown { point_index: 0 },
+            StudioOp::TeachCurrentTcp {
+                name: "TEACH_APPEND".to_string(),
+                insert_at: None,
+            },
+            StudioOp::TeachCurrentTcp {
+                name: "TEACH_INS".to_string(),
+                insert_at: Some(1),
+            },
+            StudioOp::GenRectPath {
+                center: RECT_CENTER,
+                width_mm: RECT_W,
+                height_mm: RECT_H,
+            },
+            StudioOp::RenamePoint {
+                point_index: 2,
+                name: "RENAMED".to_string(),
+            },
+            StudioOp::DeletePoint { point_index: 3 },
+            StudioOp::GenCirclePath {
+                center: RECT_CENTER,
+                radius_mm: 40.0,
+                points: 8,
+            },
+            StudioOp::LoadPickPlaceDemo,
+        ];
+        let json = ops_to_json(&ops).expect("serialize ops");
+        let back = ops_from_json(&json).expect("parse ops");
+        assert_eq!(back.len(), ops.len(), "JSON 往返后操作条数一致");
+        let va: serde_json::Value = serde_json::from_str(&ops_to_json(&ops).unwrap()).unwrap();
+        let vb: serde_json::Value = serde_json::from_str(&ops_to_json(&back).unwrap()).unwrap();
+        assert!(
+            json_close(&va, &vb, 1e-9),
+            "JSON 往返后操作逐字段一致（浮点容差 1e-9）\n原始：{va}\n回来：{vb}"
+        );
+        for (a, b) in ops.iter().zip(back.iter()) {
+            assert_eq!(a.kind(), b.kind());
+        }
+    }
+
+    fn json_close(a: &serde_json::Value, b: &serde_json::Value, tol: f64) -> bool {
+        use serde_json::Value;
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+                (Some(fx), Some(fy)) => {
+                    fx == fy || (fx - fy).abs() <= tol * (1.0 + fx.abs().max(fy.abs()))
+                }
+                _ => x == y,
+            },
+            (Value::Array(x), Value::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| json_close(p, q, tol))
+            }
+            (Value::Object(x), Value::Object(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .all(|(k, v)| y.get(k).is_some_and(|w| json_close(v, w, tol)))
+            }
+            _ => a == b,
+        }
+    }
+
+    #[test]
+    fn ops_json_rejects_unknown_op_unknown_field_and_bad_types() {
+        let errs = [
+            (r#"[{"op":"Teleport"}]"#, "未知 op"),
+            (r#"[{"op":"ClearObstacles","extra":1}]"#, "未知字段"),
+            (r#"[{"op":"DeletePoint"}]"#, "缺字段"),
+            (
+                r#"[{"op":"AddBoxObstacle","center":[0,0,"x"],"half_mm":10}]"#,
+                "必须是数字",
+            ),
+            (r#"[{"op":"DeletePoint","point_index":-1}]"#, "非负整数"),
+            (r#"[{"op":"DeletePoint","point_index":1.5}]"#, "非负整数"),
+            (r#"[]"#, "不能为空"),
+            (r#"{}"#, "必须是操作数组"),
+            (r#"[{"op":"LoadPickPlaceDemo","x":1}]"#, "未知字段"),
+            (
+                r#"[{"op":"MoveTcp","point_index":0,"target":{"x":0,"y":0,"z":0,"w":0,"p":0,"r":0,"extra":1}}]"#,
+                "未知字段",
+            ),
+        ];
+        for (text, needle) in errs {
+            let err = ops_from_json(text).expect_err(&format!("必须拒绝：{text}"));
+            assert!(
+                err.contains(needle),
+                "错误信息应包含 {needle:?}，实得 {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_json_rejects_nan_and_oversized_dimensions() {
+        // 程序层面的 NaN/Inf（JSON 里用字符串/非法字面量伪装也必须拒）。
+        let bad_static = [
+            StudioOp::AddBoxObstacle {
+                center: [f64::NAN, 0.0, 0.0],
+                half_mm: 10.0,
+            },
+            StudioOp::AddCylinderObstacle {
+                center: [0.0; 3],
+                radius_mm: f64::INFINITY,
+                height_mm: 10.0,
+            },
+            StudioOp::GenCirclePath {
+                center: [0.0; 3],
+                radius_mm: 1.0e9,
+                points: 8,
+            },
+        ];
+        for op in &bad_static {
+            assert!(op.validate().is_err(), "静态校验必须拒：{op:?}");
+            assert!(
+                ops_to_json(std::slice::from_ref(op)).is_err(),
+                "序列化前必须拒：{op:?}"
+            );
+        }
+        let bad_jsons = [
+            (
+                r#"[{"op":"AddBoxObstacle","center":[0,0,0],"half_mm":"NaN"}]"#,
+                "必须是数字",
+            ),
+            (
+                r#"[{"op":"AddBoxObstacle","center":[0,0,0],"half_mm":NaN}]"#,
+                "解析失败",
+            ),
+            (
+                r#"[{"op":"AddBoxObstacle","center":[0,0,0],"half_mm":1e9}]"#,
+                "超过上界",
+            ),
+            (
+                r#"[{"op":"AddBoxObstacle","center":[1e9,0,0],"half_mm":10}]"#,
+                "超出上界",
+            ),
+            (
+                r#"[{"op":"AddCylinderObstacle","center":[0,0,0],"radius_mm":5001,"height_mm":10}]"#,
+                "超过上界",
+            ),
+            (
+                r#"[{"op":"GenCirclePath","center":[0,0,200],"radius_mm":5001,"points":8}]"#,
+                "超过上界",
+            ),
+            (
+                r#"[{"op":"GenCirclePath","center":[0,0,200],"radius_mm":50,"points":2}]"#,
+                "少于下界",
+            ),
+            (
+                r#"[{"op":"GenCirclePath","center":[0,0,200],"radius_mm":50,"points":65}]"#,
+                "超过上界",
+            ),
+        ];
+        for (text, needle) in bad_jsons {
+            let err = ops_from_json(text).expect_err(&format!("必须拒绝：{text}"));
+            assert!(
+                err.contains(needle),
+                "错误信息应包含 {needle:?}，实得 {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_point_op_deletes_and_out_of_bounds_rolls_back() {
+        let mut s = studio();
+        let before_snapshot = s.point_snapshot();
+        let before_labels = labels(&s);
+        let before_joints = s.joints.clone();
+        let before_follow = s.follow_traj;
+        let before_diff = s.export_diff_lines();
+        let before_rows = s.points.as_ref().unwrap().rows.len();
+        assert!(before_rows >= 2);
+        let removed_name = s.points.as_ref().unwrap().rows[1].name.clone();
+
+        assert_eq!(
+            s.apply_ops(&[StudioOp::DeletePoint { point_index: 1 }])
+                .expect("delete middle row"),
+            1
+        );
+        assert_eq!(s.points.as_ref().unwrap().rows.len(), before_rows - 1);
+        assert!(
+            !s.points
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.name == removed_name)
+        );
+        assert_eq!(s.op_undo_depth(), 1);
+        assert!(s.undo_ops());
+        assert_same_visible_state(
+            &s,
+            &before_snapshot,
+            &before_labels,
+            &before_joints,
+            before_follow,
+            0,
+            1,
+            &before_diff,
+        );
+
+        // 越界拒绝：状态/撤销栈/导出 diff 零变化。
+        let stable = s.point_snapshot();
+        let stable_labels = labels(&s);
+        let stable_joints = s.joints.clone();
+        let stable_diff = s.export_diff_lines();
+        assert!(
+            s.apply_ops(&[StudioOp::DeletePoint { point_index: 9999 }])
+                .is_err()
+        );
+        assert_eq!(s.point_snapshot(), stable);
+        assert_eq!(labels(&s), stable_labels);
+        assert_eq!(s.joints, stable_joints);
+        assert_eq!(s.op_undo_depth(), 0);
+        assert_eq!(s.export_diff_lines(), stable_diff);
+
+        // 最后一行的删除也被拒绝且零污染。
+        let n = s.points.as_ref().unwrap().rows.len();
+        let deletable = n - 1;
+        let ops: Vec<StudioOp> = (0..deletable)
+            .map(|_| StudioOp::DeletePoint { point_index: 1 })
+            .collect();
+        assert_eq!(
+            s.apply_ops(&ops).expect("delete down to one row"),
+            deletable
+        );
+        assert_eq!(s.points.as_ref().unwrap().rows.len(), 1);
+        let one_snapshot = s.point_snapshot();
+        let one_diff = s.export_diff_lines();
+        let depth_before_last = s.op_undo_depth();
+        assert!(
+            s.apply_ops(&[StudioOp::DeletePoint { point_index: 0 }])
+                .is_err()
+        );
+        assert_eq!(s.point_snapshot(), one_snapshot);
+        assert_eq!(s.export_diff_lines(), one_diff);
+        assert_eq!(s.op_undo_depth(), depth_before_last);
+    }
+
+    #[test]
+    fn gen_circle_path_creates_closed_tool_down_circle_with_unique_names() {
+        let mut s = studio();
+        let before_snapshot = s.point_snapshot();
+        let before_rows = s.points.as_ref().unwrap().rows.len();
+        let center = RECT_CENTER;
+        let radius = 40.0;
+        let samples = 8usize;
+        assert_eq!(
+            s.apply_ops(&[StudioOp::GenCirclePath {
+                center,
+                radius_mm: radius,
+                points: samples,
+            }])
+            .expect("circle path"),
+            1
+        );
+        let rows = &s.points.as_ref().unwrap().rows;
+        assert_eq!(
+            rows.len(),
+            before_rows + samples + 1,
+            "采样点数 + 闭合回起点"
+        );
+        let generated = &rows[before_rows..];
+        assert!(generated.iter().all(|r| r.tcp_wpr == TOOL_DOWN_WPR));
+        assert!(
+            generated
+                .iter()
+                .all(|r| r.joints.iter().all(|v| v.is_finite()))
+        );
+        for r in generated {
+            assert_eq!(r.tcp[2], center[2]);
+            let dx = r.tcp[0] - center[0];
+            let dy = r.tcp[1] - center[1];
+            let r_actual = (dx * dx + dy * dy).sqrt();
+            assert!(
+                (r_actual - radius).abs() < 1e-6,
+                "点在圆上：半径 {r_actual} vs {radius}"
+            );
+        }
+        let d_close = ((generated[0].tcp[0] - generated[samples].tcp[0]).powi(2)
+            + (generated[0].tcp[1] - generated[samples].tcp[1]).powi(2))
+        .sqrt();
+        assert!(d_close < 1e-6, "闭合点回到起点（偏差 {d_close}mm）");
+        let mut names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        names.sort_unstable();
+        let total = names.len();
+        names.dedup();
+        assert_eq!(names.len(), total, "生成点名不得与现有点位重名");
+        assert!(s.undo_ops());
+        assert_eq!(s.point_snapshot(), before_snapshot);
+    }
+
+    #[test]
+    fn gen_circle_path_rejects_radius_and_point_count_atomically() {
+        let mut s = studio();
+        let before_points = s.point_snapshot();
+        let before_labels = labels(&s);
+        let before_joints = s.joints.clone();
+        let before_diff = s.export_diff_lines();
+        let bad_batches = [
+            vec![StudioOp::GenCirclePath {
+                center: RECT_CENTER,
+                radius_mm: 0.0,
+                points: 8,
+            }],
+            vec![StudioOp::GenCirclePath {
+                center: RECT_CENTER,
+                radius_mm: MAX_PATH_DIM_MM + 1.0,
+                points: 8,
+            }],
+            vec![StudioOp::GenCirclePath {
+                center: RECT_CENTER,
+                radius_mm: 40.0,
+                points: MIN_CIRCLE_POINTS - 1,
+            }],
+            vec![StudioOp::GenCirclePath {
+                center: RECT_CENTER,
+                radius_mm: 40.0,
+                points: MAX_CIRCLE_POINTS + 1,
+            }],
+            vec![StudioOp::GenCirclePath {
+                center: [f64::NAN, 0.0, 200.0],
+                radius_mm: 40.0,
+                points: 8,
+            }],
+        ];
+        for (i, batch) in bad_batches.iter().enumerate() {
+            assert!(
+                s.apply_ops(batch).is_err(),
+                "越界圆弧批次 #{i} 必须拒绝：{batch:?}"
+            );
+            assert_same_visible_state(
+                &s,
+                &before_points,
+                &before_labels,
+                &before_joints,
+                s.follow_traj,
+                0,
+                0,
+                &before_diff,
+            );
+        }
+    }
+
+    #[test]
+    fn load_pick_place_demo_builds_two_obstacles_and_six_ik_points() {
+        let mut s = studio();
+        let before_points = s.point_snapshot();
+        let before_labels = labels(&s);
+        let before_joints = s.joints.clone();
+        let before_diff = s.export_diff_lines();
+        assert_eq!(
+            s.apply_ops(&[StudioOp::LoadPickPlaceDemo]).expect("demo"),
+            1
+        );
+        assert_eq!(s.obstacles.len(), 2, "合成箱体 + 托盘两个障碍");
+        assert!(s.obstacles.iter().any(|o| o.label().starts_with("box@")));
+        assert!(
+            s.obstacles
+                .iter()
+                .any(|o| o.label().starts_with("cylinder@"))
+        );
+        assert_eq!(s.op_undo_depth(), 1);
+        let rows = s.points.as_ref().unwrap().rows.clone();
+        assert_eq!(rows.len(), 6, "6 点位取放演示");
+        assert_eq!(rows[0].name, "PICK_HOVER");
+        assert_eq!(rows[1].name, "PICK_DOWN");
+        assert_eq!(rows[5].name, "PLACE_RETREAT");
+        assert_eq!(s.points.as_ref().unwrap().program_name, "PICKPLACE01");
+        assert!(s.points.as_ref().unwrap().export_diff_lines().is_empty());
+        let model = s.model.as_ref().unwrap();
+        let prepared = rgx_kin::fk::PreparedModel::new(&model.model);
+        for row in &rows {
+            assert!(row.joints.iter().all(|v| v.is_finite()));
+            assert_eq!(row.tcp_wpr, TOOL_DOWN_WPR);
+            // 真实 FK/IK：关节角回代 FK 必须落在目标 TCP 上。
+            let fk_pose = rgx_kin::fk::forward(&model.model, &row.joints)
+                .expect("FK")
+                .tcp_pose();
+            let dist = ((fk_pose.x - row.tcp[0]).powi(2)
+                + (fk_pose.y - row.tcp[1]).powi(2)
+                + (fk_pose.z - row.tcp[2]).powi(2))
+            .sqrt();
+            assert!(dist < 0.5, "{} 的 IK 解 FK 残差 {dist}mm 过大", row.name);
+            // 真实碰撞：走 evaluate_live_ik_with_prepared + rgx-geom 障碍物。
+            let target = Pose::new(
+                row.tcp[0],
+                row.tcp[1],
+                row.tcp[2],
+                row.tcp_wpr[0],
+                row.tcp_wpr[1],
+                row.tcp_wpr[2],
+            );
+            let report = crate::studio::evaluate_live_ik_with_prepared(
+                &model.model,
+                &prepared,
+                &s.obstacles,
+                &target,
+                row.joints,
+                &crate::studio::LiveIkOptions::default(),
+            )
+            .expect("live ik");
+            assert!(
+                report.collision.is_clear(),
+                "{} 演示点应避开障碍，实得 {:?}",
+                row.name,
+                report.collision
+            );
+            assert!(report.fk_pos_err_mm.unwrap_or(f64::INFINITY) < 0.5);
+        }
+        // 障碍确实可碰撞（不是空壳）：箱体/托盘中心命中 TCP 标记球。
+        assert!(
+            s.obstacles
+                .iter()
+                .any(|o| o.tcp_hits([-380.0, 0.0, 150.0]).unwrap_or(false))
+        );
+        assert!(
+            s.obstacles
+                .iter()
+                .any(|o| o.tcp_hits([-240.0, 0.0, 140.0]).unwrap_or(false))
+        );
+        // 1 次 undo 完整回滚（含点位表与障碍列表）。
+        assert!(s.undo_ops());
+        assert_same_visible_state(
+            &s,
+            &before_points,
+            &before_labels,
+            &before_joints,
+            s.follow_traj,
+            0,
+            1,
+            &before_diff,
+        );
+    }
+
+    #[test]
+    fn load_pick_place_demo_requires_model_and_keeps_state_on_failure() {
+        let mut s = Studio::new();
+        let before_points = s.point_snapshot();
+        let before_labels = labels(&s);
+        let before_joints = s.joints.clone();
+        let before_diff = s.export_diff_lines();
+        assert!(s.apply_ops(&[StudioOp::LoadPickPlaceDemo]).is_err());
+        assert_same_visible_state(
+            &s,
+            &before_points,
+            &before_labels,
+            &before_joints,
+            s.follow_traj,
+            0,
+            0,
+            &before_diff,
+        );
+        assert!(!s.undo_ops());
     }
 }

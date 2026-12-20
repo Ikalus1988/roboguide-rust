@@ -18,6 +18,7 @@
 //! | 12 渲染出图 | 软光栅 480×360：非背景像素 > 3000；首帧 vs 差异最大帧**图像不同**；写出 PPM |
 //! | 13 快 IK 实时反馈 | 可达 TCP 编辑绿 PASS + FK 残差 <0.1mm；球壳外 (5000,0,0) 红 FAIL；障碍碰撞红 FAIL；缺障碍模型黄 INCOMPLETE（`!is_pass()`）；TCP 编辑 → Undo 逐字段复原；Release 中位 ≤2.5ms / 球壳外 ≤1ms |
 //! | 14 StudioOp 事务补丁 | 单事务建双障碍（盒 + 圆柱）+ 生成闭合矩形点位；`evaluate_live_ik_with_prepared` 检出任一障碍碰撞；1 次 `undo_ops` 完整回滚；非法 NaN/超大尺寸/不可达中途失败被原子拒绝且状态零污染 |
+//! | 15 合成工程快照 | `LoadPickPlaceDemo` 建 2 障碍 + 6 点位 → `export_project_json` 写 `*.rgxproj.json`（无厂商 def/网格内容）→ 新 `Studio` `load_project_json` 重载障碍/点位行/程序名/模型完全一致且导出 diff 为空；坏 JSON / `schema_version=2` / 未知字段被原子拒绝，失败前后 `obstacles`/`edit_table`/`op_undo_depth` 逐字段一致 |
 //!
 //! 第 9 条是「窗口未在真显示器验证」的替代证据：把「能看见」降级成像素数与差异像素数
 //! 两个数字（口径边界见 [`super::raster`] 模块头）。
@@ -111,14 +112,14 @@ pub fn run(
                 None => (String::new(), 0, 0),
             };
             r.check(
-                "1/14 载入模型",
+                "1/15 载入模型",
                 joints == 6 && links > 0,
                 format!("name={name:?} links={links} joints={joints}"),
                 format!("机型不可用：links={links} joints={joints}"),
             );
         }
         Err(e) => {
-            r.fail("1/14 载入模型", e);
+            r.fail("1/15 载入模型", e);
             println!();
             println!("模型都载不进来，后面无从谈起。先确认 def 路径。");
             return 1;
@@ -135,7 +136,7 @@ pub fn run(
         (m.links.len(), tris, empty)
     };
     r.check(
-        "2/14 占位连杆几何",
+        "2/15 占位连杆几何",
         tris > 100 && empty.is_empty(),
         format!("{link_count} 节 / {tris} 个三角面（程序生成，非厂商 CAD）"),
         format!("三角形 {tris} / 无面节 {empty:?}"),
@@ -152,7 +153,7 @@ pub fn run(
         Ok((z, p)) => {
             let d = dist(z.tcp, p.tcp);
             r.check(
-                "3/14 真实 FK",
+                "3/15 真实 FK",
                 z.tcp.iter().chain(p.tcp.iter()).all(|v| v.is_finite()) && d > 50.0,
                 format!(
                     "零位 TCP=({:.3}, {:.3}, {:.3})；关节 {posed:?} 时 TCP=({:.3}, {:.3}, {:.3})；位移 {d:.2}mm",
@@ -162,12 +163,12 @@ pub fn run(
             );
             if !z.unmodeled.is_empty() {
                 r.note(
-                    "3/14 真实 FK",
+                    "3/15 真实 FK",
                     format!("FK 自己点名的未建模项：{:?}", z.unmodeled),
                 );
             }
         }
-        Err(e) => r.fail("3/14 真实 FK", e),
+        Err(e) => r.fail("3/15 真实 FK", e),
     }
 
     // ④ `.ls` 导入 → FK 轨迹回放（零外部子进程依赖：共享 rgx-fmt 解析器 + FK/IK）
@@ -247,19 +248,19 @@ pub fn run(
                 }
             }
             r.check(
-                "4/14 载入 .ls → FK 轨迹回放",
+                "4/15 载入 .ls → FK 轨迹回放",
                 ok,
                 format!("{how} ⇒ {moves} 段 / {pts} 采样 / {dur:.2}s{extra}"),
                 format!("采样不足或端点不符：{pts} 点 / {dur:.2}s（{how}）{bad}"),
             );
         }
-        Err(e) => r.fail("4/14 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
+        Err(e) => r.fail("4/15 载入 .ls → FK 轨迹回放", format!("{how} ⇒ {e}")),
     }
 
     // ⑤ 逐帧连杆世界变换（这条就是 Lead 点名要证的链）
     let frames: Vec<super::scene::Frame> = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("5/14 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
+            r.fail("5/15 逐帧连杆世界变换", "没有轨迹（第 4 步失败）");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let n = 20usize;
@@ -278,7 +279,7 @@ pub fn run(
             ) {
                 Ok(f) => out.push(f),
                 Err(e) => {
-                    r.fail("5/14 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
+                    r.fail("5/15 逐帧连杆世界变换", format!("t={t:.3}s：{e}"));
                     out.clear();
                     break;
                 }
@@ -317,7 +318,7 @@ pub fn run(
         .unwrap_or(0);
     let wire = frames.first().map(|f| f.wire.len()).unwrap_or(0);
     r.check(
-        "5/14 逐帧连杆世界变换",
+        "5/15 逐帧连杆世界变换",
         frames.len() == 20 && moved >= 3 && wire > 0,
         format!(
             "{} 帧全部摆出；首帧 vs 差异最大帧（第 {best_idx} 帧，关节偏差 {:.3}°）：{moved}/{} 节世界原点位移 > 1mm；线框 {wire} 条边",
@@ -334,7 +335,7 @@ pub fn run(
     // ⑥ TCP 轨迹点（幽灵线）+ 同源校验
     let (trail, dev) = {
         let Some(traj) = studio.traj.as_ref() else {
-            r.fail("6/14 TCP 轨迹点", "没有轨迹");
+            r.fail("6/15 TCP 轨迹点", "没有轨迹");
             return if r.fail == 0 { 0 } else { 1 };
         };
         let with_tcp = traj.points.iter().filter(|p| p.tcp.is_some()).count();
@@ -358,7 +359,7 @@ pub fn run(
     let (with_tcp, trail, total, dur) = trail;
     let same_source = dev < 0.01;
     r.check(
-        "6/14 TCP 轨迹点",
+        "6/15 TCP 轨迹点",
         with_tcp > 10 && trail.len() == with_tcp && same_source,
         format!(
             "幽灵线 {} 点（= 有 tcp 的采样数 {with_tcp}/{total}）；与本地 FK 最大偏差 {dev:.6}mm",
@@ -394,7 +395,7 @@ pub fn run(
     studio.step(1.0 / 60.0);
     let wrapped = studio.playback.t_s < t_after_play.max(dur);
     r.check(
-        "7/14 时间轴",
+        "7/15 时间轴",
         jmove > 1.0 && wrapped,
         format!(
             "播 1.0s 后最大关节变化 {jmove:.3}°（t={t_after_play:.3}s）；从 {:.3}s 越过末尾后回到 {:.3}s（循环生效）",
@@ -422,7 +423,7 @@ pub fn run(
             let _ = std::fs::remove_file(&out);
             let traj_moves = studio.traj.as_ref().map(|t| t.move_count).unwrap_or(0);
             r.check(
-                "8/14 点位表 + 导出",
+                "8/15 点位表 + 导出",
                 rows == traj_moves + 1 && moves_in_json == traj_moves && exported,
                 format!(
                     "{} 个点位（= 起始点 + {traj_moves} 段）；导出 moves.json {moves_in_json} 段；可回读 = {exported}",
@@ -435,7 +436,7 @@ pub fn run(
             Some(p.summary())
         }
         None => {
-            r.fail("8/14 点位表 + 导出", "点位表没建出来");
+            r.fail("8/15 点位表 + 导出", "点位表没建出来");
             None
         }
     };
@@ -445,7 +446,7 @@ pub fn run(
         } else {
             "找不到 rgx：moves.json 导出可用，`.ls` 导出要 `rgx emit`（界面会如实报错）"
         };
-        r.note("8/14 点位表 + 导出", msg);
+        r.note("8/15 点位表 + 导出", msg);
     }
 
     // ⑨ 点位编辑 Undo/Redo + 导出前 .ls diff（逻辑全在无头 Studio/PointTable）
@@ -492,7 +493,7 @@ pub fn run(
         } else {
             bad = "没有点位表（第 4/8 步失败）".to_string();
         }
-        r.check("9/14 编辑 Undo/Redo + .ls diff", ok, msg, bad);
+        r.check("9/15 编辑 Undo/Redo + .ls diff", ok, msg, bad);
     }
 
     // ⑩ 程序名规范：非法自动拦并建议 RGXDEMO01（实时检查与导出拦截同判据）
@@ -526,7 +527,7 @@ pub fn run(
         }
         ok = ok && blocked_ok && suggestion_ok;
         r.check(
-            "10/14 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
+            "10/15 程序名规范（实时提示 + 导出拦截 + 建议 RGXDEMO01）",
             ok,
             format!(
                 "非法名三例全拦（{}）；导出拦截={blocked_ok}；建议名 RGXDEMO01 可一键采用={suggestion_ok}",
@@ -585,7 +586,7 @@ pub fn run(
             && super::HealthVerdict::Pass.is_pass();
         ok = ok && incomplete_ok;
         r.check(
-            "11/14 三套零依赖教学场景（红/黄/绿三态）",
+            "11/15 三套零依赖教学场景（红/黄/绿三态）",
             ok,
             format!(
                 "{}；INCOMPLETE 黄灯 != PASS（文案含不等于 PASS）={incomplete_ok}",
@@ -629,7 +630,7 @@ pub fn run(
                 let diff = i0.diff_count(&i1);
                 let written = std::fs::write(&shot_ppm, i1.to_ppm()).is_ok();
                 r.check(
-                    "12/14 渲染出图（软光栅 480×360）",
+                    "12/15 渲染出图（软光栅 480×360）",
                     n > 3000 && diff > 0 && written,
                     format!(
                         "首帧非背景像素 {n}（{:.1}%）；首帧 vs 第 {best_idx} 帧差异 {diff} 个像素；PPM → {}",
@@ -640,13 +641,13 @@ pub fn run(
                 );
             }
             (a, b) => r.fail(
-                "12/14 渲染出图（软光栅 480×360）",
+                "12/15 渲染出图（软光栅 480×360）",
                 format!("渲染失败：{:?}", a.err().or(b.err())),
             ),
         }
     } else {
         r.fail(
-            "12/14 渲染出图（软光栅 480×360）",
+            "12/15 渲染出图（软光栅 480×360）",
             "没有可用帧（第 5 步失败）",
         );
     }
@@ -949,7 +950,7 @@ pub fn run(
             && med_reach.is_finite()
             && med_shell.is_finite();
         r.check(
-            "13/14 快 IK 实时反馈（红/黄/绿 + Undo）",
+            "13/15 快 IK 实时反馈（红/黄/绿 + Undo）",
             ok,
             format!(
                 "{}；可达中位 {:.3}ms；球壳外中位 {:.3}ms{}",
@@ -1182,7 +1183,212 @@ pub fn run(
             Err(e) => bad = format!("教学场景载入失败：{e}"),
         }
         r.check(
-            "14/14 StudioOp 事务补丁（双障碍 + 矩形点位 + 碰撞 + 单次 undo + 非法拒绝零污染）",
+            "14/15 StudioOp 事务补丁（双障碍 + 矩形点位 + 碰撞 + 单次 undo + 非法拒绝零污染）",
+            ok,
+            msg,
+            bad,
+        );
+    }
+
+    // ⑮ 合成工程单文件快照（*.rgxproj.json）：保存 → 新 Studio 重载一致 + 负控拒绝零污染
+    {
+        use super::ops::StudioOp;
+        use super::project::StudioProjectV1;
+
+        let mut ok = false;
+        let mut msg = String::new();
+        let mut bad = String::new();
+        let mut ts = Studio::new();
+        match ts.load_template(super::TeachingTemplateId::SafeHandling) {
+            Ok(_) => match ts.apply_ops(&[StudioOp::LoadPickPlaceDemo]) {
+                Ok(1) => {
+                    let orig_model = ts
+                        .model
+                        .as_ref()
+                        .map(|m| m.model.name.clone())
+                        .unwrap_or_default();
+                    let orig_obstacles: Vec<String> =
+                        ts.obstacles.iter().map(|o| o.label().to_string()).collect();
+                    let orig_rows = ts
+                        .points
+                        .as_ref()
+                        .map(|p| p.rows.clone())
+                        .unwrap_or_default();
+                    let orig_program = ts
+                        .points
+                        .as_ref()
+                        .map(|p| p.program_name.clone())
+                        .unwrap_or_default();
+                    let orig_depth = ts.op_undo_depth();
+                    let path = std::env::temp_dir().join("rgx-studio-selftest.rgxproj.json");
+                    let exported = ts.export_project_json(&path).is_ok();
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let _ = std::fs::remove_file(&path);
+                    // 数据政策：存档不得内嵌厂商 def/网格内容（只有合成标识与参数）。
+                    let no_vendor = !text.contains("RobotCad")
+                        && !text.contains("UnitLink")
+                        && !text.contains(".def");
+                    let original_project = StudioProjectV1::from_studio(&ts).ok();
+
+                    let mut loaded = Studio::new();
+                    let load_res = loaded.load_project_json_text(&text);
+                    match (load_res, original_project) {
+                        (Ok(()), Some(orig_project)) => {
+                            let loaded_obstacles: Vec<String> = loaded
+                                .obstacles
+                                .iter()
+                                .map(|o| o.label().to_string())
+                                .collect();
+                            let loaded_rows = loaded
+                                .points
+                                .as_ref()
+                                .map(|p| p.rows.clone())
+                                .unwrap_or_default();
+                            let loaded_program = loaded
+                                .points
+                                .as_ref()
+                                .map(|p| p.program_name.clone())
+                                .unwrap_or_default();
+                            let loaded_model = loaded
+                                .model
+                                .as_ref()
+                                .map(|m| m.model.name.clone())
+                                .unwrap_or_default();
+                            let loaded_project = StudioProjectV1::from_studio(&loaded).ok();
+                            let rows_ok = loaded_rows.len() == orig_rows.len()
+                                && loaded_rows.iter().zip(orig_rows.iter()).all(|(a, b)| {
+                                    a.name == b.name
+                                        && a.move_index == b.move_index
+                                        && (a.t_s - b.t_s).abs() <= 1e-9
+                                        && a.joints
+                                            .iter()
+                                            .zip(b.joints.iter())
+                                            .all(|(x, y)| (x - y).abs() <= 1e-9)
+                                        && a.tcp
+                                            .iter()
+                                            .zip(b.tcp.iter())
+                                            .all(|(x, y)| (x - y).abs() <= 1e-9)
+                                        && a.tcp_wpr
+                                            .iter()
+                                            .zip(b.tcp_wpr.iter())
+                                            .all(|(x, y)| (x - y).abs() <= 1e-9)
+                                });
+                            let roundtrip_ok = exported
+                                && no_vendor
+                                && loaded_model == orig_model
+                                && loaded_obstacles == orig_obstacles
+                                && rows_ok
+                                && loaded_program == orig_program
+                                && loaded.obstacles.len() == 2
+                                && loaded_rows.len() == 6
+                                && orig_depth == 1
+                                && loaded_project
+                                    .as_ref()
+                                    .is_some_and(|p| p.is_approx_equal(&orig_project))
+                                && loaded
+                                    .points
+                                    .as_ref()
+                                    .is_some_and(|p| p.export_diff_lines().is_empty());
+                            let reexport_ok = loaded
+                                .export_project_json_text()
+                                .ok()
+                                .and_then(|t| StudioProjectV1::from_json(&t).ok())
+                                .is_some_and(|p| {
+                                    p.is_approx_equal(&orig_project)
+                                        && !loaded
+                                            .export_project_json_text()
+                                            .map(|t| t.contains("RobotCad"))
+                                            .unwrap_or(true)
+                                });
+
+                            // 负控：先压 1 条事务使 undo_depth=1，再喂坏输入；失败前后逐字段一致。
+                            let seeded = loaded
+                                .apply_ops(&[StudioOp::AddBoxObstacle {
+                                    center: [1200.0, 0.0, 300.0],
+                                    half_mm: 20.0,
+                                }])
+                                .is_ok();
+                            let stable_obstacles: Vec<String> = loaded
+                                .obstacles
+                                .iter()
+                                .map(|o| o.label().to_string())
+                                .collect();
+                            let stable_edit_table = loaded
+                                .points
+                                .as_ref()
+                                .map(|p| (p.rows.clone(), p.program_name.clone()));
+                            let stable_undo = loaded.op_undo_depth();
+                            let stable_redo = loaded.op_redo_depth();
+                            let stable_joints = loaded.joints.clone();
+                            let stable_diff = loaded.export_diff_lines();
+
+                            let bad_json = "{ \"schema_version\": 1,".to_string();
+                            let future_text =
+                                text.replacen("\"schema_version\": 1", "\"schema_version\": 2", 1);
+                            let unknown_text = text.replacen("{", "{ \"unknown_field\": 1,", 1);
+                            let reject_bad = loaded.load_project_json_text(&bad_json).is_err();
+                            let reject_future = future_text != text
+                                && loaded.load_project_json_text(&future_text).is_err();
+                            let reject_unknown = unknown_text != text
+                                && loaded.load_project_json_text(&unknown_text).is_err();
+                            let after_obstacles: Vec<String> = loaded
+                                .obstacles
+                                .iter()
+                                .map(|o| o.label().to_string())
+                                .collect();
+                            let after_edit_table = loaded
+                                .points
+                                .as_ref()
+                                .map(|p| (p.rows.clone(), p.program_name.clone()));
+                            let zero_pollution = seeded
+                                && reject_bad
+                                && reject_future
+                                && reject_unknown
+                                && after_obstacles == stable_obstacles
+                                && after_edit_table == stable_edit_table
+                                && loaded.op_undo_depth() == stable_undo
+                                && loaded.op_redo_depth() == stable_redo
+                                && loaded.joints == stable_joints
+                                && loaded.export_diff_lines() == stable_diff;
+
+                            ok = roundtrip_ok && reexport_ok && zero_pollution;
+                            msg = format!(
+                                "存档 {} 障碍 + {} 点位；新 Studio 重载一致={}（模型={} 障碍={} 点位={} 程序={} 干净基线={}）；再导出可解析一致={}；负控坏JSON/未来版本/未知字段拒绝={} 零污染={}（障碍{}条/点位表{}行/undo={}）",
+                                orig_obstacles.len(),
+                                orig_rows.len(),
+                                roundtrip_ok,
+                                loaded_model == orig_model,
+                                loaded_obstacles == orig_obstacles,
+                                rows_ok,
+                                loaded_program == orig_program,
+                                loaded
+                                    .points
+                                    .as_ref()
+                                    .is_some_and(|p| p.export_diff_lines().is_empty()),
+                                reexport_ok,
+                                reject_bad && reject_future && reject_unknown,
+                                zero_pollution,
+                                after_obstacles.len(),
+                                after_edit_table.as_ref().map(|(r, _)| r.len()).unwrap_or(0),
+                                stable_undo
+                            );
+                            if !ok {
+                                bad = format!(
+                                    "exported={exported} no_vendor={no_vendor} roundtrip={roundtrip_ok} reexport={reexport_ok} seeded={seeded} reject_bad={reject_bad} reject_future={reject_future} reject_unknown={reject_unknown} zero={zero_pollution}"
+                                );
+                            }
+                        }
+                        (Err(e), _) => bad = format!("重载失败：{e}"),
+                        (_, None) => bad = "源 Studio 无法构造工程快照".to_string(),
+                    }
+                }
+                Ok(n) => bad = format!("LoadPickPlaceDemo 应返回应用 1 条，实得 {n}"),
+                Err(e) => bad = format!("LoadPickPlaceDemo 失败：{e}"),
+            },
+            Err(e) => bad = format!("教学场景载入失败：{e}"),
+        }
+        r.check(
+            "15/15 合成工程快照（*.rgxproj.json 保存/重载 + 负控拒绝零污染）",
             ok,
             msg,
             bad,
