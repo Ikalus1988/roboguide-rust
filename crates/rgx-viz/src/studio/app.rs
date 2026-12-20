@@ -272,20 +272,27 @@ impl Studio {
 
     /// 一键体检：把当前点位表（含未导出的改动）写成临时 moves.json，调 `rgx check --json`。
     ///
-    /// 口径与 CLI 完全同源（本函数不自己判可达/碰撞，只读 CLI 输出）。
+    /// 口径与 CLI 完全同源（本函数不自己判可达/碰撞，只读 CLI 输出）。临时 moves
+    /// 每次调用唯一（`create_new` 独占创建），成功/失败/提前返回都会清理该次文件。
     pub fn health_check(&mut self) -> Result<(), String> {
+        self.health_check_in(&std::env::temp_dir())
+    }
+
+    /// 同 [`Studio::health_check`]，但把临时 moves 文件落在 `temp_dir`。
+    ///
+    /// 生产入口传系统临时目录；测试传隔离目录，便于断言清理与并发不串台。
+    fn health_check_in(&mut self, temp_dir: &Path) -> Result<(), String> {
         let def = self
             .model
             .as_ref()
             .and_then(|m| m.def_path.clone())
             .ok_or_else(|| "先载入 .def 模型（体检需要 FK/IK）".to_string())?;
-        let program = if let Some(points) = &self.points {
-            let tmp = std::env::temp_dir().join("rgx-studio-health.moves.json");
-            std::fs::write(&tmp, points.to_moves_json_text(1.0))
-                .map_err(|e| format!("写 {} 失败：{e}", tmp.display()))?;
-            tmp
+        let (program, _temp_guard) = if let Some(points) = &self.points {
+            let text = points.to_moves_json_text(1.0);
+            let tmp = write_health_temp_moves_in(temp_dir, &text)?;
+            (tmp.path().to_path_buf(), Some(tmp))
         } else if let Some(p) = &self.program_path {
-            p.clone()
+            (p.clone(), None)
         } else {
             return Err("没有可体检的程序：先载入程序（.ls / moves.json）或内置演示".to_string());
         };
@@ -907,6 +914,77 @@ impl Studio {
     }
 }
 
+/// 体检临时 moves 文件守卫：drop 时尽力删除本次文件。
+///
+/// 清理失败不掩盖体检主结果（不返回错误、不替换结果）。
+struct TempHealthMoves {
+    path: PathBuf,
+}
+
+impl TempHealthMoves {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempHealthMoves {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn next_health_temp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 本次调用专属的体检临时 moves 路径（pid + 纳秒 + 进程内原子序号）。
+fn health_temp_moves_path_in(dir: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = next_health_temp_seq();
+    dir.join(format!("rgx-studio-health-{pid}-{nanos}-{seq}.moves.json"))
+}
+
+/// 在 `dir` 独占创建本次体检临时 moves 文件并写入 `text`。
+///
+/// 同名已存在（理论上不会）则换名重试；返回的 [`TempHealthMoves`] 在离开作用域时
+/// 清理该文件（含写盘失败/体检失败/提前返回）。
+fn write_health_temp_moves_in(dir: &Path, text: &str) -> Result<TempHealthMoves, String> {
+    for _ in 0..16 {
+        let path = health_temp_moves_path_in(dir);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let guard = TempHealthMoves { path: path.clone() };
+                let write_result = file.write_all(text.as_bytes());
+                drop(file);
+                if let Err(e) = write_result {
+                    return Err(format!("写 {} 失败：{e}", path.display()));
+                }
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "创建临时体检 moves 文件 {} 失败：{e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "无法在 {} 创建唯一临时体检 moves 文件",
+        dir.display()
+    ))
+}
+
 /// 把已序列化的工程 JSON 原子写入目标：同目录唯一临时文件 → `write_all`/
 /// `sync_all` → `rename`。`rename` 可注入（测试用）以验证替换失败时旧目标原样
 /// 保留且临时文件被清理。
@@ -1017,6 +1095,7 @@ fn derive_program_name(source: &str) -> String {
 mod tests {
     use super::*;
     use crate::studio::TemplateVerdict;
+    use crate::studio::health::HealthVerdict;
 
     fn fixtures() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
@@ -1862,5 +1941,398 @@ mod tests {
         );
         assert_eq!(untouched.export_project_json_text().unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir_170(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rgx-issue170-app-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn dir_entries_170(dir: &Path) -> Vec<String> {
+        let mut entries: Vec<String> = std::fs::read_dir(dir)
+            .expect("read temp dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    struct FakeHealthRgx {
+        script: PathBuf,
+        content_capture: PathBuf,
+        path_capture: PathBuf,
+    }
+
+    /// 写一个可控假 rgx：把 `check <program>` 的 program 内容/路径落盘，再输出 PASS JSON。
+    fn fake_health_rgx(dir: &Path, delay: bool) -> FakeHealthRgx {
+        let content_capture = dir.join("captured-content.txt");
+        let path_capture = dir.join("captured-path.txt");
+        #[cfg(windows)]
+        {
+            let script = dir.join("fake-rgx.cmd");
+            let mut body = String::from("@echo off\r\nsetlocal\r\nset \"RGX_PROGRAM=%~2\"\r\n");
+            if delay {
+                body.push_str("ping -n 2 127.0.0.1 >nul\r\n");
+            }
+            body.push_str(&format!(
+                "type \"%RGX_PROGRAM%\" > \"{}\"\r\n",
+                content_capture.display()
+            ));
+            body.push_str(&format!("echo %~2 > \"{}\"\r\n", path_capture.display()));
+            body.push_str("echo {\"verdict\":\"PASS\",\"model\":\"M\",\"program\":\"P\"}\r\n");
+            std::fs::write(&script, body).expect("write fake rgx cmd");
+            FakeHealthRgx {
+                script,
+                content_capture,
+                path_capture,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fake-rgx");
+            let shq = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+            let mut body = String::from("#!/bin/sh\n");
+            if delay {
+                body.push_str("sleep 0.2\n");
+            }
+            body.push_str(&format!("cat \"$2\" > {}\n", shq(&content_capture)));
+            body.push_str(&format!("printf '%s\\n' \"$2\" > {}\n", shq(&path_capture)));
+            body.push_str(
+                "printf '%s\\n' '{\"verdict\":\"PASS\",\"model\":\"M\",\"program\":\"P\"}'\n",
+            );
+            std::fs::write(&script, body).expect("write fake rgx script");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake rgx script");
+            FakeHealthRgx {
+                script,
+                content_capture,
+                path_capture,
+            }
+        }
+    }
+
+    #[test]
+    fn health_temp_moves_paths_are_unique_per_call_and_across_threads() {
+        let base = std::env::temp_dir();
+        let a = health_temp_moves_path_in(&base);
+        let b = health_temp_moves_path_in(&base);
+        assert_ne!(a, b, "连续两次必须给出不同路径");
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let base = base.clone();
+                std::thread::spawn(move || health_temp_moves_path_in(&base))
+            })
+            .collect();
+        let mut all = vec![a, b];
+        for h in handles {
+            all.push(h.join().expect("线程必须正常结束"));
+        }
+        let mut uniq = all.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), all.len(), "并发调用不得共享同一路径：{all:?}");
+        for p in &all {
+            assert_eq!(
+                p.parent(),
+                Some(std::env::temp_dir().as_path()),
+                "体检临时文件必须落在系统临时目录：{}",
+                p.display()
+            );
+            let name = p.file_name().expect("文件名").to_string_lossy().to_string();
+            assert!(name.starts_with("rgx-studio-health"), "{name}");
+            assert!(name.ends_with(".moves.json"), "{name}");
+        }
+    }
+
+    #[test]
+    fn health_temp_moves_file_is_created_exclusively_and_written() {
+        let dir = temp_dir_170("reserve");
+        let a = write_health_temp_moves_in(&dir, "AAA").expect("first temp movs");
+        let b = write_health_temp_moves_in(&dir, "BBB").expect("second temp movs");
+        assert_ne!(a.path(), b.path(), "两次写入必须使用不同临时文件");
+        assert_eq!(std::fs::read_to_string(a.path()).unwrap(), "AAA");
+        assert_eq!(std::fs::read_to_string(b.path()).unwrap(), "BBB");
+        drop(a);
+        drop(b);
+        assert!(dir_entries_170(&dir).is_empty(), "守卫 drop 后必须清理");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_check_missing_rgx_returns_err_and_cleans_temp_moves() {
+        let dir = temp_dir_170("missing-rgx");
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        s.points.as_mut().unwrap().program_name = "HEALTHFAIL01".to_string();
+        s.rgx_bin = Some(PathBuf::from("/nonexistent/rgx-definitely-absent"));
+        assert!(s.health.is_none());
+
+        let err = s.health_check_in(&dir).expect_err("不存在 rgx 必须失败");
+        assert!(err.contains("调不起 rgx"), "{err}");
+        assert!(
+            dir_entries_170(&dir).is_empty(),
+            "失败路径必须清理本次临时 moves：{:?}",
+            dir_entries_170(&dir)
+        );
+        let rep = s.health.as_ref().expect("失败也要写 error HealthReport");
+        assert_eq!(rep.verdict, HealthVerdict::Error);
+        assert_eq!(rep.error.as_deref(), Some(err.as_str()));
+        assert!(
+            !s.log.iter().any(|n| n.contains("体检：")),
+            "失败不得写成功日志: {:?}",
+            s.log
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_check_success_writes_own_moves_and_cleans_temp() {
+        let moves_dir = temp_dir_170("success-moves");
+        let fake_dir = temp_dir_170("success-rgx");
+        let user_dir = temp_dir_170("success-user");
+        let user_file = user_dir.join("sentinel.moves.json");
+        let user_bytes = b"USER SENTINEL MUST NOT BE TOUCHED\n";
+        std::fs::write(&user_file, user_bytes).unwrap();
+        let fake = fake_health_rgx(&fake_dir, false);
+
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        s.points.as_mut().unwrap().program_name = "HEALTHOK01".to_string();
+        s.program_path = Some(user_file.clone());
+        let expected = s.points.as_ref().unwrap().to_moves_json_text(1.0);
+        s.rgx_bin = Some(fake.script.clone());
+
+        s.health_check_in(&moves_dir).expect("假 rgx PASS 应成功");
+        let rep = s.health.as_ref().expect("健康报告写入");
+        assert_eq!(rep.verdict, HealthVerdict::Pass);
+        assert!(rep.error.is_none());
+        assert!(
+            s.last_note().contains("体检：绿 · PASS"),
+            "{}",
+            s.last_note()
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&fake.content_capture).expect("capture content"),
+            expected,
+            "假 rgx 读到的 moves 必须是本次点位表文本"
+        );
+        let used = std::fs::read_to_string(&fake.path_capture).expect("capture path");
+        let used = Path::new(used.trim());
+        assert_eq!(
+            used.parent(),
+            Some(moves_dir.as_path()),
+            "临时 moves 必须落在本次传入临时目录：{}",
+            used.display()
+        );
+        let name = used
+            .file_name()
+            .expect("文件名")
+            .to_string_lossy()
+            .to_string();
+        assert!(name.starts_with("rgx-studio-health"), "{name}");
+        assert!(name.ends_with(".moves.json"), "{name}");
+        assert!(
+            !used.exists(),
+            "成功路径也必须清理临时 moves：{}",
+            used.display()
+        );
+        assert!(
+            dir_entries_170(&moves_dir).is_empty(),
+            "成功路径临时目录不得残留：{:?}",
+            dir_entries_170(&moves_dir)
+        );
+        assert_eq!(
+            std::fs::read(&user_file).unwrap(),
+            user_bytes,
+            "点位表非空时不得读取/改写/删除 program_path 用户文件"
+        );
+        let _ = std::fs::remove_dir_all(&user_dir);
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        let _ = std::fs::remove_dir_all(&moves_dir);
+    }
+
+    #[test]
+    fn health_check_without_program_returns_before_creating_temp() {
+        let dir = temp_dir_170("early-return");
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        assert!(s.points.is_none());
+        assert!(s.program_path.is_none());
+        let log_before = s.log.clone();
+
+        let err = s.health_check_in(&dir).expect_err("没有程序必须提前失败");
+        assert!(err.contains("没有可体检的程序"), "{err}");
+        assert!(
+            dir_entries_170(&dir).is_empty(),
+            "提前返回不得创建临时 moves：{:?}",
+            dir_entries_170(&dir)
+        );
+        assert!(s.health.is_none(), "提前返回不改 health 语义");
+        assert_eq!(s.log, log_before, "提前返回不得写日志");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ConcurrentHealthOutcome {
+        tag: &'static str,
+        result: Result<(), String>,
+        expected: String,
+        content: std::io::Result<String>,
+        used_path: std::io::Result<String>,
+        fake_dir: PathBuf,
+    }
+
+    #[test]
+    fn two_studios_health_check_concurrently_use_their_own_moves() {
+        let moves_dir = temp_dir_170("concurrent-moves");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for tag in ["A", "B"] {
+            let moves_dir = moves_dir.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let fake_dir = temp_dir_170(&format!("concurrent-rgx-{tag}"));
+                let fake = fake_health_rgx(&fake_dir, true);
+                let mut s = Studio::new();
+                s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+                s.load_demo().unwrap();
+                let points = s.points.as_mut().unwrap();
+                points.program_name =
+                    if tag == "A" { "HEALTHA01" } else { "HEALTHB02" }.to_string();
+                let expected = points.to_moves_json_text(1.0);
+                s.rgx_bin = Some(fake.script.clone());
+                barrier.wait();
+                let result = s.health_check_in(&moves_dir);
+                let content = std::fs::read_to_string(&fake.content_capture);
+                let used_path = std::fs::read_to_string(&fake.path_capture);
+                ConcurrentHealthOutcome {
+                    tag,
+                    result,
+                    expected,
+                    content,
+                    used_path,
+                    fake_dir,
+                }
+            }));
+        }
+
+        let mut expected_texts = Vec::new();
+        let mut used_temp_paths = Vec::new();
+        for h in handles {
+            let out = h.join().expect("线程必须正常结束");
+            out.result
+                .unwrap_or_else(|e| panic!("Studio {} 体检失败：{e}", out.tag));
+            assert_eq!(
+                out.content.expect("capture content"),
+                out.expected,
+                "Studio {} 必须读到自己点位表的 moves",
+                out.tag
+            );
+            let used = out.used_path.expect("capture path");
+            let used = used.trim().to_string();
+            let name = Path::new(&used)
+                .file_name()
+                .expect("文件名")
+                .to_string_lossy()
+                .to_string();
+            assert!(name.starts_with("rgx-studio-health"), "{name}");
+            used_temp_paths.push(used);
+            expected_texts.push(out.expected);
+            let _ = std::fs::remove_dir_all(&out.fake_dir);
+        }
+        assert_eq!(expected_texts.len(), 2, "两个 Studio 必须各自产出 moves");
+        assert_ne!(
+            expected_texts[0], expected_texts[1],
+            "两个点位表内容必须可区分"
+        );
+        assert_ne!(
+            used_temp_paths[0], used_temp_paths[1],
+            "并发调用不得共用临时 moves 路径：{used_temp_paths:?}"
+        );
+        assert!(
+            dir_entries_170(&moves_dir).is_empty(),
+            "并发体检后两个临时文件都必须清理：{:?}",
+            dir_entries_170(&moves_dir)
+        );
+        let _ = std::fs::remove_dir_all(&moves_dir);
+    }
+
+    #[test]
+    fn health_check_without_points_uses_program_path_and_preserves_user_file() {
+        let moves_dir = temp_dir_170("program-path-moves");
+        let fake_dir = temp_dir_170("program-path-rgx");
+        let user_dir = temp_dir_170("program-path-user");
+        let user_file = user_dir.join("user-program.moves.json");
+        let user_bytes = b"{\"program\":\"USER01\",\"moves\":[]}\n";
+        std::fs::write(&user_file, user_bytes).unwrap();
+        let fake = fake_health_rgx(&fake_dir, false);
+
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        assert!(s.points.is_none());
+        s.program_path = Some(user_file.clone());
+        s.rgx_bin = Some(fake.script.clone());
+
+        s.health_check_in(&moves_dir)
+            .expect("program_path 分支应直接体检用户文件");
+        assert_eq!(
+            std::fs::read(&user_file).unwrap(),
+            user_bytes,
+            "用户 program_path 文件必须原样保留"
+        );
+        assert!(
+            dir_entries_170(&moves_dir).is_empty(),
+            "program_path 分支不得创建临时 moves：{:?}",
+            dir_entries_170(&moves_dir)
+        );
+        let used = std::fs::read_to_string(&fake.path_capture).expect("capture path");
+        assert_eq!(
+            Path::new(used.trim()),
+            user_file.as_path(),
+            "应直接把用户文件路径传给 rgx check"
+        );
+        assert_eq!(
+            std::fs::read(&fake.content_capture).unwrap(),
+            user_bytes,
+            "假 rgx 应读到用户文件原字节"
+        );
+        assert!(
+            s.health
+                .as_ref()
+                .is_some_and(|r| r.verdict == HealthVerdict::Pass)
+        );
+
+        // 失败路径同样不得创建/删除用户文件。
+        s.rgx_bin = Some(PathBuf::from("/nonexistent/rgx-definitely-absent"));
+        let err = s
+            .health_check_in(&moves_dir)
+            .expect_err("不存在 rgx 必须失败");
+        assert!(err.contains("调不起 rgx"), "{err}");
+        assert_eq!(std::fs::read(&user_file).unwrap(), user_bytes);
+        assert!(
+            dir_entries_170(&moves_dir).is_empty(),
+            "失败时也不得创建临时 moves：{:?}",
+            dir_entries_170(&moves_dir)
+        );
+        let _ = std::fs::remove_dir_all(&user_dir);
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        let _ = std::fs::remove_dir_all(&moves_dir);
     }
 }
