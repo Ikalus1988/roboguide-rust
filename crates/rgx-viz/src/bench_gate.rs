@@ -1068,6 +1068,10 @@ mod tests {
     }
 
     /// 写一个假 bench（POSIX sh / Windows bat），把报告行写进给定路径。
+    ///
+    /// ⚠ Windows 批处理不能把 JSON（内含 `"`）直接放进 `if`/`echo` 行：cmd 的
+    /// 引号解析会被打断（实测报「临时文件访问…」乱码错误）。⇒ 把 JSON 先写成
+    /// 一个独立文件，批处理只做 `copy`。
     fn write_fake_bench(
         dir: &std::path::Path,
         report: &std::path::Path,
@@ -1076,11 +1080,18 @@ mod tests {
     ) -> PathBuf {
         if cfg!(windows) {
             let p = dir.join("fake-bench.cmd");
-            let body = format!(
-                "@echo off\r\nif \"{json}\"==\"\" exit /b {code}\r\n> \"{}\" echo {json}\r\nexit /b {code}\r\n",
-                report.display(),
-                json = json
-            );
+            let body = if json.is_empty() {
+                format!("@echo off\r\nexit /b {code}\r\n", code = code)
+            } else {
+                let payload = dir.join("fake-payload.jsonl");
+                std::fs::write(&payload, format!("{json}\n")).unwrap();
+                format!(
+                    "@echo off\r\ncopy /Y \"{payload}\" \"{report}\" >nul\r\nexit /b {code}\r\n",
+                    payload = payload.display(),
+                    report = report.display(),
+                    code = code
+                )
+            };
             std::fs::write(&p, body).unwrap();
             p
         } else {
