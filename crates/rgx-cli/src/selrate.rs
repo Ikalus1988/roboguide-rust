@@ -262,6 +262,42 @@ struct Opts {
     json: bool,
 }
 
+/// 解析非负有限数值参数（容差类）：拒绝非数字、NaN/±inf 与负值。
+fn parse_nonneg_finite_flag(flag: &str, raw: &str, unit: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("{flag} needs a finite number >= 0{unit}, got '{raw}'"))?;
+    if !v.is_finite() {
+        return Err(format!(
+            "{flag} must be finite (reject NaN/inf), got '{raw}'"
+        ));
+    }
+    if v < 0.0 {
+        return Err(format!(
+            "{flag} must be in range >= 0 (finite), got '{raw}'"
+        ));
+    }
+    Ok(v)
+}
+
+/// 解析比率参数：必须有限且落在 `[0, 1]`。
+fn parse_min_rate_flag(flag: &str, raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("{flag} needs a finite ratio in [0,1], got '{raw}'"))?;
+    if !v.is_finite() {
+        return Err(format!(
+            "{flag} must be finite (reject NaN/inf) and in [0,1], got '{raw}'"
+        ));
+    }
+    if !(0.0..=1.0).contains(&v) {
+        return Err(format!(
+            "{flag} must be in range [0,1] (finite), got '{raw}'"
+        ));
+    }
+    Ok(v)
+}
+
 /// `rgx kin selrate --samples <jsonl> --model <label|def> [--convention <json>]`
 pub fn run(args: &[&str]) -> ExitCode {
     let mut opts = Opts {
@@ -328,8 +364,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--joint-tol" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => opts.joint_tol_deg = v,
+                match args.get(i) {
+                    Some(raw) => match parse_nonneg_finite_flag("--joint-tol", raw, " degrees") {
+                        Ok(v) => opts.joint_tol_deg = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--joint-tol needs degrees");
                         return ExitCode::from(2);
@@ -338,8 +380,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--pos-tol" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => opts.pos_tol_mm = v,
+                match args.get(i) {
+                    Some(raw) => match parse_nonneg_finite_flag("--pos-tol", raw, " mm") {
+                        Ok(v) => opts.pos_tol_mm = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--pos-tol needs mm");
                         return ExitCode::from(2);
@@ -348,8 +396,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--min-rate" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => opts.min_rate = v,
+                match args.get(i) {
+                    Some(raw) => match parse_min_rate_flag("--min-rate", raw) {
+                        Ok(v) => opts.min_rate = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--min-rate needs a ratio in [0,1]");
                         return ExitCode::from(2);
@@ -387,8 +441,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--model-tol-mm" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => opts.model_tol_mm = v,
+                match args.get(i) {
+                    Some(raw) => match parse_nonneg_finite_flag("--model-tol-mm", raw, " mm") {
+                        Ok(v) => opts.model_tol_mm = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--model-tol-mm needs mm");
                         return ExitCode::from(2);
@@ -397,8 +457,16 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--model-tol-deg" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => opts.model_tol_deg = v,
+                match args.get(i) {
+                    Some(raw) => {
+                        match parse_nonneg_finite_flag("--model-tol-deg", raw, " degrees") {
+                            Ok(v) => opts.model_tol_deg = v,
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
                     None => {
                         eprintln!("--model-tol-deg needs degrees");
                         return ExitCode::from(2);
@@ -1066,6 +1134,65 @@ fn merge_json(base: &mut serde_json::Value, extra: serde_json::Value) {
     }
 }
 
+/// 严格解析一个长度为 6 的有限数值数组字段（非数组/错长度/非数字/非有限均报错）。
+fn parse_finite_six_field(
+    path: &Path,
+    lineno: usize,
+    field: &str,
+    value: &Value,
+) -> Result<[f64; 6], String> {
+    let a = value.as_array().ok_or_else(|| {
+        format!(
+            "{}:{}: {field} must be an array of 6 finite numbers (got non-array)",
+            path.display(),
+            lineno
+        )
+    })?;
+    if a.len() != 6 {
+        return Err(format!(
+            "{}:{}: {field} must be an array of 6 finite numbers, got {} elements",
+            path.display(),
+            lineno,
+            a.len()
+        ));
+    }
+    let mut out = [0.0f64; 6];
+    for (i, item) in a.iter().enumerate() {
+        let n = match item.as_f64() {
+            Some(n) if n.is_finite() => n,
+            Some(_) => {
+                return Err(format!(
+                    "{}:{}: {field}[{i}] must be a finite number",
+                    path.display(),
+                    lineno
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{}:{}: {field}[{i}] must be a finite number (got non-number)",
+                    path.display(),
+                    lineno
+                ));
+            }
+        };
+        out[i] = n;
+    }
+    Ok(out)
+}
+
+/// 可选字段：缺省或 `null` ⇒ `None`；出现非 null 则按 6 元有限数值数组严格校验。
+fn optional_finite_six_field(
+    path: &Path,
+    lineno: usize,
+    field: &str,
+    v: &Value,
+) -> Result<Option<[f64; 6]>, String> {
+    match v.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => parse_finite_six_field(path, lineno, field, x).map(Some),
+    }
+}
+
 /// 读样本 JSONL：每行至少要有 `j_deg`[6] 与 `cfg`；`xyzwpr_f2` 可选（有它才做笛卡尔 IK）。
 ///
 /// 返回 `(采样, 被跳过的未到位行数, 没有 arrived 字段的行数)`。
@@ -1087,9 +1214,18 @@ fn load_samples(
         }
         let v: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| format!("{}:{}: not JSON: {e}", path.display(), lineno + 1))?;
+        if !v.is_object() {
+            return Err(format!(
+                "{}:{}: expected JSON object",
+                path.display(),
+                lineno + 1
+            ));
+        }
+        let lineno = lineno + 1;
         // **到位标记**：采集端写 `arrived`。缺这个字段的旧数据集 ⇒ 不判定，
-        // 但要**报出来**（不许悄悄混进分母）。
+        // 但要**报出来**（不许悄悄混进分母）。null 同缺省；非 bool 是坏形。
         match v.get("arrived") {
+            None | Some(Value::Null) => unknown += 1,
             Some(Value::Bool(false)) => {
                 skipped += 1;
                 if require_arrived {
@@ -1097,7 +1233,13 @@ fn load_samples(
                 }
             }
             Some(Value::Bool(true)) => {}
-            _ => unknown += 1,
+            Some(other) => {
+                return Err(format!(
+                    "{}:{}: arrived must be boolean true/false (or missing/null), got {other}",
+                    path.display(),
+                    lineno
+                ));
+            }
         }
         // **关节字段口径（2026-12-01 定）**：
         // - `j_deg` = 与 `xyzwpr_f2` **同刻回读**的关节 ⇒ 成对口径默认用它
@@ -1106,82 +1248,84 @@ fn load_samples(
         //   到位行的笛卡尔≈教点位姿，教点没有伺服抖动。实测差可到 0.047mm
         //   （pair_j2_j5_0017：教点 0.022mm vs 回读 0.069mm，残差向量反向=不同源签名）。
         let arrived_ok = matches!(v.get("arrived"), Some(Value::Bool(true)));
-        let jsrc = if arrived_ok {
-            v.get("target_j_deg").or_else(|| v.get("j_deg"))
+        // 两个字段只要出现非 null 就都严格校验（坏的 optional 字段不静默忽略）。
+        let j_deg = optional_finite_six_field(path, lineno, "j_deg", &v)?;
+        let target_j_deg = optional_finite_six_field(path, lineno, "target_j_deg", &v)?;
+        let j = if arrived_ok {
+            match target_j_deg.or(j_deg) {
+                Some(j) => j,
+                None => {
+                    return Err(format!(
+                        "{}:{}: needs j_deg or target_j_deg",
+                        path.display(),
+                        lineno
+                    ));
+                }
+            }
         } else {
-            v.get("j_deg")
+            j_deg.ok_or_else(|| format!("{}:{}: needs j_deg", path.display(), lineno))?
         };
-        let j: Vec<f64> = jsrc
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|n| n.as_f64()).collect())
-            .ok_or_else(|| format!("{}:{}: needs j_deg", path.display(), lineno + 1))?;
-        if j.len() != 6 {
-            return Err(format!(
-                "{}:{}: target_j_deg/j_deg must have 6 numbers, got {}",
-                path.display(),
-                lineno + 1,
-                j.len()
-            ));
-        }
         // 标签同刻性（T-11）：教点 vs 回读。**两个都要有**才算可判定——
         // 只留标签就再也算不出 Δj（efit 侧第一版写成拿标签比标签 ⇒ 恒 0）。
-        let axis_j = v
-            .get("j_deg")
-            .and_then(|x| x.as_array())
-            .filter(|a| a.len() == 6 && a.iter().all(|x| x.as_f64().is_some()));
-        let axis_t = v
-            .get("target_j_deg")
-            .and_then(|x| x.as_array())
-            .filter(|a| a.len() == 6 && a.iter().all(|x| x.as_f64().is_some()));
-        let target_labelled = arrived_ok && axis_j.is_some() && axis_t.is_some();
-        let label_gap_deg = match (target_labelled, axis_j, axis_t) {
-            (true, Some(r), Some(t)) => (0..6)
-                .map(|i| {
-                    let a = r[i].as_f64().unwrap_or(0.0);
-                    let b = t[i].as_f64().unwrap_or(0.0);
-                    (a - b).abs()
-                })
-                .fold(0.0f64, f64::max),
-            _ => 0.0,
+        let target_labelled = arrived_ok && j_deg.is_some() && target_j_deg.is_some();
+        let label_gap_deg = if target_labelled {
+            let (Some(r), Some(t)) = (j_deg, target_j_deg) else {
+                unreachable!("target_labelled guarantees both arrays")
+            };
+            let mut gap = 0.0f64;
+            for i in 0..6 {
+                let d = (r[i] - t[i]).abs();
+                if !d.is_finite() {
+                    return Err(format!(
+                        "{}:{}: label_gap from j_deg/target_j_deg is not finite",
+                        path.display(),
+                        lineno
+                    ));
+                }
+                if d > gap {
+                    gap = d;
+                }
+            }
+            gap
+        } else {
+            0.0
         };
         let cfg_text = v
             .get("cfg")
             .and_then(|x| x.as_str())
-            .ok_or_else(|| format!("{}:{}: needs cfg", path.display(), lineno + 1))?;
-        let config = RobotConfig::parse(cfg_text).map_err(|e| {
-            format!(
-                "{}:{}: bad cfg '{cfg_text}': {e}",
-                path.display(),
-                lineno + 1
-            )
-        })?;
+            .ok_or_else(|| format!("{}:{}: needs cfg", path.display(), lineno))?;
+        let config = RobotConfig::parse(cfg_text)
+            .map_err(|e| format!("{}:{}: bad cfg '{cfg_text}': {e}", path.display(), lineno))?;
         // `xyzwpr_f2` = `[X, Y, Z, W, P, R]`（标准 FANUC 字母序；旧字母把它写成
         // `[X, Y, Z, R, P, W]`，因为旧字母的 `r` 是绕 X、`w` 是绕 Z）。
         // `Pose` 现在同为 FANUC 字母（`R = Rz(R)·Ry(P)·Rx(W)`）⇒ 标准序直取 3/4/5。
-        let target = v.get("xyzwpr_f2").and_then(|x| x.as_array()).and_then(|a| {
-            if a.len() == 6 {
-                let n: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).collect();
-                if n.len() == 6 {
-                    let (w, p, r) = if wpr_rpw {
-                        (n[5], n[4], n[3])
-                    } else {
-                        (n[3], n[4], n[5])
-                    };
-                    Some(Pose::new(n[0], n[1], n[2], w, p, r))
+        // 缺省/null ⇒ 无目标（允许；不做笛卡尔自检）；出现则严格校验 6 元有限数值数组。
+        let target = match v.get("xyzwpr_f2") {
+            None | Some(Value::Null) => None,
+            Some(x) => {
+                let n = parse_finite_six_field(path, lineno, "xyzwpr_f2", x)?;
+                let (w, p, r) = if wpr_rpw {
+                    (n[5], n[4], n[3])
                 } else {
-                    None
-                }
-            } else {
-                None
+                    (n[3], n[4], n[5])
+                };
+                Some(Pose::new(n[0], n[1], n[2], w, p, r))
             }
-        });
+        };
+        let id = match v.get("id") {
+            None | Some(Value::Null) => format!("line{lineno}"),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => {
+                return Err(format!(
+                    "{}:{}: id must be a string (or missing/null), got {other}",
+                    path.display(),
+                    lineno
+                ));
+            }
+        };
         out.push(Sample {
-            id: v
-                .get("id")
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("line{}", lineno + 1)),
-            joints: [j[0], j[1], j[2], j[3], j[4], j[5]],
+            id,
+            joints: j,
             target,
             config,
             label_gap_deg,
