@@ -350,6 +350,28 @@ impl From<FkError> for IkError {
     }
 }
 
+/// Reject a target pose with any non-finite component (NaN / ±Inf) before
+/// touching seeds, prepared geometry, or FK. Reuses `IkError::Kinematics` so
+/// existing exhaustive matches outside this crate keep compiling while still
+/// surfacing a distinct, readable non-finite-target error.
+fn validate_finite_target(target: &Pose) -> Result<(), IkError> {
+    for (component, value) in [
+        ("x", target.x),
+        ("y", target.y),
+        ("z", target.z),
+        ("w", target.w),
+        ("p", target.p),
+        ("r", target.r),
+    ] {
+        if !value.is_finite() {
+            return Err(IkError::Kinematics(format!(
+                "non-finite target pose: component '{component}' = {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 求解并返回**全部**收敛解（按残差升序）。
 ///
 /// 兼容旧公开入口：每次调用会为 def 模型构造一次 [`PreparedModel`]；
@@ -359,6 +381,7 @@ pub fn solve(
     target: &Pose,
     options: &IkOptions,
 ) -> Result<Vec<IkSolution>, IkError> {
+    validate_finite_target(target)?;
     let prepared = model.prepared_robot().map(PreparedModel::new);
     solve_impl(model, prepared.as_ref(), target, options, 0, None)
 }
@@ -385,6 +408,7 @@ pub fn solve_with_prepared(
     target: &Pose,
     options: &IkOptions,
 ) -> Result<Vec<IkSolution>, IkError> {
+    validate_finite_target(target)?;
     ensure_prepared_matches(model, prepared)?;
     solve_impl(model, Some(prepared), target, options, 0, None)
 }
@@ -398,6 +422,7 @@ pub fn solve_early(
     stop_after: usize,
     accept: &dyn Fn(&IkSolution) -> bool,
 ) -> Result<Vec<IkSolution>, IkError> {
+    validate_finite_target(target)?;
     let prepared = model.prepared_robot().map(PreparedModel::new);
     solve_impl(
         model,
@@ -418,6 +443,7 @@ pub fn solve_early_with_prepared(
     stop_after: usize,
     accept: &dyn Fn(&IkSolution) -> bool,
 ) -> Result<Vec<IkSolution>, IkError> {
+    validate_finite_target(target)?;
     ensure_prepared_matches(model, prepared)?;
     solve_impl(
         model,
@@ -437,6 +463,7 @@ fn solve_impl(
     stop_after: usize,
     accept: Option<&dyn Fn(&IkSolution) -> bool>,
 ) -> Result<Vec<IkSolution>, IkError> {
+    validate_finite_target(target)?;
     let seeds = seed_grid(options);
     // Analytic geometric Jacobian is the default for every prepared model,
     // including ambiguous J4/J6-coaxial models. Seeds that fail to converge on
@@ -552,6 +579,7 @@ pub fn solve_from_with_prepared(
     seed: &[f64; 6],
     options: &IkOptions,
 ) -> Result<Option<IkSolution>, IkError> {
+    validate_finite_target(target)?;
     ensure_prepared_matches(model, prepared)?;
     solve_from_with_residual_impl(model, Some(prepared), target, seed, options).map(|(sol, _)| sol)
 }
@@ -563,6 +591,7 @@ pub fn solve_from_with_residual(
     seed: &[f64; 6],
     options: &IkOptions,
 ) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
+    validate_finite_target(target)?;
     let prepared = model.prepared_robot().map(PreparedModel::new);
     solve_from_with_residual_impl(model, prepared.as_ref(), target, seed, options)
 }
@@ -574,6 +603,7 @@ fn solve_from_with_residual_impl(
     seed: &[f64; 6],
     options: &IkOptions,
 ) -> Result<(Option<IkSolution>, (f64, f64)), IkError> {
+    validate_finite_target(target)?;
     let target_mat = target.to_mat4();
     let use_analytic = !options.numeric_jacobian;
     let outside_shell = prepared.is_some_and(|p| {
