@@ -92,79 +92,132 @@ impl HealthReport {
     }
 
     /// 解析 `rgx check --json` 的 stdout。只按字段读，不比 JSON 字节。
+    ///
+    /// 可选字段缺省时保留旧默认（空串/空数组/计数 0），但**存在**时类型必须正确；
+    /// 错类型/坏数组显式返回带字段路径的 `Err`，不静默补 0 或跳过。
     pub fn parse_json(text: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("体检 JSON 解析失败：{e}"))?;
-        let raw = v
-            .get("verdict")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| "体检 JSON 缺 verdict 字段".to_string())?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "体检 JSON 顶层必须是对象".to_string())?;
+        let raw = match obj.get("verdict") {
+            None => return Err("体检 JSON 缺 verdict 字段".to_string()),
+            Some(x) => x
+                .as_str()
+                .ok_or_else(|| "体检 JSON 字段 verdict 类型错：应为字符串".to_string())?,
+        };
         let verdict = HealthVerdict::from_raw(raw)
             .ok_or_else(|| format!("体检 JSON 的 verdict 不认识：{raw}"))?;
-        let model = v
-            .get("model")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let program = v
-            .get("program")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
+        let optional_str = |field: &str| -> Result<Option<String>, String> {
+            match obj.get(field) {
+                None => Ok(None),
+                Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(format!("体检 JSON 字段 {field} 类型错：应为字符串")),
+            }
+        };
+        let model = optional_str("model")?.unwrap_or_default();
+        let program = optional_str("program")?.unwrap_or_default();
         let mut sections = Vec::new();
         let mut reach_summary = String::new();
-        if let Some(arr) = v.get("sections").and_then(|x| x.as_array()) {
-            for s in arr {
-                let key = s
-                    .get("key")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let name = s
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or(&key)
-                    .to_string();
-                let status = s
-                    .get("status")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let reason = s
-                    .get("reason")
-                    .and_then(|x| x.as_str())
-                    .filter(|x| !x.is_empty())
-                    .map(|x| x.to_string());
-                if key == "reach"
-                    && let Some(d) = s.get("detail")
-                {
-                    let points = d.get("points").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let ok = d.get("ok").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let limit = d.get("limit").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let fail = d.get("fail").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let mut msg = format!("可达：{ok}/{points} 点");
-                    if limit > 0 || fail > 0 {
-                        msg.push_str(&format!("（超限 {limit}，不可达 {fail}）"));
+        match obj.get("sections") {
+            None => {}
+            Some(serde_json::Value::Array(arr)) => {
+                for (i, s) in arr.iter().enumerate() {
+                    let so = s
+                        .as_object()
+                        .ok_or_else(|| format!("体检 JSON 字段 sections[{i}] 类型错：应为对象"))?;
+                    let key = match so.get("key") {
+                        Some(serde_json::Value::String(k)) if !k.is_empty() => k.clone(),
+                        _ => {
+                            return Err(format!(
+                                "体检 JSON 字段 sections[{i}].key 类型错：应为非空字符串"
+                            ));
+                        }
+                    };
+                    let name = match so.get("name") {
+                        None => key.clone(),
+                        Some(serde_json::Value::String(n)) => n.clone(),
+                        Some(_) => {
+                            return Err(format!(
+                                "体检 JSON 字段 sections[{i}].name 类型错：应为字符串"
+                            ));
+                        }
+                    };
+                    let status = match so.get("status") {
+                        Some(serde_json::Value::String(st)) => st.clone(),
+                        _ => {
+                            return Err(format!(
+                                "体检 JSON 字段 sections[{i}].status 类型错：应为字符串"
+                            ));
+                        }
+                    };
+                    let reason = match so.get("reason") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(serde_json::Value::String(r)) if !r.is_empty() => Some(r.clone()),
+                        Some(serde_json::Value::String(_)) => None,
+                        Some(_) => {
+                            return Err(format!(
+                                "体检 JSON 字段 sections[{i}].reason 类型错：应为 null 或字符串"
+                            ));
+                        }
+                    };
+                    let detail = match so.get("detail") {
+                        None => None,
+                        Some(serde_json::Value::Object(d)) => Some(d),
+                        Some(_) => {
+                            return Err(format!(
+                                "体检 JSON 字段 sections[{i}].detail 类型错：应为对象"
+                            ));
+                        }
+                    };
+                    if key == "reach"
+                        && let Some(d) = detail
+                    {
+                        let u64_field = |field: &str| -> Result<u64, String> {
+                            match d.get(field) {
+                                None => Ok(0),
+                                Some(x) => x.as_u64().ok_or_else(|| {
+                                    format!(
+                                        "体检 JSON 字段 sections[{i}].detail.{field} 类型错：应为非负整数"
+                                    )
+                                }),
+                            }
+                        };
+                        let points = u64_field("points")?;
+                        let ok = u64_field("ok")?;
+                        let limit = u64_field("limit")?;
+                        let fail = u64_field("fail")?;
+                        let mut msg = format!("可达：{ok}/{points} 点");
+                        if limit > 0 || fail > 0 {
+                            msg.push_str(&format!("（超限 {limit}，不可达 {fail}）"));
+                        }
+                        reach_summary = msg;
                     }
-                    reach_summary = msg;
+                    sections.push(HealthSection {
+                        key,
+                        name,
+                        status,
+                        reason,
+                    });
                 }
-                sections.push(HealthSection {
-                    key,
-                    name,
-                    status,
-                    reason,
-                });
             }
+            Some(_) => return Err("体检 JSON 字段 sections 类型错：应为数组".to_string()),
         }
-        let strings = |key: &str| -> Vec<String> {
-            v.get(key)
-                .and_then(|x| x.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default()
+        let strings = |field: &str| -> Result<Vec<String>, String> {
+            match obj.get(field) {
+                None => Ok(Vec::new()),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        x.as_str().map(str::to_string).ok_or_else(|| {
+                            format!("体检 JSON 字段 {field}[{i}] 类型错：应为字符串")
+                        })
+                    })
+                    .collect(),
+                Some(_) => Err(format!("体检 JSON 字段 {field} 类型错：应为数组")),
+            }
         };
         Ok(HealthReport {
             verdict,
@@ -172,9 +225,9 @@ impl HealthReport {
             program,
             reach_summary,
             sections,
-            failed_sections: strings("failed_sections"),
-            skipped_sections: strings("skipped_sections"),
-            notes: strings("notes"),
+            failed_sections: strings("failed_sections")?,
+            skipped_sections: strings("skipped_sections")?,
+            notes: strings("notes")?,
             error: None,
         })
     }
@@ -226,6 +279,104 @@ pub fn run_check(bin: Option<&Path>, program: &Path, def: &Path) -> Result<Healt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_wrong_typed_fields_with_field_path() {
+        let cases: &[(&str, &str)] = &[
+            ("[]", "顶层"),
+            (r#"{"verdict":123}"#, "verdict"),
+            (r#"{"verdict":"INCOMPLETE","model":123}"#, "model"),
+            (r#"{"verdict":"FAIL","program":null}"#, "program"),
+            (r#"{"verdict":"FAIL","sections":"x"}"#, "sections"),
+            (r#"{"verdict":"FAIL","sections":[42]}"#, "sections[0]"),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":1,"status":"PASS"}]}"#,
+                "sections[0].key",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"","status":"PASS"}]}"#,
+                "sections[0].key",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach"}]}"#,
+                "sections[0].status",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","name":7}]}"#,
+                "sections[0].name",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","reason":3}]}"#,
+                "sections[0].reason",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","detail":"x"}]}"#,
+                "sections[0].detail",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","detail":null}]}"#,
+                "sections[0].detail",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","detail":{"points":"5"}}]}"#,
+                "detail.points",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","detail":{"points":-1}}]}"#,
+                "detail.points",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","detail":{"ok":true}}]}"#,
+                "detail.ok",
+            ),
+            (
+                r#"{"verdict":"FAIL","sections":[{"key":"reach","status":"PASS","detail":{"limit":1.5}}]}"#,
+                "detail.limit",
+            ),
+            (r#"{"verdict":"FAIL","notes":["ok",42]}"#, "notes[1]"),
+            (r#"{"verdict":"FAIL","notes":"x"}"#, "notes"),
+            (
+                r#"{"verdict":"FAIL","failed_sections":"x"}"#,
+                "failed_sections",
+            ),
+            (
+                r#"{"verdict":"FAIL","skipped_sections":[null]}"#,
+                "skipped_sections[0]",
+            ),
+        ];
+        for (text, needle) in cases {
+            let err =
+                HealthReport::parse_json(text).expect_err(&format!("错类型 JSON 必须 Err：{text}"));
+            assert!(err.contains(needle), "错误消息应含 {needle}：{err}");
+        }
+    }
+
+    #[test]
+    fn minimal_and_optional_fields_stay_compatible() {
+        let rep = HealthReport::parse_json(r#"{"verdict":"PASS"}"#).unwrap();
+        assert_eq!(rep.verdict, HealthVerdict::Pass);
+        assert_eq!(rep.model, "");
+        assert_eq!(rep.program, "");
+        assert!(rep.sections.is_empty());
+        assert!(rep.failed_sections.is_empty());
+        assert!(rep.skipped_sections.is_empty());
+        assert!(rep.notes.is_empty());
+        assert_eq!(rep.reach_summary, "");
+
+        let rep = HealthReport::parse_json(
+            r#"{"verdict":"INCOMPLETE","sections":[{"key":"reach","status":"PASS","detail":{"points":5,"ok":3,"limit":1,"fail":1}},{"key":"x","status":"PASS"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(rep.sections.len(), 2);
+        assert_eq!(rep.sections[1].name, "x", "name 缺省沿用 key");
+        assert_eq!(rep.reach_summary, "可达：3/5 点（超限 1，不可达 1）");
+
+        let rep = HealthReport::parse_json(
+            r#"{"verdict":"PASS","sections":[{"key":"reach","name":"可达性","status":"PASS","detail":{"points":5,"ok":5}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(rep.reach_summary, "可达：5/5 点");
+    }
 
     #[test]
     fn parses_incomplete_with_reach_detail() {
