@@ -151,6 +151,11 @@ pub enum FitError {
     },
     /// 序列化失败。
     Serialize(String),
+    /// 样本 JSONL 坏行（1-based 行号 + 字段/JSON 语义）。
+    ///
+    /// 与 [`FitError::NoSamples`] 不同：`NoSamples` 是「全是缺 `xyzwpr_f2` 的合法行」，
+    /// 本变体是「非空行本身坏了」（坏 JSON / 顶层非对象 / 字段错形 / 非数字 / 非有限）。
+    BadSamples(String),
 }
 
 impl fmt::Display for FitError {
@@ -194,113 +199,212 @@ impl fmt::Display for FitError {
                 write!(f, " {FIT_COMMON_CAUSES}")
             }
             FitError::Serialize(m) => write!(f, "{m}"),
+            FitError::BadSamples(m) => write!(f, "bad samples: {m}"),
         }
     }
 }
 
 impl std::error::Error for FitError {}
 
-/// 从 JSONL 文本读采样（`xyzwpr_f2` 缺失的行被跳过——那些行没法当监督信号）。
+/// 从 JSONL 文本读采样（逐行 1-based 行号；坏行报 `Err`，不再静默丢弃）。
+///
+/// ## 输入契约
+///
+/// - 空行（`trim` 后为空）跳过；
+/// - 非空行必须是合法 JSON **对象**，否则 `Err(FitError::BadSamples(..))`
+///   （消息含 `line N` 与 JSON 语义 + 截断原文摘要，不打印超长整行）；
+/// - `xyzwpr_f2` **缺省或为 `null`** = 无监督姿态的合法行，跳过（**不是**错误）；
+///   全部行都因此跳过 ⇒ `Err(FitError::NoSamples)`；
+/// - `xyzwpr_f2` **存在**时必须是数组、长度 ≥ 6、前 6 项都是有限数字
+///   （非数组 / 长度不足 / 含非数字 / 非有限 ⇒ 报行号+字段 `Err`）；
+/// - `j_deg` / `target_j_deg` 只要出现就必须是长度 6 的有限数字数组
+///   （`target_j_deg` 缺省允许；出现坏类型/长度/非数字/非有限 ⇒ 报 `Err`）；
+/// - `arrived` 缺省或 `null` ⇒ `None`；bool ⇒ `Some(b)`；其它类型报 `Err`；
+/// - `id` 缺省/非字符串延续旧口径记 `"?"`。
+///
+/// ## 关节标签口径（2026-12-01 定，保持不变）
+///
+/// 与 selrate 同款——`j_deg`=与笛卡尔同刻回读（成对默认；失败站的滞留对是合法
+/// 零位样本），`target_j_deg`=教点（只在 `arrived==true` 时当标签用，那时
+/// 笛卡尔≈教点位姿、教点无伺服抖动）。
 pub fn load_samples(text: &str) -> Result<Vec<Sample>, FitError> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for (idx, raw) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        // **关节字段口径（2026-12-01 定）**：与 selrate 同款——`j_deg`=与笛卡尔同刻回读
-        // （成对默认；失败站的滞留对是合法零位样本），`target_j_deg`=教点（只在
-        // arrived==true 时当标签用，那时笛卡尔≈教点位姿、教点无伺服抖动）。
-        let arrived_ok = matches!(v.get("arrived"), Some(serde_json::Value::Bool(true)));
-        let jsrc = if arrived_ok {
-            v.get("target_j_deg").or_else(|| v.get("j_deg"))
-        } else {
-            v.get("j_deg")
-        };
-        let Some(jarr) = jsrc.and_then(|x| x.as_array()) else {
-            continue;
-        };
-        if jarr.len() != 6 {
-            continue;
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+            FitError::BadSamples(format!(
+                "line {lineno}: not JSON: {e}; source: \"{}\"",
+                line_snippet(line)
+            ))
+        })?;
+        if !v.is_object() {
+            return Err(FitError::BadSamples(format!(
+                "line {lineno}: top-level JSON must be an object, got {}; source: \"{}\"",
+                json_type(&v),
+                line_snippet(line)
+            )));
         }
-        let Some(pose) = v.get("xyzwpr_f2").and_then(|x| x.as_array()) else {
-            continue;
+        let id = v.get("id").and_then(|x| x.as_str());
+        let arrived = match v.get("arrived") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(b)) => Some(*b),
+            Some(other) => {
+                return Err(bad_line(
+                    lineno,
+                    id,
+                    format!("arrived must be a bool (or null), got {}", json_type(other)),
+                ));
+            }
         };
-        if pose.len() < 6 {
-            continue;
+        let j_deg = match v.get("j_deg") {
+            None => None,
+            Some(x) => Some(parse_j6(x, lineno, id, "j_deg")?),
+        };
+        let target_j = match v.get("target_j_deg") {
+            None => None,
+            Some(x) => Some(parse_j6(x, lineno, id, "target_j_deg")?),
+        };
+        // 缺 / null `xyzwpr_f2` = 无监督姿态的合法行 ⇒ 跳过（不是坏行）。
+        let pose = match v.get("xyzwpr_f2") {
+            None | Some(serde_json::Value::Null) => continue,
+            Some(x) => x,
+        };
+        let parr = pose.as_array().ok_or_else(|| {
+            bad_line(
+                lineno,
+                id,
+                format!(
+                    "xyzwpr_f2 must be an array of >= 6 finite numbers, got {}",
+                    json_type(pose)
+                ),
+            )
+        })?;
+        if parr.len() < 6 {
+            return Err(bad_line(
+                lineno,
+                id,
+                format!("xyzwpr_f2 must have at least 6 numbers, got {}", parr.len()),
+            ));
         }
-        let mut j = [0.0f64; 6];
         let mut pos = [0.0f64; 3];
         let mut wpr = [0.0f64; 3];
-        let mut ok = true;
-        for (i, x) in jarr.iter().enumerate() {
-            match x.as_f64() {
-                Some(f) => j[i] = f,
-                None => {
-                    ok = false;
-                    break;
-                }
+        for (i, x) in parr.iter().take(6).enumerate() {
+            let f = x.as_f64().ok_or_else(|| {
+                bad_line(
+                    lineno,
+                    id,
+                    format!("xyzwpr_f2[{i}] is not a number ({})", json_type(x)),
+                )
+            })?;
+            if !f.is_finite() {
+                return Err(bad_line(
+                    lineno,
+                    id,
+                    format!("xyzwpr_f2[{i}] is not finite"),
+                ));
+            }
+            if i < 3 {
+                pos[i] = f;
+            } else {
+                wpr[i - 3] = f;
             }
         }
-        for i in 0..3 {
-            match pose[i].as_f64() {
-                Some(f) => pos[i] = f,
-                None => ok = false,
-            }
-            match pose[i + 3].as_f64() {
-                Some(f) => wpr[i] = f,
-                None => ok = false,
-            }
-        }
-        if !ok {
-            continue;
-        }
-        // 标签同刻性证据（T-11）：教点关节角与 arrived 旗标都留着，别只留标签。
-        let mut target_j: Option<[f64; 6]> = None;
-        if let Some(t) = v.get("target_j_deg").and_then(|x| x.as_array())
-            && t.len() == 6
-            && t.iter().all(|x| x.as_f64().is_some())
-        {
-            let mut a = [0.0f64; 6];
-            for (i, x) in t.iter().enumerate() {
-                a[i] = x.as_f64().unwrap_or(0.0);
-            }
-            target_j = Some(a);
-        }
-        let j_readback = v
-            .get("j_deg")
-            .and_then(|x| x.as_array())
-            .filter(|a| a.len() == 6 && a.iter().all(|x| x.as_f64().is_some()))
-            .map(|a| {
-                let mut r = [0.0f64; 6];
-                for (i, x) in a.iter().enumerate() {
-                    r[i] = x.as_f64().unwrap_or(0.0);
-                }
-                r
-            });
-        let arrived = match v.get("arrived") {
-            Some(serde_json::Value::Bool(b)) => Some(*b),
-            _ => None,
+        // 标签关节：arrived==true 用教点（缺省回落 j_deg），否则用同刻回读 j_deg。
+        let j = if arrived == Some(true) {
+            target_j
+                .or(j_deg)
+                .ok_or_else(|| bad_line(lineno, id, "missing j_deg (and target_j_deg)"))?
+        } else {
+            j_deg.ok_or_else(|| bad_line(lineno, id, "missing j_deg"))?
         };
+        // 标签同刻性证据（T-11）：教点关节角与 arrived 旗标都留着，别只留标签。
         out.push(Sample {
-            id: v
-                .get("id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("?")
-                .to_string(),
+            id: id.unwrap_or("?").to_string(),
             j,
             pos,
             wpr,
             target_j,
-            j_readback,
+            j_readback: j_deg,
             arrived,
         });
     }
     if out.is_empty() {
         return Err(FitError::NoSamples);
+    }
+    Ok(out)
+}
+
+/// 行内原文摘要（最多 120 字符；超长行截断加省略号）。
+fn line_snippet(line: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let mut out: String = line.chars().take(MAX_CHARS).collect();
+    if line.chars().count() > MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+fn json_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+fn bad_line(lineno: usize, id: Option<&str>, why: impl fmt::Display) -> FitError {
+    match id.filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let short: String = id.chars().take(64).collect();
+            FitError::BadSamples(format!("line {lineno} (id={short:?}): {why}"))
+        }
+        None => FitError::BadSamples(format!("line {lineno}: {why}")),
+    }
+}
+
+fn parse_j6(
+    v: &serde_json::Value,
+    lineno: usize,
+    id: Option<&str>,
+    field: &str,
+) -> Result<[f64; 6], FitError> {
+    let arr = v.as_array().ok_or_else(|| {
+        bad_line(
+            lineno,
+            id,
+            format!(
+                "{field} must be an array of 6 finite numbers, got {}",
+                json_type(v)
+            ),
+        )
+    })?;
+    if arr.len() != 6 {
+        return Err(bad_line(
+            lineno,
+            id,
+            format!("{field} must have exactly 6 numbers, got {}", arr.len()),
+        ));
+    }
+    let mut out = [0.0f64; 6];
+    for (i, x) in arr.iter().enumerate() {
+        let f = x.as_f64().ok_or_else(|| {
+            bad_line(
+                lineno,
+                id,
+                format!("{field}[{i}] is not a number ({})", json_type(x)),
+            )
+        })?;
+        if !f.is_finite() {
+            return Err(bad_line(lineno, id, format!("{field}[{i}] is not finite")));
+        }
+        out[i] = f;
     }
     Ok(out)
 }
