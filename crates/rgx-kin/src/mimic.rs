@@ -113,9 +113,15 @@ impl TransformSpec {
         let obj = doc
             .as_object()
             .ok_or_else(|| "transform spec must be a JSON object".to_string())?;
-        let frame = match obj.get("frame").and_then(|v| v.as_str()) {
-            Some(s) => TransformFrame::parse(s)?,
-            None => TransformFrame::Base,
+        let frame = match obj.get("frame") {
+            None | Some(Value::Null) => TransformFrame::Base,
+            Some(Value::String(s)) => TransformFrame::parse(s)?,
+            Some(other) => {
+                return Err(format!(
+                    "frame must be a string (got {})",
+                    json_type_name(other)
+                ));
+            }
         };
         let user_frame = match obj.get("user_frame") {
             None | Some(Value::Null) => Pose::ZERO,
@@ -134,10 +140,18 @@ impl TransformSpec {
             let it = item
                 .as_object()
                 .ok_or_else(|| format!("transforms[{i}] must be an object"))?;
-            let id = match it.get("id").and_then(|v| v.as_str()) {
-                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-                Some(_) => return Err(format!("transforms[{i}].id is empty")),
-                None => format!("tf_{i:03}"),
+            let id = match it.get("id") {
+                None | Some(Value::Null) => format!("tf_{i:03}"),
+                Some(Value::String(s)) if s.trim().is_empty() => {
+                    return Err(format!("transforms[{i}].id is empty"));
+                }
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(other) => {
+                    return Err(format!(
+                        "transforms[{i}].id must be a string (got {})",
+                        json_type_name(other)
+                    ));
+                }
             };
             if !seen.insert(id.clone()) {
                 return Err(format!("duplicate transform id '{id}'"));
@@ -178,6 +192,17 @@ impl TransformSpec {
                 "rotate_wpr_deg": [t.delta.w, t.delta.p, t.delta.r],
             })).collect::<Vec<_>>(),
         })
+    }
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -263,9 +288,16 @@ pub fn parse_kin_calib_jsonl(text: &str) -> Result<Vec<KinCalibSample>, String> 
         }
         let v: Value = serde_json::from_str(line)
             .map_err(|e| format!("line {}: not JSON: {e}", lineno + 1))?;
-        let j = v
+        let obj = v.as_object().ok_or_else(|| {
+            format!(
+                "line {}: expected JSON object, got {}",
+                lineno + 1,
+                json_type_name(&v)
+            )
+        })?;
+        let j = obj
             .get("j_deg")
-            .or_else(|| v.get("target_j_deg"))
+            .or_else(|| obj.get("target_j_deg"))
             .and_then(|x| x.as_array())
             .ok_or_else(|| format!("line {}: needs j_deg (6 numbers)", lineno + 1))?;
         if j.len() != 6 {
@@ -285,18 +317,34 @@ pub fn parse_kin_calib_jsonl(text: &str) -> Result<Vec<KinCalibSample>, String> 
             }
             joints[i] = f;
         }
-        let id = v
-            .get("id")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("line{}", lineno + 1));
-        let xyzwpr_f2 = match v.get("xyzwpr_f2") {
+        let id = match obj.get("id") {
+            None | Some(Value::Null) => format!("line{}", lineno + 1),
+            Some(Value::String(s)) => s.to_string(),
+            Some(other) => {
+                return Err(format!(
+                    "line {}: id must be a string (got {})",
+                    lineno + 1,
+                    json_type_name(other)
+                ));
+            }
+        };
+        let xyzwpr_f2 = match obj.get("xyzwpr_f2") {
             None | Some(Value::Null) => None,
             Some(x) => Some(
                 parse_pose_value(x).map_err(|e| format!("line {}: xyzwpr_f2: {e}", lineno + 1))?,
             ),
         };
-        let cfg = v.get("cfg").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let cfg = match obj.get("cfg") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.to_string()),
+            Some(other) => {
+                return Err(format!(
+                    "line {}: cfg must be a string (got {})",
+                    lineno + 1,
+                    json_type_name(other)
+                ));
+            }
+        };
         out.push(KinCalibSample {
             id,
             frame: out.len(),
