@@ -15,13 +15,17 @@ mod ktrans;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use ktrans::{KtransDiscovery, KtransLocation, KtransRun, KtransRunStatus, KtransSource};
+#[cfg(unix)]
+use ktrans::{KtransDiscovery, KtransLocation, KtransSource};
+use ktrans::{KtransRun, KtransRunStatus};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
