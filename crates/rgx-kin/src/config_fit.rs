@@ -167,25 +167,43 @@ pub struct FitReport {
 }
 
 /// 把构型串 `N U T, 0, 0, 0` 解析成 (三个字母, turn 三位)。
+///
+/// 严格口径：必须恰好 4 段（3 个字母 + 3 个 turn），每个字母 token 只能是
+/// 精确的 `F|N` / `U|D` / `T|B`（大小写不敏感，单字符；拒绝多字符与别名），
+/// 三个 turn 必须各自可解析成 `i32`。
 pub fn parse_cfg(text: &str) -> Result<([bool; 3], [i32; 3]), FitError> {
     let parts: Vec<&str> = text.split(',').map(str::trim).collect();
-    let arms: Vec<&str> = parts
-        .first()
-        .ok_or_else(|| FitError::BadCfg(text.to_string()))?
-        .split_whitespace()
-        .collect();
+    if parts.len() != 4 {
+        return Err(FitError::BadCfg(format!(
+            "bad cfg fields (need arms + 3 turns, 4 comma-separated fields): {text:?}"
+        )));
+    }
+    let arms: Vec<&str> = parts[0].split_whitespace().collect();
     if arms.len() != 3 {
-        return Err(FitError::BadCfg(format!("bad cfg arms: {text:?}")));
+        return Err(FitError::BadCfg(format!(
+            "bad cfg arms (need 3 tokens F/N, U/D, T/B): {text:?}"
+        )));
     }
-    let letter = |s: &str, pos: char| -> bool { s.to_ascii_uppercase().starts_with(pos) };
-    let letters = [
-        letter(arms[0], 'F'),
-        letter(arms[1], 'U'),
-        letter(arms[2], 'T'),
-    ];
-    if parts.len() < 4 {
-        return Err(FitError::BadCfg(format!("bad cfg turns: {text:?}")));
-    }
+    let letter = |s: &str, pos: &str, neg: &str| -> Option<bool> {
+        let up = s.to_ascii_uppercase();
+        if up == pos {
+            Some(true)
+        } else if up == neg {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let (Some(l0), Some(l1), Some(l2)) = (
+        letter(arms[0], "F", "N"),
+        letter(arms[1], "U", "D"),
+        letter(arms[2], "T", "B"),
+    ) else {
+        return Err(FitError::BadCfg(format!(
+            "bad cfg arms (each token must be exactly F/N, U/D, or T/B): {text:?}"
+        )));
+    };
+    let letters = [l0, l1, l2];
     let mut turns = [0i32; 3];
     for (i, p) in parts[1..4].iter().enumerate() {
         turns[i] = p
@@ -193,6 +211,33 @@ pub fn parse_cfg(text: &str) -> Result<([bool; 3], [i32; 3]), FitError> {
             .map_err(|_| FitError::BadCfg(format!("bad cfg turns: {text:?}")))?;
     }
     Ok((letters, turns))
+}
+
+fn json_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 取字符串字段：缺省/null 视为不存在；存在但非字符串必须报错，不静默回落。
+fn optional_string_field<'a>(
+    doc: &'a serde_json::Value,
+    lineno: usize,
+    field: &str,
+) -> Result<Option<&'a str>, FitError> {
+    match doc.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(FitError::BadRow {
+            line: lineno,
+            why: format!("field `{field}` must be a string, got {}", json_type(other)),
+        }),
+    }
 }
 
 /// 从 JSONL 文本读样本。
@@ -211,45 +256,83 @@ pub fn load_samples(text: &str) -> Result<Vec<Sample>, FitError> {
             line: lineno,
             why: format!("not JSON: {e}"),
         })?;
-        let cfg_text = doc
-            .get("cfg")
-            .and_then(|v| v.as_str())
-            .or_else(|| doc.get("xyzwpr_f2_config").and_then(|v| v.as_str()))
-            .ok_or_else(|| FitError::BadRow {
+        if !doc.is_object() {
+            return Err(FitError::BadRow {
                 line: lineno,
-                why: "needs j_deg and cfg (或 xyzwpr_f2_config)".to_string(),
-            })?;
+                why: format!("row must be a JSON object, got {}", json_type(&doc)),
+            });
+        }
+        // `cfg` 缺省/null 才回退到历史字段 `xyzwpr_f2_config`；任何存在但非字符串
+        // 的 `cfg` 都不能被合法 fallback 掩盖。
+        let (cfg_field, cfg_text) = match optional_string_field(&doc, lineno, "cfg")? {
+            Some(s) => ("cfg", s),
+            None => match optional_string_field(&doc, lineno, "xyzwpr_f2_config")? {
+                Some(s) => ("xyzwpr_f2_config", s),
+                None => {
+                    return Err(FitError::BadRow {
+                        line: lineno,
+                        why: "needs j_deg and cfg (或 xyzwpr_f2_config)".to_string(),
+                    });
+                }
+            },
+        };
         let jarr = doc
             .get("j_deg")
             .and_then(|v| v.as_array())
             .ok_or_else(|| FitError::BadRow {
                 line: lineno,
-                why: "needs j_deg and cfg".to_string(),
+                why: "field `j_deg` must be an array of 6 finite numbers".to_string(),
             })?;
         if jarr.len() != 6 {
             return Err(FitError::BadRow {
                 line: lineno,
-                why: "j_deg must have 6 numbers".to_string(),
+                why: format!("field `j_deg` must have 6 numbers (got {})", jarr.len()),
             });
         }
         let mut j = [0.0f64; 6];
         for (i, v) in jarr.iter().enumerate() {
-            j[i] = v.as_f64().ok_or_else(|| FitError::BadRow {
+            let n = v.as_f64().ok_or_else(|| FitError::BadRow {
                 line: lineno,
-                why: "j_deg must have 6 numbers".to_string(),
+                why: format!(
+                    "field `j_deg`[{i}] must be a finite number, got {}",
+                    json_type(v)
+                ),
             })?;
+            if !n.is_finite() {
+                return Err(FitError::BadRow {
+                    line: lineno,
+                    why: format!("field `j_deg`[{i}] must be finite, got {n}"),
+                });
+            }
+            j[i] = n;
         }
-        let (letters, turns) = parse_cfg(cfg_text)?;
+        let (letters, turns) = parse_cfg(cfg_text).map_err(|e| FitError::BadRow {
+            line: lineno,
+            why: format!("invalid cfg in field `{cfg_field}`: {e}"),
+        })?;
+        let id = match optional_string_field(&doc, lineno, "id")? {
+            Some(s) => s.to_string(),
+            None => format!("line{lineno}"),
+        };
+        let arrived = match doc.get("arrived") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(b)) => Some(*b),
+            Some(other) => {
+                return Err(FitError::BadRow {
+                    line: lineno,
+                    why: format!(
+                        "field `arrived` must be a boolean, got {}",
+                        json_type(other)
+                    ),
+                });
+            }
+        };
         out.push(Sample {
-            id: doc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("line{lineno}")),
+            id,
             j,
             letters,
             turns,
-            arrived: doc.get("arrived").and_then(|v| v.as_bool()),
+            arrived,
             geo: None,
         });
     }
