@@ -95,6 +95,12 @@ pub enum TrajError {
     DegenerateArc { reason: &'static str },
     /// 关节运动给了模型但 FK 失败（比如该机型轴口径未校准）。
     Kinematics(String),
+    /// 轨迹输入/输出非有限（NaN / ±Inf / 溢出为 Inf）。
+    NonFiniteInput { what: &'static str, value: f64 },
+    /// 采样点数超过安全上限（避免极大时长触发巨量分配/OOM）。
+    SampleCountTooLarge { steps: f64, max: usize },
+    /// 采样缓冲预留失败（内存不足）。
+    SampleBufferAllocation { samples: usize },
 }
 
 impl fmt::Display for TrajError {
@@ -114,11 +120,77 @@ impl fmt::Display for TrajError {
             ),
             TrajError::DegenerateArc { reason } => write!(f, "degenerate circular arc: {reason}"),
             TrajError::Kinematics(msg) => write!(f, "forward kinematics failed: {msg}"),
+            TrajError::NonFiniteInput { what, value } => {
+                write!(f, "non-finite trajectory input: {what} = {value}")
+            }
+            TrajError::SampleCountTooLarge { steps, max } => write!(
+                f,
+                "trajectory sample count too large: ceil(total/dt) = {steps} (limit {max})"
+            ),
+            TrajError::SampleBufferAllocation { samples } => write!(
+                f,
+                "failed to allocate buffer for {samples} trajectory samples"
+            ),
         }
     }
 }
 
 impl std::error::Error for TrajError {}
+
+/// 安全采样点数上限（远高于正常轨迹，防止极大时长触发巨量分配）。
+const MAX_SAMPLES: usize = 1_000_000;
+
+/// 非有限值统一拒绝。
+fn ensure_finite(what: &'static str, value: f64) -> Result<f64, TrajError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(TrajError::NonFiniteInput { what, value })
+    }
+}
+
+fn ensure_vec3_finite(what: &'static str, v: [f64; 3]) -> Result<[f64; 3], TrajError> {
+    for c in v {
+        ensure_finite(what, c)?;
+    }
+    Ok(v)
+}
+
+fn validate_joint_input(what: &'static str, joints: &[f64; 6]) -> Result<(), TrajError> {
+    for &v in joints {
+        ensure_finite(what, v)?;
+    }
+    Ok(())
+}
+
+fn validate_pose_input(what: &'static str, pose: &Pose) -> Result<(), TrajError> {
+    for v in [pose.x, pose.y, pose.z, pose.w, pose.p, pose.r] {
+        ensure_finite(what, v)?;
+    }
+    Ok(())
+}
+
+impl Segment {
+    /// 段端点/位姿的全部数值必须 finite。
+    fn validate_finite(&self) -> Result<(), TrajError> {
+        match self {
+            Segment::Joint { from, to } => {
+                validate_joint_input("segment Joint.from joint angle", from)?;
+                validate_joint_input("segment Joint.to joint angle", to)?;
+            }
+            Segment::Linear { from, to } => {
+                validate_pose_input("segment Linear.from pose", from)?;
+                validate_pose_input("segment Linear.to pose", to)?;
+            }
+            Segment::Circular { from, via, to } => {
+                validate_pose_input("segment Circular.from pose", from)?;
+                validate_pose_input("segment Circular.via pose", via)?;
+                validate_pose_input("segment Circular.to pose", to)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 impl Move {
     /// 用默认策略（`CNT` 报错）采样。
@@ -143,9 +215,30 @@ impl Move {
                 CntPolicy::StopAtTarget => true,
             },
         };
-        let total = self.duration_s()?;
-        let steps = ((total / dt_s).ceil() as usize).max(1);
-        let mut out = Vec::with_capacity(steps + 1);
+        let total = ensure_finite("segment duration", self.duration_s()?)?;
+        let steps_f = (total / dt_s).ceil();
+        if !steps_f.is_finite() {
+            return Err(TrajError::NonFiniteInput {
+                what: "sampling step count",
+                value: steps_f,
+            });
+        }
+        if steps_f > (usize::MAX as f64) - 1.0 || steps_f > MAX_SAMPLES as f64 {
+            return Err(TrajError::SampleCountTooLarge {
+                steps: steps_f,
+                max: MAX_SAMPLES,
+            });
+        }
+        let steps = (steps_f as usize).max(1);
+        let sample_count = steps.checked_add(1).ok_or(TrajError::SampleCountTooLarge {
+            steps: steps_f,
+            max: MAX_SAMPLES,
+        })?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(sample_count)
+            .map_err(|_| TrajError::SampleBufferAllocation {
+                samples: sample_count,
+            })?;
         for k in 0..=steps {
             let s = if k == steps {
                 1.0
@@ -162,8 +255,15 @@ impl Move {
 
     /// 段总时长（秒）。路径长度除以速度，或直接给时长。
     pub fn duration_s(&self) -> Result<f64, TrajError> {
+        self.segment.validate_finite()?;
         match (self.speed, &self.segment) {
             (Speed::Seconds(d), _) => {
+                if !d.is_finite() {
+                    return Err(TrajError::NonFiniteInput {
+                        what: "speed Seconds",
+                        value: d,
+                    });
+                }
                 if d > 0.0 {
                     Ok(d)
                 } else {
@@ -175,17 +275,25 @@ impl Move {
                 Err(TrajError::SpeedUndefinedForJointMotion)
             }
             (Speed::MmPerSec(v), seg) => {
-                if !v.is_finite() || v <= 0.0 {
+                if !v.is_finite() {
+                    return Err(TrajError::NonFiniteInput {
+                        what: "speed MmPerSec",
+                        value: v,
+                    });
+                }
+                if v <= 0.0 {
                     return Err(TrajError::NonPositiveSpeed { value: v });
                 }
-                Ok(path_length(seg)? / v)
+                let duration = path_length(seg)? / v;
+                ensure_finite("segment duration", duration)
             }
         }
     }
 
     /// 进度 `s ∈ [0, 1]` 处的采样点（`t_s` 未填）。
     pub fn point_at(&self, s: f64, model: Option<&RobotModel>) -> Result<Sample, TrajError> {
-        let s = s.clamp(0.0, 1.0);
+        self.segment.validate_finite()?;
+        let s = ensure_finite("progress s", s)?.clamp(0.0, 1.0);
         let (tcp, joints) = match &self.segment {
             Segment::Joint { from, to } => {
                 let mut j = [0.0; 6];
@@ -208,6 +316,12 @@ impl Move {
                 (Some(arc.point_at(from, to, s)), None)
             }
         };
+        if let Some(j) = joints {
+            validate_joint_input("sample joints", &j)?;
+        }
+        if let Some(p) = tcp {
+            validate_pose_input("sample tcp", &p)?;
+        }
         Ok(Sample {
             t_s: 0.0,
             s,
@@ -220,21 +334,29 @@ impl Move {
 
 /// 段路径长度（mm）：关节运动按关节空间欧氏距离（度）给出，仅用于诊断。
 fn path_length(seg: &Segment) -> Result<f64, TrajError> {
-    match seg {
+    seg.validate_finite()?;
+    let len = match seg {
         Segment::Joint { from, to } => {
             let mut sum = 0.0;
             for i in 0..6 {
                 let d = to[i] - from[i];
                 sum += d * d;
             }
-            Ok(sum.sqrt())
+            sum.sqrt()
         }
         Segment::Linear { from, to } => {
             let d = [to.x - from.x, to.y - from.y, to.z - from.z];
-            Ok((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt())
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
         }
-        Segment::Circular { from, via, to } => Ok(Arc::build(from, via, to)?.length_mm),
+        Segment::Circular { from, via, to } => Arc::build(from, via, to)?.length_mm,
+    };
+    if !len.is_finite() || len < 0.0 {
+        return Err(TrajError::NonFiniteInput {
+            what: "segment path length",
+            value: len,
+        });
     }
+    Ok(len)
 }
 
 /// 三点圆弧的几何（圆心、平面基、起始角、总转角）。
@@ -252,48 +374,59 @@ struct Arc {
 
 impl Arc {
     fn build(from: &Pose, via: &Pose, to: &Pose) -> Result<Arc, TrajError> {
+        validate_pose_input("arc input from pose", from)?;
+        validate_pose_input("arc input via pose", via)?;
+        validate_pose_input("arc input to pose", to)?;
         let p0 = [from.x, from.y, from.z];
         let p1 = [via.x, via.y, via.z];
         let p2 = [to.x, to.y, to.z];
-        let a = sub(p1, p0);
-        let b = sub(p2, p0);
-        let n = cross(a, b);
-        if norm(n) < 1e-9 {
+        let a = ensure_vec3_finite("arc input difference", sub(p1, p0))?;
+        let b = ensure_vec3_finite("arc input difference", sub(p2, p0))?;
+        let n = ensure_vec3_finite("arc normal", cross(a, b))?;
+        if ensure_finite("arc normal norm", norm(n))? < 1e-9 {
             return Err(TrajError::DegenerateArc {
                 reason: "from/via/to are collinear or coincident",
             });
         }
-        let u = normalize(a);
-        let b_perp = sub(b, scale(u, dot(b, u)));
-        if norm(b_perp) < 1e-9 {
+        let u = ensure_vec3_finite("arc basis u", normalize(a))?;
+        let b_perp = ensure_vec3_finite("arc basis w", sub(b, scale(u, dot(b, u))))?;
+        if ensure_finite("arc basis w norm", norm(b_perp))? < 1e-9 {
             return Err(TrajError::DegenerateArc {
                 reason: "to lies on the from-via line",
             });
         }
-        let w = normalize(b_perp);
+        let w = ensure_vec3_finite("arc basis w", normalize(b_perp))?;
         // 二维坐标：p0=(0,0)，p1=(d,0)，p2=(x2,y2)
-        let d = norm(a);
-        let x2 = dot(b, u);
-        let y2 = dot(b, w);
+        let d = ensure_finite("arc chord length", norm(a))?;
+        let x2 = ensure_finite("arc plane x2", dot(b, u))?;
+        let y2 = ensure_finite("arc plane y2", dot(b, w))?;
         if y2.abs() < 1e-9 {
             return Err(TrajError::DegenerateArc {
                 reason: "to is collinear with from/via in the arc plane",
             });
         }
-        let cx = d / 2.0;
-        let cy = (x2 * x2 + y2 * y2 - d * x2) / (2.0 * y2);
-        let center = add(p0, add(scale(u, cx), scale(w, cy)));
-        let radius = (cx * cx + cy * cy).sqrt();
-        let phi0 = (-cy).atan2(-cx);
-        let phi1 = normalize_angle((0.0 - cy).atan2(d - cx));
-        let phi2 = normalize_angle((y2 - cy).atan2(x2 - cx));
-        let d1 = wrap_pos(phi1 - phi0);
-        let d2 = wrap_pos(phi2 - phi0);
+        let cx = ensure_finite("arc center cx", d / 2.0)?;
+        let cy = ensure_finite("arc center cy", (x2 * x2 + y2 * y2 - d * x2) / (2.0 * y2))?;
+        let center = ensure_vec3_finite("arc center", add(p0, add(scale(u, cx), scale(w, cy))))?;
+        let radius = ensure_finite("arc radius", (cx * cx + cy * cy).sqrt())?;
+        let phi0 = ensure_finite("arc phi0", (-cy).atan2(-cx))?;
+        let phi1 = ensure_finite("arc phi1", normalize_angle((0.0 - cy).atan2(d - cx)))?;
+        let phi2 = ensure_finite("arc phi2", normalize_angle((y2 - cy).atan2(x2 - cx)))?;
+        let d1 = ensure_finite("arc sweep d1", wrap_pos(phi1 - phi0))?;
+        let d2 = ensure_finite("arc sweep d2", wrap_pos(phi2 - phi0))?;
         let (dir, delta) = if d1 < d2 {
             (1.0, d2)
         } else {
             (-1.0, std::f64::consts::TAU - d2)
         };
+        let delta = ensure_finite("arc sweep delta", delta)?;
+        let length_mm = ensure_finite("arc length_mm", radius * delta)?;
+        if length_mm < 0.0 {
+            return Err(TrajError::NonFiniteInput {
+                what: "arc length_mm",
+                value: length_mm,
+            });
+        }
         Ok(Arc {
             center,
             u,
@@ -302,7 +435,7 @@ impl Arc {
             phi0,
             delta,
             dir,
-            length_mm: radius * delta,
+            length_mm,
         })
     }
 
