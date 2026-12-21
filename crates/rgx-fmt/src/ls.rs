@@ -932,10 +932,14 @@ fn parse_db(spans: &[(usize, usize, usize)], tail: &str, i: usize) -> DbParse {
     let Some((num, action)) = split_db_operand(operand) else {
         return DbParse::NotDb;
     };
-    // 形状已验（纯数字/单点），f32 解析不裁剪不猜上下界。
+    // 形状已验（纯数字/单点），f32 解析不裁剪不猜上下界；
+    // 溢出成 inf 等非有限值不落库，整段按 DB 构造失败回退 rest。
     let Ok(distance_mm) = num.parse::<f32>() else {
         return DbParse::Reject(2);
     };
+    if !distance_mm.is_finite() {
+        return DbParse::Reject(2);
+    }
     let mk = |a: DbAction| {
         DbParse::Typed(
             MotionOption::Db(DbSpec {
@@ -1146,8 +1150,13 @@ fn motion_tail(raw_line: &str) -> Option<&str> {
 }
 
 /// 解析带单位后缀的数值（`2414.108  mm` / `-171.348 deg`），取前导数值。
+/// 非有限值（`1e999`/`1e309`/`-1e999` 溢出成 inf/NaN）一律拒绝。
 fn parse_leading_f64(s: &str) -> Option<f64> {
-    s.split_whitespace().next()?.parse().ok()
+    s.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 /// 解析一个 `P[n]{ ... };` 位置块（取 GP1 块字段）。
@@ -1188,20 +1197,30 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     let mut xyzwpr = [0.0; 6];
     let mut has_xyz = true;
     for (i, key) in ["X", "Y", "Z", "W", "P", "R"].iter().enumerate() {
-        match field_after(body, key).and_then(parse_leading_f64) {
-            Some(v) => xyzwpr[i] = v,
+        match field_after(body, key) {
+            Some(raw) => {
+                // 字段在场但解析失败/非有限：整块拒绝，不构造半有效记录。
+                let v = parse_leading_f64(raw)?;
+                xyzwpr[i] = v;
+            }
             None => has_xyz = false,
         }
     }
     let mut joints = [0.0; 6];
     let mut has_joints = true;
     for (i, key) in ["J1", "J2", "J3", "J4", "J5", "J6"].iter().enumerate() {
-        match field_after(body, key).and_then(parse_leading_f64) {
-            Some(v) => joints[i] = v,
+        match field_after(body, key) {
+            Some(raw) => {
+                let v = parse_leading_f64(raw)?;
+                joints[i] = v;
+            }
             None => has_joints = false,
         }
     }
-    let e1 = field_after(body, "E1").and_then(parse_leading_f64);
+    let e1 = match field_after(body, "E1") {
+        Some(raw) => Some(parse_leading_f64(raw)?),
+        None => None,
+    };
     Some(PosRecord {
         raw: raw.to_string(),
         index,
