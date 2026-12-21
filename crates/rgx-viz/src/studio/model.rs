@@ -110,28 +110,66 @@ impl StudioModel {
     /// 最长边 < 5 mm 判疑似米制并 ×1000，正常 mm 网格零改动）；每节换算说明随
     /// 返回值第二项带出，调用方必须让用户看见。
     /// 返回 `(应用节数, 单位换算说明列表)`。
+    ///
+    /// **原子性**：先预解析并校验全部 link（对象/索引唯一且在范围内/网格与单位换算
+    /// 成功），全部通过后才统一替换网格并追加 notes；任一步失败返回 Err，现有
+    /// `links` 与 `notes` 保持调用前原样。
     pub fn load_rig_json(&mut self, path: &Path) -> Result<(usize, Vec<String>), String> {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("读不到 {}: {e}", path.display()))?;
         let doc: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| format!("{} 不是 JSON：{e}", path.display()))?;
+        if !doc.is_object() {
+            return Err(format!("{} 顶层必须是对象", path.display()));
+        }
         let list = doc
             .get("links")
             .and_then(|l| l.as_array())
             .ok_or_else(|| format!("{} 缺 'links' 数组", path.display()))?;
-        let mut applied = 0usize;
+        if list.is_empty() {
+            return Err(format!("{} 里没有可用的 links", path.display()));
+        }
+        let mut pending: Vec<(usize, TriMesh)> = Vec::with_capacity(list.len());
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut skipped = 0usize;
         let mut unit_notes: Vec<String> = Vec::new();
-        for item in list {
+        for (i, item) in list.iter().enumerate() {
+            if !item.is_object() {
+                return Err(format!("{}: links[{i}] 必须是对象", path.display()));
+            }
             let link_index = item
                 .get("link_index")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| format!("{}: links[].link_index 缺失", path.display()))?
-                as usize;
+                .ok_or_else(|| {
+                    format!(
+                        "{}: links[{i}].link_index 缺失或不是非负整数",
+                        path.display()
+                    )
+                })? as usize;
+            if !seen.insert(link_index) {
+                return Err(format!(
+                    "{}: links[{i}] 重复 link_index {link_index}",
+                    path.display()
+                ));
+            }
+            if link_index >= self.model.links.len() {
+                return Err(format!(
+                    "{}: links[{i}].link_index={link_index} 越界（模型只有 {} 节）",
+                    path.display(),
+                    self.model.links.len()
+                ));
+            }
             let mesh_obj = item
                 .get("mesh")
                 .ok_or_else(|| format!("{}: links[{link_index}] 缺 'mesh'", path.display()))?;
-            let (mesh, dropped) = soup_to_mesh(mesh_obj)?;
+            if !mesh_obj.is_object() {
+                return Err(format!(
+                    "{}: links[{link_index}] 的 'mesh' 必须是对象",
+                    path.display()
+                ));
+            }
+            let (mesh, dropped) = soup_to_mesh(mesh_obj)
+                .map_err(|e| format!("{}: links[{link_index}] {e}", path.display()))?;
             skipped += dropped;
             let (mesh, converted_extent) =
                 rgx_geom::normalize_suspected_metre(mesh).map_err(|e| {
@@ -145,11 +183,13 @@ impl StudioModel {
                     "第 {link_index} 节：检测到疑似米制网格（包围盒最长边 {extent} < 5，mm 口径），已 ×1000 转毫米"
                 ));
             }
-            self.set_link_mesh(link_index, mesh)?;
-            applied += 1;
+            pending.push((link_index, mesh));
         }
-        if applied == 0 {
-            return Err(format!("{} 里没有可用的 links", path.display()));
+        // 全部 link 预解析/校验成功后才提交，失败时不改动现有模型与 notes。
+        pending.sort_by_key(|(link_index, _)| *link_index);
+        let applied = pending.len();
+        for (link_index, mesh) in pending {
+            self.set_link_mesh(link_index, mesh)?;
         }
         if skipped > 0 {
             self.notes
