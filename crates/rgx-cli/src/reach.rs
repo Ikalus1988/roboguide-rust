@@ -296,9 +296,18 @@ fn parse_six(spec: &str) -> Result<[f64; 6], String> {
             parts.len()
         ));
     }
+    const FIELDS: [&str; 6] = ["x", "y", "z", "w", "p", "r"];
     let mut out = [0.0f64; 6];
     for (i, p) in parts.iter().enumerate() {
-        out[i] = p.parse::<f64>().map_err(|_| format!("bad number '{p}'"))?;
+        let v = p.parse::<f64>().map_err(|_| format!("bad number '{p}'"))?;
+        if !v.is_finite() {
+            return Err(format!(
+                "field {} ({}): non-finite number '{p}'（NaN/Inf 不允许）",
+                i + 1,
+                FIELDS[i]
+            ));
+        }
+        out[i] = v;
     }
     Ok(out)
 }
