@@ -373,6 +373,8 @@ impl SharedCheckResources {
         {
             return Err("--assume-seconds must be a positive number".to_string());
         }
+        let _ = validate_gap(opts.gap)?;
+        let _ = validate_tcp_radius(opts.tcp_radius)?;
         // PR 表：控制器 `read_reg(n,'PR')` 的原样回读，或等价 JSON。
         // 没有它 ⇒ `J PR[n]` 只能是 unresolved（值在控制器）；有它 ⇒ 与 `P[n]` 等价。
         let prs = match &opts.pr_table {
@@ -1133,17 +1135,15 @@ fn parse_cli(args: &[&str]) -> Result<CliArgs, String> {
             }
             "--tcp-radius" => {
                 i += 1;
-                opts.tcp_radius = args
-                    .get(i)
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .ok_or("--tcp-radius needs mm")?;
+                let raw = args.get(i).ok_or("--tcp-radius needs mm")?;
+                let v = raw.parse::<f64>().ok().ok_or("--tcp-radius needs mm")?;
+                opts.tcp_radius = validate_tcp_radius(v)?;
             }
             "--gap" => {
                 i += 1;
-                opts.gap = args
-                    .get(i)
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .ok_or("--gap needs mm")?;
+                let raw = args.get(i).ok_or("--gap needs mm")?;
+                let v = raw.parse::<f64>().ok().ok_or("--gap needs mm")?;
+                opts.gap = validate_gap(v)?;
             }
             "--dt" => {
                 i += 1;
@@ -1214,6 +1214,26 @@ fn parse_jobs(raw: &str) -> Result<Jobs, String> {
         Ok(n) if n >= 1 => Ok(Jobs::Fixed(n)),
         _ => Err("--jobs needs a positive integer or 'auto'".to_string()),
     }
+}
+
+/// `--gap`：非负有限毫米数（默认 0 合法；NaN/Inf/负数显式拒绝）。
+fn validate_gap(value: f64) -> Result<f64, String> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!(
+            "--gap must be a non-negative finite number of millimeters (got {value})"
+        ));
+    }
+    Ok(value)
+}
+
+/// `--tcp-radius`：正有限毫米数（默认 20 合法；NaN/Inf/0/负数显式拒绝）。
+fn validate_tcp_radius(value: f64) -> Result<f64, String> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "--tcp-radius must be a positive finite number of millimeters (got {value})"
+        ));
+    }
+    Ok(value)
 }
 
 /// 批量入口的一个输入文件。
@@ -1814,4 +1834,105 @@ fn batch_report_json(r: &BatchReport) -> Value {
         });
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    #[test]
+    fn shared_resources_reject_bad_gap_and_tcp_radius_before_reading_inputs() {
+        let entry = crate::mcp::cached_model(&fixture("synth6-3d.def")).expect("fixture model");
+        let missing_input = "definitely-missing-check-input-for-bounds-test";
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut opts = CheckOpts {
+                gap: bad,
+                pr_table: Some(missing_input.to_string()),
+                ..CheckOpts::default()
+            };
+            let err = SharedCheckResources::load(&opts, entry.clone())
+                .err()
+                .expect("bad gap must be rejected");
+            assert!(
+                err.starts_with("--gap") && err.contains("finite"),
+                "gap={bad}: {err}"
+            );
+            // 参数校验必须先于读取 PR 表（否则缺文件错误会盖过参数错）
+            assert!(!err.contains(missing_input), "gap={bad}: {err}");
+            opts.gap = 0.0;
+        }
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+            let opts = CheckOpts {
+                tcp_radius: bad,
+                pr_table: Some(missing_input.to_string()),
+                ..CheckOpts::default()
+            };
+            let err = SharedCheckResources::load(&opts, entry.clone())
+                .err()
+                .expect("bad tcp-radius must be rejected");
+            assert!(
+                err.starts_with("--tcp-radius") && err.contains("finite"),
+                "radius={bad}: {err}"
+            );
+            assert!(!err.contains(missing_input), "radius={bad}: {err}");
+        }
+
+        // 合法默认值 gap=0 / tcp-radius=20 不被误伤
+        assert!(SharedCheckResources::load(&CheckOpts::default(), entry.clone()).is_ok());
+        assert!(
+            SharedCheckResources::load(
+                &CheckOpts {
+                    gap: 0.0,
+                    tcp_radius: 20.0,
+                    ..CheckOpts::default()
+                },
+                entry.clone()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn shared_resources_keep_existing_dt_and_assume_seconds_order() {
+        let entry = crate::mcp::cached_model(&fixture("synth6-3d.def")).expect("fixture model");
+        let dt_err = SharedCheckResources::load(
+            &CheckOpts {
+                dt_ms: f64::NAN,
+                gap: f64::NAN,
+                ..CheckOpts::default()
+            },
+            entry.clone(),
+        )
+        .err()
+        .expect("bad dt must be rejected");
+        assert_eq!(
+            dt_err,
+            "--dt must be a positive number of milliseconds".to_string()
+        );
+
+        let assume_err = SharedCheckResources::load(
+            &CheckOpts {
+                assume_seconds: Some(-2.0),
+                gap: f64::NAN,
+                ..CheckOpts::default()
+            },
+            entry,
+        )
+        .err()
+        .expect("bad assume-seconds must be rejected");
+        assert_eq!(
+            assume_err,
+            "--assume-seconds must be a positive number".to_string()
+        );
+    }
 }
