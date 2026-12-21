@@ -2655,7 +2655,7 @@ fn load_frames(path: &Path) -> Result<frames::FrameSet, String> {
     }
     let mut set = frames::FrameSet::new();
     let mut saw = 0usize;
-    for line in text.lines() {
+    for (lineno, line) in text.lines().enumerate() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
@@ -2663,9 +2663,13 @@ fn load_frames(path: &Path) -> Result<frames::FrameSet, String> {
         let (table, index, body) = parse_frame_line(t)
             .ok_or_else(|| format!("INVALID {}: 这行读不出表名/号：{t:?}", path.display()))?;
         let p = frame_from_va(body).ok_or_else(|| {
+            let detail = frame_from_va_detailed(body)
+                .err()
+                .unwrap_or_else(|| "缺 X/Y/Z/W/P/R 六个分量（不许用 0 补齐冒充）".to_string());
             format!(
-                "INVALID {}: {table}[{index}] 缺 X/Y/Z/W/P/R 六个分量（不许用 0 补齐冒充）",
-                path.display()
+                "INVALID {}: 第 {} 行 {table}[{index}] {detail}",
+                path.display(),
+                lineno + 1
             )
         })?;
         match table {
@@ -2701,10 +2705,21 @@ fn parse_frame_line(t: &str) -> Option<(&'static str, u32, &str)> {
     Some((table, idx, rest[close + 1..].trim()))
 }
 
-/// `.va` 块里的 `X: … Y: … Z: … W: … P: … R: …` → 位姿（六个都得有）。
+/// `.va` 块里的 `X: … Y: … Z: … W: … P: … R: …` → 位姿（六个都得有且有限）。
+///
+/// 每个分量都必须是**有限** f64：`1e999` / `1e309` 之类会解析成 ±Inf（或被
+/// 解析成 NaN）的字面量一律拒绝（返回 `None`），避免非有限位姿进入帧表。
 fn frame_from_va(s: &str) -> Option<rgx_kin::pose::Pose> {
-    let num = |label: &str| -> Option<f64> {
-        let at = s.find(label)?;
+    frame_from_va_detailed(s).ok()
+}
+
+/// 同 [`frame_from_va`]，但保留可用于报错的细节（缺分量 / 非数字 / 非有限 + 分量名）。
+fn frame_from_va_detailed(s: &str) -> Result<rgx_kin::pose::Pose, String> {
+    const MISSING: &str = "缺 X/Y/Z/W/P/R 六个分量（不许用 0 补齐冒充）";
+    let num = |label: &'static str| -> Result<f64, String> {
+        let Some(at) = s.find(label) else {
+            return Err(MISSING.to_string());
+        };
         let after = s[at + label.len()..].trim_start();
         let after = after
             .strip_prefix(':')
@@ -2715,61 +2730,171 @@ fn frame_from_va(s: &str) -> Option<rgx_kin::pose::Pose> {
             .chars()
             .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
             .collect();
-        tok.parse().ok()
+        let v: f64 = tok
+            .parse()
+            .map_err(|_| format!("分量 {label} 不是合法数字：{tok:?}"))?;
+        if !v.is_finite() {
+            return Err(format!("分量 {label} 非有限（overflow/inf/NaN）：{tok}"));
+        }
+        Ok(v)
     };
-    Some(frames::frame_pose(
-        num("X")?,
-        num("Y")?,
-        num("Z")?,
-        num("W")?,
-        num("P")?,
-        num("R")?,
-    ))
+    let x = num("X")?;
+    let y = num("Y")?;
+    let z = num("Z")?;
+    let w = num("W")?;
+    let p = num("P")?;
+    let r = num("R")?;
+    Ok(frames::frame_pose(x, y, z, w, p, r))
+}
+
+/// JSON 里合法但语义上溢出的数字字面量（`1e309` / `1e999` / 超长整数）：
+/// serde_json 会在解析阶段直接报 `number out of range`，错误里没有表/帧号/分量。
+/// 先把这类字面量换成带原字面量的哨兵字符串，让结构解析先过去，再由
+/// `json_frame_six` 逐分量报出「非有限/overflow」并带上表名、帧号与分量。
+const JSON_NONFINITE_PREFIX: &str = "__rgx_nonfinite_number__";
+const FRAME_FIELDS: [&str; 6] = ["X", "Y", "Z", "W", "P", "R"];
+
+fn mask_overflowing_json_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            out.push(c);
+            let mut escaped = false;
+            for sc in chars.by_ref() {
+                out.push(sc);
+                if escaped {
+                    escaped = false;
+                } else if sc == '\\' {
+                    escaped = true;
+                } else if sc == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '-' || c.is_ascii_digit() {
+            let mut tok = String::new();
+            tok.push(c);
+            while let Some(&nc) = chars.peek() {
+                if nc.is_ascii_digit() || matches!(nc, '+' | '-' | '.' | 'e' | 'E') {
+                    tok.push(nc);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if tok.parse::<f64>().is_ok_and(|v| !v.is_finite()) {
+                out.push('"');
+                out.push_str(JSON_NONFINITE_PREFIX);
+                out.push_str(&tok);
+                out.push('"');
+            } else {
+                out.push_str(&tok);
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn frame_json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "布尔",
+        serde_json::Value::Number(_) => "数字",
+        serde_json::Value::String(_) => "字符串",
+        serde_json::Value::Array(_) => "数组",
+        serde_json::Value::Object(_) => "对象",
+    }
+}
+
+fn json_frame_six(v: &serde_json::Value) -> Result<[f64; 6], String> {
+    let Some(a) = v.as_array() else {
+        return Err(format!(
+            "要 6 个数 [x,y,z,w,p,r]（实际是{}）",
+            frame_json_kind(v)
+        ));
+    };
+    if a.len() != 6 {
+        return Err(format!("要 6 个数 [x,y,z,w,p,r]（实际 {} 个）", a.len()));
+    }
+    let mut out = [0.0; 6];
+    for (i, x) in a.iter().enumerate() {
+        let field = FRAME_FIELDS[i];
+        match x {
+            serde_json::Value::Number(n) => {
+                let Some(v) = n.as_f64() else {
+                    return Err(format!("分量 {field} 无法表示为 f64：{n}"));
+                };
+                if !v.is_finite() {
+                    return Err(format!("分量 {field} 非有限（overflow/inf/NaN）：{n}"));
+                }
+                out[i] = v;
+            }
+            serde_json::Value::String(s) => {
+                if let Some(raw) = s.strip_prefix(JSON_NONFINITE_PREFIX) {
+                    return Err(format!("分量 {field} 非有限（overflow/inf/NaN）：{raw}"));
+                }
+                return Err(format!("分量 {field} 要是数，不能是字符串 {s:?}"));
+            }
+            other => {
+                return Err(format!(
+                    "分量 {field} 要是数，不能是{}",
+                    frame_json_kind(other)
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn load_frames_json(path: &Path, text: &str) -> Result<frames::FrameSet, String> {
-    let doc: serde_json::Value = serde_json::from_str(text)
+    let masked = mask_overflowing_json_numbers(text);
+    let doc: serde_json::Value = serde_json::from_str(&masked)
         .map_err(|e| format!("INVALID {}: 不是合法 JSON：{e}", path.display()))?;
     let mut set = frames::FrameSet::new();
-    let six = |v: &serde_json::Value| -> Option<[f64; 6]> {
-        let a = v.as_array()?;
-        if a.len() != 6 {
-            return None;
-        }
-        let mut out = [0.0; 6];
-        for (i, x) in a.iter().enumerate() {
-            out[i] = x.as_f64()?;
-        }
-        Some(out)
-    };
     let mut saw = 0usize;
     let obj = doc
         .as_object()
         .ok_or_else(|| format!("INVALID {}: 顶层必须是对象", path.display()))?;
     let has_tables = obj.contains_key("user") || obj.contains_key("tool");
-    for (key, val) in obj {
-        let (table, entries) = if has_tables {
-            match key.as_str() {
-                "user" => ("user", val.as_object()),
-                "tool" => ("tool", val.as_object()),
-                _ => continue,
-            }
-        } else {
-            ("user", val.as_object())
-        };
-        let Some(entries) = entries else {
-            return Err(format!("INVALID {}: {key} 必须是对象", path.display()));
-        };
+    let mut tables: Vec<(&str, &serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    if has_tables {
+        for (key, val) in obj {
+            let table = match key.as_str() {
+                "user" => "user",
+                "tool" => "tool",
+                other => {
+                    return Err(format!(
+                        "INVALID {}: 未知字段 {other:?}（只允许 user/tool）",
+                        path.display()
+                    ));
+                }
+            };
+            let Some(entries) = val.as_object() else {
+                return Err(format!(
+                    "INVALID {}: {table} 必须是对象（实际是{}）",
+                    path.display(),
+                    frame_json_kind(val)
+                ));
+            };
+            tables.push((table, entries));
+        }
+    } else {
+        tables.push(("user", obj));
+    }
+    for (table, entries) in tables {
         for (idx_s, v) in entries {
             let idx: u32 = idx_s.parse().map_err(|_| {
-                format!("INVALID {}: {key} 的键 '{idx_s}' 不是帧号", path.display())
-            })?;
-            let arr = six(v).ok_or_else(|| {
                 format!(
-                    "INVALID {}: {key}[{idx}] 要 6 个数 [x,y,z,w,p,r]",
+                    "INVALID {}: {table} 的键 '{idx_s}' 不是帧号",
                     path.display()
                 )
             })?;
+            let arr = json_frame_six(v)
+                .map_err(|e| format!("INVALID {}: {table}[{idx}] {e}", path.display()))?;
             // JSON 里就按**物理语义**给（`[x,y,z,w,p,r]` 是 FANUC 标准 WPR），
             // 与 `.va` 块那个反序字段名不同 —— 这条差别写在文档里。
             let p = rgx_kin::pose::Pose::new(arr[0], arr[1], arr[2], arr[3], arr[4], arr[5]);
@@ -4301,6 +4426,222 @@ mod tests {
         .expect("write");
         let err = load_frames(&path).expect_err("partial line must be rejected");
         assert!(err.contains("缺 X/Y/Z/W/P/R"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 帧表 `.va` 解析：非有限分量（1e999 / 1e309 等）必须在进入 FrameTable 前被拒。
+    #[test]
+    fn va_nonfinite_frame_components_are_rejected_with_field_and_line() {
+        let fields = ["X", "Y", "Z", "W", "P", "R"];
+        let dir = std::env::temp_dir().join("rgx_frames_nonfinite_va_test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("frames.va");
+        for (bad_idx, field) in fields.iter().enumerate() {
+            for bad in ["1e999", "-1e999", "1e309"] {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        let v = if i == bad_idx { bad } else { "0.000" };
+                        format!("{label}: {v}")
+                    })
+                    .collect();
+                let body = parts.join("  ");
+                let line = format!("$MNUFRAME[1]  {body}\n");
+                std::fs::write(&path, &line).expect("write");
+                let err = load_frames(&path).expect_err("non-finite component must be rejected");
+                assert!(err.contains("非有限") && err.contains("overflow"), "{err}");
+                assert!(
+                    err.contains(&format!("分量 {field}")),
+                    "要点名分量 {field}: {err}"
+                );
+                assert!(err.contains("user[1]"), "{err}");
+                assert!(err.contains("第 1 行"), "{err}");
+                assert!(err.contains("frames.va"), "{err}");
+                assert!(
+                    frame_from_va(&body).is_none(),
+                    "frame_from_va 本身也必须拒绝 {field}={bad}"
+                );
+            }
+        }
+        // 先合法后非法：错误必须指向第 2 行，且整个 load 返回 Err（没有半份 FrameTable 外泄）。
+        std::fs::write(
+            &path,
+            "$MNUFRAME[1]  X: 1.000 Y: 2.000 Z: 3.000 W: 0.000 P: 0.000 R: 0.000
+$MNUFRAME[2]  X: 0.000 Y: 1e999 Z: 0.000 W: 0.000 P: 0.000 R: 0.000
+",
+        )
+        .expect("write");
+        let err = load_frames(&path).expect_err("任何一行非有限都必须让整表失败");
+        assert!(
+            err.contains("第 2 行") && err.contains("user[2]") && err.contains("分量 Y"),
+            "{err}"
+        );
+        // 正控：合法帧（负数/小数/科学计数）仍必须加载，且 .va 的 W/R 语义不变。
+        std::fs::write(
+            &path,
+            "$MNUFRAME[1]  X: -1.25 Y: 0.000 Z: 3.5e2 W: 90.000 P: 0.000 R: 0.000
+$MNUTOOL[2]  X: 10.000 Y: 0.000 Z: 0.000 W: 0.000 P: 0.000 R: 0.000
+",
+        )
+        .expect("write");
+        let fs = load_frames(&path).expect("finite frame must load");
+        let u = fs.user.get(1).expect("user frame 1");
+        let expect = frames::frame_pose(-1.25, 0.0, 350.0, 90.0, 0.0, 0.0);
+        assert_eq!(
+            (u.x, u.y, u.z, u.w, u.p, u.r),
+            (expect.x, expect.y, expect.z, expect.w, expect.p, expect.r)
+        );
+        assert_eq!(u.x, -1.25);
+        assert_eq!(u.z, 350.0);
+        assert!((u.w - 90.0).abs() < 1e-9 && u.p.abs() < 1e-9 && u.r.abs() < 1e-9);
+        assert_eq!(fs.tool.get(2).map(|p| p.x), Some(10.0));
+        assert_eq!(fs.user.len(), 1);
+        assert_eq!(fs.tool.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// JSON 帧表：非有限/超范围数、null/字符串/错个数/多余字段一律拒绝，
+    /// 错误带路径+表+帧号+分量；合法 digits/小数/科学计数/0/-0 精确通过。
+    #[test]
+    fn json_nonfinite_and_malformed_frame_components_are_rejected_with_context() {
+        let fields = ["X", "Y", "Z", "W", "P", "R"];
+        let dir = std::env::temp_dir().join("rgx_frames_nonfinite_json_test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("frames.json");
+        for (bad_idx, field) in fields.iter().enumerate() {
+            for bad in ["1e309", "1e999", "-1e999", "1e400"] {
+                let comps: Vec<String> = (0..6)
+                    .map(|i| {
+                        if i == bad_idx {
+                            bad.to_string()
+                        } else {
+                            "0".to_string()
+                        }
+                    })
+                    .collect();
+                std::fs::write(
+                    &path,
+                    format!(r#"{{"user":{{"7":[{}]}}}}"#, comps.join(",")),
+                )
+                .expect("write");
+                let err = load_frames(&path).expect_err("non-finite JSON frame must be rejected");
+                assert!(err.contains("frames.json"), "{err}");
+                assert!(err.contains("user[7]"), "{err}");
+                assert!(
+                    err.contains(&format!("分量 {field}")),
+                    "要点名分量 {field}: {err}"
+                );
+                assert!(err.contains("非有限") && err.contains("overflow"), "{err}");
+                assert!(err.contains(bad), "错误带原字面量: {err}");
+            }
+        }
+        let malformed = [
+            (r#"{"user":{"1":[null,0,0,0,0,0]}}"#, "user[1]", "分量 X"),
+            (r#"{"user":{"1":[0,"0",0,0,0,0]}}"#, "user[1]", "分量 Y"),
+            (r#"{"user":{"1":[0,0,0,0,0]}}"#, "user[1]", "实际 5 个"),
+            (r#"{"user":{"1":[0,0,0,0,0,0,0]}}"#, "user[1]", "实际 7 个"),
+            (r#"{"tool":{"1":{"x":0}}}"#, "tool[1]", "实际是对象"),
+            (
+                r#"{"user":{"1":[0,0,0,0,0,0]},"extra":1}"#,
+                "extra",
+                "未知字段",
+            ),
+            (r#"{"user":{"1":[0,0,true,0,0,0]}}"#, "user[1]", "分量 Z"),
+            (
+                r#"{"user":{"1":[0,0,0,0,0,0]},"tool":null}"#,
+                "tool",
+                "必须是对象",
+            ),
+        ];
+        for (text, want_a, want_b) in malformed {
+            std::fs::write(&path, text).expect("write");
+            let err = load_frames(&path).expect_err("malformed JSON frame must be rejected");
+            assert!(err.contains("frames.json"), "{text}: {err}");
+            assert!(err.contains(want_a), "{text}: 应含 {want_a}: {err}");
+            assert!(err.contains(want_b), "{text}: 应含 {want_b}: {err}");
+        }
+        // 正控：合法负数/小数/科学计数/0/-0 逐位通过，JSON [x,y,z,w,p,r] 映射不变。
+        std::fs::write(
+            &path,
+            r#"{
+  "user": {
+    "1": [-1.25, 0.0, 3.5e2, -0.0, 1e-3, -2.5E-2],
+    "2": [1e308, -1e308, 0, 0, 0, 0]
+  },
+  "tool": {"3": [0, -0.0, 100.5, 90, 0, 0]}
+}"#,
+        )
+        .expect("write");
+        let fs = load_frames(&path).expect("finite JSON frames must load");
+        let u = fs.user.get(1).expect("user[1]");
+        assert_eq!(u.x, -1.25);
+        assert_eq!(u.y.to_bits(), 0.0f64.to_bits());
+        assert_eq!(u.z, 350.0);
+        assert_eq!(u.w.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(u.p, 1e-3);
+        assert_eq!(u.r, -2.5e-2);
+        let u2 = fs.user.get(2).expect("user[2]");
+        assert_eq!((u2.x, u2.y), (1e308, -1e308));
+        let t = fs.tool.get(3).expect("tool[3]");
+        assert_eq!((t.x, t.y), (0.0, -0.0));
+        assert_eq!(t.y.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(t.z, 100.5);
+        assert_eq!(t.w, 90.0);
+        assert_eq!(fs.user.len(), 2);
+        assert_eq!(fs.tool.len(), 1);
+        // 单表形态 `{"1":[...]}` 仍按 user 表处理（不变）。
+        std::fs::write(&path, r#"{"1":[-1.25,2,3,4,5,6]}"#).expect("write");
+        let single = load_frames(&path).expect("single-table JSON must load");
+        assert_eq!(single.user.get(1).map(|p| p.x), Some(-1.25));
+        assert_eq!(single.tool.len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 反假绿：坏 `--frames` 走 `rgx check` 必须非 0（输入错 exit 2），绝不允许 PASS。
+    #[test]
+    fn bad_frames_file_fails_check_cli_not_pass() {
+        let dir = std::env::temp_dir().join("rgx_frames_bad_cli_test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let program = dir.join("prog.ls");
+        let src = synth_ls(
+            CART_POS,
+            "   1:  L P[3] 200mm/sec FINE    ;
+",
+        );
+        std::fs::write(&program, src).expect("write ls");
+        let model = format!(
+            "{}/../../tests/fixtures/synth6-3d.def",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bad_va = dir.join("bad.va");
+        std::fs::write(
+            &bad_va,
+            "$MNUFRAME[1]  X: 1e999 Y: 0.000 Z: 0.000 W: 0.000 P: 0.000 R: 0.000
+",
+        )
+        .expect("write bad va");
+        let bad_json = dir.join("bad.json");
+        std::fs::write(&bad_json, r#"{"user":{"1":[1e309,0,0,0,0,0]}}"#).expect("write bad json");
+        let prog_s = program.to_string_lossy().into_owned();
+        let va_s = bad_va.to_string_lossy().into_owned();
+        let json_s = bad_json.to_string_lossy().into_owned();
+        for bad in [&va_s, &json_s] {
+            let args = [
+                prog_s.as_str(),
+                "--model",
+                model.as_str(),
+                "--frames",
+                bad.as_str(),
+            ];
+            let code = crate::check::run(&args);
+            assert_ne!(code, ExitCode::SUCCESS, "坏 --frames 不得 PASS（{bad}）");
+            assert_eq!(
+                code,
+                ExitCode::from(2),
+                "坏 --frames 应是输入错 exit 2（{bad}）"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
