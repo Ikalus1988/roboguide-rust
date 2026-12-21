@@ -807,73 +807,212 @@ pub fn facts_from_ls(bytes: &[u8], file_stem: Option<&str>) -> RgxFacts {
 const USAGE: &str =
     "usage: rgx diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]";
 
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 可选、可为 `null` 的字符串字段：缺省/`null` ⇒ `None`，存在则必须为字符串。
+fn optional_json_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(format!(
+            "{path} 必须是字符串或 null，实际是 {}",
+            json_type_name(other)
+        )),
+    }
+}
+
+/// 必填非空字符串字段。
+fn require_non_empty_json_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<String, String> {
+    match obj.get(key) {
+        None => Err(format!("{path} 缺失（必须是非空字符串）")),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(serde_json::Value::String(_)) => Err(format!("{path} 不能是空字符串")),
+        Some(other) => Err(format!(
+            "{path} 必须是非空字符串，实际是 {}",
+            json_type_name(other)
+        )),
+    }
+}
+
+/// `context.<field>`：缺省/`null` ⇒ `None`；存在必须对象，其 `fnv64` 缺省/`null` ⇒ `None`，
+/// 非 null 必须字符串。
+fn parse_context_fingerprint(
+    ctx: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let path = format!("context.{field}");
+    match ctx.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(sub)) => {
+            optional_json_string(sub, "fnv64", &format!("{path}.fnv64"))
+        }
+        Some(other) => Err(format!(
+            "{path} 必须是对象或 null，实际是 {}",
+            json_type_name(other)
+        )),
+    }
+}
+
 /// 从 `rgx check --json` 的输出里取体检结论、逐段明细与程序名。
 ///
 /// **只读它、不重新诊断**：体检口径的唯一实现在 `crate::check`，这里拿的只是它的 JSON。
 ///
 /// `sections[]` 的契约见 `docs/rg-diff-protocol.md` §6；旧的对象形态
 /// （`sections.reach.*`）已废弃，但老 JSON 仍然能读（只是没有逐段明细）。
+///
+/// **严格校验**：顶层必须是对象，`verdict` 必须是非空字符串；`skipped_sections`、
+/// `sections[]`、`program`、`context` 及其子字段的类型/数组元素不合格时显式 `Err`
+/// （错误带字段路径），不再静默丢段或过滤——否则坏 JSON 会被当成「少几段」的合法体检结论。
 pub fn facts_from_check_json(value: &serde_json::Value) -> Result<CheckFacts, String> {
-    let verdict = value
-        .get("verdict")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            "rgx 体检 JSON 里没有 verdict 字段（不是 `rgx check --json` 的输出？）".to_string()
-        })?;
-    let names = |key: &str| -> Vec<String> {
-        value
-            .get(key)
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
+    let obj = match value {
+        serde_json::Value::Object(obj) => obj,
+        other => {
+            return Err(format!(
+                "rgx 体检 JSON 顶层必须是对象，实际是 {}（不是 `rgx check --json` 的输出？）",
+                json_type_name(other)
+            ));
+        }
     };
-    let sections = value
-        .get("sections")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| {
-                    let key = s.get("key")?.as_str()?.to_string();
-                    let name = s
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or(key.as_str())
-                        .to_string();
-                    let status = s.get("status")?.as_str()?.to_string();
-                    let reason = s
-                        .get("reason")
-                        .and_then(|r| r.as_str())
-                        .map(|r| r.to_string());
-                    Some(CheckSection {
-                        key,
-                        name,
-                        status,
-                        reason,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let ctx = value.get("context");
+
+    let verdict = match obj.get("verdict") {
+        None => {
+            return Err(
+                "rgx 体检 JSON 里没有 verdict 字段（不是 `rgx check --json` 的输出？）".to_string(),
+            );
+        }
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(serde_json::Value::String(_)) => {
+            return Err("verdict 必须是非空字符串，实际是空字符串".to_string());
+        }
+        Some(other) => {
+            return Err(format!(
+                "verdict 必须是非空字符串，实际是 {}",
+                json_type_name(other)
+            ));
+        }
+    };
+
+    let skipped = match obj.get("skipped_sections") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    serde_json::Value::String(s) => out.push(s.clone()),
+                    other => {
+                        return Err(format!(
+                            "skipped_sections[{i}] 必须是字符串，实际是 {}",
+                            json_type_name(other)
+                        ));
+                    }
+                }
+            }
+            out
+        }
+        Some(other) => {
+            return Err(format!(
+                "skipped_sections 必须是字符串数组或 null，实际是 {}",
+                json_type_name(other)
+            ));
+        }
+    };
+
+    let sections = match obj.get("sections") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        // 旧对象形态（`sections.reach.*`）：兼容读，没有数组明细。
+        Some(serde_json::Value::Object(_)) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let serde_json::Value::Object(s) = item else {
+                    return Err(format!(
+                        "sections[{i}] 必须是对象，实际是 {}",
+                        json_type_name(item)
+                    ));
+                };
+                let key = require_non_empty_json_string(s, "key", &format!("sections[{i}].key"))?;
+                let status =
+                    require_non_empty_json_string(s, "status", &format!("sections[{i}].status"))?;
+                let name = match s.get("name") {
+                    None | Some(serde_json::Value::Null) => key.clone(),
+                    Some(serde_json::Value::String(n)) => n.clone(),
+                    Some(other) => {
+                        return Err(format!(
+                            "sections[{i}].name 必须是字符串或 null，实际是 {}",
+                            json_type_name(other)
+                        ));
+                    }
+                };
+                let reason = match s.get("reason") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(r)) => Some(r.clone()),
+                    Some(other) => {
+                        return Err(format!(
+                            "sections[{i}].reason 必须是字符串或 null，实际是 {}",
+                            json_type_name(other)
+                        ));
+                    }
+                };
+                out.push(CheckSection {
+                    key,
+                    name,
+                    status,
+                    reason,
+                });
+            }
+            out
+        }
+        Some(other) => {
+            return Err(format!(
+                "sections 必须是数组、对象（旧形态）或 null，实际是 {}",
+                json_type_name(other)
+            ));
+        }
+    };
+
+    let program = optional_json_string(obj, "program", "program")?;
+
+    let (model, pr_table_fnv64, frames_fnv64) = match obj.get("context") {
+        None | Some(serde_json::Value::Null) => (None, None, None),
+        Some(serde_json::Value::Object(ctx)) => {
+            let model = optional_json_string(ctx, "model", "context.model")?;
+            let pr_table = parse_context_fingerprint(ctx, "pr_table")?;
+            let frames = parse_context_fingerprint(ctx, "frames")?;
+            (model, pr_table, frames)
+        }
+        Some(other) => {
+            return Err(format!(
+                "context 必须是对象或 null，实际是 {}",
+                json_type_name(other)
+            ));
+        }
+    };
+
     Ok(CheckFacts {
-        model: ctx.and_then(|c| s_of(c, "model")),
-        pr_table_fnv64: ctx
-            .and_then(|c| c.get("pr_table"))
-            .and_then(|p| s_of(p, "fnv64")),
-        frames_fnv64: ctx
-            .and_then(|c| c.get("frames"))
-            .and_then(|f| s_of(f, "fnv64")),
-        verdict: verdict.to_string(),
-        skipped: names("skipped_sections"),
+        model,
+        pr_table_fnv64,
+        frames_fnv64,
+        verdict,
+        skipped,
         sections,
-        program: value
-            .get("program")
-            .and_then(|p| p.as_str())
-            .map(|p| p.to_string()),
+        program,
     })
 }
 
@@ -1292,5 +1431,250 @@ mod tests {
         r.asbn.clear();
         let v = reject_verdict(&r, &facts(&["bare_lf"]));
         assert!(matches!(v, FieldVerdict::Coarse { .. }), "{v:?}");
+    }
+
+    fn check_err(v: serde_json::Value, needle: &str) -> String {
+        let e = facts_from_check_json(&v).expect_err("坏形 check JSON 必须 Err");
+        assert!(
+            e.contains(needle),
+            "错误信息应包含字段路径 {needle:?}，实际：{e}"
+        );
+        e
+    }
+
+    fn check_ok(v: serde_json::Value) -> CheckFacts {
+        facts_from_check_json(&v).expect("合法 check JSON 必须 Ok")
+    }
+
+    #[test]
+    fn check_json_顶层必须是对象() {
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!(123),
+            serde_json::json!("x"),
+            serde_json::json!(null),
+        ] {
+            check_err(bad, "顶层");
+        }
+    }
+
+    #[test]
+    fn check_json_verdict_必须是非空字符串() {
+        for bad in [
+            serde_json::json!({"verdict": null}),
+            serde_json::json!({"verdict": 123}),
+            serde_json::json!({"verdict": ""}),
+        ] {
+            check_err(bad, "verdict");
+        }
+        let e = facts_from_check_json(&serde_json::json!({"foo": 1})).expect_err("缺 verdict");
+        assert!(e.contains("没有 verdict"), "保留『没有 verdict』语义：{e}");
+    }
+
+    #[test]
+    fn check_json_skipped_sections_严格校验() {
+        check_err(
+            serde_json::json!({"verdict":"PASS","skipped_sections":"x"}),
+            "skipped_sections",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","skipped_sections":["ok", 7]}),
+            "skipped_sections[1]",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","skipped_sections":[null]}),
+            "skipped_sections[0]",
+        );
+        assert!(
+            check_ok(serde_json::json!({"verdict":"INCOMPLETE"}))
+                .skipped
+                .is_empty()
+        );
+        assert!(
+            check_ok(serde_json::json!({"verdict":"INCOMPLETE","skipped_sections":null}))
+                .skipped
+                .is_empty()
+        );
+        assert_eq!(
+            check_ok(serde_json::json!({"verdict":"INCOMPLETE","skipped_sections":["本体碰撞"]}))
+                .skipped,
+            vec!["本体碰撞".to_string()]
+        );
+    }
+
+    #[test]
+    fn check_json_sections_严格校验() {
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":"x"}),
+            "sections",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":123}),
+            "sections",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[null]}),
+            "sections[0]",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[42]}),
+            "sections[0]",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"status":"PASS"}]}),
+            "sections[0].key",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":"reach"}]}),
+            "sections[0].status",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":123,"status":"PASS"}]}),
+            "sections[0].key",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":"reach","status":false}]}),
+            "sections[0].status",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":"reach","status":"PASS","name":42}]}),
+            "sections[0].name",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":"reach","status":"PASS","reason":[]}]}),
+            "sections[0].reason",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":"","status":"PASS"}]}),
+            "sections[0].key",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","sections":[{"key":"reach","status":""}]}),
+            "sections[0].status",
+        );
+
+        let ok = check_ok(serde_json::json!({
+            "verdict":"PASS",
+            "sections":[{"key":"reach","status":"PASS"}]
+        }));
+        assert_eq!(ok.sections.len(), 1);
+        assert_eq!(
+            ok.sections[0],
+            CheckSection {
+                key: "reach".into(),
+                name: "reach".into(),
+                status: "PASS".into(),
+                reason: None,
+            },
+            "name 缺省默认 key"
+        );
+        let ok = check_ok(serde_json::json!({
+            "verdict":"PASS",
+            "sections":[{"key":"reach","name":null,"status":"PASS","reason":null}]
+        }));
+        assert_eq!(ok.sections[0].name, "reach");
+        assert_eq!(ok.sections[0].reason, None);
+        let ok = check_ok(serde_json::json!({
+            "verdict":"PASS",
+            "sections":{"reach":{"status":"PASS"}},
+            "skipped_sections":[],
+            "context":{"frames":null}
+        }));
+        assert!(ok.sections.is_empty(), "旧对象形态兼容为无数组明细");
+        assert!(
+            check_ok(serde_json::json!({"verdict":"PASS","sections":null}))
+                .sections
+                .is_empty()
+        );
+        assert!(
+            check_ok(serde_json::json!({"verdict":"PASS","sections":[]}))
+                .sections
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn check_json_program_严格校验() {
+        check_err(
+            serde_json::json!({"verdict":"PASS","program":123}),
+            "program",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","program":[]}),
+            "program",
+        );
+        assert_eq!(
+            check_ok(serde_json::json!({"verdict":"PASS","program":null})).program,
+            None
+        );
+        assert_eq!(
+            check_ok(serde_json::json!({"verdict":"PASS"})).program,
+            None
+        );
+        assert_eq!(
+            check_ok(serde_json::json!({"verdict":"PASS","program":"P1"})).program,
+            Some("P1".to_string())
+        );
+    }
+
+    #[test]
+    fn check_json_context_严格校验() {
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":"x"}),
+            "context",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":[]}),
+            "context",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":{"model":123}}),
+            "context.model",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":{"pr_table":"x"}}),
+            "context.pr_table",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":{"pr_table":{"fnv64":123}}}),
+            "context.pr_table.fnv64",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":{"frames":[]}}),
+            "context.frames",
+        );
+        check_err(
+            serde_json::json!({"verdict":"PASS","context":{"frames":{"fnv64":123}}}),
+            "context.frames.fnv64",
+        );
+
+        let ok = check_ok(serde_json::json!({"verdict":"PASS","context":null}));
+        assert_eq!(ok.model, None);
+        assert_eq!(ok.pr_table_fnv64, None);
+        assert_eq!(ok.frames_fnv64, None);
+        let ok = check_ok(serde_json::json!({
+            "verdict":"PASS",
+            "context":{"model":null,"pr_table":null,"frames":null}
+        }));
+        assert_eq!(ok.model, None);
+        assert_eq!(ok.pr_table_fnv64, None);
+        assert_eq!(ok.frames_fnv64, None);
+        let ok = check_ok(serde_json::json!({
+            "verdict":"PASS",
+            "program":"P1",
+            "skipped_sections":[],
+            "sections":[{"key":"reach","name":"可达性","status":"PASS","reason":null}],
+            "context":{
+                "model":"R558",
+                "pr_table":{"fnv64":"aaaaaaaaaaaaaaaa"},
+                "frames":null
+            }
+        }));
+        assert_eq!(ok.verdict, "PASS");
+        assert_eq!(ok.model.as_deref(), Some("R558"));
+        assert_eq!(ok.pr_table_fnv64.as_deref(), Some("aaaaaaaaaaaaaaaa"));
+        assert_eq!(ok.frames_fnv64, None);
+        assert_eq!(ok.program.as_deref(), Some("P1"));
+        assert_eq!(ok.sections[0].name, "可达性");
     }
 }
