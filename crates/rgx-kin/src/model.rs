@@ -348,6 +348,12 @@ pub enum ModelError {
         attr: String,
         value: String,
     },
+    /// 数值属性语法合法但结果非有限（`NaN` / `±Inf` / 溢出如 `1e999`）。
+    NonFiniteNumber {
+        element: String,
+        attr: String,
+        value: String,
+    },
     /// 读盘失败（含真源目录不存在）。
     Io(String),
 }
@@ -381,6 +387,11 @@ impl fmt::Display for ModelError {
                 attr,
                 value,
             } => write!(f, "bad number in <{element}> {attr}=\"{value}\""),
+            ModelError::NonFiniteNumber {
+                element,
+                attr,
+                value,
+            } => write!(f, "non-finite number in <{element}> {attr}=\"{value}\""),
             ModelError::Io(msg) => write!(f, "{msg}"),
         }
     }
@@ -629,7 +640,7 @@ fn build_chain_from_unit(
         return Err(ModelError::NoJointLinks);
     }
     // 四杆的曲柄向量（`WorkEnvelope/JointFrame[@Name="LowerArmOffset"]`）。
-    let parallel_crank = parse_joint_frame_offset(unit, "LowerArmOffset");
+    let parallel_crank = parse_joint_frame_offset(unit, "LowerArmOffset")?;
     Ok(BuiltChain {
         links,
         rods,
@@ -641,26 +652,36 @@ fn build_chain_from_unit(
 ///
 /// 口径：`JointFrame` 的 `PxyzRxyzDegree` 里的 Px/Py/Pz ⇒ 就是该关节帧里的偏置向量
 /// （M-900iB：`LowerArmOffset Px=1050` = 四杆曲柄长；`UpperArmOffset Px=1965 Pz=200` = 上臂）。
-fn parse_joint_frame_offset(unit: &str, frame_name: &str) -> Option<[f64; 3]> {
-    let env = element_body(unit, "WorkEnvelope")?;
+fn parse_joint_frame_offset(unit: &str, frame_name: &str) -> Result<Option<[f64; 3]>, ModelError> {
+    // 缺失这些可选结构仍兼容为 `None`；但一旦找到目标 JointFrame 并读到
+    // PxyzRxyzDegree，坏数值/非有限必须原样报错，不得静默归零。
+    let Some(env) = element_body(unit, "WorkEnvelope") else {
+        return Ok(None);
+    };
     let mut rest = env;
     while let Some(start) = rest.find("<JointFrame") {
         let tail = &rest[start..];
-        let tag_end = tail.find('>')?;
+        let Some(tag_end) = tail.find('>') else {
+            return Ok(None);
+        };
         let tag = &tail[..tag_end];
         let body_start = &tail[tag_end + 1..];
-        let close = body_start.find("</JointFrame>")?;
+        let Some(close) = body_start.find("</JointFrame>") else {
+            return Ok(None);
+        };
         let body = &body_start[..close];
         if attr(tag, "Name").as_deref() == Some(frame_name) {
-            let deg = open_tag(body, "PxyzRxyzDegree")?;
-            let px = f64_attr(deg, "Px", "PxyzRxyzDegree").unwrap_or(0.0);
-            let py = f64_attr(deg, "Py", "PxyzRxyzDegree").unwrap_or(0.0);
-            let pz = f64_attr(deg, "Pz", "PxyzRxyzDegree").unwrap_or(0.0);
-            return Some([px, py, pz]);
+            let Some(deg) = open_tag(body, "PxyzRxyzDegree") else {
+                return Ok(None);
+            };
+            let px = f64_attr(deg, "Px", "PxyzRxyzDegree")?;
+            let py = f64_attr(deg, "Py", "PxyzRxyzDegree")?;
+            let pz = f64_attr(deg, "Pz", "PxyzRxyzDegree")?;
+            return Ok(Some([px, py, pz]));
         }
         rest = &body_start[close + "</JointFrame>".len()..];
     }
-    None
+    Ok(None)
 }
 
 fn parse_link(tag: &str, body: &str) -> Result<Link, ModelError> {
@@ -770,11 +791,21 @@ fn unescape(value: &str) -> String {
 fn f64_attr(tag: &str, name: &str, element: &str) -> Result<f64, ModelError> {
     match attr(tag, name) {
         None => Ok(0.0),
-        Some(value) => value.parse::<f64>().map_err(|_| ModelError::BadNumber {
-            element: element.to_string(),
-            attr: name.to_string(),
-            value,
-        }),
+        Some(value) => {
+            let parsed = value.parse::<f64>().map_err(|_| ModelError::BadNumber {
+                element: element.to_string(),
+                attr: name.to_string(),
+                value: value.clone(),
+            })?;
+            if !parsed.is_finite() {
+                return Err(ModelError::NonFiniteNumber {
+                    element: element.to_string(),
+                    attr: name.to_string(),
+                    value,
+                });
+            }
+            Ok(parsed)
+        }
     }
 }
 
