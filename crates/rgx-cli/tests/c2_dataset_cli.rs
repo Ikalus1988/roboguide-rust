@@ -293,3 +293,411 @@ fn report_cli_marks_controller_no_answer_as_no_info_with_reason() {
         "{reasons:?}"
     );
 }
+
+fn write_text(dir: &std::path::Path, name: &str, content: &str) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, content).expect("write fixture");
+    p.to_str().expect("utf8").to_string()
+}
+
+fn report_cmd(rgx_path: &str, rg_path: &str, out: &str, extra: &[&str]) -> (i32, String, String) {
+    let mut args = vec![
+        "c2", "report", "--rgx", rgx_path, "--rg", rg_path, "--out", out,
+    ];
+    args.extend_from_slice(extra);
+    rgx(&args)
+}
+
+fn assert_no_temp_files(dir: &std::path::Path) {
+    let leftovers: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+}
+
+#[test]
+fn report_cli_rejects_malformed_rgx_points_without_overwriting_old_report() {
+    let dir = tmp_dir("badrgx");
+    let rg = write_text(&dir, "rg.json", r#"{"points":[{"id":"R001","status":0}]}"#);
+    let out_path = dir.join("report.json");
+    let out = out_path.to_str().expect("utf8").to_string();
+    std::fs::write(&out_path, b"OLD_REPORT_BYTES").expect("seed old report");
+    let cases: [(&str, &str, &str); 9] = [
+        (
+            "joints_short",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,0]}]}"#,
+            "joints_deg",
+        ),
+        (
+            "joints_string",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,"x",0,0,0]}]}"#,
+            "joints_deg",
+        ),
+        (
+            "joints_null",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,null,0,0,0]}]}"#,
+            "joints_deg",
+        ),
+        (
+            "joints_not_array",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":"bad"}]}"#,
+            "joints_deg",
+        ),
+        (
+            "best_pos_string",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"unreachable","best_pos_mm":"12"}]}"#,
+            "best_pos_mm",
+        ),
+        (
+            "best_ori_bool",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"unreachable","best_ori_deg":true}]}"#,
+            "best_ori_deg",
+        ),
+        (
+            "bucket_number",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":7,"verdict":"reachable"}]}"#,
+            "bucket",
+        ),
+        (
+            "verdict_number",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":1}]}"#,
+            "verdict",
+        ),
+        (
+            "duplicate_id",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable"},{"id":"R001","bucket":"random","verdict":"reachable"}]}"#,
+            "重复",
+        ),
+    ];
+    for (name, rgx_text, needle) in cases {
+        let rgx_path = write_text(&dir, "rgx.json", rgx_text);
+        let (code, stdout, stderr) = report_cmd(&rgx_path, &rg, &out, &[]);
+        assert_eq!(code, 3, "{name}: stdout={stdout} stderr={stderr}");
+        assert!(
+            stderr.contains(needle),
+            "{name}: stderr 缺 {needle:?}：{stderr}"
+        );
+        assert!(stderr.contains("R001"), "{name}: stderr 缺点 id：{stderr}");
+        assert!(!stderr.contains("Traceback"), "{name}: {stderr}");
+        assert_eq!(
+            std::fs::read(&out_path).expect("read old report"),
+            b"OLD_REPORT_BYTES",
+            "{name}: 旧报告被改写"
+        );
+        assert_no_temp_files(&dir);
+    }
+}
+
+#[test]
+fn report_cli_rejects_bad_rg_status_types_and_reasons() {
+    let dir = tmp_dir("badrgstatus");
+    let rgx_path = write_text(
+        &dir,
+        "rgx.json",
+        r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0]}]}"#,
+    );
+    let out_path = dir.join("report.json");
+    let out = out_path.to_str().expect("utf8").to_string();
+    std::fs::write(&out_path, b"OLD_REPORT_BYTES").expect("seed old report");
+    let cases: [(&str, &str, &str); 7] = [
+        (
+            "status_string_no_reason",
+            r#"{"points":[{"id":"R001","status":"0"}]}"#,
+            "status",
+        ),
+        (
+            "status_string_with_reason",
+            r#"{"points":[{"id":"R001","status":"abc","no_status_reason":"timeout"}]}"#,
+            "status",
+        ),
+        (
+            "status_float",
+            r#"{"points":[{"id":"R001","status":1.5}]}"#,
+            "status",
+        ),
+        (
+            "status_bool",
+            r#"{"points":[{"id":"R001","status":true}]}"#,
+            "status",
+        ),
+        (
+            "null_without_reason",
+            r#"{"points":[{"id":"R001","status":null}]}"#,
+            "no_status_reason",
+        ),
+        (
+            "null_with_unknown_reason",
+            r#"{"points":[{"id":"R001","status":null,"no_status_reason":"timeout"}]}"#,
+            "no_status_reason",
+        ),
+        (
+            "reason_wrong_type",
+            r#"{"points":[{"id":"R001","status":0,"no_status_reason":5}]}"#,
+            "no_status_reason",
+        ),
+    ];
+    for (name, rg_text, needle) in cases {
+        let rg_path = write_text(&dir, "rg.json", rg_text);
+        let (code, stdout, stderr) = report_cmd(&rgx_path, &rg_path, &out, &[]);
+        assert_eq!(code, 3, "{name}: stdout={stdout} stderr={stderr}");
+        assert!(
+            stderr.contains(needle),
+            "{name}: stderr 缺 {needle:?}：{stderr}"
+        );
+        assert!(stderr.contains("R001"), "{name}: stderr 缺点 id：{stderr}");
+        assert!(!stderr.contains("Traceback"), "{name}: {stderr}");
+        assert_eq!(
+            std::fs::read(&out_path).expect("read old report"),
+            b"OLD_REPORT_BYTES",
+            "{name}: 旧报告被改写"
+        );
+        assert_no_temp_files(&dir);
+    }
+    // 正控：status 非法名/未知 reason 仍按原有口径 exit 3；status=0 正常产报告。
+    let rg_ok = write_text(
+        &dir,
+        "rg_ok.json",
+        r#"{"points":[{"id":"R001","status":0}]}"#,
+    );
+    let (code, stdout, stderr) = report_cmd(&rgx_path, &rg_ok, &out, &[]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let doc = read_json(&out);
+    assert_eq!(doc["points"][0]["rg_status"], 0);
+    assert_eq!(doc["points"][0]["match"], "AGREE");
+}
+
+#[test]
+fn report_cli_rejects_malformed_snapshot_and_attributions() {
+    let dir = tmp_dir("badsnapattr");
+    let rg = write_text(&dir, "rg.json", r#"{"points":[{"id":"R001","status":0}]}"#);
+    let out_path = dir.join("report.json");
+    let out = out_path.to_str().expect("utf8").to_string();
+    std::fs::write(&out_path, b"OLD_REPORT_BYTES").expect("seed old report");
+    let base_points = r#""points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0]}]"#;
+    let snap_cases: [(&str, String, &str); 7] = [
+        (
+            "uframe_short",
+            format!(r#"{{"snapshot":{{"limits_applied":true,"uframe":[1,2,3]}},{base_points}}}"#),
+            "uframe",
+        ),
+        (
+            "uframe_string",
+            format!(
+                r#"{{"snapshot":{{"limits_applied":true,"uframe":[1,2,3,4,5,"x"]}},{base_points}}}"#
+            ),
+            "uframe",
+        ),
+        (
+            "uframe_null",
+            format!(r#"{{"snapshot":{{"limits_applied":true,"uframe":null}},{base_points}}}"#),
+            "uframe",
+        ),
+        (
+            "utool_short",
+            format!(r#"{{"snapshot":{{"limits_applied":true,"utool":[1,2]}},{base_points}}}"#),
+            "utool",
+        ),
+        (
+            "limits_applied_string",
+            format!(r#"{{"snapshot":{{"limits_applied":"true"}},{base_points}}}"#),
+            "limits_applied",
+        ),
+        (
+            "snapshot_not_object",
+            format!(r#"{{"snapshot":[],{base_points}}}"#),
+            "snapshot",
+        ),
+        (
+            "rg_version_number",
+            format!(r#"{{"snapshot":{{"rg_version":5}},{base_points}}}"#),
+            "rg_version",
+        ),
+    ];
+    for (name, rgx_text, needle) in snap_cases {
+        let rgx_path = write_text(&dir, "rgx.json", &rgx_text);
+        let (code, stdout, stderr) = report_cmd(&rgx_path, &rg, &out, &[]);
+        assert_eq!(code, 3, "{name}: stdout={stdout} stderr={stderr}");
+        assert!(
+            stderr.contains("snapshot") && stderr.contains(needle),
+            "{name}: stderr 缺 snapshot/{needle}：{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&out_path).expect("read old report"),
+            b"OLD_REPORT_BYTES",
+            "{name}: 旧报告被改写"
+        );
+        assert_no_temp_files(&dir);
+    }
+
+    let rgx_ok = write_text(
+        &dir,
+        "rgx.json",
+        &format!(r#"{{"snapshot":{{"limits_applied":true}},{base_points}}}"#),
+    );
+    let attr_cases: [(&str, &str, &str); 7] = [
+        (
+            "attrib_joints_short",
+            r#"{"attributions":{"R001":{"category":"model_side","evidence":"x","joints_deg":[0,0,0,0,0]}}}"#,
+            "joints_deg",
+        ),
+        (
+            "attrib_joints_string",
+            r#"{"attributions":{"R001":{"category":"model_side","evidence":"x","joints_deg":[0,0,"x",0,0,0]}}}"#,
+            "joints_deg",
+        ),
+        (
+            "attrib_best_pos_string",
+            r#"{"attributions":{"R001":{"category":"model_side","evidence":"x","best_pos_mm":"12"}}}"#,
+            "best_pos_mm",
+        ),
+        (
+            "attrib_best_ori_bool",
+            r#"{"attributions":{"R001":{"category":"model_side","evidence":"x","best_ori_deg":true}}}"#,
+            "best_ori_deg",
+        ),
+        (
+            "attrib_evidence_number",
+            r#"{"attributions":{"R001":{"category":"model_side","evidence":5}}}"#,
+            "evidence",
+        ),
+        (
+            "attrib_category_number",
+            r#"{"attributions":{"R001":{"category":5,"evidence":"x"}}}"#,
+            "category",
+        ),
+        (
+            "attrib_item_not_object",
+            r#"{"attributions":{"R001":5}}"#,
+            "对象",
+        ),
+    ];
+    for (name, attrib_text, needle) in attr_cases {
+        let attrib_path = write_text(&dir, "attrib.json", attrib_text);
+        let (code, stdout, stderr) = report_cmd(&rgx_ok, &rg, &out, &["--attrib", &attrib_path]);
+        assert_eq!(code, 3, "{name}: stdout={stdout} stderr={stderr}");
+        assert!(
+            stderr.contains(needle),
+            "{name}: stderr 缺 {needle:?}：{stderr}"
+        );
+        assert!(stderr.contains("R001"), "{name}: stderr 缺点 id：{stderr}");
+        assert_eq!(
+            std::fs::read(&out_path).expect("read old report"),
+            b"OLD_REPORT_BYTES",
+            "{name}: 旧报告被改写"
+        );
+        assert_no_temp_files(&dir);
+    }
+}
+
+#[test]
+fn report_cli_rejects_bad_pose_and_accepts_missing_pose() {
+    let dir = tmp_dir("badpose");
+    let rg = write_text(&dir, "rg.json", r#"{"points":[{"id":"R001","status":0}]}"#);
+    let out_path = dir.join("report.json");
+    let out = out_path.to_str().expect("utf8").to_string();
+    std::fs::write(&out_path, b"OLD_REPORT_BYTES").expect("seed old report");
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            "pose_missing_r",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0],"pose":{"x":1,"y":2,"z":3,"w":4,"p":5}}]}"#,
+            "pose",
+        ),
+        (
+            "pose_r_string",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0],"pose":{"x":1,"y":2,"z":3,"w":4,"p":5,"r":"x"}}]}"#,
+            "pose",
+        ),
+        (
+            "pose_bool_x",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0],"pose":{"x":true,"y":2,"z":3,"w":4,"p":5,"r":6}}]}"#,
+            "pose",
+        ),
+        (
+            "pose_null",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0],"pose":null}]}"#,
+            "pose",
+        ),
+        (
+            "pose_array",
+            r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0],"pose":[]}]}"#,
+            "pose",
+        ),
+    ];
+    for (name, rgx_text, needle) in cases {
+        let rgx_path = write_text(&dir, "rgx.json", rgx_text);
+        let (code, stdout, stderr) = report_cmd(&rgx_path, &rg, &out, &[]);
+        assert_eq!(code, 3, "{name}: stdout={stdout} stderr={stderr}");
+        assert!(
+            stderr.contains("R001") && stderr.contains(needle),
+            "{name}: stderr 缺 R001/{needle}：{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&out_path).expect("read old report"),
+            b"OLD_REPORT_BYTES",
+            "{name}: 旧报告被改写"
+        );
+        assert_no_temp_files(&dir);
+    }
+
+    // 正控：缺 pose 键是合法缺省（不补 [0;6]），报告仍按退出码 1 产出并经覆盖自检标 false。
+    let rgx_ok = write_text(
+        &dir,
+        "rgx.json",
+        r#"{"snapshot":{"limits_applied":true},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0]}]}"#,
+    );
+    let (code, stdout, stderr) = report_cmd(&rgx_ok, &rg, &out, &[]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let doc = read_json(&out);
+    assert_eq!(doc["summary"]["total"], 1);
+    assert_eq!(doc["summary"]["coverage_ok"], false);
+    assert_no_temp_files(&dir);
+}
+
+#[test]
+fn report_cli_out_atomic_replaces_file_and_rejects_directory_target() {
+    let dir = tmp_dir("atomicout");
+    let rgx_path = write_text(
+        &dir,
+        "rgx.json",
+        r#"{"snapshot":{"limits_applied":true,"uframe":[1,2,3,4,5,6],"utool":[0,0,0,0,0,0]},"points":[{"id":"R001","bucket":"random","verdict":"reachable","joints_deg":[0,0,0,0,30,0],"pose":{"x":100,"y":0,"z":900,"w":10,"p":0,"r":0}}]}"#,
+    );
+    let rg = write_text(&dir, "rg.json", r#"{"points":[{"id":"R001","status":0}]}"#);
+
+    // 目标为目录：先拒，不产生任何临时文件。
+    let out_dir = dir.join("outdir");
+    std::fs::create_dir_all(&out_dir).expect("mkdir outdir");
+    let out_dir_s = out_dir.to_str().expect("utf8");
+    let (code, stdout, stderr) = report_cmd(&rgx_path, &rg, out_dir_s, &[]);
+    assert_eq!(code, 3, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("不是常规文件") || stderr.contains("目录"),
+        "{stderr}"
+    );
+    assert!(out_dir.is_dir(), "目录目标不应被删除/替换");
+    assert_no_temp_files(&dir);
+
+    // 成功正控：覆盖旧报告（原子替换）、内容可解析且末尾换行、同输入逐字节确定。
+    let out_path = dir.join("report.json");
+    std::fs::write(&out_path, b"STALE_REPORT_BYTES").expect("seed old report");
+    let out = out_path.to_str().expect("utf8").to_string();
+    let (code, stdout, stderr) = report_cmd(&rgx_path, &rg, &out, &[]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let first = std::fs::read_to_string(&out_path).expect("read report");
+    assert!(first.ends_with('\n'), "报告末尾必须换行");
+    let doc: serde_json::Value = serde_json::from_str(&first).expect("report json");
+    assert_eq!(doc["schema_version"], "rgx-c2-reach-report/v0.1");
+    assert_eq!(
+        doc["snapshot"]["uframe"],
+        serde_json::json!([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    );
+    assert_eq!(doc["points"][0]["match"], "AGREE");
+    assert!(stdout.contains("gate_g22_pass=false"), "stdout={stdout}");
+    assert_no_temp_files(&dir);
+    let (code, stdout, stderr) = report_cmd(&rgx_path, &rg, &out, &[]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let second = std::fs::read_to_string(&out_path).expect("read report again");
+    assert_eq!(first, second, "同输入必须同输出字节");
+    assert_no_temp_files(&dir);
+}
