@@ -78,6 +78,9 @@ pub enum FkError {
     UnsupportedRotationIndex { link: String, index: i32 },
     /// def 里有平行连杆耦合，但**没有四杆曲柄向量**（`LowerArmOffset`）⇒ 算不出 FK。
     MissingParallelCrank { link: String },
+    /// 关节角不是有限数（`NaN`/`±Inf`），拒绝继续计算以免产出 NaN 位姿/雅可比。
+    /// `axis` 为 **1 基**轴号（`1` = J1）。
+    NonFiniteJoint { axis: usize },
 }
 
 impl fmt::Display for FkError {
@@ -94,6 +97,9 @@ impl fmt::Display for FkError {
                 f,
                 "link {link}: parallel link needs the four-bar crank (def WorkEnvelope/LowerArmOffset)"
             ),
+            FkError::NonFiniteJoint { axis } => {
+                write!(f, "joint J{axis} is not finite (NaN or ±Inf)")
+            }
         }
     }
 }
@@ -373,6 +379,16 @@ fn joint_rotation(link: &Link, joints_deg: &[f64]) -> Result<Mat4, FkError> {
     Ok(pose::rot_z(signed.to_radians()))
 }
 
+/// 输入守卫：关节数检查通过后、任何计算前逐轴拒绝非有限角（轴向 1 基）。
+fn check_finite_joints(joints_deg: &[f64]) -> Result<(), FkError> {
+    for (i, &q) in joints_deg.iter().enumerate() {
+        if !q.is_finite() {
+            return Err(FkError::NonFiniteJoint { axis: i + 1 });
+        }
+    }
+    Ok(())
+}
+
 /// 跑一条链的正运动学。
 ///
 /// **平行连杆（四杆）耦合**（2026-11-30 实测补上）：M-900iB 系列的 J2 是平行四边形 ⇒
@@ -402,6 +418,7 @@ fn forward_impl(
             got: joints_deg.len(),
         });
     }
+    check_finite_joints(joints_deg)?;
 
     let mut acc = pose::IDENTITY;
     let mut prev_zero = pose::IDENTITY;
@@ -701,6 +718,7 @@ impl<'a> PreparedModel<'a> {
                 got: joints_deg.len(),
             });
         }
+        check_finite_joints(joints_deg)?;
         let mut acc = self.base_offset;
         let mut prev_joint: Option<(usize, Mat4, f64)> = None;
         let mut contrib = [JointContribution::None; 6];
