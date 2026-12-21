@@ -399,6 +399,22 @@ fn spawn_with_etxtbsy_retry(command: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// 计算可表示的调用截止时间。
+///
+/// 除平台自身的 `checked_add` 溢出外，再对超过 `i64::MAX` 毫秒的时长保守拒绝：
+/// 64 位平台内部期限计数可能是比毫秒更粗的有符号 64 位单位，`Instant` 的
+/// `checked_add` 在秒级上限很宽的平台上仍可能接受 `u64::MAX` 毫秒这类实际不可用的值。
+fn checked_deadline(timeout: Duration) -> Option<Instant> {
+    if timeout.as_millis() > i64::MAX as u128 {
+        return None;
+    }
+    Instant::now().checked_add(timeout)
+}
+
+fn timeout_too_large_message(timeout_ms: u128) -> String {
+    format!("timeout too large: timeout_ms={timeout_ms} is not representable as a deadline")
+}
+
 fn receive_bounded(
     rx: &mpsc::Receiver<(Vec<u8>, bool)>,
     grace_deadline: Option<Instant>,
@@ -423,6 +439,14 @@ pub fn invoke_with_timeout(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> KtransRunStatus {
+    // 必须在 spawn 之前判定超时是否可表示：不可表示时直接失败，绝不退化成无超时，
+    // 也不产生任何子进程副作用。
+    let Some(deadline) = checked_deadline(timeout) else {
+        return KtransRunStatus::SpawnFailed {
+            message: timeout_too_large_message(timeout.as_millis()),
+        };
+    };
+
     let mut command = Command::new(exe);
     command
         .args(args)
@@ -449,7 +473,6 @@ pub fn invoke_with_timeout(
     thread::spawn(move || capture_stream(stdout_pipe, stdout_tx));
     thread::spawn(move || capture_stream(stderr_pipe, stderr_tx));
 
-    let deadline = Instant::now().checked_add(timeout);
     let mut timed_out = false;
     let mut wait_error: Option<String> = None;
     let mut exit_status = None;
@@ -460,7 +483,7 @@ pub fn invoke_with_timeout(
                 break;
             }
             Ok(None) => {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
                     let _ = child.wait();
@@ -609,7 +632,14 @@ fn run_compile(args: &[&str]) -> ExitCode {
             "--timeout-ms" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
-                    Some(v) if v > 0 => timeout_ms = v,
+                    Some(v) if v > 0 => {
+                        if checked_deadline(Duration::from_millis(v)).is_none() {
+                            return usage_error(Some(&format!(
+                                "--timeout-ms {v} is too large: timeout is not representable as a deadline (timeout_ms={v})"
+                            )));
+                        }
+                        timeout_ms = v;
+                    }
                     _ => {
                         return usage_error(Some("--timeout-ms needs a positive integer"));
                     }
