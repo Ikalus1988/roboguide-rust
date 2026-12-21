@@ -646,29 +646,26 @@ pub fn mcp_tool_spec() -> Value {
     })
 }
 
-/// MCP 工具 `validate_chunk`（B3 只加一个 match 臂；判据仍在本文件）。
-#[allow(dead_code)] // B3 接进 mcp.rs 的 tools/call 后就会被用到
-pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
-    let model_spec = args
-        .get("model")
-        .and_then(|v| v.as_str())
-        .ok_or("missing 'model' (label or .def path)")?;
-    let frames = args
-        .get("joints")
-        .and_then(|v| v.as_array())
-        .ok_or("missing 'joints' ([[j1..j6], ...])")?;
-    // 帧数上限与 mcp.rs 的 MAX_MCP_SAMPLES 同口径：超限在分配 Vec 之前就拒绝。
-    if frames.len() > crate::mcp::MAX_MCP_SAMPLES {
-        return Err(format!(
-            "too many frames in joints: {} (limit {})",
-            frames.len(),
-            crate::mcp::MAX_MCP_SAMPLES
-        ));
+/// 可选字符串参数：缺省或 `null` ⇒ `None`；存在非 `null` 必须是字符串，否则显式 Err（不静默忽略）。
+fn optional_string_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("'{key}' must be a string")),
     }
-    // 数值参数与其它 MCP 工具共用同一套严格校验：非法类型/非有限/负值不静默回落默认。
-    let max_jump_deg = crate::mcp::optional_positive_f64_arg(args, "max_jump_deg")?;
-    let gap = crate::mcp::non_negative_f64_arg(args, "gap", 0.0)?;
-    let tcp_radius = crate::mcp::positive_f64_arg(args, "tcp_radius_mm", 20.0)?;
+}
+
+/// 单帧关节角有限性检查（错误带 frame/axis 序号，供 MCP 前置校验与单测共用）。
+fn check_mcp_joint_frame(fi: usize, j: &[f64; 6]) -> Result<(), String> {
+    if let Some((a, v)) = j.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(format!("frame {fi} axis {} 含非有限值：{v}", a + 1));
+    }
+    Ok(())
+}
+
+/// 解析 MCP `joints`：每帧必须是 6 元数字数组，逐值检查 `is_finite()`。
+/// 在 `cached_model` 加载之前完成，坏形/非有限不加载模型、不产半份报告。
+fn parse_mcp_joints(frames: &[Value]) -> Result<Vec<[f64; 6]>, String> {
     let mut joints: Vec<[f64; 6]> = Vec::with_capacity(frames.len());
     for (fi, f) in frames.iter().enumerate() {
         let vals = f.as_array().ok_or_else(|| format!("frame {fi} 不是数组"))?;
@@ -679,25 +676,50 @@ pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
         for (a, v) in vals.iter().enumerate() {
             j[a] = v
                 .as_f64()
-                .ok_or_else(|| format!("frame {fi} 第 {} 个值不是数字", a + 1))?;
+                .ok_or_else(|| format!("frame {fi} axis {} 不是数字", a + 1))?;
         }
+        check_mcp_joint_frame(fi, &j)?;
         joints.push(j);
     }
+    Ok(joints)
+}
+
+/// MCP 工具 `validate_chunk`（B3 只加一个 match 臂；判据仍在本文件）。
+#[allow(dead_code)] // B3 接进 mcp.rs 的 tools/call 后就会被用到
+pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
+    let model_spec = match args.get("model") {
+        None | Some(Value::Null) => return Err("missing 'model' (label or .def path)".into()),
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err("'model' must be a string (label or .def path)".into()),
+    };
+    let frames = match args.get("joints") {
+        None | Some(Value::Null) => return Err("missing 'joints' ([[j1..j6], ...])".into()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("'joints' must be an array of frames ([[j1..j6], ...])".into()),
+    };
+    // 帧数上限与 mcp.rs 的 MAX_MCP_SAMPLES 同口径：超限在分配 Vec 之前就拒绝。
+    if frames.len() > crate::mcp::MAX_MCP_SAMPLES {
+        return Err(format!(
+            "too many frames in joints: {} (limit {})",
+            frames.len(),
+            crate::mcp::MAX_MCP_SAMPLES
+        ));
+    }
+    // 先完成所有入参形状/类型/有限性校验，再加载/缓存模型；坏输入不产半份报告。
+    let joints = parse_mcp_joints(frames)?;
+    let limits_file = optional_string_arg(args, "limits_file")?;
+    let robot_mesh = optional_string_arg(args, "robot_mesh")?;
+    let obstacle = optional_string_arg(args, "obstacle")?;
+    // 数值参数与其它 MCP 工具共用同一套严格校验：非法类型/非有限/负值不静默回落默认。
+    let max_jump_deg = crate::mcp::optional_positive_f64_arg(args, "max_jump_deg")?;
+    let gap = crate::mcp::non_negative_f64_arg(args, "gap", 0.0)?;
+    let tcp_radius = crate::mcp::positive_f64_arg(args, "tcp_radius_mm", 20.0)?;
     let entry = crate::mcp::cached_model(model_spec)?;
     let model = entry.model();
     let opts = ChunkOpts {
-        limits_file: args
-            .get("limits_file")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        robot_mesh: args
-            .get("robot_mesh")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        obstacle: args
-            .get("obstacle")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        limits_file,
+        robot_mesh,
+        obstacle,
         max_jump_deg,
         gap,
         tcp_radius,
@@ -705,4 +727,57 @@ pub fn tool_validate_chunk(args: &Value) -> Result<Value, String> {
     };
     let report = validate(model, &joints, &opts)?;
     Ok(report_json(&report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_joint_frame_rejects_non_finite_with_frame_and_axis() {
+        let nan = [0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0];
+        let err = check_mcp_joint_frame(2, &nan).unwrap_err();
+        assert!(err.contains("frame 2"), "{err}");
+        assert!(err.contains("axis 3"), "{err}");
+        let inf = [0.0, 0.0, 0.0, 0.0, 0.0, f64::INFINITY];
+        let err = check_mcp_joint_frame(7, &inf).unwrap_err();
+        assert!(err.contains("frame 7"), "{err}");
+        assert!(err.contains("axis 6"), "{err}");
+        assert!(check_mcp_joint_frame(0, &[0.0; 6]).is_ok());
+    }
+
+    #[test]
+    fn bad_joints_or_optional_types_reject_before_model_resolution() {
+        let bad_model = "/definitely/not/a/real/model.def";
+        // 坏 joints + 无效 model：错误必须先报 joints（证明未进入 model 加载）。
+        let err = tool_validate_chunk(&json!({
+            "model": bad_model,
+            "joints": [[0, 0, 0, 0, 0]]
+        }))
+        .unwrap_err();
+        assert!(err.contains("frame 0"), "{err}");
+        assert!(!err.contains(bad_model), "{err}");
+        // 错类型可选字段 + 无效 model：错误必须先报字段名（同样证明未加载模型）。
+        let err = tool_validate_chunk(&json!({
+            "model": bad_model,
+            "joints": [[0, 0, 0, 0, 0, 0]],
+            "limits_file": 123
+        }))
+        .unwrap_err();
+        assert!(err.contains("limits_file"), "{err}");
+        assert!(!err.contains(bad_model), "{err}");
+        // 缺省 / null 正控：不命中可选字段校验，走到 model 解析错误。
+        for extra in [
+            json!({}),
+            json!({"limits_file": null, "robot_mesh": null, "obstacle": null}),
+        ] {
+            let mut args = json!({"model": bad_model, "joints": [[0, 0, 0, 0, 0, 0]]});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let err = tool_validate_chunk(&args).unwrap_err();
+            assert!(err.contains(bad_model) || err.contains("model"), "{err}");
+            assert!(!err.contains("must be a string"), "{err}");
+        }
+    }
 }
