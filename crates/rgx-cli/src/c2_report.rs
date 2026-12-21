@@ -877,7 +877,21 @@ pub fn run(args: &[&str]) -> ExitCode {
         },
         None => None,
     };
-    let snapshot = parse_snapshot(&rgx_doc);
+    let snapshot = match parse_snapshot(&rgx_doc) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
+    // 覆盖自检（§1.4C/D）：需要点集里的姿态 ⇒ 若输入带了 poses 字段就用它
+    let poses = match parse_dataset_poses(&rgx_doc) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
     let mut inputs = RunInputs {
         snapshot,
         rgx: rgx_points,
@@ -886,8 +900,6 @@ pub fn run(args: &[&str]) -> ExitCode {
         limits,
     };
     let mut report = build_report(&inputs);
-    // 覆盖自检（§1.4C/D）：需要点集里的姿态 ⇒ 若输入带了 poses 字段就用它
-    let poses = parse_dataset_poses(&rgx_doc);
     let (cov_ok, cov_notes) = check_coverage(&inputs.rgx, &poses);
     report.summary.coverage_ok = cov_ok;
     report.summary.coverage_notes = cov_notes;
@@ -902,7 +914,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     let doc = report_json(&report);
     let text =
         serde_json::to_string_pretty(&doc).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-    if let Err(e) = std::fs::write(out_path, format!("{text}\n")) {
+    if let Err(e) = write_file_atomic(out_path, format!("{text}\n").as_bytes()) {
         eprintln!("FAIL 写 {out_path} 失败：{e}");
         return ExitCode::from(3);
     }
@@ -933,73 +945,163 @@ fn read_json(path: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("INVALID {path}: {e}"))
 }
 
+fn parse_finite_f64(v: &serde_json::Value, ctx: &str, field: &str) -> Result<f64, String> {
+    let Some(n) = v.as_f64() else {
+        return Err(format!("{ctx} 的 {field} 必须是数字（当前 {v}）"));
+    };
+    if !n.is_finite() {
+        return Err(format!("{ctx} 的 {field} 必须是有限数字（当前 {v}）"));
+    }
+    Ok(n)
+}
+
+fn parse_opt_finite_f64(
+    obj: &serde_json::Value,
+    ctx: &str,
+    field: &str,
+) -> Result<Option<f64>, String> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => Ok(Some(parse_finite_f64(v, ctx, field)?)),
+    }
+}
+
+fn parse_joints6(v: &serde_json::Value, ctx: &str, field: &str) -> Result<Vec<f64>, String> {
+    let Some(arr) = v.as_array() else {
+        return Err(format!("{ctx} 的 {field} 必须是长度 6 的数组（当前 {v}）"));
+    };
+    if arr.len() != 6 {
+        return Err(format!(
+            "{ctx} 的 {field} 长度必须为 6（当前 {}）",
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(6);
+    for (i, x) in arr.iter().enumerate() {
+        out.push(parse_finite_f64(x, ctx, &format!("{field}[{i}]"))?);
+    }
+    Ok(out)
+}
+
+fn parse_six_f64(v: &serde_json::Value, ctx: &str, field: &str) -> Result<[f64; 6], String> {
+    let joints = parse_joints6(v, ctx, field)?;
+    let mut out = [0.0f64; 6];
+    out.copy_from_slice(&joints);
+    Ok(out)
+}
+
 fn parse_rgx_points(doc: &serde_json::Value) -> Result<Vec<RgxPoint>, String> {
-    let arr = doc
-        .get("points")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "rgx 侧 JSON 缺 points 数组".to_string())?;
+    let arr = match doc.get("points") {
+        None => return Err("rgx 侧 JSON 缺 points 数组".to_string()),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| format!("rgx 侧 JSON 的 points 必须是数组（当前 {v}）"))?,
+    };
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let id = item
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "rgx 侧有点缺 id".to_string())?
-            .to_string();
-        let bucket = item
-            .get("bucket")
-            .and_then(|v| v.as_str())
-            .unwrap_or("random")
-            .to_string();
-        let verdict_str = item
-            .get("verdict")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("rgx 侧点 {id} 缺 verdict"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!("rgx 侧 points[{idx}] 必须是对象（当前 {item}）"));
+        }
+        let id = match item.get("id") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => {
+                return Err(format!(
+                    "rgx 侧 points[{idx}] 的 id 必须是字符串（当前 {v}）"
+                ));
+            }
+            None => return Err(format!("rgx 侧 points[{idx}] 缺 id")),
+        };
+        if !seen.insert(id.clone()) {
+            return Err(format!("rgx 侧点 id 重复：{id}"));
+        }
+        let ctx = format!("rgx 侧点 {id}");
+        let bucket = match item.get("bucket") {
+            None => "random".to_string(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => return Err(format!("{ctx} 的 bucket 必须是字符串（当前 {v}）")),
+        };
+        let verdict_str = match item.get("verdict") {
+            Some(serde_json::Value::String(s)) => s.as_str(),
+            Some(v) => return Err(format!("{ctx} 的 verdict 必须是字符串（当前 {v}）")),
+            None => return Err(format!("{ctx} 缺 verdict")),
+        };
         let verdict = RgxVerdict::parse(verdict_str)
-            .ok_or_else(|| format!("rgx 侧点 {id} 的 verdict 未知：{verdict_str}"))?;
-        let joints_deg = item
-            .get("joints_deg")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<f64>>());
+            .ok_or_else(|| format!("{ctx} 的 verdict 未知：{verdict_str}"))?;
+        let joints_deg = match item.get("joints_deg") {
+            None => None,
+            Some(v) => Some(parse_joints6(v, &ctx, "joints_deg")?),
+        };
+        let best_pos_mm = parse_opt_finite_f64(item, &ctx, "best_pos_mm")?;
+        let best_ori_deg = parse_opt_finite_f64(item, &ctx, "best_ori_deg")?;
         out.push(RgxPoint {
             id,
             bucket,
             verdict,
             joints_deg,
-            best_pos_mm: item.get("best_pos_mm").and_then(|v| v.as_f64()),
-            best_ori_deg: item.get("best_ori_deg").and_then(|v| v.as_f64()),
+            best_pos_mm,
+            best_ori_deg,
         });
     }
     Ok(out)
 }
 
 fn parse_rg_points(doc: &serde_json::Value) -> Result<Vec<RgPoint>, String> {
-    let arr = doc
-        .get("points")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "RG 侧 JSON 缺 points 数组".to_string())?;
+    let arr = match doc.get("points") {
+        None => return Err("RG 侧 JSON 缺 points 数组".to_string()),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| format!("RG 侧 JSON 的 points 必须是数组（当前 {v}）"))?,
+    };
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let id = item
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "RG 侧有点缺 id".to_string())?
-            .to_string();
-        let status = item.get("status").and_then(|v| v.as_i64());
-        let reason = item
-            .get("no_status_reason")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        if status.is_none() {
-            let Some(reason) = reason.as_deref() else {
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!("RG 侧 points[{idx}] 必须是对象（当前 {item}）"));
+        }
+        let id = match item.get("id") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => {
                 return Err(format!(
-                    "RG 侧点 {id} 没有 status ⇒ 必须给 no_status_reason（协议 §3.0.2 铁律 2）"
-                ));
-            };
-            if !EXCLUDED_REASONS.contains(&reason) {
-                return Err(format!(
-                    "RG 侧点 {id} 的 no_status_reason 未知：{reason}（允许：{EXCLUDED_REASONS:?}）"
+                    "RG 侧 points[{idx}] 的 id 必须是字符串（当前 {v}）"
                 ));
             }
+            None => return Err(format!("RG 侧 points[{idx}] 缺 id")),
+        };
+        if !seen.insert(id.clone()) {
+            return Err(format!("RG 侧点 id 重复：{id}"));
+        }
+        let ctx = format!("RG 侧点 {id}");
+        // 契约：缺省或显式 null = 没有答（随后必须带合法 no_status_reason）。
+        let status = match item.get("status") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match v.as_i64() {
+                Some(i) => Some(i),
+                None => {
+                    return Err(format!("{ctx} 的 status 必须是整数或 null（当前 {v}）"));
+                }
+            },
+        };
+        let reason = match item.get("no_status_reason") {
+            None => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(v) => {
+                return Err(format!(
+                    "{ctx} 的 no_status_reason 必须是字符串（当前 {v}）"
+                ));
+            }
+        };
+        if let Some(r) = reason.as_deref()
+            && !EXCLUDED_REASONS.contains(&r)
+        {
+            return Err(format!(
+                "RG 侧点 {id} 的 no_status_reason 未知：{r}（允许：{EXCLUDED_REASONS:?}）"
+            ));
+        }
+        if status.is_none() && reason.is_none() {
+            return Err(format!(
+                "RG 侧点 {id} 没有 status ⇒ 必须给 no_status_reason（协议 §3.0.2 铁律 2）"
+            ));
         }
         out.push(RgPoint {
             id,
@@ -1021,31 +1123,39 @@ fn parse_attributions(path: Option<&str>) -> Result<BTreeMap<String, Attribution
         .ok_or_else(|| format!("{path} 缺 attributions 对象"))?;
     let mut out = BTreeMap::new();
     for (id, item) in obj {
-        let cat_str = item
-            .get("category")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("{path}: 归因 {id} 缺 category"))?;
+        let ctx = format!("{path}: 归因 {id}");
+        if !item.is_object() {
+            return Err(format!("{ctx} 必须是对象（当前 {item}）"));
+        }
+        let cat_str = match item.get("category") {
+            Some(serde_json::Value::String(s)) => s.as_str(),
+            Some(v) => {
+                return Err(format!("{ctx} 的 category 必须是字符串（当前 {v}）"));
+            }
+            None => return Err(format!("{ctx} 缺 category")),
+        };
         let category = Category::parse(cat_str).ok_or_else(|| {
-            format!(
-                "{path}: 归因 {id} 的 category 未知：{cat_str}（协议 §3.2 只允许四类，**没有兜底**）"
-            )
+            format!("{ctx} 的 category 未知：{cat_str}（协议 §3.2 只允许四类，**没有兜底**）")
         })?;
-        let evidence = item
-            .get("evidence")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let evidence = match item.get("evidence") {
+            None => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => return Err(format!("{ctx} 的 evidence 必须是字符串（当前 {v}）")),
+        };
+        let best_pos_mm = parse_opt_finite_f64(item, &ctx, "best_pos_mm")?;
+        let best_ori_deg = parse_opt_finite_f64(item, &ctx, "best_ori_deg")?;
+        let joints_deg = match item.get("joints_deg") {
+            None => None,
+            Some(v) => Some(parse_joints6(v, &ctx, "joints_deg")?),
+        };
         out.insert(
             id.clone(),
             Attribution {
                 category,
                 evidence,
-                best_pos_mm: item.get("best_pos_mm").and_then(|v| v.as_f64()),
-                best_ori_deg: item.get("best_ori_deg").and_then(|v| v.as_f64()),
-                joints_deg: item
-                    .get("joints_deg")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<f64>>()),
+                best_pos_mm,
+                best_ori_deg,
+                joints_deg,
             },
         );
     }
@@ -1063,89 +1173,178 @@ fn parse_limits(path: &str) -> Result<AxisLimits, String> {
     })
 }
 
-fn parse_snapshot(doc: &serde_json::Value) -> Snapshot {
-    let s = doc
-        .get("snapshot")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let six = |key: &str| -> [f64; 6] {
-        let mut out = [0.0f64; 6];
-        if let Some(arr) = s.get(key).and_then(|v| v.as_array()) {
-            for (i, v) in arr.iter().take(6).enumerate() {
-                out[i] = v.as_f64().unwrap_or(0.0);
-            }
+fn parse_snapshot(doc: &serde_json::Value) -> Result<Snapshot, String> {
+    let s = match doc.get("snapshot") {
+        None => return Ok(Snapshot::default()),
+        Some(v) if v.is_object() => v,
+        Some(v) => {
+            return Err(format!("rgx 侧 snapshot 必须是对象（当前 {v}）"));
         }
-        out
     };
-    Snapshot {
-        rg_version: s
-            .get("rg_version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .into(),
-        workcell: s
-            .get("workcell")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .into(),
-        robot_model: s
-            .get("robot_model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .into(),
-        rgx_commit: s
-            .get("rgx_commit")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .into(),
-        rgx_calibrated: s
-            .get("rgx_calibrated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        limits_applied: s
-            .get("limits_applied")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        limits_source: s
-            .get("limits_source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .into(),
-        couplings_applied: s
-            .get("couplings_applied")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        uframe: six("uframe"),
-        utool: six("utool"),
-        rg_config_mode: s
-            .get("rg_config_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .into(),
-    }
+    let ctx = "rgx 侧 snapshot";
+    let str_field = |key: &str| -> Result<String, String> {
+        match s.get(key) {
+            None => Ok(String::new()),
+            Some(serde_json::Value::String(v)) => Ok(v.clone()),
+            Some(v) => Err(format!("{ctx} 的 {key} 必须是字符串（当前 {v}）")),
+        }
+    };
+    let bool_field = |key: &str| -> Result<bool, String> {
+        match s.get(key) {
+            None => Ok(false),
+            Some(serde_json::Value::Bool(b)) => Ok(*b),
+            Some(v) => Err(format!("{ctx} 的 {key} 必须是布尔值（当前 {v}）")),
+        }
+    };
+    let six_field = |key: &str| -> Result<[f64; 6], String> {
+        match s.get(key) {
+            None => Ok([0.0; 6]),
+            Some(v) => parse_six_f64(v, ctx, key),
+        }
+    };
+    Ok(Snapshot {
+        rg_version: str_field("rg_version")?,
+        workcell: str_field("workcell")?,
+        robot_model: str_field("robot_model")?,
+        rgx_commit: str_field("rgx_commit")?,
+        rgx_calibrated: bool_field("rgx_calibrated")?,
+        limits_applied: bool_field("limits_applied")?,
+        limits_source: str_field("limits_source")?,
+        couplings_applied: bool_field("couplings_applied")?,
+        uframe: six_field("uframe")?,
+        utool: six_field("utool")?,
+        rg_config_mode: str_field("rg_config_mode")?,
+    })
 }
 
-fn parse_dataset_poses(doc: &serde_json::Value) -> BTreeMap<String, [f64; 6]> {
+fn parse_dataset_poses(doc: &serde_json::Value) -> Result<BTreeMap<String, [f64; 6]>, String> {
     let mut out = BTreeMap::new();
-    let Some(arr) = doc.get("points").and_then(|v| v.as_array()) else {
-        return out;
+    let Some(points_v) = doc.get("points") else {
+        return Ok(out);
     };
-    for item in arr {
-        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+    let arr = points_v
+        .as_array()
+        .ok_or_else(|| format!("rgx 侧 JSON 的 points 必须是数组（当前 {points_v}）"))?;
+    let keys = ["x", "y", "z", "w", "p", "r"];
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!("rgx 侧 points[{idx}] 必须是对象（当前 {item}）"));
+        }
+        let id = match item.get("id") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => {
+                return Err(format!(
+                    "rgx 侧 points[{idx}] 的 id 必须是字符串（当前 {v}）"
+                ));
+            }
+            None => return Err(format!("rgx 侧 points[{idx}] 缺 id")),
+        };
+        let ctx = format!("rgx 侧点 {id} 的 pose");
+        // 契约：缺 pose 键 = 该点没有姿态记录（不补 [0;6] 防假覆盖/假不覆盖）。
+        let Some(pose_v) = item.get("pose") else {
             continue;
         };
-        let pose = item.get("pose");
-        let mut p = [0.0f64; 6];
-        let keys = ["x", "y", "z", "w", "p", "r"];
-        for (i, k) in keys.iter().enumerate() {
-            p[i] = pose
-                .and_then(|pp| pp.get(*k))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+        if !pose_v.is_object() {
+            return Err(format!("{ctx} 必须是对象（当前 {pose_v}）"));
         }
-        out.insert(id.to_string(), p);
+        let mut p = [0.0f64; 6];
+        for (i, k) in keys.iter().enumerate() {
+            let Some(v) = pose_v.get(*k) else {
+                return Err(format!("{ctx} 缺 {k}（六个分量必须齐全且有限）"));
+            };
+            p[i] = parse_finite_f64(v, &ctx, k)?;
+        }
+        if out.insert(id.clone(), p).is_some() {
+            return Err(format!("rgx 侧点 id 重复：{id}"));
+        }
     }
-    out
+    Ok(out)
+}
+
+fn write_file_atomic(path: &str, content: &[u8]) -> Result<(), String> {
+    write_file_atomic_impl(path, content, |from, to| std::fs::rename(from, to))
+}
+
+fn write_file_atomic_impl<F>(path: &str, content: &[u8], rename: F) -> Result<(), String>
+where
+    F: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+{
+    use std::io::Write;
+    let target = std::path::Path::new(path);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("目标路径 {path} 没有文件名"))?;
+    match std::fs::metadata(target) {
+        Ok(m) if !m.is_file() => {
+            return Err(format!(
+                "目标 {path} 已存在但不是常规文件（目录/非常规文件拒绝覆盖）"
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("无法检查目标 {path}: {e}")),
+    }
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let (mut file, tmp) = create_unique_temp(dir, file_name)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写临时文件 {} 失败：{e}", tmp.display()));
+    }
+    if let Err(e) = rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("原子替换 {} 失败：{e}", target.display()));
+    }
+    Ok(())
+}
+
+fn create_unique_temp(
+    dir: &std::path::Path,
+    file_name: &str,
+) -> Result<(std::fs::File, std::path::PathBuf), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            ".{file_name}.tmp-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(format!("创建临时文件 {} 失败：{e}", tmp.display()));
+            }
+        }
+    }
+    Err(format!(
+        "无法在 {} 创建唯一临时文件：{}",
+        dir.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "重试次数耗尽".into())
+    ))
 }
 
 #[cfg(test)]
@@ -1413,5 +1612,33 @@ mod tests {
         }
         let (ok, notes) = check_coverage(&pts, &poses);
         assert!(ok, "full-circle coverage should pass, notes={notes:?}");
+    }
+
+    #[test]
+    fn atomic_write_rename_failure_preserves_old_report_and_cleans_temp() {
+        let dir = std::env::temp_dir().join(format!("rgx_c2_atomic_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("report.json");
+        std::fs::write(&target, b"OLD").expect("seed old report");
+        let target_s = target.to_str().expect("utf8");
+        let err = write_file_atomic_impl(target_s, b"NEW", |_from, _to| {
+            Err(std::io::Error::other("injected rename failure"))
+        })
+        .expect_err("rename must fail");
+        assert!(err.contains("原子替换"), "{err}");
+        assert_eq!(std::fs::read(&target).expect("read old"), b"OLD");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .filter(|n| n.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let err =
+            write_file_atomic(sub.to_str().expect("utf8"), b"X").expect_err("目录目标必须拒绝");
+        assert!(err.contains("不是常规文件"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
