@@ -15,8 +15,10 @@
 //!   （仓内自带实现 `sha256_hex`，**不引新依赖**，见 ADR-002 的「零额外依赖」承诺）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rgx_kin::limits::{CouplingLimit, JointLimits};
 
@@ -85,6 +87,14 @@ impl BucketCounts {
     /// 总点数。
     pub fn total(&self) -> usize {
         self.random + self.grid + self.boundary + self.extreme
+    }
+
+    /// 防溢出的总点数（`None` = 累加溢出）。
+    pub fn checked_total(&self) -> Option<usize> {
+        self.random
+            .checked_add(self.grid)?
+            .checked_add(self.boundary)?
+            .checked_add(self.extreme)
     }
 
     /// 是否满足协议下限。
@@ -210,11 +220,22 @@ pub fn generate(
             params.counts
         ));
     }
-    if params.max_reach_mm <= 0.0 {
-        return Err("max_reach_mm 必须为正".into());
+    if !params.max_reach_mm.is_finite() || params.max_reach_mm <= 0.0 {
+        return Err("max_reach_mm 必须为有限正数".into());
     }
+    if !params.random_scale.is_finite() || params.random_scale <= 0.0 {
+        return Err("random_scale 必须为有限正数".into());
+    }
+    if params.anchor_tcp.iter().any(|v| !v.is_finite()) {
+        return Err("anchor_tcp 三个分量必须均为有限数".into());
+    }
+    validate_counts_bounds(&params.counts)?;
+    let total = params
+        .counts
+        .checked_total()
+        .ok_or_else(|| "counts 四桶总和溢出".to_string())?;
     let mut rng = SplitMix64::new(params.seed);
-    let mut points: Vec<Point> = Vec::with_capacity(params.counts.total());
+    let mut points: Vec<Point> = Vec::with_capacity(total);
 
     // ── random 桶：1.35× 外接包络内采样；用**解析工作空间球**控制腹地/边界比例（不预过滤可达性）
     let envelope = params.random_scale * params.max_reach_mm;
@@ -686,7 +707,13 @@ pub fn run(args: &[&str]) -> ExitCode {
             "--dataset-id" => {
                 i += 1;
                 match args.get(i) {
-                    Some(v) => dataset_id = Some(v.to_string()),
+                    Some(v) => match validate_dataset_id(v) {
+                        Ok(()) => dataset_id = Some(v.to_string()),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--dataset-id needs a string");
                         return ExitCode::from(2);
@@ -695,8 +722,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--counts" => {
                 i += 1;
-                match args.get(i).and_then(|v| parse_counts(v)) {
-                    Some(v) => counts = v,
+                match args.get(i) {
+                    Some(v) => match parse_counts(v) {
+                        Ok(v) => counts = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--counts needs 'random,grid,boundary,extreme'");
                         return ExitCode::from(2);
@@ -705,8 +738,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--anchor-tcp" => {
                 i += 1;
-                match args.get(i).and_then(|v| parse_three(v)) {
-                    Some(v) => anchor_tcp = v,
+                match args.get(i) {
+                    Some(v) => match parse_anchor_tcp(v) {
+                        Ok(v) => anchor_tcp = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--anchor-tcp needs 'x,y,z'");
                         return ExitCode::from(2);
@@ -715,8 +754,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--max-reach-mm" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => max_reach_mm = v,
+                match args.get(i) {
+                    Some(v) => match parse_finite_positive("--max-reach-mm", v) {
+                        Ok(v) => max_reach_mm = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--max-reach-mm needs a number");
                         return ExitCode::from(2);
@@ -725,8 +770,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--random-scale" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => random_scale = v,
+                match args.get(i) {
+                    Some(v) => match parse_finite_positive("--random-scale", v) {
+                        Ok(v) => random_scale = v,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::from(2);
+                        }
+                    },
                     None => {
                         eprintln!("--random-scale needs a number");
                         return ExitCode::from(2);
@@ -822,11 +873,19 @@ pub fn run(args: &[&str]) -> ExitCode {
     let doc = dataset_json(&dataset);
     let text =
         serde_json::to_string_pretty(&doc).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
-    if let Some(parent) = Path::new(out_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let out = Path::new(out_path);
+    // 父目录语义保持：仍自动创建缺失目录，但创建失败时显式报错（不再静默忽略）。
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "FAIL 写 {out_path} 失败：创建父目录 {} 失败：{e}",
+                parent.display()
+            );
+            return ExitCode::FAILURE;
+        }
     }
-    if let Err(e) = std::fs::write(out_path, format!("{text}\n")) {
-        eprintln!("FAIL 写 {out_path} 失败：{e}");
+    if let Err(e) = atomic_write_file(out, format!("{text}\n").as_bytes()) {
+        eprintln!("FAIL {e}");
         return ExitCode::FAILURE;
     }
     println!(
@@ -846,29 +905,252 @@ pub fn run(args: &[&str]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn parse_counts(spec: &str) -> Option<BucketCounts> {
-    let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
-    if parts.len() != 4 {
-        return None;
+/// `--counts` 单项上限（防 `Vec::with_capacity` 超大分配 OOM）。
+const MAX_BUCKET_COUNT: usize = 100_000;
+/// `--counts` 四桶总和上限（防超大分配 OOM）。
+const MAX_TOTAL_COUNT: usize = 100_000;
+
+fn validate_counts_bounds(counts: &BucketCounts) -> Result<(), String> {
+    for (field, value) in [
+        ("random", counts.random),
+        ("grid", counts.grid),
+        ("boundary", counts.boundary),
+        ("extreme", counts.extreme),
+    ] {
+        if value > MAX_BUCKET_COUNT {
+            return Err(format!(
+                "--counts 字段 {field}={value} 超过单项上限 {MAX_BUCKET_COUNT}（防超大分配 OOM）"
+            ));
+        }
     }
-    Some(BucketCounts {
-        random: parts[0].parse().ok()?,
-        grid: parts[1].parse().ok()?,
-        boundary: parts[2].parse().ok()?,
-        extreme: parts[3].parse().ok()?,
-    })
+    let total = counts
+        .checked_total()
+        .ok_or_else(|| "--counts 四桶总和溢出 usize 上限".to_string())?;
+    if total > MAX_TOTAL_COUNT {
+        return Err(format!(
+            "--counts 四桶总和 {total} 超过上限 {MAX_TOTAL_COUNT}（防超大分配 OOM）"
+        ));
+    }
+    Ok(())
 }
 
-fn parse_three(spec: &str) -> Option<[f64; 3]> {
+fn parse_count_field(field: &str, raw: &str) -> Result<usize, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("--counts 字段 {field} 为空（需要十进制非负整数）"));
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "--counts 字段 {field} 必须是十进制非负整数（拒绝负号/符号/非数字），实际 {raw:?}"
+        ));
+    }
+    s.parse::<usize>()
+        .map_err(|_| format!("--counts 字段 {field} 溢出 usize 上限：{raw:?}"))
+}
+
+fn parse_counts(spec: &str) -> Result<BucketCounts, String> {
+    let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "--counts needs 'random,grid,boundary,extreme'（恰 4 项），实际 {spec:?}"
+        ));
+    }
+    let counts = BucketCounts {
+        random: parse_count_field("random", parts[0])?,
+        grid: parse_count_field("grid", parts[1])?,
+        boundary: parse_count_field("boundary", parts[2])?,
+        extreme: parse_count_field("extreme", parts[3])?,
+    };
+    validate_counts_bounds(&counts)?;
+    if !counts.meets_minimum() {
+        return Err(format!(
+            "--counts 数量不满足协议下限（§1.1）：random≥{} / grid≥{} / boundary≥{} / extreme≥{}，实际 {:?}",
+            BucketCounts::MIN.random,
+            BucketCounts::MIN.grid,
+            BucketCounts::MIN.boundary,
+            BucketCounts::MIN.extreme,
+            counts
+        ));
+    }
+    Ok(counts)
+}
+
+fn parse_anchor_tcp(spec: &str) -> Result<[f64; 3], String> {
     let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
     if parts.len() != 3 {
-        return None;
+        return Err(format!(
+            "--anchor-tcp 需要恰 3 个逗号分隔的有限数 'x,y,z'，实际 {spec:?}"
+        ));
     }
-    Some([
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ])
+    const FIELDS: [&str; 3] = ["x", "y", "z"];
+    let mut out = [0.0f64; 3];
+    for (idx, raw) in parts.iter().enumerate() {
+        if raw.is_empty() {
+            return Err(format!(
+                "--anchor-tcp 字段 {} 为空（需要有限数），实际 {spec:?}",
+                FIELDS[idx]
+            ));
+        }
+        let value = raw
+            .parse::<f64>()
+            .map_err(|_| format!("--anchor-tcp 字段 {} 不是数字：{raw:?}", FIELDS[idx]))?;
+        if !value.is_finite() {
+            return Err(format!(
+                "--anchor-tcp 字段 {} 必须是有限数（拒绝 NaN/±Inf），实际 {raw:?}",
+                FIELDS[idx]
+            ));
+        }
+        out[idx] = value;
+    }
+    Ok(out)
+}
+
+fn parse_finite_positive(option: &str, raw: &str) -> Result<f64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("{option} 需要有限正数，实际为空"));
+    }
+    let value = s
+        .parse::<f64>()
+        .map_err(|_| format!("{option} 需要有限正数（解析失败）：{raw:?}"))?;
+    if !value.is_finite() {
+        return Err(format!(
+            "{option} 必须是有限正数（拒绝 NaN/±Inf），实际 {raw:?}"
+        ));
+    }
+    if value <= 0.0 {
+        return Err(format!("{option} 必须 >0，实际 {raw:?}"));
+    }
+    Ok(value)
+}
+
+fn validate_dataset_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("--dataset-id 不能为空".into());
+    }
+    if let Some(c) = id.chars().find(|c| c.is_control()) {
+        return Err(format!(
+            "--dataset-id 不能含控制字符/换行（发现 U+{:04X}）",
+            c as u32
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 原子落盘
+
+static REACH_DATASET_SIDECAR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// 同目录唯一临时文件路径（时间戳 + pid + 原子计数器，不覆盖现有文件）。
+fn unique_sidecar(dest: &Path, file_name: &str, stamp: u128) -> PathBuf {
+    loop {
+        let nonce = REACH_DATASET_SIDECAR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = dest.with_file_name(format!(
+            ".{file_name}.tmp-{stamp}-{}-{nonce}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
+/// 原子写单个文件：同目录唯一临时文件（`create_new` + 写入全量字节 + `sync_all`）
+/// → `rename` 替换目标。
+///
+/// - 目标不是常规文件（目录/符号链接等）⇒ 先拒，不动任何字节；
+/// - 写/同步/发布任一步失败 ⇒ 删掉本次临时文件并**保留旧目标字节**。
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_file_with(dest, bytes, |from, to| std::fs::rename(from, to))
+}
+
+/// `atomic_write_file` 的可注入版本（测试用：注入 `rename` 失败）。
+fn atomic_write_file_with<R>(dest: &Path, bytes: &[u8], mut rename: R) -> Result<(), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| format!("写 {} 失败：输出路径没有文件名", dest.display()))?
+        .to_string_lossy()
+        .into_owned();
+    // 预检 ①：父目录若存在必须是目录（缺失父目录由调用方显式创建/报错）。
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "写 {} 失败：父路径 {} 不是目录",
+                    dest.display(),
+                    parent.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "写 {} 失败：检查父目录 {} 失败：{e}",
+                    dest.display(),
+                    parent.display()
+                ));
+            }
+        }
+    }
+    // 预检 ②：目标要么不存在，要么是常规文件（目录等先拒）。
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "写 {} 失败：目标路径不是常规文件，拒绝覆盖",
+                dest.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("写 {} 失败：检查目标路径失败：{e}", dest.display()));
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // ① 同目录唯一临时文件（`create_new` 独占 ⇒ 同名绝不覆盖）。
+    let mut tmp = unique_sidecar(dest, &file_name, stamp);
+    let mut f = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = unique_sidecar(dest, &file_name, stamp);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "写 {} 失败：创建临时文件 {} 失败：{e}",
+                    dest.display(),
+                    tmp.display()
+                ));
+            }
+        }
+    };
+    // ② 写入全量字节并 `sync_all`；失败 ⇒ 删临时文件，旧目标原样保留。
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "写 {} 失败：写临时文件 {} 失败：{e}",
+            dest.display(),
+            tmp.display()
+        ));
+    }
+    // ③ 发布：rename 替换目标；失败 ⇒ 删临时文件，旧目标字节原样保留。
+    if let Err(e) = rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写 {} 失败：发布失败：{e}", dest.display()));
+    }
+    Ok(())
 }
 
 // ───────────────────────────────────────────────────────────── SHA-256（自带实现，零新依赖）
@@ -1151,5 +1433,276 @@ mod tests {
         )
         .expect_err("数量不足");
         assert!(err.contains("下限"), "{err}");
+    }
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rgx_reach_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn leftover_names(dir: &Path, keep: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != keep)
+            .collect()
+    }
+
+    #[test]
+    fn anchor_tcp_validation_rejects_non_finite_and_malformed() {
+        for spec in [
+            "NaN,0,0", "0,inf,0", "-inf,0,0", "0,NaN,0", "0,0,inf", "0,0", "1,2,3,4", "1,,2",
+            ",0,0", "a,0,0", "0,0,x",
+        ] {
+            let err = parse_anchor_tcp(spec).expect_err(spec);
+            assert!(err.contains("--anchor-tcp"), "{spec}: {err}");
+        }
+        assert_eq!(parse_anchor_tcp("1600,0,1200"), Ok([1600.0, 0.0, 1200.0]));
+        assert_eq!(parse_anchor_tcp("-5,0,1e9"), Ok([-5.0, 0.0, 1e9]));
+        assert_eq!(parse_anchor_tcp("0, 0, 0"), Ok([0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn max_reach_and_random_scale_require_finite_positive() {
+        for option in ["--max-reach-mm", "--random-scale"] {
+            for raw in ["NaN", "inf", "-inf", "-1", "0", "-0", "abc", ""] {
+                let err = parse_finite_positive(option, raw).expect_err(&format!("{option}={raw}"));
+                assert!(err.contains(option), "{option}={raw}: {err}");
+            }
+            assert_eq!(parse_finite_positive(option, "2500").expect("ok"), 2500.0);
+            assert_eq!(parse_finite_positive(option, "1.35").expect("ok"), 1.35);
+            assert_eq!(parse_finite_positive(option, "0.5").expect("ok"), 0.5);
+        }
+    }
+
+    #[test]
+    fn counts_validation_rejects_bad_values_and_bounds_without_oom() {
+        assert_eq!(
+            parse_counts("100,20,20,10"),
+            Ok(BucketCounts {
+                random: 100,
+                grid: 20,
+                boundary: 20,
+                extreme: 10,
+            })
+        );
+        assert_eq!(
+            parse_counts(" 800 , 27 , 20 , 12 "),
+            Ok(BucketCounts {
+                random: 800,
+                grid: 27,
+                boundary: 20,
+                extreme: 12,
+            })
+        );
+        // 低于协议下限：明确 MIN 错误。
+        let err = parse_counts("0,0,0,0").expect_err("全零必须拒");
+        assert!(err.contains("下限"), "{err}");
+        let err = parse_counts("10,20,20,10").expect_err("random 不足必须拒");
+        assert!(err.contains("random"), "{err}");
+
+        // 负号 / 空段 / 非数字 / 项数错 / 溢出。
+        let err = parse_counts("-1,20,20,10").expect_err("负号必须拒");
+        assert!(err.contains("random"), "{err}");
+        let err = parse_counts("100,-1,20,10").expect_err("负号必须拒");
+        assert!(err.contains("grid"), "{err}");
+        let err = parse_counts("100,20,,10").expect_err("空段必须拒");
+        assert!(err.contains("boundary"), "{err}");
+        let err = parse_counts("+1,20,20,10").expect_err("正号不是十进制数字");
+        assert!(err.contains("random"), "{err}");
+        let err = parse_counts("1.5,20,20,10").expect_err("小数必须拒");
+        assert!(err.contains("random"), "{err}");
+        let err = parse_counts("100,20,20").expect_err("项数错必须拒");
+        assert!(err.contains("4"), "{err}");
+        let err =
+            parse_counts("999999999999999999999999999999,20,20,10").expect_err("overflow 必须拒");
+        assert!(err.contains("溢出") || err.contains("上限"), "{err}");
+
+        // 上限：单项与总和都必须有界（不会触发 Vec::with_capacity 超大分配）。
+        let err = parse_counts(&format!("{},20,20,10", MAX_BUCKET_COUNT + 1))
+            .expect_err("单项超上限必须拒");
+        assert!(err.contains("单项上限"), "{err}");
+        let huge = format!("{},20,20,10", usize::MAX);
+        let err = parse_counts(&huge).expect_err("usize::MAX 必须拒");
+        assert!(err.contains("单项上限"), "{err}");
+        let err = parse_counts("100000,20,20,10").expect_err("总和超上限必须拒");
+        assert!(err.contains("总和"), "{err}");
+        let err = parse_counts("60000,60000,20,10").expect_err("总和超上限必须拒");
+        assert!(err.contains("总和"), "{err}");
+    }
+
+    #[test]
+    fn dataset_id_validation_rejects_empty_and_control_chars() {
+        for bad in [
+            "", "   ", "abc\ndef", "abc\rdef", "a\tb", "a\0b", "\u{0007}",
+        ] {
+            let err = validate_dataset_id(bad).expect_err("非法 dataset-id 必须拒");
+            assert!(
+                err.contains("--dataset-id") || err.contains("dataset-id"),
+                "{bad:?}: {err}"
+            );
+        }
+        assert_eq!(validate_dataset_id("c2_synth_s42"), Ok(()));
+        assert_eq!(validate_dataset_id("c2_模型_1"), Ok(()));
+    }
+
+    #[test]
+    fn generator_rejects_non_finite_or_non_positive_envelope_params() {
+        let cases: [(&str, DatasetParams); 5] = [
+            (
+                "max_reach_mm",
+                DatasetParams {
+                    max_reach_mm: f64::NAN,
+                    ..sample_params()
+                },
+            ),
+            (
+                "max_reach_mm",
+                DatasetParams {
+                    max_reach_mm: f64::INFINITY,
+                    ..sample_params()
+                },
+            ),
+            (
+                "random_scale",
+                DatasetParams {
+                    random_scale: f64::NAN,
+                    ..sample_params()
+                },
+            ),
+            (
+                "random_scale",
+                DatasetParams {
+                    random_scale: 0.0,
+                    ..sample_params()
+                },
+            ),
+            (
+                "anchor_tcp",
+                DatasetParams {
+                    anchor_tcp: [0.0, f64::NEG_INFINITY, 0.0],
+                    ..sample_params()
+                },
+            ),
+        ];
+        for (needle, params) in cases {
+            let err = generate(
+                &params,
+                &sample_limits(),
+                &[sample_coupling()],
+                &synthetic_fk,
+            )
+            .expect_err(needle);
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        let huge_counts = DatasetParams {
+            counts: BucketCounts {
+                random: MAX_BUCKET_COUNT + 1,
+                ..BucketCounts::default()
+            },
+            ..sample_params()
+        };
+        let err = generate(
+            &huge_counts,
+            &sample_limits(),
+            &[sample_coupling()],
+            &synthetic_fk,
+        )
+        .expect_err("超大 counts 必须在分配前拒");
+        assert!(err.contains("上限"), "{err}");
+    }
+
+    #[test]
+    fn dataset_json_is_parseable_and_deterministic_bytes() {
+        let params = sample_params();
+        let a = generate(
+            &params,
+            &sample_limits(),
+            &[sample_coupling()],
+            &synthetic_fk,
+        )
+        .expect("dataset");
+        let b = generate(
+            &params,
+            &sample_limits(),
+            &[sample_coupling()],
+            &synthetic_fk,
+        )
+        .expect("dataset");
+        let text_a = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&dataset_json(&a)).expect("pretty")
+        );
+        let text_b = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&dataset_json(&b)).expect("pretty")
+        );
+        assert_eq!(text_a, text_b, "同 seed 序列化必须逐字节一致");
+        let parsed: serde_json::Value = serde_json::from_str(&text_a).expect("valid json");
+        assert_eq!(parsed["schema_version"], DATASET_SCHEMA);
+        assert_eq!(parsed["points_sha256"], a.points_sha256);
+    }
+
+    #[test]
+    fn atomic_write_replaces_target_and_leaves_no_temp_file() {
+        let dir = test_dir("atomic_ok");
+        let dest = dir.join("out.json");
+        std::fs::write(&dest, b"old bytes").expect("seed");
+
+        atomic_write_file(&dest, b"new bytes\n").expect("write must succeed");
+        assert_eq!(std::fs::read_to_string(&dest).expect("read"), "new bytes\n");
+        let leftovers = leftover_names(&dir, "out.json");
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+        assert!(
+            leftovers
+                .iter()
+                .all(|n| !n.contains(".tmp-") && !n.contains(".bak-"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_publish_failure_keeps_old_bytes_and_cleans_temp() {
+        let dir = test_dir("atomic_fail");
+        let dest = dir.join("out.json");
+        std::fs::write(&dest, b"old json bytes").expect("seed");
+
+        let err = atomic_write_file_with(&dest, b"new json bytes", |_from, _to| {
+            Err(std::io::Error::other("injected rename failure"))
+        })
+        .expect_err("发布失败必须报错");
+        assert!(err.contains("out.json"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&dest).expect("read"),
+            "old json bytes",
+            "发布失败时旧目标字节必须原样保留"
+        );
+        let leftovers = leftover_names(&dir, "out.json");
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+        assert!(
+            leftovers
+                .iter()
+                .all(|n| !n.contains(".tmp-") && !n.contains(".bak-"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_refuses_a_directory_target() {
+        let dir = test_dir("atomic_dir");
+        let dest = dir.join("out.json");
+        std::fs::create_dir_all(&dest).expect("mkdir target");
+
+        let err = atomic_write_file(&dest, b"new bytes").expect_err("目录目标必须拒");
+        assert!(err.contains("不是常规文件"), "{err}");
+        assert!(dest.is_dir(), "目录目标必须原样保留");
+        let leftovers = leftover_names(&dir, "out.json");
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
