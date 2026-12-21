@@ -83,6 +83,13 @@ impl GoldenReport {
         if self.samples.is_empty() {
             errs.push("samples: empty".to_string());
         }
+        for (i, s) in self.samples.iter().enumerate() {
+            for (j, v) in s.j_deg.iter().enumerate() {
+                if !v.is_finite() {
+                    errs.push(format!("samples[{i}].j_deg[{j}]: non-finite value {v}"));
+                }
+            }
+        }
         for (i, w) in self.samples.windows(2).enumerate() {
             if w[1].t_ms <= w[0].t_ms {
                 errs.push(format!(
@@ -94,11 +101,31 @@ impl GoldenReport {
                 ));
             }
         }
-        if self.profiler.total_s.is_nan() || self.profiler.total_s <= 0.0 {
-            errs.push("profiler.total_s: must be > 0".to_string());
+        if !self.profiler.total_s.is_finite() || self.profiler.total_s <= 0.0 {
+            errs.push(format!(
+                "profiler.total_s: must be finite and > 0 (got {})",
+                self.profiler.total_s
+            ));
         }
-        if self.profiler.motion_s < 0.0 || self.profiler.io_wait_s < 0.0 {
-            errs.push("profiler: negative durations".to_string());
+        if !self.profiler.motion_s.is_finite() || self.profiler.motion_s < 0.0 {
+            errs.push(format!(
+                "profiler.motion_s: must be finite and >= 0 (got {})",
+                self.profiler.motion_s
+            ));
+        }
+        if !self.profiler.io_wait_s.is_finite() || self.profiler.io_wait_s < 0.0 {
+            errs.push(format!(
+                "profiler.io_wait_s: must be finite and >= 0 (got {})",
+                self.profiler.io_wait_s
+            ));
+        }
+        for (i, seg) in self.profiler.segments.iter().enumerate() {
+            if !seg.t_s.is_finite() || seg.t_s < 0.0 {
+                errs.push(format!(
+                    "profiler.segments[{i}].t_s: must be finite and >= 0 (got {})",
+                    seg.t_s
+                ));
+            }
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
@@ -141,11 +168,35 @@ impl DiffReport {
 
 const MAX_VIOLATIONS: usize = 20;
 
+/// 校验差分容差：关节角/节拍容差必须 finite 且非负。
+/// 返回 true 表示合法；非法项会写入 `invalid tolerance: ...` violation。
+fn validate_tolerance(tol: DiffTolerances, r: &mut DiffReport) -> bool {
+    let mut ok = true;
+    if !tol.joint_deg.is_finite() || tol.joint_deg < 0.0 {
+        r.violations.push(format!(
+            "invalid tolerance: joint_deg must be finite and >= 0 (got {})",
+            tol.joint_deg
+        ));
+        ok = false;
+    }
+    if !tol.cycle_pct.is_finite() || tol.cycle_pct < 0.0 {
+        r.violations.push(format!(
+            "invalid tolerance: cycle_pct must be finite and >= 0 (got {})",
+            tol.cycle_pct
+        ));
+        ok = false;
+    }
+    ok
+}
+
 /// 逐点对拍 `a`（金标准/裁判）与 `b`（自研输出），要求同一时间栅格（严格口径）。
 ///
 /// 关节角逐点超容差记 violation；节拍按 total_s 百分比判；分段差异只记最大值供参考。
 pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffReport {
     let mut r = DiffReport::default();
+    if !validate_tolerance(tol, &mut r) {
+        return r;
+    }
     if a.samples.len() != b.samples.len() {
         r.violations.push(format!(
             "sample count mismatch: {} vs {}",
@@ -164,6 +215,13 @@ pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffRepo
         }
         for j in 0..6 {
             let dev = (sa.j_deg[j] - sb.j_deg[j]).abs();
+            if !dev.is_finite() {
+                r.violations.push(format!(
+                    "samples[{i}].j_deg[{j}]: non-finite joint deviation (a={}, b={})",
+                    sa.j_deg[j], sb.j_deg[j]
+                ));
+                continue;
+            }
             r.max_joint_dev_deg = r.max_joint_dev_deg.max(dev);
             if dev > tol.joint_deg {
                 r.violations.push(format!(
@@ -189,6 +247,9 @@ pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffRepo
 /// `> max_gap_ms` 的采样空洞里，记 violation（不静默外推）。
 pub fn diff_aligned(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffReport {
     let mut r = DiffReport::default();
+    if !validate_tolerance(tol, &mut r) {
+        return r;
+    }
     if a.samples.is_empty() || b.samples.is_empty() {
         r.violations.push("empty samples on one side".to_string());
         return r;
@@ -230,6 +291,13 @@ pub fn diff_aligned(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> 
         }
         for (j, jb) in j_at.iter().enumerate() {
             let dev = (sa.j_deg[j] - jb).abs();
+            if !dev.is_finite() {
+                r.violations.push(format!(
+                    "samples[{i}].j_deg[{j}]: non-finite joint deviation (a={}, b={})",
+                    sa.j_deg[j], jb
+                ));
+                continue;
+            }
             r.max_joint_dev_deg = r.max_joint_dev_deg.max(dev);
             if dev > tol.joint_deg {
                 r.violations.push(format!(
@@ -250,19 +318,74 @@ pub fn diff_aligned(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> 
 
 /// 节拍 + 分段对比（两个差分口径共用）。
 fn compare_totals(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances, r: &mut DiffReport) {
-    if a.profiler.total_s > 0.0 {
-        let d = (b.profiler.total_s - a.profiler.total_s).abs() / a.profiler.total_s * 100.0;
-        r.cycle_delta_pct = d;
-        if d > tol.cycle_pct {
+    let a_total = a.profiler.total_s;
+    let b_total = b.profiler.total_s;
+    let mut total_ok = true;
+    if !a_total.is_finite() {
+        r.violations
+            .push(format!("profiler.total_s: non-finite in a (got {a_total})"));
+        total_ok = false;
+    } else if a_total <= 0.0 {
+        r.violations.push(format!(
+            "profiler.total_s: non-positive in a (got {a_total})"
+        ));
+        total_ok = false;
+    }
+    if !b_total.is_finite() {
+        r.violations
+            .push(format!("profiler.total_s: non-finite in b (got {b_total})"));
+        total_ok = false;
+    } else if b_total <= 0.0 {
+        r.violations.push(format!(
+            "profiler.total_s: non-positive in b (got {b_total})"
+        ));
+        total_ok = false;
+    }
+    if total_ok {
+        let d = (b_total - a_total).abs() / a_total * 100.0;
+        if d.is_finite() {
+            r.cycle_delta_pct = d;
+            if d > tol.cycle_pct {
+                r.violations
+                    .push(format!("cycle time delta {d:.2}% > tol {}%", tol.cycle_pct));
+            }
+        } else {
             r.violations
-                .push(format!("cycle time delta {d:.2}% > tol {}%", tol.cycle_pct));
+                .push(format!("cycle time delta: non-finite ({d})"));
+        }
+    }
+    for (side, profiler) in [("a", &a.profiler), ("b", &b.profiler)] {
+        if !profiler.motion_s.is_finite() {
+            r.violations.push(format!(
+                "profiler.motion_s: non-finite in {side} (got {})",
+                profiler.motion_s
+            ));
+        }
+        if !profiler.io_wait_s.is_finite() {
+            r.violations.push(format!(
+                "profiler.io_wait_s: non-finite in {side} (got {})",
+                profiler.io_wait_s
+            ));
+        }
+        for (k, seg) in profiler.segments.iter().enumerate() {
+            if !seg.t_s.is_finite() {
+                r.violations.push(format!(
+                    "profiler.segments[{k}].t_s: non-finite in {side} (got {})",
+                    seg.t_s
+                ));
+            }
         }
     }
     if !a.profiler.segments.is_empty() && a.profiler.segments.len() == b.profiler.segments.len() {
         for (sa, sb) in a.profiler.segments.iter().zip(b.profiler.segments.iter()) {
-            if sa.t_s > 0.0 {
+            if sa.t_s.is_finite() && sb.t_s.is_finite() && sa.t_s > 0.0 {
                 let d = (sb.t_s - sa.t_s).abs() / sa.t_s * 100.0;
-                r.max_segment_delta_pct = r.max_segment_delta_pct.max(d);
+                if d.is_finite() {
+                    r.max_segment_delta_pct = r.max_segment_delta_pct.max(d);
+                } else {
+                    r.violations
+                        .push(format!("segment delta: non-finite ({d})"));
+                }
             }
         }
     }
@@ -499,5 +622,219 @@ mod tests {
         let r2 = diff_aligned(&a2, &b2, DiffTolerances::default());
         assert!(!r2.is_clean());
         assert!(r2.violations.iter().any(|v| v.contains("gap")));
+    }
+
+    fn diff_tol(joint_deg: f64, cycle_pct: f64) -> DiffTolerances {
+        DiffTolerances {
+            joint_deg,
+            cycle_pct,
+            max_gap_ms: 250,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_joints() {
+        let mut r = report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0);
+        r.samples[1].j_deg[2] = f64::NAN;
+        let errs = r.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("samples[1].j_deg[2]") && e.contains("non-finite")),
+            "{errs:?}"
+        );
+
+        for bad in [f64::INFINITY, f64::NEG_INFINITY] {
+            let mut r = report_with(vec![sample(0, 0.0)], 7.0);
+            r.samples[0].j_deg[4] = bad;
+            let errs = r.validate().unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("samples[0].j_deg[4]")),
+                "{errs:?}"
+            );
+        }
+        assert!(
+            report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_or_negative_profiler() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut r = report_with(vec![sample(0, 0.0)], 7.0);
+            r.profiler.total_s = bad;
+            let errs = r.validate().unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("profiler.total_s")),
+                "total_s={bad}: {errs:?}"
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut r = report_with(vec![sample(0, 0.0)], 7.0);
+            r.profiler.motion_s = bad;
+            let errs = r.validate().unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("profiler.motion_s")),
+                "motion_s={bad}: {errs:?}"
+            );
+        }
+        for bad in [f64::NAN, f64::NEG_INFINITY, -1.0] {
+            let mut r = report_with(vec![sample(0, 0.0)], 7.0);
+            r.profiler.io_wait_s = bad;
+            let errs = r.validate().unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("profiler.io_wait_s")),
+                "io_wait_s={bad}: {errs:?}"
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut r = report_with(vec![sample(0, 0.0)], 7.0);
+            r.profiler.segments = vec![
+                ProfilerSegment {
+                    line: 1,
+                    label: "L1".to_string(),
+                    t_s: 0.5,
+                },
+                ProfilerSegment {
+                    line: 2,
+                    label: "L2".to_string(),
+                    t_s: bad,
+                },
+            ];
+            let errs = r.validate().unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("profiler.segments[1].t_s")),
+                "segment t_s={bad}: {errs:?}"
+            );
+        }
+        let mut ok = report_with(vec![sample(0, 0.0)], 7.0);
+        ok.profiler.segments = vec![ProfilerSegment {
+            line: 1,
+            label: "L1".to_string(),
+            t_s: 0.0,
+        }];
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn diff_rejects_invalid_tolerances_even_with_real_deviations() {
+        let a = report_with(vec![sample(0, 0.0)], 10.0);
+        let b = report_with(vec![sample(0, 0.5)], 11.0);
+        let cases = [
+            diff_tol(f64::NAN, 7.0),
+            diff_tol(0.1, f64::NAN),
+            diff_tol(-1.0, 7.0),
+            diff_tol(0.1, -1.0),
+            diff_tol(f64::INFINITY, 7.0),
+            diff_tol(0.1, f64::INFINITY),
+            diff_tol(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ];
+        for tol in cases {
+            for r in [diff(&a, &b, tol), diff_aligned(&a, &b, tol)] {
+                assert!(!r.is_clean(), "tol {tol:?} must not be clean");
+                assert!(
+                    r.violations.iter().any(|v| v.contains("tolerance")),
+                    "tol {tol:?}: {:?}",
+                    r.violations
+                );
+                assert!(r.max_joint_dev_deg.is_finite(), "tol {tol:?}");
+                assert!(!r.max_joint_dev_deg.is_nan(), "tol {tol:?}");
+                assert!(r.cycle_delta_pct.is_finite(), "tol {tol:?}");
+                assert!(!r.cycle_delta_pct.is_nan(), "tol {tol:?}");
+            }
+        }
+        // 0 是合法容差，不能被误拒。
+        let same = diff(&a, &a, diff_tol(0.0, 0.0));
+        assert!(same.is_clean(), "{:?}", same.violations);
+    }
+
+    #[test]
+    fn diff_rejects_non_finite_samples() {
+        let good = report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut b = good.clone();
+            b.samples[1].j_deg[3] = bad;
+            for r in [
+                diff(&good, &b, DiffTolerances::default()),
+                diff(&b, &good, DiffTolerances::default()),
+                diff_aligned(&good, &b, DiffTolerances::default()),
+                diff_aligned(&b, &good, DiffTolerances::default()),
+            ] {
+                assert!(
+                    !r.is_clean(),
+                    "bad {bad} must not be clean: {:?}",
+                    r.violations
+                );
+                assert!(
+                    r.violations
+                        .iter()
+                        .any(|v| v.contains("non-finite") && v.contains("samples[1]")),
+                    "bad {bad}: {:?}",
+                    r.violations
+                );
+                assert!(r.max_joint_dev_deg.is_finite());
+                assert!(!r.max_joint_dev_deg.is_nan());
+            }
+        }
+        let mut ba = good.clone();
+        let mut bb = good.clone();
+        ba.samples[0].j_deg[0] = f64::NAN;
+        bb.samples[0].j_deg[0] = f64::NAN;
+        for r in [
+            diff(&ba, &bb, DiffTolerances::default()),
+            diff_aligned(&ba, &bb, DiffTolerances::default()),
+        ] {
+            assert!(!r.is_clean(), "{:?}", r.violations);
+            assert!(r.violations.iter().any(|v| v.contains("non-finite")));
+        }
+    }
+
+    #[test]
+    fn diff_rejects_non_finite_profiler() {
+        let good = report_with(vec![sample(0, 0.0), sample(100, 1.0)], 7.0);
+        let mut a_inf = good.clone();
+        a_inf.profiler.total_s = f64::INFINITY;
+        let mut a_nan = good.clone();
+        a_nan.profiler.total_s = f64::NAN;
+        let mut b_inf = good.clone();
+        b_inf.profiler.total_s = f64::INFINITY;
+        let mut motion_nan = good.clone();
+        motion_nan.profiler.motion_s = f64::NAN;
+        let mut seg_nan = good.clone();
+        seg_nan.profiler.segments = vec![ProfilerSegment {
+            line: 1,
+            label: "L1".to_string(),
+            t_s: f64::NAN,
+        }];
+        for other in [&a_inf, &a_nan, &b_inf, &motion_nan, &seg_nan] {
+            for r in [
+                diff(&good, other, DiffTolerances::default()),
+                diff_aligned(&good, other, DiffTolerances::default()),
+            ] {
+                assert!(
+                    !r.is_clean(),
+                    "non-finite profiler must not be clean: {:?}",
+                    r.violations
+                );
+                assert!(
+                    r.violations.iter().any(|v| v.contains("non-finite")),
+                    "{:?}",
+                    r.violations
+                );
+                assert!(r.cycle_delta_pct.is_finite());
+                assert!(!r.cycle_delta_pct.is_nan());
+                assert!(r.max_segment_delta_pct.is_finite());
+            }
+        }
+        let mut zero_total = good.clone();
+        zero_total.profiler.total_s = 0.0;
+        for r in [
+            diff(&good, &zero_total, DiffTolerances::default()),
+            diff(&zero_total, &zero_total, DiffTolerances::default()),
+            diff_aligned(&good, &zero_total, DiffTolerances::default()),
+        ] {
+            assert!(!r.is_clean(), "{:?}", r.violations);
+        }
     }
 }
