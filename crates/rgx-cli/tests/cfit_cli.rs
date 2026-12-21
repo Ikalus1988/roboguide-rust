@@ -220,3 +220,126 @@ fn a_malformed_row_names_the_line_and_does_not_silently_skip() {
     assert!(text.contains("6 numbers"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn leftover_names_in(dir: &std::path::Path, allowed: &[&str]) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !allowed.contains(&n.as_str()))
+        .collect()
+}
+
+#[test]
+fn holdout_rejects_non_finite_out_of_range_and_non_numeric() {
+    let samples = write_samples("holdout-bad");
+    let out = samples.with_file_name("conv.json");
+    std::fs::write(&out, b"old convention bytes").expect("seed old out");
+    for bad in ["NaN", "inf", "-inf", "-0.1", "0.51", "abc"] {
+        let (code, text) = rgx(&[
+            "kin",
+            "cfit",
+            "--in",
+            &samples.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--allow-partial",
+            "--holdout",
+            bad,
+        ]);
+        assert_eq!(code, 2, "--holdout {bad} 必须是参数错：\n{text}");
+        assert!(text.contains("--holdout"), "--holdout {bad}: {text}");
+        assert!(text.contains("[0.0, 0.5]"), "--holdout {bad}: {text}");
+        assert_eq!(
+            std::fs::read(&out).expect("old out must remain"),
+            b"old convention bytes",
+            "--holdout {bad} 非法时不得改动旧目标"
+        );
+        let leftovers =
+            leftover_names_in(samples.parent().unwrap(), &["samples.jsonl", "conv.json"]);
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+    }
+    // 旧目标不存在时也不能写出任何文件
+    let _ = std::fs::remove_file(&out);
+    let (code, text) = rgx(&[
+        "kin",
+        "cfit",
+        "--in",
+        &samples.to_string_lossy(),
+        "--out",
+        &out.to_string_lossy(),
+        "--allow-partial",
+        "--holdout",
+        "NaN",
+    ]);
+    assert_eq!(code, 2, "{text}");
+    assert!(!out.exists(), "非法 --holdout 不得写出文件：{text}");
+    let _ = std::fs::remove_dir_all(samples.parent().unwrap());
+}
+
+#[test]
+fn holdout_accepts_zero_two_tenths_and_half() {
+    let samples = write_samples("holdout-ok");
+    let dir = samples.parent().unwrap().to_path_buf();
+    for ratio in ["0", "0.2", "0.5"] {
+        let out = dir.join(format!("conv-{ratio}.json"));
+        std::fs::write(&out, b"old bytes").expect("seed old out");
+        let (code, text) = rgx(&[
+            "kin",
+            "cfit",
+            "--in",
+            &samples.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--allow-partial",
+            "--holdout",
+            ratio,
+        ]);
+        assert_eq!(code, 0, "--holdout {ratio} 应合法：\n{text}");
+        assert!(
+            text.contains(&format!("wrote {}", out.to_string_lossy())),
+            "缺成功 wrote 行：\n{text}"
+        );
+        let raw = std::fs::read_to_string(&out).expect("convention file");
+        assert_ne!(raw, "old bytes", "原子替换后必须是新内容");
+        rgx_kin::config::ConfigConvention::from_json(&raw)
+            .unwrap_or_else(|e| panic!("--holdout {ratio} 产物读不回来：{e}\n{raw}"));
+        let allowed = [
+            "samples.jsonl",
+            "conv-0.json",
+            "conv-0.2.json",
+            "conv-0.5.json",
+        ];
+        let leftovers = leftover_names_in(&dir, &allowed);
+        assert!(
+            leftovers.is_empty(),
+            "--holdout {ratio} 临时文件残留：{leftovers:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn out_atomic_write_rejects_a_directory_target_and_leaves_no_temp() {
+    let samples = write_samples("out-dir");
+    let dir = samples.parent().unwrap().to_path_buf();
+    let out = dir.join("conv.json");
+    std::fs::create_dir_all(&out).expect("mkdir target directory");
+    let (code, text) = rgx(&[
+        "kin",
+        "cfit",
+        "--in",
+        &samples.to_string_lossy(),
+        "--out",
+        &out.to_string_lossy(),
+        "--allow-partial",
+        "--holdout",
+        "0",
+    ]);
+    assert_ne!(code, 0, "目标为目录必须失败：\n{text}");
+    assert!(text.contains("不是常规文件"), "应说明拒绝原因：\n{text}");
+    assert!(out.is_dir(), "目录目标必须原样保留");
+    let leftovers = leftover_names_in(&dir, &["samples.jsonl", "conv.json"]);
+    assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
