@@ -12,7 +12,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Triangle;
 use crate::gltf::json;
@@ -320,11 +323,78 @@ pub fn convert_stl_dir(
         });
     }
     let text = make_rig_json(comment, &links, decimals)?;
-    fs::write(out_path, text.as_bytes()).map_err(|e| StlRigError::Io {
-        path: out_path.to_path_buf(),
-        message: e.to_string(),
-    })?;
+    write_file_atomically(out_path, text.as_bytes())?;
     Ok(reports)
+}
+
+/// 同目录临时文件 + `rename` 原子替换目标文件。
+///
+/// 任何 create/write/sync/rename 失败都会尽力删除临时文件，并返回指向
+/// `out_path` 的 [`StlRigError::Io`]；既有 `out_path` 在失败时保持原字节。
+fn write_file_atomically(out_path: &Path, bytes: &[u8]) -> Result<(), StlRigError> {
+    let parent = match out_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let stem = out_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("rig.json");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_ATTEMPTS: u32 = 64;
+
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{stem}.{pid}.{nanos}.{seq}.tmp"));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(StlRigError::Io {
+                    path: out_path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        let staged = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(error) = staged {
+            let _ = fs::remove_file(&temp_path);
+            return Err(StlRigError::Io {
+                path: out_path.to_path_buf(),
+                message: error.to_string(),
+            });
+        }
+        if let Err(error) = fs::rename(&temp_path, out_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(StlRigError::Io {
+                path: out_path.to_path_buf(),
+                message: error.to_string(),
+            });
+        }
+        return Ok(());
+    }
+    Err(StlRigError::Io {
+        path: out_path.to_path_buf(),
+        message: format!(
+            "failed to create a unique temporary file in {}",
+            parent.display()
+        ),
+    })
 }
 
 /// 从 rig JSON 文本载入全部连杆（校验结构、索引非负且唯一、坐标有限）。
