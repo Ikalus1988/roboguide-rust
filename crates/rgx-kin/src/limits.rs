@@ -113,6 +113,33 @@ fn axis_index(name: &str) -> Option<usize> {
     }
 }
 
+/// 解析可选数值字段：缺省或 `null` ⇒ `None`；存在非 `null` 必须是有限 JSON number，
+/// 否则返回含字段名的错误消息（由调用方包成对应错误变体）。
+fn optional_f64_strict(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<f64>, String> {
+    match obj.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(f) if f.is_finite() => Ok(Some(f)),
+            _ => Err(format!("'{field}' must be a finite number")),
+        },
+    }
+}
+
+/// 解析可选字符串字段：缺省或 `null` ⇒ `""`；存在非 `null` 必须是字符串。
+fn optional_string_strict(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<String, String> {
+    match obj.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(format!("'{field}' must be a string")),
+    }
+}
+
 impl CouplingLimit {
     /// `Σ coeff_i · J_i`。
     pub fn evaluate(&self, joints: &[f64; 6]) -> f64 {
@@ -181,8 +208,8 @@ impl CouplingLimit {
         for (name, val) in coeffs_obj {
             let i = axis_index(name)
                 .ok_or_else(|| LimitError::BadCoupling(format!("unknown axis '{name}'")))?;
-            let f = val.as_f64().ok_or_else(|| {
-                LimitError::BadCoupling(format!("coeff for {name} must be a number"))
+            let f = val.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                LimitError::BadCoupling(format!("coeff for {name} must be a finite number"))
             })?;
             coeffs[i] = f;
             n += 1;
@@ -190,9 +217,12 @@ impl CouplingLimit {
         if n == 0 {
             return Err(LimitError::BadCoupling("coupling coeffs is empty".into()));
         }
-        // 缺失/显式 null 都算「无此界」
-        let min = obj.get("min").and_then(|x| x.as_f64());
-        let max = obj.get("max").and_then(|x| x.as_f64());
+        // 缺失/显式 null 都算「无此界」；存在但非 number（或非有限）必须报错，
+        // 不能静默当作无界。
+        let min = optional_f64_strict(obj, "min")
+            .map_err(|msg| LimitError::BadCoupling(format!("coupling {msg}")))?;
+        let max = optional_f64_strict(obj, "max")
+            .map_err(|msg| LimitError::BadCoupling(format!("coupling {msg}")))?;
         if min.is_none() && max.is_none() {
             return Err(LimitError::BadCoupling(
                 "coupling needs at least one of min/max".into(),
@@ -205,11 +235,8 @@ impl CouplingLimit {
                 "coupling min {a} > max {b}"
             )));
         }
-        let source = obj
-            .get("source")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+        let source = optional_string_strict(obj, "source")
+            .map_err(|msg| LimitError::BadCoupling(format!("coupling {msg}")))?;
         Ok(CouplingLimit {
             coeffs,
             min,
@@ -242,32 +269,17 @@ impl AcceptanceSurface {
         let obj = v
             .as_object()
             .ok_or_else(|| LimitError::BadAcceptance("acceptance must be an object".into()))?;
-        let min = obj.get("min_j2_plus_j3").and_then(|x| x.as_f64());
-        let max = obj.get("max_wrist_x_mm").and_then(|x| x.as_f64());
+        let min = optional_f64_strict(obj, "min_j2_plus_j3")
+            .map_err(|msg| LimitError::BadAcceptance(format!("acceptance {msg}")))?;
+        let max = optional_f64_strict(obj, "max_wrist_x_mm")
+            .map_err(|msg| LimitError::BadAcceptance(format!("acceptance {msg}")))?;
         if min.is_none() && max.is_none() {
             return Err(LimitError::BadAcceptance(
                 "acceptance needs at least one of min_j2_plus_j3 / max_wrist_x_mm".into(),
             ));
         }
-        if let Some(a) = min
-            && !a.is_finite()
-        {
-            return Err(LimitError::BadAcceptance(
-                "min_j2_plus_j3 must be finite".into(),
-            ));
-        }
-        if let Some(a) = max
-            && !a.is_finite()
-        {
-            return Err(LimitError::BadAcceptance(
-                "max_wrist_x_mm must be finite".into(),
-            ));
-        }
-        let source = obj
-            .get("source")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+        let source = optional_string_strict(obj, "source")
+            .map_err(|msg| LimitError::BadAcceptance(format!("acceptance {msg}")))?;
         Ok(AcceptanceSurface {
             min_j2_plus_j3: min,
             max_wrist_x_mm: max,
@@ -358,6 +370,9 @@ impl LimitTable {
         let mut couplings: BTreeMap<String, Vec<CouplingLimit>> = BTreeMap::new();
         let mut acceptances: BTreeMap<String, AcceptanceSurface> = BTreeMap::new();
         for (name, entry) in obj {
+            let entry_obj = entry
+                .as_object()
+                .ok_or_else(|| LimitError::BadShape(format!("'{name}' must be an object")))?;
             let joints = entry
                 .get("joints")
                 .and_then(|j| j.as_array())
@@ -386,19 +401,22 @@ impl LimitTable {
                     .as_f64()
                     .ok_or(LimitError::NotFinite { joint: i + 1 })?;
             }
-            let source = entry
-                .get("source")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
+            let source = optional_string_strict(entry_obj, "source")
+                .map_err(|msg| LimitError::BadShape(format!("'{name}': {msg}")))?;
             let limits = JointLimits {
                 joints: out,
                 source,
             };
             limits.validate()?;
             // 耦合条目（可选）：`"couplings": [{coeffs,min,max,source}, ...]`
+            // 缺省/null = 无耦合；存在则必须是数组，坏形必须报错（不能静默忽略整组）。
             let mut coupling_list: Vec<CouplingLimit> = Vec::new();
-            if let Some(arr) = entry.get("couplings").and_then(|c| c.as_array()) {
+            if let Some(v) = entry.get("couplings")
+                && !v.is_null()
+            {
+                let arr = v.as_array().ok_or_else(|| {
+                    LimitError::BadShape(format!("'{name}': 'couplings' must be an array"))
+                })?;
                 for item in arr {
                     coupling_list.push(CouplingLimit::from_json_value(item)?);
                 }
