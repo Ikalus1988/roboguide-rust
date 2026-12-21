@@ -75,9 +75,13 @@ impl PrEntry {
         }
     }
 
-    /// 能当运动目标用吗（有值 + 至少一种表示）。
+    /// 能当运动目标用吗（有值 + 至少一种表示，且所有已给表示都是有限数）。
     pub fn is_usable(&self) -> bool {
-        !self.uninitialized && (self.xyzwpr.is_some() || self.joints.is_some())
+        let finite = |v: Option<[f64; 6]>| v.is_none_or(|a| a.iter().all(|x| x.is_finite()));
+        !self.uninitialized
+            && (self.xyzwpr.is_some() || self.joints.is_some())
+            && finite(self.xyzwpr)
+            && finite(self.joints)
     }
 }
 
@@ -144,7 +148,8 @@ fn parse_table_text_inner(text: &str) -> Result<PrTable, String> {
         }
         if let Some((idx, inline)) = pr_header(t) {
             if let Some((i, body)) = cur.take() {
-                table.insert(parse_va_block_inner(i, &body)?);
+                let entry = parse_va_block_inner(i, &body)?;
+                insert_unique(&mut table, entry)?;
             }
             // `PR[10]` 单独一行 ⇒ 下一行起才是块；后面还有内容 ⇒ 同行就是块的开头
             if inline.trim().is_empty() {
@@ -168,12 +173,25 @@ fn parse_table_text_inner(text: &str) -> Result<PrTable, String> {
         }
     }
     if let Some((i, body)) = cur.take() {
-        table.insert(parse_va_block_inner(i, &body)?);
+        let entry = parse_va_block_inner(i, &body)?;
+        insert_unique(&mut table, entry)?;
     }
     if table.is_empty() {
         return Err("没找到任何 `PR[<n>]` 条目".to_string());
     }
     Ok(table)
+}
+
+/// 同号 PR 条目重复（同组/跨组）一律拒绝，不做 last-wins 覆盖。
+fn insert_unique(table: &mut PrTable, entry: PrEntry) -> Result<(), String> {
+    if let Some(prev) = table.get(entry.index) {
+        return Err(format!(
+            "PR[{}] 重复（duplicate PR 号：group {} 与 group {}），拒绝 last-wins 覆盖",
+            entry.index, prev.group, entry.group
+        ));
+    }
+    table.insert(entry);
+    Ok(())
 }
 
 /// 行首是 `PR[<n>]`（允许 `PR[10]` / `PR[10] = …` / `PR[10:name]` / `PR[3] 内容`）
@@ -221,6 +239,11 @@ fn parse_va_block_inner(index: u32, body: &str) -> Result<PrEntry, String> {
     e.config = config_of(body);
     e.uf = keyword_u32(body, "UF").unwrap_or(0);
     e.ut = keyword_u32(body, "UT").unwrap_or(0);
+    if let Some((field, token)) = non_finite_field(body) {
+        return Err(format!(
+            "PR[{index}] 字段 {field} 含非有限值（non-finite / overflow）：{token:?}"
+        ));
+    }
     e.xyzwpr = xyz_of(body);
     e.joints = joints_of(body);
     if e.xyzwpr.is_none() && e.joints.is_none() {
@@ -327,8 +350,8 @@ fn find_label(s: &str, label: &str) -> Option<usize> {
     None
 }
 
-/// `X: 12.0` / `X = 12.0` / `J1 = -30.001 deg` 的数值（标签按整词匹配）。
-fn label_f64(s: &str, label: &str) -> Option<f64> {
+/// 取标签后的数值 token（不含非有限判定）。
+fn label_number_token(s: &str, label: &str) -> Option<String> {
     let at = find_label(s, label)?;
     let rest = s[at..].trim_start();
     let rest = rest
@@ -340,7 +363,32 @@ fn label_f64(s: &str, label: &str) -> Option<f64> {
         .chars()
         .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
         .collect();
-    num.parse().ok()
+    (!num.is_empty()).then_some(num)
+}
+
+/// `X: 12.0` / `X = 12.0` / `J1 = -30.001 deg` 的数值（标签按整词匹配）。
+/// 非有限（`1e999` → Inf 等）一律当缺失，绝不返回 Inf/NaN。
+fn label_f64(s: &str, label: &str) -> Option<f64> {
+    let num = label_number_token(s, label)?;
+    num.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// 扫描 xyzwpr / joints 共 12 个分量里是否有可解析但非有限的值（如 overflow→Inf）。
+fn non_finite_field(s: &str) -> Option<(&'static str, String)> {
+    const LABELS: [&str; 12] = [
+        "X", "Y", "Z", "W", "P", "R", "J1", "J2", "J3", "J4", "J5", "J6",
+    ];
+    for k in LABELS {
+        let Some(tok) = label_number_token(s, k) else {
+            continue;
+        };
+        if let Ok(v) = tok.parse::<f64>()
+            && !v.is_finite()
+        {
+            return Some((k, tok));
+        }
+    }
+    None
 }
 
 fn xyz_of(s: &str) -> Option<[f64; 6]> {
@@ -434,5 +482,71 @@ mod tests {
     fn stray_content_without_a_pr_header_is_an_error() {
         let err = parse_table_text("Group: 1\nX: 1\n").unwrap_err();
         assert!(err.contains("PR[n]"), "{err}");
+    }
+
+    #[test]
+    fn label_f64_rejects_overflow_but_keeps_finite_forms() {
+        for bad in ["1e999", "-1e999", "1e309", "-1e309"] {
+            let body = format!("X: {bad} Y: 0 Z: 0 W: 0 P: 0 R: 0");
+            assert_eq!(label_f64(&body, "X"), None, "{bad} 不得成 f64");
+        }
+        assert_eq!(
+            label_f64("X: -0.0", "X").map(f64::is_sign_negative),
+            Some(true)
+        );
+        assert_eq!(label_f64("X = 1.5e2", "X"), Some(150.0));
+        assert_eq!(label_f64("J1 = -30.001 deg", "J1"), Some(-30.001));
+    }
+
+    #[test]
+    fn xyz_of_and_joints_of_reject_non_finite_or_missing_instead_of_zero_fill() {
+        let bad_xyz = "X: 1 Y: 2e999 Z: 3 W: 4 P: 5 R: 6";
+        assert_eq!(xyz_of(bad_xyz), None);
+        let bad_j = "J1 = 0 J2 = 0 J3 = -1e999 J4 = 0 J5 = 0 J6 = 0";
+        assert_eq!(joints_of(bad_j), None);
+        assert_eq!(xyz_of("X: 1 Y: 2 Z: 3 W: 4 P: 5"), None);
+        assert_eq!(joints_of("J1 = 0 J2 = 0 J3 = 0 J4 = 0 J5 = 0"), None);
+    }
+
+    #[test]
+    fn parse_va_block_rejects_non_finite_with_pr_field_and_semantics() {
+        let err = parse_va_block(10, "X: 1e999 Y: 0 Z: 0 W: 1e999 P: 0 R: 0").unwrap_err();
+        assert!(err.contains("PR[10]"), "{err}");
+        assert!(err.contains("非有限"), "{err}");
+        assert!(err.contains("X"), "{err}");
+
+        let err = parse_va_block(
+            7,
+            "Group: 1 | J1 = 1e309 deg J2 = 0 deg J3 = 0 deg J4 = 0 deg J5 = 0 deg J6 = 0 deg",
+        )
+        .unwrap_err();
+        assert!(err.contains("PR[7]"), "{err}");
+        assert!(err.contains("J1"), "{err}");
+        assert!(err.contains("非有限"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_pr_in_table_is_rejected_not_last_wins() {
+        let text = "PR[10]\nX: 1 Y: 2 Z: 3 W: 4 P: 5 R: 6\n\
+                    PR[10]\nX: 9 Y: 8 Z: 7 W: 6 P: 5 R: 4\n";
+        let err = parse_table_text(text).unwrap_err();
+        assert!(err.contains("PR[10]"), "{err}");
+        assert!(err.contains("重复"), "{err}");
+
+        let ok = "PR[10]\nX: 1 Y: 2 Z: 3 W: 4 P: 5 R: 6\n\
+                  PR[11]\nJ1 = 0 J2 = 0 J3 = 0 J4 = 0 J5 = 0 J6 = 0\n";
+        let t = parse_table_text(ok).unwrap();
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn is_usable_rejects_manually_constructed_non_finite_entry() {
+        let mut e = PrEntry::empty(1);
+        e.xyzwpr = Some([f64::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(!e.is_usable());
+        e.xyzwpr = Some([f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(!e.is_usable());
+        e.xyzwpr = Some([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert!(e.is_usable());
     }
 }
