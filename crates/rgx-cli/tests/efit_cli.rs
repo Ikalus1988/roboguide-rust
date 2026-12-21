@@ -279,3 +279,153 @@ fn diagnose_prints_attribution_even_when_the_fit_passes() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn leftover_names_in(dir: &std::path::Path, allowed: &[&str]) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !allowed.contains(&n.as_str()))
+        .collect()
+}
+
+/// 用夹具模型自造自洽采样（零位 + 六根单轴族 + 两个组合姿），保证拟合过门。
+fn write_good_samples(name: &str) -> (PathBuf, PathBuf) {
+    let dir = tmp(name);
+    let model_json = std::fs::read_to_string(fx("equiv_synth_model.json")).expect("fixture model");
+    let model = rgx_kin::equiv::EquivModel::from_json(&model_json).expect("parse fixture model");
+
+    let mut js: Vec<[f64; 6]> = vec![[0.0; 6]];
+    for axis in 0..6 {
+        for v in [10.0f64, 30.0, -10.0, -30.0] {
+            let mut j = [0.0f64; 6];
+            j[axis] = v;
+            js.push(j);
+        }
+    }
+    js.push([10.0, 20.0, 15.0, 5.0, -10.0, 8.0]);
+    js.push([-15.0, -20.0, 25.0, -8.0, 12.0, -20.0]);
+
+    let mut lines = String::new();
+    for (i, j) in js.iter().enumerate() {
+        let chain = model.forward(j).expect("equiv forward");
+        let p = rgx_kin::pose::Pose::from_mat4(&chain.tcp);
+        lines.push_str(&format!(
+            "{{\"id\":\"g{i}\",\"j_deg\":{j:?},\"xyzwpr_f2\":[{},{},{},{},{},{}]}}\n",
+            p.x, p.y, p.z, p.w, p.p, p.r
+        ));
+    }
+    let samples = dir.join("samples.jsonl");
+    std::fs::write(&samples, lines).expect("write samples");
+    (dir, samples)
+}
+
+#[test]
+fn name_rejects_empty_whitespace_and_control_chars_without_touching_out() {
+    let (dir, samples) = write_good_samples("name-bad");
+    let out = dir.join("model.json");
+    std::fs::write(&out, b"old model bytes").expect("seed old model");
+    let too_long = "a".repeat(129);
+    for bad in ["", " ", "   ", "a\nb", "a\rb", "a\tb", too_long.as_str()] {
+        let (code, text) = rgx(&[
+            "kin",
+            "efit",
+            "--samples",
+            &samples.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--name",
+            bad,
+        ]);
+        assert_eq!(code, 2, "--name {bad:?} 必须是用法错：\n{text}");
+        assert!(text.contains("--name"), "--name {bad:?}: {text}");
+        assert_eq!(
+            std::fs::read(&out).expect("old model must remain"),
+            b"old model bytes",
+            "--name {bad:?} 非法时不得改动旧模型"
+        );
+        let leftovers = leftover_names_in(&dir, &["samples.jsonl", "model.json"]);
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+    }
+    let _ = std::fs::remove_file(&out);
+    let (code, text) = rgx(&[
+        "kin",
+        "efit",
+        "--samples",
+        &samples.to_string_lossy(),
+        "--out",
+        &out.to_string_lossy(),
+        "--name",
+        "",
+    ]);
+    assert_eq!(code, 2, "{text}");
+    assert!(!out.exists(), "非法 --name 不得写出模型：{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_and_ascii_names_pass_and_output_is_readable_atomically() {
+    let (dir, samples) = write_good_samples("names-ok");
+    let default_label = "M-900iB/330L (S4 等效模型)";
+    let cases: [(Option<&str>, &str, &str); 2] = [
+        (None, default_label, "model-default.json"),
+        (
+            Some("SYNTH equivalent arm"),
+            "SYNTH equivalent arm",
+            "model-ascii.json",
+        ),
+    ];
+    for (arg, expected_name, file) in cases {
+        let out = dir.join(file);
+        std::fs::write(&out, b"old bytes").expect("seed old model");
+        let mut args = vec![
+            "kin",
+            "efit",
+            "--samples",
+            samples.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        if let Some(label) = arg {
+            args.extend_from_slice(&["--name", label]);
+        }
+        let (code, text) = rgx(&args);
+        assert_eq!(code, 0, "合法标签应过门并写出：\n{text}");
+        assert!(
+            text.contains(&format!("wrote {}", out.to_string_lossy())),
+            "缺 wrote 行：\n{text}"
+        );
+        let raw = std::fs::read_to_string(&out).expect("model file");
+        assert_ne!(raw, "old bytes", "原子替换后必须是新内容");
+        let model = rgx_kin::equiv::EquivModel::from_json(&raw)
+            .unwrap_or_else(|e| panic!("模型读不回来：{e}\n{raw}"));
+        assert_eq!(model.name, expected_name, "{raw}");
+        let leftovers = leftover_names_in(
+            &dir,
+            &["samples.jsonl", "model-default.json", "model-ascii.json"],
+        );
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn out_atomic_write_rejects_a_directory_target_and_leaves_no_temp() {
+    let (dir, samples) = write_good_samples("out-dir");
+    let out = dir.join("model.json");
+    std::fs::create_dir_all(&out).expect("mkdir target directory");
+    let (code, text) = rgx(&[
+        "kin",
+        "efit",
+        "--samples",
+        &samples.to_string_lossy(),
+        "--out",
+        &out.to_string_lossy(),
+    ]);
+    assert_ne!(code, 0, "目标为目录必须失败：\n{text}");
+    assert!(text.contains("不是常规文件"), "应说明拒绝原因：\n{text}");
+    assert!(out.is_dir(), "目录目标必须原样保留");
+    let leftovers = leftover_names_in(&dir, &["samples.jsonl", "model.json"]);
+    assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

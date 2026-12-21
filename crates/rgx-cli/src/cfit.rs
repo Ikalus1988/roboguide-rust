@@ -16,8 +16,10 @@
 //!   （真机基线分里约 24/51 行死于「占位规则把解误标成 B，而请求支是 T」）。
 //! - **只读输入、输出写同目录**：语料与拟合产物留在 `D:\roboguide-rust-data\`（永不入库）。
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 文档化的默认死区（`docs/config.md` §5），拟合器写入约定时用它。
 const USAGE: &str = "usage: rgx kin cfit --in <jsonl> [--out <convention.json>] [--report-only] \
@@ -66,10 +68,14 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             "--holdout" => {
                 i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) => holdout = v.clamp(0.0, 0.5),
-                    None => {
-                        eprintln!("--holdout needs a ratio in [0, 0.5]");
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--holdout needs a ratio in [0, 0.5]");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=0.5).contains(&v) => holdout = v,
+                    _ => {
+                        eprintln!("--holdout must be a finite ratio in [0.0, 0.5] (got '{raw}')");
                         return ExitCode::from(2);
                     }
                 }
@@ -154,17 +160,210 @@ pub fn run(args: &[&str]) -> ExitCode {
         eprintln!("内部错误：产出的约定 JSON 读不回来（{e}）—— 这是拟合器的 bug");
         return ExitCode::FAILURE;
     }
-    if let Some(dir) = Path::new(&out).parent()
+    let out_path = Path::new(&out);
+    if let Some(dir) = out_path.parent()
         && !dir.as_os_str().is_empty()
         && let Err(e) = std::fs::create_dir_all(dir)
     {
         eprintln!("cannot create {}: {e}", dir.display());
         return ExitCode::FAILURE;
     }
-    if let Err(e) = std::fs::write(&out, &json) {
+    if let Err(e) = atomic_write_file(out_path, json.as_bytes()) {
         eprintln!("cannot write {out}: {e}");
         return ExitCode::FAILURE;
     }
     println!("\nwrote {out}");
     ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------- 原子落盘
+
+static CFIT_SIDECAR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// 同目录唯一临时文件路径（时间戳 + pid + 原子计数器，不覆盖现有文件）。
+fn unique_sidecar(dest: &Path, file_name: &str, stamp: u128) -> PathBuf {
+    loop {
+        let nonce = CFIT_SIDECAR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = dest.with_file_name(format!(
+            ".{file_name}.tmp-{stamp}-{}-{nonce}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
+/// 原子写单个文件：同目录唯一临时文件（`create_new` + 写入全量字节 + `sync_all`）
+/// → `rename` 替换目标。
+///
+/// - 目标不是常规文件（目录/符号链接等）⇒ 先拒，不动任何字节；
+/// - 写/同步/发布任一步失败 ⇒ 删掉本次临时文件并**保留旧目标字节**。
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_file_with(dest, bytes, |from, to| std::fs::rename(from, to))
+}
+
+/// `atomic_write_file` 的可注入版本（测试用：注入 `rename` 失败）。
+fn atomic_write_file_with<R>(dest: &Path, bytes: &[u8], mut rename: R) -> Result<(), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| format!("写 {} 失败：输出路径没有文件名", dest.display()))?
+        .to_string_lossy()
+        .into_owned();
+    // 预检 ①：父路径若存在，必须是目录。
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "写 {} 失败：父路径 {} 不是目录",
+                    dest.display(),
+                    parent.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "写 {} 失败：检查父目录 {} 失败：{e}",
+                    dest.display(),
+                    parent.display()
+                ));
+            }
+        }
+    }
+    // 预检 ②：目标要么不存在，要么是常规文件（目录等先拒）。
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "写 {} 失败：目标路径不是常规文件，拒绝覆盖",
+                dest.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("写 {} 失败：检查目标路径失败：{e}", dest.display()));
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // ① 同目录唯一临时文件（`create_new` 独占 ⇒ 同名绝不覆盖）。
+    let mut tmp = unique_sidecar(dest, &file_name, stamp);
+    let mut f = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                tmp = unique_sidecar(dest, &file_name, stamp);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "写 {} 失败：创建临时文件 {} 失败：{e}",
+                    dest.display(),
+                    tmp.display()
+                ));
+            }
+        }
+    };
+    // ② 写入全量字节并 `sync_all`；失败 ⇒ 删临时文件，旧目标原样保留。
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "写 {} 失败：写临时文件 {} 失败：{e}",
+            dest.display(),
+            tmp.display()
+        ));
+    }
+    // ③ 发布：rename 替换目标；失败 ⇒ 删临时文件，旧目标字节原样保留。
+    if let Err(e) = rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写 {} 失败：发布失败：{e}", dest.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rgx_cfit_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn leftover_names(dir: &Path, keep: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != keep)
+            .collect()
+    }
+
+    #[test]
+    fn atomic_write_replaces_target_and_leaves_no_temp_file() {
+        let dir = test_dir("atomic_ok");
+        let dest = dir.join("convention.json");
+        std::fs::write(&dest, b"old bytes").expect("seed");
+
+        atomic_write_file(&dest, b"new bytes\n").expect("write must succeed");
+        assert_eq!(std::fs::read_to_string(&dest).expect("read"), "new bytes\n");
+        let leftovers = leftover_names(&dir, "convention.json");
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_publish_failure_keeps_old_bytes_and_cleans_temp() {
+        let dir = test_dir("atomic_fail");
+        let dest = dir.join("convention.json");
+        std::fs::write(&dest, b"old json bytes").expect("seed");
+
+        let err = atomic_write_file_with(&dest, b"new json bytes", |_from, _to| {
+            Err(std::io::Error::other("injected rename failure"))
+        })
+        .expect_err("发布失败必须报错");
+        assert!(err.contains("convention.json"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&dest).expect("read"),
+            "old json bytes",
+            "发布失败时旧目标字节必须原样保留"
+        );
+        let leftovers = leftover_names(&dir, "convention.json");
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+        assert!(
+            leftovers
+                .iter()
+                .all(|n| !n.contains(".tmp-") && !n.contains(".bak-"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_refuses_a_directory_target() {
+        let dir = test_dir("atomic_dir");
+        let dest = dir.join("convention.json");
+        std::fs::create_dir_all(&dest).expect("mkdir target");
+
+        let err = atomic_write_file(&dest, b"new bytes").expect_err("目录目标必须拒");
+        assert!(err.contains("不是常规文件"), "{err}");
+        assert!(dest.is_dir(), "目录目标必须原样保留");
+        let leftovers = leftover_names(&dir, "convention.json");
+        assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
