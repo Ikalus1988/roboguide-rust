@@ -117,26 +117,9 @@ impl DomainSpec {
             .ok_or_else(|| bad("must be an object".into()))?;
         let mut joints = [[f64::NEG_INFINITY, f64::INFINITY]; 6];
         for (i, name) in ["j1", "j2", "j3", "j4", "j5", "j6"].iter().enumerate() {
-            match obj.get(*name) {
-                None => {}
-                Some(arr) => {
-                    let arr = arr
-                        .as_array()
-                        .ok_or_else(|| bad(format!("{name} must be [lo, hi]")))?;
-                    if arr.len() != 2 {
-                        return Err(bad(format!("{name} must be [lo, hi]")));
-                    }
-                    let lo = arr[0]
-                        .as_f64()
-                        .ok_or_else(|| bad(format!("{name} lo must be a number")))?;
-                    let hi = arr[1]
-                        .as_f64()
-                        .ok_or_else(|| bad(format!("{name} hi must be a number")))?;
-                    if lo > hi {
-                        return Err(bad(format!("{name} lo {lo} > hi {hi}")));
-                    }
-                    joints[i] = [lo, hi];
-                }
+            if let Some(value) = obj.get(*name) {
+                let pair = parse_domain_pair(value, name).map_err(&bad)?;
+                joints[i] = pair;
             }
         }
         // 允许 "joints": {"j2": [...]} 的嵌套形态（与 limits JSON 同构）
@@ -144,31 +127,19 @@ impl DomainSpec {
             let inner = inner
                 .as_object()
                 .ok_or_else(|| bad("joints must be an object".into()))?;
-            for (name, arr) in inner {
+            for (name, value) in inner {
                 let idx = ["j1", "j2", "j3", "j4", "j5", "j6"]
                     .iter()
                     .position(|n| n == name)
                     .ok_or_else(|| bad(format!("unknown axis '{name}'")))?;
-                let arr = arr
-                    .as_array()
-                    .ok_or_else(|| bad(format!("{name} must be [lo, hi]")))?;
-                if arr.len() != 2 {
-                    return Err(bad(format!("{name} must be [lo, hi]")));
-                }
-                let lo = arr[0]
-                    .as_f64()
-                    .ok_or_else(|| bad(format!("{name} lo must be a number")))?;
-                let hi = arr[1]
-                    .as_f64()
-                    .ok_or_else(|| bad(format!("{name} hi must be a number")))?;
-                if lo > hi {
-                    return Err(bad(format!("{name} lo {lo} > hi {hi}")));
-                }
-                joints[idx] = [lo, hi];
+                let pair = parse_domain_pair(value, name).map_err(&bad)?;
+                joints[idx] = pair;
             }
         }
         let mut couplings = Vec::new();
-        if let Some(list) = obj.get("couplings") {
+        if let Some(list) = obj.get("couplings")
+            && !list.is_null()
+        {
             let list = list
                 .as_array()
                 .ok_or_else(|| bad("couplings must be an array".into()))?;
@@ -178,16 +149,16 @@ impl DomainSpec {
                 couplings.push(c);
             }
         }
-        let source = obj
-            .get("source")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let note = obj
-            .get("note")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+        let source = match obj.get("source") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err(bad("source must be a string".into())),
+        };
+        let note = match obj.get("note") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err(bad("note must be a string".into())),
+        };
         Ok(DomainSpec {
             joints,
             couplings,
@@ -291,35 +262,47 @@ impl fmt::Display for EquivError {
 
 impl std::error::Error for EquivError {}
 
+fn bad_field(field: impl Into<String>, reason: impl Into<String>) -> EquivError {
+    EquivError::BadField {
+        field: field.into(),
+        reason: reason.into(),
+    }
+}
+
 fn num(v: &serde_json::Value, field: &str) -> Result<f64, EquivError> {
-    v.get(field)
+    let n = v
+        .get(field)
         .and_then(|x| x.as_f64())
-        .ok_or_else(|| EquivError::BadField {
-            field: field.to_string(),
-            reason: "must be a number".to_string(),
-        })
+        .ok_or_else(|| bad_field(field, "must be a number"))?;
+    if !n.is_finite() {
+        return Err(bad_field(field, "must be a finite number"));
+    }
+    Ok(n)
 }
 
 fn point(obj: &serde_json::Value, field: &str) -> Result<[f64; 3], EquivError> {
     let arr = obj
         .get(field)
         .and_then(|x| x.as_array())
-        .ok_or_else(|| EquivError::BadField {
-            field: field.to_string(),
-            reason: "must be an array of 3 numbers".to_string(),
-        })?;
+        .ok_or_else(|| bad_field(field, "must be an array of 3 numbers"))?;
     if arr.len() != 3 {
-        return Err(EquivError::BadField {
-            field: field.to_string(),
-            reason: format!("must have 3 numbers, got {}", arr.len()),
-        });
+        return Err(bad_field(
+            field,
+            format!("must have 3 numbers, got {}", arr.len()),
+        ));
     }
     let mut out = [0.0f64; 3];
     for (i, slot) in out.iter_mut().enumerate() {
-        *slot = arr[i].as_f64().ok_or_else(|| EquivError::BadField {
-            field: field.to_string(),
-            reason: format!("element {i} must be a number"),
-        })?;
+        let n = arr[i]
+            .as_f64()
+            .ok_or_else(|| bad_field(field, format!("element {i} must be a number")))?;
+        if !n.is_finite() {
+            return Err(bad_field(
+                field,
+                format!("element {i} must be a finite number"),
+            ));
+        }
+        *slot = n;
     }
     Ok(out)
 }
@@ -328,6 +311,9 @@ fn axis_joint(obj: &serde_json::Value, name: &str) -> Result<AxisJoint, EquivErr
     let block = obj
         .get(name)
         .ok_or_else(|| EquivError::MissingField(name.to_string()))?;
+    if !block.is_object() {
+        return Err(bad_field(name, "must be an object"));
+    }
     Ok(AxisJoint {
         point: point(block, "point")?,
         dir: point(block, "dir")?,
@@ -339,10 +325,46 @@ fn through_tcp(obj: &serde_json::Value, name: &str) -> Result<ThroughTcp, EquivE
     let block = obj
         .get(name)
         .ok_or_else(|| EquivError::MissingField(name.to_string()))?;
+    if !block.is_object() {
+        return Err(bad_field(name, "must be an object"));
+    }
     Ok(ThroughTcp {
         dir: point(block, "dir")?,
         sign: num(block, "sign")?,
     })
+}
+
+/// 解析 `[lo, hi]`：两个有限数且 `lo <= hi`。失败返回可读原因，由调用方套上字段名。
+fn parse_domain_pair(v: &serde_json::Value, name: &str) -> Result<[f64; 2], String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{name} must be [lo, hi]"))?;
+    if arr.len() != 2 {
+        return Err(format!("{name} must be [lo, hi]"));
+    }
+    let lo = arr[0]
+        .as_f64()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("{name} lo must be a finite number"))?;
+    let hi = arr[1]
+        .as_f64()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("{name} hi must be a finite number"))?;
+    if lo > hi {
+        return Err(format!("{name} lo {lo} > hi {hi}"));
+    }
+    Ok([lo, hi])
+}
+
+fn optional_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<String>, EquivError> {
+    match obj.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(bad_field(field, "must be a string")),
+    }
 }
 
 fn parse_domain(doc: &serde_json::Value) -> Result<Option<Domain>, EquivError> {
@@ -352,91 +374,123 @@ fn parse_domain(doc: &serde_json::Value) -> Result<Option<Domain>, EquivError> {
     if block.is_null() {
         return Ok(None);
     }
+    let block = block
+        .as_object()
+        .ok_or_else(|| bad_field("domain", "must be an object"))?;
     let per = block
         .get("per_axis")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| EquivError::BadField {
-            field: "domain.per_axis".to_string(),
-            reason: "must be an array of 6 [min,max] pairs".to_string(),
-        })?;
+        .ok_or_else(|| bad_field("domain.per_axis", "must be an array of 6 [min,max] pairs"))?;
     if per.len() != 6 {
-        return Err(EquivError::BadField {
-            field: "domain.per_axis".to_string(),
-            reason: format!("must have 6 pairs, got {}", per.len()),
-        });
+        return Err(bad_field(
+            "domain.per_axis",
+            format!("must have 6 pairs, got {}", per.len()),
+        ));
     }
     let mut per_axis = [[0.0f64; 2]; 6];
     for (i, item) in per.iter().enumerate() {
-        let pair = item.as_array().ok_or_else(|| EquivError::BadField {
-            field: format!("domain.per_axis[{i}]"),
-            reason: "must be [min,max]".to_string(),
-        })?;
-        if pair.len() != 2 {
-            return Err(EquivError::BadField {
-                field: format!("domain.per_axis[{i}]"),
-                reason: "must have 2 numbers".to_string(),
-            });
-        }
-        for (k, slot) in per_axis[i].iter_mut().enumerate() {
-            *slot = pair[k].as_f64().ok_or_else(|| EquivError::BadField {
-                field: format!("domain.per_axis[{i}][{k}]"),
-                reason: "must be a number".to_string(),
-            })?;
-        }
+        let pair = parse_domain_pair(item, &format!("domain.per_axis[{i}]"))
+            .map_err(|reason| bad_field("domain.per_axis", reason))?;
+        per_axis[i] = pair;
     }
     let rect = block
         .get("j2_j3")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| EquivError::BadField {
-            field: "domain.j2_j3".to_string(),
-            reason: "must be [j2_min,j2_max,j3_min,j3_max]".to_string(),
-        })?;
+        .ok_or_else(|| bad_field("domain.j2_j3", "must be [j2_min,j2_max,j3_min,j3_max]"))?;
     if rect.len() != 4 {
-        return Err(EquivError::BadField {
-            field: "domain.j2_j3".to_string(),
-            reason: format!("must have 4 numbers, got {}", rect.len()),
-        });
+        return Err(bad_field(
+            "domain.j2_j3",
+            format!("must have 4 numbers, got {}", rect.len()),
+        ));
     }
     let mut j2_j3 = [0.0f64; 4];
     for (k, slot) in j2_j3.iter_mut().enumerate() {
-        *slot = rect[k].as_f64().ok_or_else(|| EquivError::BadField {
-            field: format!("domain.j2_j3[{k}]"),
-            reason: "must be a number".to_string(),
-        })?;
+        *slot = rect[k]
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| bad_field(format!("domain.j2_j3[{k}]"), "must be a finite number"))?;
     }
-    let samples = block.get("samples").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if j2_j3[0] > j2_j3[1] {
+        return Err(bad_field(
+            "domain.j2_j3",
+            format!("j2 min {} > max {}", j2_j3[0], j2_j3[1]),
+        ));
+    }
+    if j2_j3[2] > j2_j3[3] {
+        return Err(bad_field(
+            "domain.j2_j3",
+            format!("j3 min {} > max {}", j2_j3[2], j2_j3[3]),
+        ));
+    }
+    let samples = match block.get("samples") {
+        None | Some(serde_json::Value::Null) => 0usize,
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                n as usize
+            } else {
+                let f = v
+                    .as_f64()
+                    .ok_or_else(|| bad_field("domain.samples", "must be a non-negative integer"))?;
+                if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > usize::MAX as f64 {
+                    return Err(bad_field(
+                        "domain.samples",
+                        "must be a non-negative integer",
+                    ));
+                }
+                f as usize
+            }
+        }
+    };
     if samples == 0 {
         // 退化域（0 样本）**不当域内**：按"未定义"处理，宁可说出来。
         return Ok(None);
     }
+    let note = match block.get("note") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(bad_field("domain.note", "must be a string")),
+    };
     Ok(Some(Domain {
         per_axis,
         j2_j3,
         samples,
-        note: block.get("note").and_then(|v| v.as_str()).map(String::from),
+        note,
     }))
 }
-
 impl EquivModel {
     /// 解析等效模型 JSON。
     pub fn from_json(text: &str) -> Result<EquivModel, EquivError> {
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|e| EquivError::BadJson(e.to_string()))?;
-        let j2_block = doc
+        let obj = doc
+            .as_object()
+            .ok_or_else(|| bad_field("model", "top-level JSON must be an object"))?;
+        let name = match obj.get("name") {
+            None | Some(serde_json::Value::Null) => "equivalent model".to_string(),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(serde_json::Value::String(_)) => {
+                return Err(bad_field("name", "must be a non-empty string"));
+            }
+            Some(_) => return Err(bad_field("name", "must be a non-empty string")),
+        };
+        let calibrated = match obj.get("calibrated") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err(bad_field("calibrated", "must be a boolean")),
+        };
+        let source = optional_string(obj, "source")?;
+        let note = optional_string(obj, "note")?;
+        let j2_block = obj
             .get("j2")
             .ok_or_else(|| EquivError::MissingField("j2".to_string()))?;
+        if !j2_block.is_object() {
+            return Err(bad_field("j2", "must be an object"));
+        }
         Ok(EquivModel {
-            name: doc
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("equivalent model")
-                .to_string(),
-            calibrated: doc
-                .get("calibrated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            source: doc.get("source").and_then(|v| v.as_str()).map(String::from),
-            note: doc.get("note").and_then(|v| v.as_str()).map(String::from),
+            name,
+            calibrated,
+            source,
+            note,
             tcp_zero: point(&doc, "tcp_zero")?,
             tcp_zero_wpr: point(&doc, "tcp_zero_wpr")?,
             j1: axis_joint(&doc, "j1")?,
@@ -452,7 +506,6 @@ impl EquivModel {
             domain: parse_domain(&doc)?,
         })
     }
-
     /// 显式适用域是否已声明（`false` = 没查过域，别当「有界」）。
     pub fn domain_specified(&self) -> bool {
         self.domain.is_some()
