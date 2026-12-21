@@ -583,9 +583,15 @@ impl ConfigConvention {
         let doc: serde_json::Value =
             serde_json::from_str(text).map_err(|e| ConfigError::BadConvention(e.to_string()))?;
         let bad = |m: String| ConfigError::BadConvention(m);
-        // 每个字母一条规则。两种写法：
+        if !doc.is_object() {
+            return Err(bad(
+                "convention JSON must be an object at the top level".to_string()
+            ));
+        }
+        // 每个字母一条规则。三种写法：
         //   扁平： {"axis": 5, "threshold": 0.0, "gain": 1.0, "axis2": 3, "gain2": 1.0}
         //   复合： {"terms": [[5, 1], [3, 1]], "threshold": 90.0}
+        //   几何量：{"quantity": "elbow_angle_deg", "gain": -1.0, "threshold": 0.0}
         let rule = |name: &str| -> Result<Option<LetterRule>, ConfigError> {
             let Some(obj) = doc.get(name) else {
                 return Err(bad(format!("missing '{name}' rule")));
@@ -594,32 +600,54 @@ impl ConfigConvention {
                 // null = 该字母未辨识（数据不够）⇒ 不参与支比较
                 return Ok(None);
             }
-            let threshold = obj
-                .get("threshold")
-                .and_then(|v| v.as_f64())
-                .ok_or_else(|| bad(format!("'{name}.threshold' must be a number")))?;
+            if !obj.is_object() {
+                return Err(bad(format!("'{name}' rule must be an object or null")));
+            }
+            // 严格的有限数值：错类型/非有限都报错并点名字段，绝不用 unwrap_or 猜。
+            let finite_num = |field: &str, v: &serde_json::Value| -> Result<f64, ConfigError> {
+                let x = v
+                    .as_f64()
+                    .ok_or_else(|| bad(format!("'{field}' must be a number")))?;
+                if !x.is_finite() {
+                    return Err(bad(format!("'{field}' must be a finite number")));
+                }
+                Ok(x)
+            };
+            // 可选字段：缺省或 null ⇒ 旧默认；存在非 null 必须是对应类型且有限。
+            let opt_num = |field: &str, default: f64| -> Result<f64, ConfigError> {
+                match obj.get(field) {
+                    None | Some(serde_json::Value::Null) => Ok(default),
+                    Some(v) => finite_num(&format!("{name}.{field}"), v),
+                }
+            };
+            let threshold = match obj.get("threshold") {
+                Some(v) => finite_num(&format!("{name}.threshold"), v)?,
+                None => return Err(bad(format!("'{name}.threshold' must be a number"))),
+            };
             // 几何量名（可选）：有它就是「模型给的机构量 > 阈值」这条规则。
-            let quantity = match obj.get("quantity").and_then(|v| v.as_str()) {
-                None => None,
-                Some(name) => Some(Quantity::parse(name).ok_or_else(|| {
-                    bad(format!(
-                        "'{name}.quantity' = '{name}' is not a known quantity \
-                         (known: elbow_angle_deg, wrist_x_mm)"
-                    ))
-                })?),
+            let quantity = match obj.get("quantity") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let q = v
+                        .as_str()
+                        .ok_or_else(|| bad(format!("'{name}.quantity' must be a string")))?;
+                    Some(Quantity::parse(q).ok_or_else(|| {
+                        bad(format!(
+                            "'{name}.quantity' = '{q}' is not a known quantity \
+                             (known: elbow_angle_deg, wrist_x_mm)"
+                        ))
+                    })?)
+                }
             };
             // 死区是可选的（缺省 0 = 无死区，保持旧语义）。
-            let deadband_deg = obj
-                .get("deadband_deg")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+            let deadband_deg = opt_num("deadband_deg", 0.0)?;
             if deadband_deg < 0.0 {
                 return Err(bad(format!("'{name}.deadband_deg' must be >= 0")));
             }
             // 几何量形式：有 `quantity` ⇒ 不需要 axis/terms（量由模型给）。
             if quantity.is_some() {
                 // 几何量规则也允许 `gain`（默认 1；-1 = 取负，比如 elbow<0 ⇒ U）。
-                let gain = obj.get("gain").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let gain = opt_num("gain", 1.0)?;
                 return Ok(Some(LetterRule {
                     axis: 0,
                     gain,
@@ -636,14 +664,22 @@ impl ConfigConvention {
                 }
                 Ok(axis - 1)
             };
-            if let Some(terms) = obj.get("terms").and_then(|v| v.as_array()) {
+            // `terms` 缺省或 null ⇒ 走扁平 axis 分支；存在非 null 非数组 ⇒ Err。
+            if let Some(terms_val) = obj.get("terms")
+                && !terms_val.is_null()
+            {
+                let terms = terms_val.as_array().ok_or_else(|| {
+                    bad(format!(
+                        "'{name}.terms' must be an array of [axis, gain] pairs"
+                    ))
+                })?;
                 if terms.is_empty() || terms.len() > 2 {
                     return Err(bad(format!(
                         "'{name}.terms' must have 1 or 2 [axis, gain] pairs"
                     )));
                 }
                 let mut parsed: Vec<(usize, f64)> = Vec::new();
-                for t in terms {
+                for (i, t) in terms.iter().enumerate() {
                     let pair = t.as_array().ok_or_else(|| {
                         bad(format!("'{name}.terms' entries must be [axis, gain]"))
                     })?;
@@ -654,10 +690,11 @@ impl ConfigConvention {
                         .as_u64()
                         .ok_or_else(|| bad(format!("'{name}.terms' axis must be 1..6")))?
                         as usize;
-                    let gain = pair[1]
-                        .as_f64()
-                        .ok_or_else(|| bad(format!("'{name}.terms' gain must be a number")))?;
-                    parsed.push((check_axis(axis)?, gain));
+                    if !(1..=6).contains(&axis) {
+                        return Err(bad(format!("'{name}.terms' axis must be 1..6, got {axis}")));
+                    }
+                    let gain = finite_num(&format!("{name}.terms[{i}].gain"), &pair[1])?;
+                    parsed.push((axis - 1, gain));
                 }
                 let (axis, gain) = parsed[0];
                 let (axis2, gain2) = parsed.get(1).copied().unwrap_or((0, 0.0));
@@ -676,19 +713,27 @@ impl ConfigConvention {
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| bad(format!("'{name}.axis' must be a joint number 1..6")))?
                 as usize;
-            let gain = obj.get("gain").and_then(|v| v.as_f64()).unwrap_or(1.0);
-            let axis2 = obj
-                .get("axis2")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            let gain2 = obj.get("gain2").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let gain = opt_num("gain", 1.0)?;
+            let axis2 = match obj.get("axis2") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let a2 = v
+                        .as_u64()
+                        .ok_or_else(|| bad(format!("'{name}.axis2' must be a joint number 1..6")))?
+                        as usize;
+                    if !(1..=6).contains(&a2) {
+                        return Err(bad(format!(
+                            "'{name}.axis2' must be a joint number 1..6, got {a2}"
+                        )));
+                    }
+                    Some(a2 - 1)
+                }
+            };
+            let gain2 = opt_num("gain2", 1.0)?;
             Ok(Some(LetterRule {
                 axis: check_axis(axis)?,
                 gain,
-                axis2: match axis2 {
-                    Some(a) => Some(check_axis(a)?),
-                    None => None,
-                },
+                axis2,
                 gain2,
                 threshold,
                 quantity,
@@ -705,18 +750,27 @@ impl ConfigConvention {
             .ok_or_else(|| bad("'turn_zero_deg' must have 6 numbers".to_string()))?;
         let mut turn_zero_deg = [0.0f64; 6];
         for (i, v) in zeros.iter().enumerate() {
-            turn_zero_deg[i] = v
+            let x = v
                 .as_f64()
                 .ok_or_else(|| bad(format!("'turn_zero_deg[{i}]' must be a number")))?;
+            if !x.is_finite() {
+                return Err(bad(format!("'turn_zero_deg[{i}]' must be a finite number")));
+            }
+            turn_zero_deg[i] = x;
         }
         let turn_sign = doc
             .get("turn_sign")
             .and_then(|v| v.as_f64())
             .ok_or_else(|| bad("'turn_sign' must be a number".to_string()))?;
-        let calibrated = doc
-            .get("calibrated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        if !turn_sign.is_finite() {
+            return Err(bad("'turn_sign' must be a finite number".to_string()));
+        }
+        let calibrated = match doc.get("calibrated") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| bad("'calibrated' must be a boolean (true or false)".to_string()))?,
+        };
         Ok(ConfigConvention {
             front,
             up,
