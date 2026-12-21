@@ -32,32 +32,43 @@ impl LsCompatReport {
     }
 
     /// 解析 `rgx compat ls --json` 的 stdout。
+    ///
+    /// 可选数组/程序名缺省仍为空，但**存在**时类型必须正确；错类型显式返回带字段的 `Err`。
     pub fn parse_json(text: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("compat JSON 解析失败：{e}"))?;
-        let loadable = v
-            .get("loadable")
-            .and_then(|x| x.as_bool())
-            .ok_or_else(|| "compat JSON 缺 loadable 字段".to_string())?;
-        let strings = |key: &str| -> Vec<String> {
-            v.get(key)
-                .and_then(|x| x.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default()
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "compat JSON 顶层必须是对象".to_string())?;
+        let loadable = match obj.get("loadable") {
+            None => return Err("compat JSON 缺 loadable 字段".to_string()),
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return Err("compat JSON 字段 loadable 类型错：应为 bool".to_string()),
         };
-        let program = v
-            .get("program")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
+        let strings = |field: &str| -> Result<Vec<String>, String> {
+            match obj.get(field) {
+                None => Ok(Vec::new()),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        x.as_str().map(str::to_string).ok_or_else(|| {
+                            format!("compat JSON 字段 {field}[{i}] 类型错：应为字符串")
+                        })
+                    })
+                    .collect(),
+                Some(_) => Err(format!("compat JSON 字段 {field} 类型错：应为数组")),
+            }
+        };
+        let program = match obj.get("program") {
+            None => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err("compat JSON 字段 program 类型错：应为字符串".to_string()),
+        };
         Ok(LsCompatReport {
             loadable,
-            codes: strings("codes"),
-            reasons: strings("reasons"),
+            codes: strings("codes")?,
+            reasons: strings("reasons")?,
             program,
             error: None,
         })
@@ -130,6 +141,35 @@ mod tests {
         assert!(!rep.loadable);
         assert_eq!(rep.codes, vec!["ASBN-092", "ASBN-082"]);
         assert_eq!(rep.reasons.len(), 2);
+    }
+
+    #[test]
+    fn rejects_wrong_typed_fields_with_field_path() {
+        let cases: &[(&str, &str)] = &[
+            ("[]", "顶层"),
+            (r#"{"loadable":"true"}"#, "loadable"),
+            (r#"{"loadable":1}"#, "loadable"),
+            (r#"{"loadable":true,"codes":"ASBN-009"}"#, "codes"),
+            (r#"{"loadable":true,"codes":[1,"x"]}"#, "codes[0]"),
+            (r#"{"loadable":false,"reasons":{"a":1}}"#, "reasons"),
+            (r#"{"loadable":true,"reasons":["ok",false]}"#, "reasons[1]"),
+            (r#"{"loadable":true,"program":99}"#, "program"),
+        ];
+        for (text, needle) in cases {
+            let err = LsCompatReport::parse_json(text)
+                .expect_err(&format!("错类型 JSON 必须 Err：{text}"));
+            assert!(err.contains(needle), "错误消息应含 {needle}：{err}");
+        }
+    }
+
+    #[test]
+    fn optional_fields_default_to_empty() {
+        let rep = LsCompatReport::parse_json(r#"{"loadable":true}"#).unwrap();
+        assert!(rep.loadable);
+        assert!(rep.codes.is_empty());
+        assert!(rep.reasons.is_empty());
+        assert_eq!(rep.program, "");
+        assert!(rep.error.is_none());
     }
 
     #[test]
