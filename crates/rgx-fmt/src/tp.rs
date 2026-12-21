@@ -156,15 +156,29 @@ fn render_config(bits: u8, t1: i8, t2: i8, t3: i8) -> String {
     format!("{arm} {elbow} {wrist}, {t1}, {t2}, {t3}")
 }
 
-fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
+fn finite_component(index: u32, field: &str, raw: f32) -> Result<f64, String> {
+    if raw.is_finite() {
+        Ok(raw as f64)
+    } else {
+        Err(format!(
+            "tp: malformed position P[{index}]: non-finite {field} ({raw})"
+        ))
+    }
+}
+
+fn parse_pos_body(body: &[u8]) -> Result<Option<TpPosition>, String> {
     // 形态清单（真实语料勘定，18/18 .ls 孪生值对撞全中）：
     // - 2 字节：未示教占位槽（仅索引）
     // - 40 字节：XYZ-WPR@12..36 + config@36..40，无 E1 槽、无注释区
     //   （tpLs 渲染「关节表示，len=40，未展开」= oracle 天花板，实为 XYZ-WPR 形态）
     // - 44 字节：40 字节 + E1@40..44 + 注释@44
     // - ≥52（body[2]==0x03）：GP2/扩展形态，GP2 J1@48..52，注释@52
+    //
+    // 非有限值口径（#192）：仓内实测的未示教哨兵是 <40 字节占位槽；>=40 位置体
+    // 中的 XYZ/WPR/E1/GP2 J1 任一 NaN/±Inf 一律按坏位置体拒绝（Err），绝不作为
+    // 有效数值进入 TpPosition/to_ls_record。
     if body.len() < 2 {
-        return None;
+        return Ok(None);
     }
     let index = read_u16be(body, 0) as u32;
     let uf = body.get(8).copied().unwrap_or(0) as u32;
@@ -178,7 +192,7 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
             body.get(37).copied().map(signed8).unwrap_or(0),
             body.get(38).copied().map(signed8).unwrap_or(0),
         );
-        return Some(TpPosition {
+        return Ok(Some(TpPosition {
             index,
             uf,
             ut,
@@ -188,16 +202,14 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
             e1: None,
             comment: Vec::new(),
             raw_body: body.to_vec(),
-        });
+        }));
     }
-    let xyz = [
-        read_f32be(body, 12) as f64,
-        read_f32be(body, 16) as f64,
-        read_f32be(body, 20) as f64,
-        read_f32be(body, 24) as f64,
-        read_f32be(body, 28) as f64,
-        read_f32be(body, 32) as f64,
-    ];
+    let labels = ["X", "Y", "Z", "W", "P", "R"];
+    let mut xyz = [0.0f64; 6];
+    for (i, label) in labels.iter().enumerate() {
+        let raw = read_f32be(body, 12 + i * 4);
+        xyz[i] = finite_component(index, label, raw)?;
+    }
     let cfg = render_config(
         body[39],
         signed8(body[36]),
@@ -207,11 +219,11 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
     let e1 = if has_gp2 || body.len() < 44 {
         None
     } else {
-        let v = read_f32be(body, 40) as f64;
+        let v = finite_component(index, "E1", read_f32be(body, 40))?;
         if v.abs() > 1e-6 { Some(v) } else { None }
     };
     let j1 = if has_gp2 {
-        Some(read_f32be(body, 48) as f64)
+        Some(finite_component(index, "GP2 J1", read_f32be(body, 48))?)
     } else {
         None
     };
@@ -223,7 +235,7 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
     } else {
         Vec::new()
     };
-    Some(TpPosition {
+    Ok(Some(TpPosition {
         index,
         uf,
         ut,
@@ -233,7 +245,7 @@ fn parse_pos_body(body: &[u8]) -> Option<TpPosition> {
         e1,
         comment,
         raw_body: body.to_vec(),
-    })
+    }))
 }
 
 impl TpFile {
@@ -329,8 +341,10 @@ impl TpFile {
             if len > b.len().saturating_sub(pos) {
                 return Err("tp: position body truncated".to_string());
             }
-            if let Some(p) = parse_pos_body(&b[pos..pos + len]) {
-                positions.push(p);
+            match parse_pos_body(&b[pos..pos + len]) {
+                Ok(Some(p)) => positions.push(p),
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
             pos += len;
         }
@@ -352,6 +366,9 @@ impl TpFile {
 impl TpPosition {
     /// 转换为 ls 侧位置记录以复用共用对拍口径（GP2 的 J1 不入 joints，避免假对）。
     pub fn to_ls_record(&self) -> crate::ls::PosRecord {
+        // 防御性兜底（#192）：即使 TpPosition 由调用方手工构造，Some 值也必须全有限。
+        let xyzwpr = self.xyzwpr.filter(|xyz| xyz.iter().all(|v| v.is_finite()));
+        let e1 = self.e1.filter(|v| v.is_finite());
         crate::ls::PosRecord {
             raw: String::new(),
             index: self.index,
@@ -363,9 +380,9 @@ impl TpPosition {
             uf: self.uf,
             ut: self.ut,
             config: self.config.clone(),
-            xyzwpr: self.xyzwpr,
+            xyzwpr,
             joints: None,
-            e1: self.e1,
+            e1,
         }
     }
 }
@@ -615,7 +632,7 @@ mod tests {
         b[37] = 0x1c; // t2 = 28
         b[38] = 0x3f; // t3 = 63
         b[39] = 0xd9; // 0x80|0x10 → F T（0x20 位空 → D）
-        let p = parse_pos_body(&b).unwrap();
+        let p = parse_pos_body(&b).unwrap().unwrap();
         assert_eq!(p.index, 7);
         assert_eq!(p.uf, 2);
         assert_eq!(p.ut, 3);
@@ -639,15 +656,15 @@ mod tests {
         let mut body = synth_pos_body(1, 0, 1);
         body[40..44].copy_from_slice(&f32b(25.5)); // E1
         body.extend_from_slice(b"note\0");
-        let p = parse_pos_body(&body).unwrap();
+        let p = parse_pos_body(&body).unwrap().unwrap();
         assert_eq!(p.e1, Some(25.5));
         assert_eq!(p.comment, b"note");
         assert!(p.verify_bytes().is_empty(), "{:?}", p.verify_bytes());
         // 解析后篡原始体字节 → 必被抓住（验证的是 parse/encode 对布局的忠实度）
-        let mut pb = parse_pos_body(&body).unwrap();
+        let mut pb = parse_pos_body(&body).unwrap().unwrap();
         pb.raw_body[12] ^= 0xff;
         assert!(!pb.verify_bytes().is_empty());
-        let mut pb2 = parse_pos_body(&body).unwrap();
+        let mut pb2 = parse_pos_body(&body).unwrap().unwrap();
         pb2.raw_body[37] ^= 0xff;
         assert!(!pb2.verify_bytes().is_empty());
 
@@ -663,7 +680,7 @@ mod tests {
         gp2[39] = 0x30;
         gp2[48..52].copy_from_slice(&f32b(139.723));
         gp2.extend_from_slice(b"TipChange\0");
-        let p = parse_pos_body(&gp2).unwrap();
+        let p = parse_pos_body(&gp2).unwrap().unwrap();
         assert!((p.gp2_j1.unwrap() - 139.723).abs() < 1e-3);
         assert_eq!(p.comment, b"TipChange");
         assert!(p.verify_bytes().is_empty(), "{:?}", p.verify_bytes());
@@ -673,5 +690,35 @@ mod tests {
     fn rejects_blank_and_short() {
         assert!(TpFile::parse(&[0xff; 64]).is_err());
         assert!(TpFile::parse(&[0x00, 0x00, 0x06]).is_err());
+    }
+
+    #[test]
+    fn parse_pos_body_rejects_non_finite_components() {
+        let labels = ["X", "Y", "Z", "W", "P", "R"];
+        for (axis, label) in labels.iter().enumerate() {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut b = synth_pos_body(1, 0, 1);
+                let off = 12 + axis * 4;
+                b[off..off + 4].copy_from_slice(&f32b(bad));
+                let err = parse_pos_body(&b).expect_err("non-finite xyz must fail");
+                assert!(err.contains("non-finite"), "{err}");
+                assert!(err.contains(label), "{err}");
+            }
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut body = synth_pos_body(2, 0, 1);
+            body[40..44].copy_from_slice(&f32b(bad));
+            let err = parse_pos_body(&body).expect_err("non-finite E1 must fail");
+            assert!(err.contains("non-finite"), "{err}");
+            assert!(err.contains("E1"), "{err}");
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut gp2 = vec![0u8; 52];
+            gp2[2] = 0x03;
+            gp2[48..52].copy_from_slice(&f32b(bad));
+            let err = parse_pos_body(&gp2).expect_err("non-finite GP2 J1 must fail");
+            assert!(err.contains("non-finite"), "{err}");
+            assert!(err.contains("GP2 J1"), "{err}");
+        }
     }
 }
