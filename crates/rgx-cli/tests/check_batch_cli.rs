@@ -897,7 +897,7 @@ fn batch_compat_is_optional_and_default_off_keeps_legacy_json_contract() {
 fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic() {
     // 1) 只有可装载程序 + 缺碰撞输入 ⇒ 体检 INCOMPLETE(3)，不得伪装 PASS。
     let inc_dir = temp_dir("compat_incomplete");
-    std::fs::write(inc_dir.join("A_OK.LS"), loadable_program("A_OK", true)).unwrap();
+    std::fs::write(inc_dir.join("AOK.LS"), loadable_program("AOK", true)).unwrap();
     let inc_s = path_s(&inc_dir);
     let (code, v, _out, err) = run_json(&[
         "check",
@@ -923,7 +923,7 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
 
     // 2) 同一批旧 LF 文件（体检 INCOMPLETE）加 --compat ⇒ 兼容失败压过 INCOMPLETE → FAIL(1)。
     let inc_bad = temp_dir("compat_incomplete_bad");
-    std::fs::write(inc_bad.join("A_BAD.LS"), loadable_program("A_BAD", false)).unwrap();
+    std::fs::write(inc_bad.join("ABAD.LS"), loadable_program("ABAD", false)).unwrap();
     let inc_bad_s = path_s(&inc_bad);
     let (code, v, _out, err) = run_json(&[
         "check",
@@ -940,10 +940,10 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
 
     // 3) 三项全过且全部可装载 ⇒ PASS(0)，且 --jobs 1 与 auto 逐字节一致。
     let dir = temp_dir("compat_pass_deterministic");
-    std::fs::write(dir.join("A_OK.LS"), loadable_program("A_OK", true)).unwrap();
+    std::fs::write(dir.join("AOK.LS"), loadable_program("AOK", true)).unwrap();
     let sub = dir.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(sub.join("B_OK.ls"), loadable_program("B_OK", true)).unwrap();
+    std::fs::write(sub.join("BOK.ls"), loadable_program("BOK", true)).unwrap();
     let dir_s = path_s(&dir);
     let common = [
         "check",
@@ -981,7 +981,7 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
     }
 
     // 4) 混入不可装载（LF）文件：体检仍全 PASS，但整体 FAIL(1) 且 compat 计数准确。
-    std::fs::write(dir.join("C_BAD.LS"), loadable_program("C_BAD", false)).unwrap();
+    std::fs::write(dir.join("CBAD.LS"), loadable_program("CBAD", false)).unwrap();
     let (code, v, _out, err) = run_json(&a1);
     assert_eq!(code, 1, "{err}\n{v}");
     assert_eq!(v["verdict"], "FAIL", "{v}");
@@ -993,8 +993,8 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["program"].as_str().unwrap_or("").ends_with("C_BAD.LS"))
-        .expect("C_BAD result");
+        .find(|r| r["program"].as_str().unwrap_or("").ends_with("CBAD.LS"))
+        .expect("CBAD result");
     assert_eq!(bad["verdict"], "PASS", "{bad}");
     assert_eq!(bad["compat"]["loadable"], false, "{bad}");
     assert_eq!(bad["compat"]["exit_code"], 1, "{bad}");
@@ -1002,14 +1002,10 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
     // 5) 混合「可装载好 .ls（INCOMPLETE）」+「损坏坏 .ls（ERROR）」+ --compat --json：
     //    整批不中断，exit 1；坏文件 status=ERROR 且 compat=null，好文件 compat.loadable=true。
     let mix_dir = temp_dir("compat_error_mix");
-    std::fs::write(
-        mix_dir.join("GOOD_OK.LS"),
-        loadable_program("GOOD_OK", true),
-    )
-    .unwrap();
+    std::fs::write(mix_dir.join("GOODOK.LS"), loadable_program("GOODOK", true)).unwrap();
     copy_fixture(
         "malformed/03_ls_garbage_text.ls",
-        &mix_dir.join("BAD_BROKEN.LS"),
+        &mix_dir.join("BADBROKEN.LS"),
     );
     let mix_s = path_s(&mix_dir);
     let (code, v, _out, err) = run_json(&[
@@ -1036,13 +1032,13 @@ fn batch_compat_priority_fail_1_gt_incomplete_3_gt_pass_0_and_json_deterministic
             r["program"]
                 .as_str()
                 .unwrap_or("")
-                .ends_with("BAD_BROKEN.LS")
+                .ends_with("BADBROKEN.LS")
         })
-        .expect("BAD_BROKEN result");
+        .expect("BADBROKEN result");
     let good = results
         .iter()
-        .find(|r| r["program"].as_str().unwrap_or("").ends_with("GOOD_OK.LS"))
-        .expect("GOOD_OK result");
+        .find(|r| r["program"].as_str().unwrap_or("").ends_with("GOODOK.LS"))
+        .expect("GOODOK result");
     assert_eq!(bad["verdict"], "ERROR", "{bad}");
     assert!(bad["error"].as_str().is_some(), "{bad}");
     assert_eq!(bad["report"], serde_json::Value::Null, "{bad}");

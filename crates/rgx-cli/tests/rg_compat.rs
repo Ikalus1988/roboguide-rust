@@ -722,18 +722,44 @@ mod third_round_rules {
 
 #[test]
 fn 真机探针五种构造的判定与_rg_回执一致() {
-    // 这 5 份是 **2026-12-12 实际投给** `M4_R558_TEST` 装载器的字节副本
-    // （ASBN 回执见 docs/rg-accept-rules.md §1.6）：M3/M4 当时是假接受，必须判成拒收；
-    // M1/M2 当时就被现有规则抓住，错因码不许变。M5/M6 是规则 13 的夹具（同一份基线，
-    // 分别只去掉 LBL / JMP 的尾部分号；实测回执见 §1.7）。
+    // 这些夹具是 **2026-12-12 实际投给** `M4_R558_TEST` 装载器的字节副本
+    // （ASBN 回执见 docs/rg-accept-rules.md §1.6；夹具字节不许改）：M3/M4 当时是假接受，
+    // 必须判成拒收；M1/M2 当时就被现有规则抓住，原有错因码保留。M5/M6 是规则 13 的夹具
+    // （同一份基线，分别只去掉 LBL / JMP 的尾部分号；实测回执见 §1.7）。
+    //
+    // **2026-12-22 从严规则（对齐 roboguide-mcp `ls_lint` / ktrans）**：所有夹具的 `/PROG`
+    // 名（`FA_CTRL`、`FA_M1`…`FA_M6`）都含下划线 ⇒ 一律先新增稳定错因码
+    // `prog_name_underscore`（顺序在 prog_file_mismatch 之后、其余错因之前）。注意 V9.40179
+    // 的 FA_CTRL 旧装载回执曾接受下划线程序名，这里不伪称与旧回执完全等价；旧回执证据仍
+    // 保留在 docs/rg-accept-rules.md。
     let cases: [(&str, bool, &[&str]); 7] = [
-        ("FA_CTRL.LS", true, &[]),
-        ("FA_M1.LS", false, &["joint_config"]),
-        ("FA_M2.LS", false, &["empty_position_block"]),
-        ("FA_M3.LS", false, &["pos_section_missing"]),
-        ("FA_M4.LS", false, &["mn_line_without_number"]),
-        ("FA_M5.LS", false, &["lbl_jmp_without_semicolon"]),
-        ("FA_M6.LS", false, &["lbl_jmp_without_semicolon"]),
+        ("FA_CTRL.LS", false, &["prog_name_underscore"]),
+        ("FA_M1.LS", false, &["prog_name_underscore", "joint_config"]),
+        (
+            "FA_M2.LS",
+            false,
+            &["prog_name_underscore", "empty_position_block"],
+        ),
+        (
+            "FA_M3.LS",
+            false,
+            &["prog_name_underscore", "pos_section_missing"],
+        ),
+        (
+            "FA_M4.LS",
+            false,
+            &["prog_name_underscore", "mn_line_without_number"],
+        ),
+        (
+            "FA_M5.LS",
+            false,
+            &["prog_name_underscore", "lbl_jmp_without_semicolon"],
+        ),
+        (
+            "FA_M6.LS",
+            false,
+            &["prog_name_underscore", "lbl_jmp_without_semicolon"],
+        ),
     ];
     for (name, loadable, want) in cases {
         let path = fixture("rg_accept").join(name);
