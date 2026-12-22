@@ -36,6 +36,42 @@ const GOLDEN_SCHEMA: &str = "rgx-golden/v0.1";
 const FILTER_REPORT_SCHEMA: &str = "roboguide-mcp/filter-report/v0.1";
 const MIMIC_GENERATOR: &str = "rgx-kin-mimic/v0.1";
 
+/// 递归把 JSON 对象的键重排成**字典序**（UTF-8 字节序），得到与构建范围无关的
+/// canonical 值（issue #256）。
+///
+/// 为什么需要：`serde_json` 的 `preserve_order` feature 会把 `Value::Object` 的
+/// 底层容器从 `BTreeMap`（字典序）换成 `IndexMap`（**插入序**）。该 feature 由
+/// `rgx-viz` 的默认 feature `replay` → `rerun` → `re_auth` → `re_redap_client`
+/// 传递启用，而 cargo 的 feature 统一会把它带给**整个 workspace 构建** ⇒
+/// `cargo build -p rgx-cli`（单包，feature 未统一）与 `cargo build --workspace`
+/// 对同一份代码产出**字节不同**的 JSON。`rgx-golden/v0.1` 快照按字典序固定 ⇒
+/// workspace 构建的活体对拍必然逐字节 FAIL。
+///
+/// 做法：在**序列化之前**统一重排键序。既有快照（字典序）**逐字节不变**，
+/// workspace 构建也产出同一份字节 ⇒ 键序与构建范围（进而与 feature 统一）彻底解耦。
+///
+/// 排序口径：按 `String::cmp`（字节序），与 `serde_json` 默认 `BTreeMap` 的
+/// 迭代序一致 ⇒ 两种构建范围的重排结果完全相同。
+///
+/// ⚠️ 只能对**内存里的 `Value`** 做这件事，**不能**「序列化→再解析→再序列化」：
+/// serde_json 的浮点解析不保证正确舍入（实测 `-3.9626985782528172` 会被改写成
+/// `-3.9626985782528177`）⇒ 文本往返会悄悄改数值字节，破坏既有快照。
+fn canonical_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (key, val) in entries {
+                out.insert(key.clone(), canonical_value(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_value).collect()),
+        leaf => leaf.clone(),
+    }
+}
+
 struct Args {
     samples: String,
     model: String,
@@ -335,8 +371,22 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     };
 
-    let out_jsonl = result.accepted_jsonl(opts.convention.synthetic);
-    let report = report_json(
+    // legacy `--out`（kin_calib JSONL）：逐行 canonical 后再落盘。
+    //
+    // ⚠️ 不能拿 `rgx_kin::mimic::AugmentResult::accepted_jsonl` 的**文本**再解析：
+    // serde_json 的浮点解析不保证正确舍入 ⇒ 文本往返会改数值字节（见
+    // `canonical_value` 的注释）。所以这里从**内存里的 `Value`** 重排键序
+    // （每行的 schema 仍由 `rgx_kin::mimic::AcceptedVariant::to_json` 单一真源产出）。
+    let out_jsonl = {
+        let mut text = String::new();
+        for v in &result.variants {
+            let value = canonical_value(&v.to_json(opts.convention.synthetic));
+            text.push_str(&value.to_string());
+            text.push('\n');
+        }
+        text
+    };
+    let report = canonical_value(&report_json(
         &model,
         &opts,
         &spec,
@@ -345,7 +395,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         &links_with_mesh,
         parsed.gap,
         &parsed.out,
-    );
+    ));
 
     // 先完成全部内容生成，再统一批量原子落盘（任一失败回滚全部目标）。
     let mut outputs: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -506,7 +556,7 @@ fn build_factory_jsonl(
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let mut variants_jsonl = String::new();
     for (_, row) in rows {
-        variants_jsonl.push_str(&row.to_string());
+        variants_jsonl.push_str(&canonical_value(&row).to_string());
         variants_jsonl.push('\n');
     }
 
@@ -540,7 +590,7 @@ fn build_factory_jsonl(
     });
     let mut filter_jsonl = String::new();
     for row in reject_rows {
-        filter_jsonl.push_str(&row.to_string());
+        filter_jsonl.push_str(&canonical_value(&row).to_string());
         filter_jsonl.push('\n');
     }
     (variants_jsonl, filter_jsonl)

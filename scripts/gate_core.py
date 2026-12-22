@@ -14,7 +14,7 @@ Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
   1. cargo fmt --check
   2. cargo clippy -- -D warnings
   3. cargo test --workspace
-  4. cargo build --release
+  4. cargo build --release -p rgx-cli --bin rgx（--workspace 会多编 rerun，产出另一个 rgx.exe）
   5. artifact smoke: rgx --version（与 Cargo.toml 版本对齐）
   6. python budget —— scripts/*.py（非 test_*）行数 ≤ docs/python-debt-budget.json
 
@@ -169,7 +169,7 @@ def gate_test() -> int:
 
 
 def gate_build_release() -> int:
-    return _cargo("build", "--release", "--workspace")
+    return _cargo("build", "--release", "-p", "rgx-cli", "--bin", "rgx")  # 同 package-release.ps1
 
 
 def gate_artifact_smoke() -> int:
@@ -254,9 +254,9 @@ def main() -> int:
     g.run("cargo clippy -D warnings", gate_clippy)
     g.run("cargo test --workspace", gate_test)
     if args.skip_release:
-        g.skip("cargo build --release", "--skip-release", require_corpus=False)
+        g.skip("cargo build --release -p rgx-cli --bin rgx", "--skip-release", require_corpus=False)
     else:
-        g.run("cargo build --release", gate_build_release)
+        g.run("cargo build --release -p rgx-cli --bin rgx", gate_build_release)
     g.run("artifact smoke: rgx --version", gate_artifact_smoke)
     g.run("python budget (py_prod ≤ budget.lines)", gate_python_budget)
 
