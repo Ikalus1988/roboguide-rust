@@ -75,8 +75,11 @@ impl Traj {
         let mut cur_move: Option<usize> = None;
         let mut group_end = 0.0f64;
         let mut moves_seen: Vec<usize> = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
+        const ALLOWED_KEYS: [&str; 6] = ["move", "t_s", "s", "joints", "tcp", "blend_ignored"];
+        const TCP_KEYS: [&str; 6] = ["x", "y", "z", "w", "p", "r"];
+        for (line_idx, raw_line) in text.lines().enumerate() {
+            let line_no = line_idx + 1;
+            let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
@@ -84,59 +87,153 @@ impl Traj {
                 skipped_lines += 1; // `move 0: … samples=…` 这类人读行
                 continue;
             }
-            let v: serde_json::Value =
-                serde_json::from_str(line).map_err(|e| format!("JSONL 行解析失败：{e}\n{line}"))?;
-            let move_raw = v.get("move").and_then(|x| x.as_u64()).unwrap_or(0);
-            let move_index = usize::try_from(move_raw)
-                .map_err(|_| format!("move 下标 {move_raw} 超出 usize 范围\n{line}"))?;
+            let v: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| format!("JSONL 第 {line_no} 行解析失败：{e}\n{line}"))?;
+            let obj = v
+                .as_object()
+                .ok_or_else(|| format!("JSONL 第 {line_no} 行必须是 JSON 对象\n{line}"))?;
+            if let Some(key) = obj.keys().find(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
+                return Err(format!(
+                    "JSONL 第 {line_no} 行含未知字段 {key}（允许：move,t_s,s,joints,tcp,blend_ignored）\n{line}"
+                ));
+            }
+            if let Some(blend) = obj.get("blend_ignored")
+                && !blend.is_boolean()
+            {
+                return Err(format!(
+                    "JSONL 第 {line_no} 行字段 blend_ignored 必须是布尔值，实得 {blend}\n{line}"
+                ));
+            }
+            let missing_field =
+                |key: &str| format!("JSONL 第 {line_no} 行缺少必填字段 {key}\n{line}");
+            let move_val = obj.get("move").ok_or_else(|| missing_field("move"))?;
+            let move_raw = move_val.as_u64().ok_or_else(|| {
+                format!(
+                    "JSONL 第 {line_no} 行字段 move 必须是非负整数（u64），实得 {move_val}\n{line}"
+                )
+            })?;
+            let move_index = usize::try_from(move_raw).map_err(|_| {
+                format!("JSONL 第 {line_no} 行字段 move 下标 {move_raw} 超出 usize 范围\n{line}")
+            })?;
+
+            let t_s_val = obj.get("t_s").ok_or_else(|| missing_field("t_s"))?;
+            let t_s = t_s_val.as_f64().ok_or_else(|| {
+                format!("JSONL 第 {line_no} 行字段 t_s 必须是有限非负数字，实得 {t_s_val}\n{line}")
+            })?;
+            if !t_s.is_finite() || t_s < 0.0 {
+                return Err(format!(
+                    "JSONL 第 {line_no} 行字段 t_s={t_s} 非法（必须是有限的非负数）\n{line}"
+                ));
+            }
+
+            let s_val = obj.get("s").ok_or_else(|| missing_field("s"))?;
+            let s = s_val.as_f64().ok_or_else(|| {
+                format!("JSONL 第 {line_no} 行字段 s 必须是有限数字，实得 {s_val}\n{line}")
+            })?;
+            if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                return Err(format!(
+                    "JSONL 第 {line_no} 行字段 s={s} 非法（必须是 0..=1 的有限数）\n{line}"
+                ));
+            }
+
+            let joints_val = obj.get("joints").ok_or_else(|| missing_field("joints"))?;
+            let joints = if joints_val.is_null() {
+                None
+            } else {
+                let arr = joints_val.as_array().ok_or_else(|| {
+                    format!(
+                        "JSONL 第 {line_no} 行字段 joints 必须是 null 或 6 个有限数字的数组，实得 {joints_val}\n{line}"
+                    )
+                })?;
+                if arr.len() != 6 {
+                    return Err(format!(
+                        "JSONL 第 {line_no} 行字段 joints 长度必须为 6，实得 {}\n{line}",
+                        arr.len()
+                    ));
+                }
+                let mut out = [0.0f64; 6];
+                for (i, x) in arr.iter().enumerate() {
+                    let n = x.as_f64().ok_or_else(|| {
+                        format!(
+                            "JSONL 第 {line_no} 行字段 joints[{i}] 必须是数字，实得 {x}\n{line}"
+                        )
+                    })?;
+                    if !n.is_finite() {
+                        return Err(format!(
+                            "JSONL 第 {line_no} 行字段 joints[{i}] 含非有限值 {n}\n{line}"
+                        ));
+                    }
+                    out[i] = n;
+                }
+                Some(out)
+            };
+
+            let tcp_val = obj.get("tcp").ok_or_else(|| missing_field("tcp"))?;
+            let (tcp, tcp_wpr) = if tcp_val.is_null() {
+                (None, None)
+            } else {
+                let t = tcp_val.as_object().ok_or_else(|| {
+                    format!(
+                        "JSONL 第 {line_no} 行字段 tcp 必须是 null 或对象，实得 {tcp_val}\n{line}"
+                    )
+                })?;
+                if let Some(key) = t.keys().find(|k| !TCP_KEYS.contains(&k.as_str())) {
+                    return Err(format!(
+                        "JSONL 第 {line_no} 行字段 tcp 含未知键 {key}（允许：x,y,z,w,p,r）\n{line}"
+                    ));
+                }
+                let mut vals = [0.0f64; 6];
+                for (i, key) in TCP_KEYS.iter().enumerate() {
+                    let xval = t.get(*key).ok_or_else(|| {
+                        format!("JSONL 第 {line_no} 行字段 tcp 缺少必填键 {key}\n{line}")
+                    })?;
+                    let n = xval.as_f64().ok_or_else(|| {
+                        format!(
+                            "JSONL 第 {line_no} 行字段 tcp.{key} 必须是数字，实得 {xval}\n{line}"
+                        )
+                    })?;
+                    if !n.is_finite() {
+                        return Err(format!(
+                            "JSONL 第 {line_no} 行字段 tcp.{key} 含非有限值 {n}\n{line}"
+                        ));
+                    }
+                    vals[i] = n;
+                }
+                (
+                    Some([vals[0], vals[1], vals[2]]),
+                    Some([vals[3], vals[4], vals[5]]),
+                )
+            };
+
             let is_new_move = cur_move != Some(move_index);
-            if is_new_move && cur_move.is_some() {
-                base = group_end; // 上一段结束时刻 = 下一段的起点
+            let next_base = if is_new_move && cur_move.is_some() {
+                group_end
+            } else {
+                base
+            };
+            let global_t = next_base + t_s;
+            if !global_t.is_finite() {
+                return Err(format!(
+                    "JSONL 第 {line_no} 行全局时间 {next_base} + {t_s} 溢出为非有限值\n{line}"
+                ));
+            }
+            if let Some(prev) = points.last()
+                && global_t < prev.t_s
+            {
+                return Err(format!(
+                    "JSONL 第 {line_no} 行 t_s 时间倒退：全局时间 {global_t} 小于上一采样点 {}\n{line}",
+                    prev.t_s
+                ));
             }
             if is_new_move {
+                if cur_move.is_some() {
+                    base = group_end; // 上一段结束时刻 = 下一段的起点
+                }
                 cur_move = Some(move_index);
                 group_end = 0.0;
                 moves_seen.push(move_index);
             }
-            let t_s = v.get("t_s").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            if !t_s.is_finite() || t_s < 0.0 {
-                return Err(format!(
-                    "JSONL 行 t_s={t_s} 非法（必须是有限的非负数）\n{line}"
-                ));
-            }
             group_end = group_end.max(t_s);
-            let s = v.get("s").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            ensure_finite_values("s", &[s], line)?;
-            let joints = v.get("joints").and_then(parse_joint_array);
-            if let Some(j) = joints {
-                ensure_finite_values("joints", &j, line)?;
-            }
-            let (tcp, tcp_wpr) = match v.get("tcp").and_then(|t| t.as_object()) {
-                Some(t) => {
-                    let g = |k: &str| t.get(k).and_then(|x| x.as_f64());
-                    let wpr = [
-                        g("w").unwrap_or(0.0),
-                        g("p").unwrap_or(0.0),
-                        g("r").unwrap_or(0.0),
-                    ];
-                    ensure_finite_values("tcp 姿态", &wpr, line)?;
-                    match (g("x"), g("y"), g("z")) {
-                        (Some(x), Some(y), Some(z)) => {
-                            let xyz = [x, y, z];
-                            ensure_finite_values("tcp 位置", &xyz, line)?;
-                            (Some(xyz), Some(wpr))
-                        }
-                        _ => (None, None),
-                    }
-                }
-                None => (None, None),
-            };
-            let global_t = base + t_s;
-            if !global_t.is_finite() {
-                return Err(format!(
-                    "JSONL 行全局时间 {base} + {t_s} 溢出为非有限值\n{line}"
-                ));
-            }
             points.push(TrajPoint {
                 t_s: global_t,
                 s,
@@ -510,7 +607,20 @@ impl Traj {
     /// 序列化成与 CLI 相同的 JSONL（仅供无头冒烟的兜底路径用）。
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
+        let mut base = 0.0f64;
+        let mut group_end = 0.0f64;
+        let mut cur_move: Option<usize> = None;
         for p in &self.points {
+            if cur_move != Some(p.move_index) {
+                if cur_move.is_some() {
+                    base = group_end;
+                }
+                cur_move = Some(p.move_index);
+                group_end = 0.0;
+            }
+            // 与 CLI 的 JSONL 口径一致：t_s 是段内相对时间，解析端再按 move 累加。
+            let t_s = p.t_s - base;
+            group_end = group_end.max(t_s);
             let tcp = match (p.tcp, p.tcp_wpr) {
                 (Some(t), Some(w)) => serde_json::json!({
                     "x": t[0], "y": t[1], "z": t[2],
@@ -528,7 +638,7 @@ impl Traj {
             };
             let row = serde_json::json!({
                 "move": p.move_index,
-                "t_s": p.t_s,
+                "t_s": t_s,
                 "s": p.s,
                 "joints": joints,
                 "tcp": tcp,
@@ -862,24 +972,13 @@ pub fn rgx_available(explicit: Option<&Path>) -> bool {
     false
 }
 
+#[cfg(test)]
 fn ensure_finite_values(label: &str, values: &[f64], line: &str) -> Result<(), String> {
     if values.iter().all(|v| v.is_finite()) {
         Ok(())
     } else {
         Err(format!("JSONL 行 {label} 含非有限值 {values:?}\n{line}"))
     }
-}
-
-fn parse_joint_array(v: &serde_json::Value) -> Option<[f64; 6]> {
-    let arr = v.as_array()?;
-    if arr.len() != 6 {
-        return None;
-    }
-    let mut out = [0.0f64; 6];
-    for (i, x) in arr.iter().enumerate() {
-        out[i] = x.as_f64()?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
