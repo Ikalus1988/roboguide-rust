@@ -325,7 +325,7 @@ pub struct PosRecord {
     pub uf: u32,
     pub ut: u32,
     pub config: String,
-    /// X Y Z W P R。关节表示形态为 `None`。
+    /// X Y Z W P R。关节表示形态为 `None`；ROBOGUIDE 未赋值占位（`********`）亦为 `None`。
     pub xyzwpr: Option<[f64; 6]>,
     /// 关节表示形态的 J1–J6（度）。
     pub joints: Option<[f64; 6]>,
@@ -1159,7 +1159,23 @@ fn parse_leading_f64(s: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+/// ROBOGUIDE 对**未赋值/不可显示位置**的规范占位符（`X = ******** mm` 等）。
+///
+/// 只认字段值首个空白分隔 token 非空且全为 `*`；`1e999`/`NaN`/`oops` 等
+/// 其余不可解析内容不是占位符（仍由调用方整块拒绝）。占位符语义 = 字段在场但
+/// 未赋值，不发明坐标值。
+fn is_unassigned_placeholder(s: &str) -> bool {
+    s.split_whitespace()
+        .next()
+        .is_some_and(|tok| !tok.is_empty() && tok.bytes().all(|b| b == b'*'))
+}
+
 /// 解析一个 `P[n]{ ... };` 位置块（取 GP1 块字段）。
+///
+/// 在场分量三分口径（#186/#187/#260）：
+/// - 合法有限数值 ⇒ 取值；
+/// - ROBOGUIDE 规范占位 `********` ⇒ 未赋值（整组 `None`，记录保留）；
+/// - 其余非有限（`1e999`/NaN 等）或不可解析垃圾 ⇒ 整块拒绝。
 fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     // 字段提取只在 {} 花括号体内做——头部注释可含 "UF"/"X =" 等字样，会毒化字段查找
     let brace = raw.find('{')?;
@@ -1198,6 +1214,10 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     let mut has_xyz = true;
     for (i, key) in ["X", "Y", "Z", "W", "P", "R"].iter().enumerate() {
         match field_after(body, key) {
+            Some(raw) if is_unassigned_placeholder(raw) => {
+                // 真机 ROBOGUIDE 未赋值占位 `********`：记录保留，整组标记未赋值。
+                has_xyz = false;
+            }
             Some(raw) => {
                 // 字段在场但解析失败/非有限：整块拒绝，不构造半有效记录。
                 let v = parse_leading_f64(raw)?;
@@ -1210,6 +1230,9 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
     let mut has_joints = true;
     for (i, key) in ["J1", "J2", "J3", "J4", "J5", "J6"].iter().enumerate() {
         match field_after(body, key) {
+            Some(raw) if is_unassigned_placeholder(raw) => {
+                has_joints = false;
+            }
             Some(raw) => {
                 let v = parse_leading_f64(raw)?;
                 joints[i] = v;
@@ -1218,6 +1241,7 @@ fn parse_pos_block(raw: &str) -> Option<PosRecord> {
         }
     }
     let e1 = match field_after(body, "E1") {
+        Some(raw) if is_unassigned_placeholder(raw) => None,
         Some(raw) => Some(parse_leading_f64(raw)?),
         None => None,
     };
