@@ -5,6 +5,9 @@
 #[path = "../src/ktrans.rs"]
 mod ktrans;
 
+// OsString 只被下方 #[cfg(unix)] 的用例使用（argv 直传 / spawn 失败）。
+// Windows 下这些用例整体不编译，故此处按平台精确导入，避免 unused_imports。
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};

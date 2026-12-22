@@ -875,14 +875,14 @@ pub fn run(args: &[&str]) -> ExitCode {
         serde_json::to_string_pretty(&doc).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
     let out = Path::new(out_path);
     // 父目录语义保持：仍自动创建缺失目录，但创建失败时显式报错（不再静默忽略）。
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            eprintln!(
-                "FAIL 写 {out_path} 失败：创建父目录 {} 失败：{e}",
-                parent.display()
-            );
-            return ExitCode::FAILURE;
-        }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "FAIL 写 {out_path} 失败：创建父目录 {} 失败：{e}",
+            parent.display()
+        );
+        return ExitCode::FAILURE;
     }
     if let Err(e) = atomic_write_file(out, format!("{text}\n").as_bytes()) {
         eprintln!("FAIL {e}");
