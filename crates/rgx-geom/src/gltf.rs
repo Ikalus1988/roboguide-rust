@@ -351,8 +351,14 @@ pub struct GltfLinkBinding {
 /// - 有网格 ⇒ 也正常返回（本函数不烘、不看几何）。
 ///
 /// 口径：坐标系仍由调用方定义（本仓一律 FANUC 世界系，Z 上；**不做 Y-up 转换**）。
+///
+/// **读不到 ≠ 读到的确为空**（2026-12-20，issue #251）：
+/// 文件不存在 / 是目录 / 权限拒绝 / 其它 IO 失败 ⇒ [`ImportError::Io`]（含路径与 OS 原因）；
+/// 只有**真的读到 0 字节**才是 [`ImportError::Empty`]。两者不可混用，否则调用方
+/// （如 `rgx scene frames`）会把「文件没找到」报成「mesh file contains no triangles」。
 pub fn import_gltf_nodes_path(path: &Path) -> Result<GltfScene, ImportError> {
-    let bytes = std::fs::read(path).map_err(|_| ImportError::Empty)?;
+    let bytes =
+        std::fs::read(path).map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
     import_gltf_nodes_bytes(&bytes, path.parent())
 }
 
@@ -370,8 +376,13 @@ pub fn import_gltf_nodes_bytes(
 }
 
 /// 按路径导入 glTF/GLB（`.gltf` 的外部 `.bin` 相对本文件所在目录解析）。
+///
+/// 读文件失败（不存在 / 是目录 / 权限拒绝 / 其它 IO 错误）⇒ [`ImportError::Io`]
+/// （含路径与 OS 原因）；读到 0 字节才是 [`ImportError::Empty`]；内容非法走
+/// [`ImportError::Gltf`]（见 issue #251）。
 pub fn import_gltf_path(path: &Path, options: &ImportOptions) -> Result<GltfImport, ImportError> {
-    let bytes = std::fs::read(path).map_err(|_| ImportError::Empty)?;
+    let bytes =
+        std::fs::read(path).map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
     import_gltf_bytes(&bytes, path.parent(), options)
 }
 
