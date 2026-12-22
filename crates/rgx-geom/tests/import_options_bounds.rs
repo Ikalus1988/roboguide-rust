@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rgx_geom::gltf::import_gltf_bytes;
 use rgx_geom::{ImportError, ImportOptions, import_obj, import_path, import_stl};
 
 const OBJ_TRI: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
@@ -73,6 +74,48 @@ fn binary_stl(tris: &[[[f64; 3]; 3]]) -> Vec<u8> {
         }
         out.extend_from_slice(&0u16.to_le_bytes());
     }
+    out
+}
+
+/// 最小合法 GLB：单个三角形（3 个 f32 顶点、POSITION accessor）。
+fn minimal_glb_bytes() -> Vec<u8> {
+    let points: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut bin = Vec::new();
+    for p in points {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let byte_length = bin.len();
+    let json = format!(
+        r#"{{
+            "asset": {{"version": "2.0"}},
+            "scenes": [{{"nodes": [0]}}],
+            "nodes": [{{"mesh": 0}}],
+            "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+            "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}}],
+            "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": {byte_length}}}],
+            "buffers": [{{"byteLength": {byte_length}}}]
+        }}"#
+    );
+    let mut json_bytes = json.as_bytes().to_vec();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(&bin);
     out
 }
 
@@ -290,6 +333,48 @@ fn import_path_io_failures_are_io_not_empty() {
     };
     let err = import_path(&missing, &bad).expect_err("bad options + missing");
     assert_invalid_option(err, "bad options + missing path", "NaN");
+}
+
+#[test]
+fn bad_weld_tolerance_is_rejected_for_glb_and_gltf_bytes() {
+    let dir = TempDir::new("glb-bad-tol");
+    let glb_path = dir.path("valid.glb");
+    let bytes = minimal_glb_bytes();
+    std::fs::write(&glb_path, &bytes).expect("write valid glb");
+
+    // 正控：合法 GLB 默认 options 两入口都能导入并烘焙出 1 个三角形。
+    let r = import_gltf_bytes(&bytes, None, &ImportOptions::default()).expect("valid glb bytes");
+    assert_eq!(r.union.mesh.triangle_count(), 1);
+    assert_eq!(r.union.mesh.vertices().len(), 3);
+    let r = import_path(&glb_path, &ImportOptions::default()).expect("valid glb path");
+    assert_eq!(r.mesh.triangle_count(), 1);
+    assert_eq!(r.mesh.vertices().len(), 3);
+
+    let cases: [(&str, f64, &str); 7] = [
+        ("NaN", f64::NAN, "NaN"),
+        ("+Inf", f64::INFINITY, "inf"),
+        ("-Inf", f64::NEG_INFINITY, "-inf"),
+        ("0.0", 0.0, "0.0"),
+        ("-0.0", -0.0, "-0.0"),
+        ("-1.0", -1.0, "-1.0"),
+        ("-1e-9", -1e-9, "-1e-9"),
+    ];
+    for (label, value, token) in cases {
+        let opts = ImportOptions {
+            weld_tolerance: Some(value),
+            ..ImportOptions::default()
+        };
+
+        let err = import_gltf_bytes(&bytes, None, &opts).expect_err(&format!(
+            "import_gltf_bytes must reject weld_tolerance={label}"
+        ));
+        assert_invalid_option(err, &format!("import_gltf_bytes {label}"), token);
+
+        let err = import_path(&glb_path, &opts).expect_err(&format!(
+            "import_path(.glb) must reject weld_tolerance={label}"
+        ));
+        assert_invalid_option(err, &format!("import_path glb {label}"), token);
+    }
 }
 
 #[test]

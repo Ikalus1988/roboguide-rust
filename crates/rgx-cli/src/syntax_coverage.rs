@@ -123,7 +123,7 @@ fn compute(raw: &str) -> Result<Report, String> {
     }
     if let Some(v) = obj.get("schema_version") {
         match v.as_str() {
-            Some(s) if !s.is_empty() => {}
+            Some(s) if !s.trim().is_empty() => {}
             Some(_) => return Err("'schema_version' must be a non-empty string".to_string()),
             None => return Err("'schema_version' must be a string".to_string()),
         }
@@ -170,7 +170,7 @@ fn compute(raw: &str) -> Result<Report, String> {
             let s = r
                 .as_str()
                 .ok_or_else(|| format!("entries[{idx}].roots[{ri}] must be a string"))?;
-            if s.is_empty() {
+            if s.trim().is_empty() {
                 return Err(format!(
                     "entries[{idx}].roots[{ri}] must be a non-empty string"
                 ));
@@ -215,7 +215,7 @@ fn compute(raw: &str) -> Result<Report, String> {
         let s = v
             .as_str()
             .ok_or_else(|| format!("keywords[{i}] must be a string"))?;
-        if s.is_empty() {
+        if s.trim().is_empty() {
             return Err(format!("keywords[{i}] must be a non-empty string"));
         }
         keywords_field.push(s.to_string());
@@ -290,7 +290,7 @@ fn nonempty_entry_str<'a>(
     match obj.get(field) {
         None => Err(format!("entries[{idx}] missing required field '{field}'")),
         Some(v) => match v.as_str() {
-            Some(s) if !s.is_empty() => Ok(s),
+            Some(s) if !s.trim().is_empty() => Ok(s),
             Some(_) => Err(format!("entries[{idx}].{field} must be a non-empty string")),
             None => Err(format!("entries[{idx}].{field} must be a string")),
         },
