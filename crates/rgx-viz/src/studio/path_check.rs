@@ -22,6 +22,9 @@ use super::ik_live::ObstacleModel;
 /// 默认每段等分数（偶数保证 `s = 0.5` 中点必被采到；含起止共 `+1` 个采样点）。
 pub const DEFAULT_PATH_SUBDIVISIONS: usize = 32;
 
+/// 每段采样等分数上限（防止无界循环/内存放大；4096 等分即每段 4097 个采样点）。
+pub const MAX_PATH_SUBDIVISIONS: usize = 4096;
+
 /// 单个段的段间碰撞结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentVerdict {
@@ -170,8 +173,10 @@ fn finite_joints(j: &[f64; 6], label: &str, index: usize) -> Result<(), String> 
 
 /// 评估相邻点位之间所有段的轨迹碰撞。
 ///
-/// `subdivisions` 必须 >= 1；默认用 [`DEFAULT_PATH_SUBDIVISIONS`]（32）。
+/// `subdivisions` 必须在 `1..=MAX_PATH_SUBDIVISIONS` 内；默认用
+/// [`DEFAULT_PATH_SUBDIVISIONS`]（32）。越界在 `+1`/分配/循环前返回可读 `Err`。
 /// 任一采样点命中任一障碍即该段 `Hit`；`obstacles` 为空时各段 `MissingModel`。
+/// 零段（`rows.len() < 2`）保持 `Ok`，但 `collision_checked`/`all_clear` 均为 `false`。
 pub fn evaluate_path_segments(
     model: &RobotModel,
     rows: &[PointRow],
@@ -179,10 +184,19 @@ pub fn evaluate_path_segments(
     subdivisions: usize,
 ) -> Result<PathCheckReport, String> {
     if subdivisions == 0 {
-        return Err("段间采样等分数必须 >= 1（实得 0）".to_string());
+        return Err(format!(
+            "段间采样等分数必须 >= 1（实得 0，允许范围 1..={MAX_PATH_SUBDIVISIONS}）"
+        ));
     }
+    if subdivisions > MAX_PATH_SUBDIVISIONS {
+        return Err(format!(
+            "段间采样等分数超上限：实得 {subdivisions}，允许范围 1..={MAX_PATH_SUBDIVISIONS}"
+        ));
+    }
+    let samples_total = subdivisions.checked_add(1).ok_or_else(|| {
+        format!("段间采样点数溢出：subdivisions={subdivisions} 加 1 超出 usize 范围")
+    })?;
     let mut segments: Vec<SegmentCheck> = Vec::with_capacity(rows.len().saturating_sub(1));
-    let samples_total = subdivisions + 1;
     let mut clear_count = 0usize;
     let mut hit_count = 0usize;
     let mut missing_model_count = 0usize;
@@ -316,7 +330,9 @@ pub fn evaluate_path_segments(
             clear_count += 1;
             SegmentVerdict::Clear
         };
-        total_samples += checked;
+        total_samples = total_samples.checked_add(checked).ok_or_else(|| {
+            format!("段间采样总数溢出：累计 {total_samples} + 本段 {checked} 超出 usize 范围")
+        })?;
 
         let detail = match verdict {
             SegmentVerdict::Clear => format!(
@@ -363,7 +379,7 @@ pub fn evaluate_path_segments(
         });
     }
 
-    let collision_checked = !obstacles.is_empty();
+    let collision_checked = !obstacles.is_empty() && !segments.is_empty();
     let all_clear = collision_checked
         && segments
             .iter()
