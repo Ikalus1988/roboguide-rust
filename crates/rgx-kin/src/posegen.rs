@@ -615,18 +615,41 @@ CONTROL_CODE\t= 00000000 00000000;\r\n/APPL\r\n/MN\r\n   1:  J P[1] 100% FINE   
 }
 
 /// `index.jsonl` 的一行（`kin_calib_sample.py` 的读入契约）。
+///
+/// 严格解析：顶层必须是 object；只允许 `id`/`j_deg`/`group`/`prog`/`kl`。
+/// `id` 必须是非空白字符串，`j_deg` 必须是恰好 6 个有限数；
+/// 可选字段 `group`/`prog`/`kl` 若存在必须是字符串（`null` 拒绝）。
+/// 其他任何形状返回 `None`（不 panic）。
 pub fn parse_index_line(line: &str) -> Option<(String, [f64; 6])> {
+    const ALLOWED: [&str; 5] = ["id", "j_deg", "group", "prog", "kl"];
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    let id = v.get("id")?.as_str()?.to_string();
-    let arr = v.get("j_deg")?.as_array()?;
+    let obj = v.as_object()?;
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return None;
+        }
+    }
+    let id = obj.get("id")?.as_str()?;
+    if id.trim().is_empty() {
+        return None;
+    }
+    let arr = obj.get("j_deg")?.as_array()?;
     if arr.len() != 6 {
         return None;
     }
     let mut j = [0.0f64; 6];
     for (i, x) in arr.iter().enumerate() {
-        j[i] = x.as_f64()?;
+        let val = x.as_f64().filter(|f| f.is_finite())?;
+        j[i] = val;
     }
-    Some((id, j))
+    for key in ["group", "prog", "kl"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_string()
+        {
+            return None;
+        }
+    }
+    Some((id.to_string(), j))
 }
 
 /// `rgx gen poses --limits` 的扁平限位 JSON（`kin_calib/g13x_limits.json` 同款）。
@@ -654,6 +677,14 @@ pub fn parse_limits_json(text: &str) -> Result<FlatLimits, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| "limits JSON must be an object".to_string())?;
+    // 未知顶层键明确报错：静默忽略会让拼错的轴保持 ±∞ ⇒ 走宽默认限位。
+    for key in obj.keys() {
+        if key != "couplings" && !AXES.contains(&key.as_str()) {
+            return Err(format!(
+                "unknown limits key '{key}' (allowed: j1..j6, couplings)"
+            ));
+        }
+    }
     let mut joints = [[f64::NEG_INFINITY, f64::INFINITY]; 6];
     for (i, name) in AXES.iter().enumerate() {
         match obj.get(*name) {
@@ -667,10 +698,12 @@ pub fn parse_limits_json(text: &str) -> Result<FlatLimits, String> {
                 }
                 let lo = arr[0]
                     .as_f64()
-                    .ok_or_else(|| format!("{name} lo must be a number"))?;
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("{name} lo must be a finite number, got {}", arr[0]))?;
                 let hi = arr[1]
                     .as_f64()
-                    .ok_or_else(|| format!("{name} hi must be a number"))?;
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("{name} hi must be a finite number, got {}", arr[1]))?;
                 if lo > hi {
                     return Err(format!("{name} lo {lo} > hi {hi}"));
                 }
