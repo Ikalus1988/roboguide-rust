@@ -109,61 +109,151 @@ struct Report {
 
 fn compute(raw: &str) -> Result<Report, String> {
     let doc: serde_json::Value = serde_json::from_str(raw).map_err(|e| format!("not JSON: {e}"))?;
-    let entries = doc
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "ruler top-level must be a JSON object".to_string())?;
+
+    // Strict top-level schema: reject unknown keys so typos like `entriez` do
+    // not silently fall through to "missing entries".
+    const TOP_LEVEL_KEYS: &[&str] = &["schema_version", "source", "keywords", "entries"];
+    for key in obj.keys() {
+        if !TOP_LEVEL_KEYS.contains(&key.as_str()) {
+            return Err(format!("unknown top-level field '{key}'"));
+        }
+    }
+    if let Some(v) = obj.get("schema_version") {
+        match v.as_str() {
+            Some(s) if !s.is_empty() => {}
+            Some(_) => return Err("'schema_version' must be a non-empty string".to_string()),
+            None => return Err("'schema_version' must be a string".to_string()),
+        }
+    }
+
+    let entries_val = obj
         .get("entries")
-        .and_then(|v| v.as_array())
         .ok_or_else(|| "ruler missing 'entries' array".to_string())?;
+    let entries = entries_val
+        .as_array()
+        .ok_or_else(|| "ruler 'entries' must be an array".to_string())?;
+
+    const ENTRY_KEYS: &[&str] = &[
+        "id", "keyword", "roots", "verdict", "summary", "option", "note", "example",
+    ];
 
     // 分母 = entries[].roots 的并集（可从条目复现，不靠手填计数）。
     let mut roots: Vec<String> = Vec::new();
     let mut verdict_counts: Vec<(String, usize)> = Vec::new();
-    for e in entries {
-        let er = e
+    for (idx, e) in entries.iter().enumerate() {
+        let eo = e
+            .as_object()
+            .ok_or_else(|| format!("entries[{idx}] must be a JSON object"))?;
+        for key in eo.keys() {
+            if !ENTRY_KEYS.contains(&key.as_str()) {
+                return Err(format!("entries[{idx}] has unknown field '{key}'"));
+            }
+        }
+
+        let _id = nonempty_entry_str(eo, idx, "id")?;
+        let _keyword = nonempty_entry_str(eo, idx, "keyword")?;
+
+        let roots_val = eo
             .get("roots")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "entry missing 'roots'".to_string())?;
-        for r in er {
+            .ok_or_else(|| format!("entries[{idx}] missing required field 'roots'"))?;
+        let er = roots_val
+            .as_array()
+            .ok_or_else(|| format!("entries[{idx}].roots must be an array"))?;
+        if er.is_empty() {
+            return Err(format!("entries[{idx}].roots must be a non-empty array"));
+        }
+        let mut entry_roots: Vec<String> = Vec::with_capacity(er.len());
+        for (ri, r) in er.iter().enumerate() {
             let s = r
                 .as_str()
-                .ok_or_else(|| "root is not a string".to_string())?;
+                .ok_or_else(|| format!("entries[{idx}].roots[{ri}] must be a string"))?;
+            if s.is_empty() {
+                return Err(format!(
+                    "entries[{idx}].roots[{ri}] must be a non-empty string"
+                ));
+            }
+            if entry_roots.iter().any(|x| x == s) {
+                return Err(format!("entries[{idx}].roots has duplicate '{s}'"));
+            }
+            entry_roots.push(s.to_string());
             if !roots.iter().any(|x| x == s) {
                 roots.push(s.to_string());
             }
         }
-        let verdict = e
-            .get("verdict")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_string();
+
+        let verdict = nonempty_entry_str(eo, idx, "verdict")?.to_string();
         match verdict_counts.iter_mut().find(|(k, _)| *k == verdict) {
             Some((_, n)) => *n += 1,
             None => verdict_counts.push((verdict, 1)),
         }
+
+        for opt in ["summary", "note", "example"] {
+            if let Some(v) = eo.get(opt)
+                && !v.is_string()
+            {
+                return Err(format!("entries[{idx}].{opt} must be a string"));
+            }
+        }
+        if let Some(v) = eo.get("option") {
+            validate_option(v, idx)?;
+        }
     }
     roots.sort();
 
-    // 与文件里的 `keywords` 对账（自洽审计；不一致就地报错，不静默采信一侧）。
-    let keywords_field: Vec<String> = doc
+    // `keywords` is required and must be the exact sorted union of entry roots.
+    let keywords_val = obj
         .get("keywords")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !keywords_field.is_empty() {
-        let mut expect = roots.clone();
-        expect.sort();
-        if expect != keywords_field {
-            return Err(format!(
-                "ruler 'keywords' field does not match union of entry roots \
-                 ({} vs {})",
-                keywords_field.len(),
-                expect.len()
-            ));
+        .ok_or_else(|| "ruler missing 'keywords' array".to_string())?;
+    let keywords_arr = keywords_val
+        .as_array()
+        .ok_or_else(|| "ruler 'keywords' must be an array".to_string())?;
+    let mut keywords_field: Vec<String> = Vec::with_capacity(keywords_arr.len());
+    for (i, v) in keywords_arr.iter().enumerate() {
+        let s = v
+            .as_str()
+            .ok_or_else(|| format!("keywords[{i}] must be a string"))?;
+        if s.is_empty() {
+            return Err(format!("keywords[{i}] must be a non-empty string"));
         }
+        keywords_field.push(s.to_string());
     }
+    if keywords_field != roots {
+        let missing: Vec<&str> = roots
+            .iter()
+            .filter(|r| !keywords_field.iter().any(|k| k == *r))
+            .map(String::as_str)
+            .collect();
+        let extra: Vec<&str> = keywords_field
+            .iter()
+            .filter(|k| !roots.iter().any(|r| r == *k))
+            .map(String::as_str)
+            .collect();
+        return Err(format!(
+            "ruler 'keywords' field does not match sorted unique union of entry roots \
+             (keywords {} vs roots {}; missing [{}], extra [{}])",
+            keywords_field.len(),
+            roots.len(),
+            missing.join(", "),
+            extra.join(", ")
+        ));
+    }
+
+    let (source_repo, source_commit, license) = match obj.get("source") {
+        None => (String::new(), String::new(), String::new()),
+        Some(v) => {
+            let so = v
+                .as_object()
+                .ok_or_else(|| "'source' must be a JSON object".to_string())?;
+            (
+                source_string_field(so, "repo")?,
+                source_string_field(so, "verified_commit")?,
+                source_string_field(so, "license")?,
+            )
+        }
+    };
 
     let handled: Vec<String> = HANDLED_MOTION_OPTIONS
         .iter()
@@ -180,28 +270,76 @@ fn compute(raw: &str) -> Result<Report, String> {
         .cloned()
         .collect();
 
-    let source = doc
-        .get("source")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let grab = |key: &str| -> String {
-        source
-            .get(key)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-
     Ok(Report {
         entry_count: entries.len(),
         verdict_counts,
         keywords: roots,
         recognized,
         missing,
-        source_repo: grab("repo"),
-        source_commit: grab("verified_commit"),
-        license: grab("license"),
+        source_repo,
+        source_commit,
+        license,
     })
+}
+
+fn nonempty_entry_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    idx: usize,
+    field: &str,
+) -> Result<&'a str, String> {
+    match obj.get(field) {
+        None => Err(format!("entries[{idx}] missing required field '{field}'")),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.is_empty() => Ok(s),
+            Some(_) => Err(format!("entries[{idx}].{field} must be a non-empty string")),
+            None => Err(format!("entries[{idx}].{field} must be a string")),
+        },
+    }
+}
+
+/// Embedded ruler uses `option: {"code": string|null, "name": string}`; also
+/// accept a plain string for custom rulers, but reject other shapes strictly.
+fn validate_option(v: &serde_json::Value, idx: usize) -> Result<(), String> {
+    if v.is_string() {
+        return Ok(());
+    }
+    let o = v
+        .as_object()
+        .ok_or_else(|| format!("entries[{idx}].option must be a string or object"))?;
+    for key in o.keys() {
+        if key != "code" && key != "name" {
+            return Err(format!("entries[{idx}].option has unknown field '{key}'"));
+        }
+    }
+    match o.get("name") {
+        Some(n) if n.is_string() => {}
+        Some(_) => return Err(format!("entries[{idx}].option.name must be a string")),
+        None => return Err(format!("entries[{idx}].option missing 'name' string")),
+    }
+    match o.get("code") {
+        Some(serde_json::Value::Null) => {}
+        Some(c) if c.is_string() => {}
+        Some(_) => {
+            return Err(format!(
+                "entries[{idx}].option.code must be a string or null"
+            ));
+        }
+        None => return Err(format!("entries[{idx}].option missing 'code' field")),
+    }
+    Ok(())
+}
+
+fn source_string_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<String, String> {
+    match obj.get(field) {
+        None => Ok(String::new()),
+        Some(v) => v
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("'source.{field}' must be a string")),
+    }
 }
 
 fn print_human(r: &Report, source_label: &str) {
