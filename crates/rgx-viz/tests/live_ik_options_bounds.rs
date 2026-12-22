@@ -265,13 +265,14 @@ fn zero_max_seeds_is_rejected_not_silently_clamped() {
 #[test]
 fn bad_limits_are_rejected_with_axis_and_value() {
     let fx = Fixture::new();
-    let bad_ranges: [([f64; 2], &str); 6] = [
+    let bad_ranges: [([f64; 2], &str); 7] = [
         ([f64::NAN, 10.0], "lo=NaN"),
         ([0.0, f64::INFINITY], "hi=inf"),
         ([f64::NEG_INFINITY, 0.0], "lo=-inf"),
         ([0.0, f64::NAN], "hi=NaN"),
+        ([f64::INFINITY, 10.0], "lo=inf"),
+        ([0.0, f64::NEG_INFINITY], "hi=-inf"),
         ([10.0, -10.0], "lo=10"),
-        ([0.0, f64::NAN], "hi=NaN"),
     ];
     for (r, expected_fragment) in bad_ranges {
         let mut limits = [[-180.0, 180.0]; 6];

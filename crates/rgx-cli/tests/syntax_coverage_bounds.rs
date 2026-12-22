@@ -175,6 +175,25 @@ fn bad_ruler_inputs_exit_2_with_readable_error() {
         d["schema_version"] = json!("");
         cases.push(("schema_version_empty", d, vec!["schema_version"]));
     }
+    {
+        let mut d = base_doc();
+        d["schema_version"] = json!("   \t  ");
+        cases.push((
+            "schema_version_whitespace",
+            d,
+            vec!["schema_version", "non-empty"],
+        ));
+    }
+    {
+        let mut d = base_doc();
+        d["schema_version"] = json!("   ");
+        d["entries"][0]["id"] = json!("   ");
+        d["entries"][0]["keyword"] = json!("   ");
+        d["entries"][0]["roots"] = json!(["   "]);
+        d["entries"][0]["verdict"] = json!("   ");
+        d["keywords"] = json!(["   "]);
+        cases.push(("all_whitespace_fields", d, vec!["schema_version"]));
+    }
 
     // entries container.
     {
@@ -226,6 +245,11 @@ fn bad_ruler_inputs_exit_2_with_readable_error() {
     }
     {
         let mut d = base_doc();
+        d["entries"][0]["id"] = json!(" \t ");
+        cases.push(("id_whitespace", d, vec!["entries[0]", "id", "non-empty"]));
+    }
+    {
+        let mut d = base_doc();
         d["entries"][0]["id"] = json!(1);
         cases.push(("id_number", d, vec!["entries[0]", "id"]));
     }
@@ -238,6 +262,15 @@ fn bad_ruler_inputs_exit_2_with_readable_error() {
         let mut d = base_doc();
         d["entries"][0]["keyword"] = json!("");
         cases.push(("keyword_empty", d, vec!["entries[0]", "keyword"]));
+    }
+    {
+        let mut d = base_doc();
+        d["entries"][0]["keyword"] = json!("  \t ");
+        cases.push((
+            "keyword_whitespace",
+            d,
+            vec!["entries[0]", "keyword", "non-empty"],
+        ));
     }
     {
         let mut d = base_doc();
@@ -276,6 +309,26 @@ fn bad_ruler_inputs_exit_2_with_readable_error() {
     }
     {
         let mut d = base_doc();
+        d["entries"][0]["roots"] = json!(["   "]);
+        d["keywords"] = json!(["   "]);
+        cases.push((
+            "roots_whitespace",
+            d,
+            vec!["entries[0]", "roots[0]", "non-empty"],
+        ));
+    }
+    {
+        let mut d = base_doc();
+        d["entries"][0]["roots"] = json!(["AAA", "  "]);
+        d["keywords"] = json!(["  ", "AAA"]);
+        cases.push((
+            "roots_partial_whitespace",
+            d,
+            vec!["entries[0]", "roots[1]", "non-empty"],
+        ));
+    }
+    {
+        let mut d = base_doc();
         d["entries"][0]["roots"] = json!(["AAA", ""]);
         cases.push(("roots_partial_empty", d, vec!["entries[0]", "roots"]));
     }
@@ -303,6 +356,15 @@ fn bad_ruler_inputs_exit_2_with_readable_error() {
         let mut d = base_doc();
         d["entries"][0]["verdict"] = json!("");
         cases.push(("verdict_empty", d, vec!["entries[0]", "verdict"]));
+    }
+    {
+        let mut d = base_doc();
+        d["entries"][0]["verdict"] = json!("   ");
+        cases.push((
+            "verdict_whitespace",
+            d,
+            vec!["entries[0]", "verdict", "non-empty"],
+        ));
     }
 
     // Optional entry fields.
@@ -388,6 +450,12 @@ fn bad_ruler_inputs_exit_2_with_readable_error() {
         d["keywords"] = json!([""]);
         d["entries"] = json!([]);
         cases.push(("keywords_empty_string", d, vec!["keywords", "keywords[0]"]));
+    }
+    {
+        let mut d = base_doc();
+        d["keywords"] = json!(["   "]);
+        d["entries"][0]["roots"] = json!(["   "]);
+        cases.push(("keywords_whitespace", d, vec!["entries[0]", "roots"]));
     }
     {
         let mut d = base_two_doc();
