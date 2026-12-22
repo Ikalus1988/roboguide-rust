@@ -62,6 +62,10 @@ pub enum ImportError {
     Mesh(String),
     /// glTF/GLB 结构错误（JSON、容器、accessor、不支持的扩展……原文见载荷）。
     Gltf(String),
+    /// 导入选项非法（如 `weld_tolerance` 非有限或 ≤ 0）。
+    InvalidOption(String),
+    /// 读取文件失败（含路径与底层 IO 原因）。
+    Io(String),
 }
 
 impl fmt::Display for ImportError {
@@ -88,23 +92,40 @@ impl fmt::Display for ImportError {
             ImportError::BadFace { line, reason } => write!(f, "line {line}: {reason}"),
             ImportError::Mesh(msg) => write!(f, "{msg}"),
             ImportError::Gltf(reason) => write!(f, "glTF: {reason}"),
+            ImportError::InvalidOption(reason) => write!(f, "invalid import option: {reason}"),
+            ImportError::Io(reason) => write!(f, "cannot read mesh file: {reason}"),
         }
     }
 }
 
 impl std::error::Error for ImportError {}
 
+/// 校验导入选项（在所有解析/分配/读文件之前调用，非法选项不得静默降级）。
+fn validate_options(options: &ImportOptions) -> Result<(), ImportError> {
+    if let Some(tol) = options
+        .weld_tolerance
+        .filter(|tol| !tol.is_finite() || *tol <= 0.0)
+    {
+        return Err(ImportError::InvalidOption(format!(
+            "weld_tolerance must be finite and > 0, got {tol:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// 按扩展名导入。
 pub fn import_path(
     path: &std::path::Path,
     options: &ImportOptions,
 ) -> Result<Imported, ImportError> {
+    validate_options(options)?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = std::fs::read(path).map_err(|_| ImportError::Empty)?;
+    let bytes =
+        std::fs::read(path).map_err(|e| ImportError::Io(format!("{}: {e}", path.display())))?;
     match ext.as_str() {
         "stl" => import_stl(&bytes, options),
         "obj" => import_obj(
@@ -123,6 +144,7 @@ pub fn import_path(
 
 /// STL：按内容自动判别 ASCII / 二进制（不信任扩展名之外的任何线索）。
 pub fn import_stl(bytes: &[u8], options: &ImportOptions) -> Result<Imported, ImportError> {
+    validate_options(options)?;
     if bytes.is_empty() {
         return Err(ImportError::Empty);
     }
@@ -248,6 +270,7 @@ fn import_stl_ascii(bytes: &[u8], options: &ImportOptions) -> Result<Imported, I
 /// OBJ：只用 `v` 与 `f`（`vn`/`vt`/`g`/`o`/`s`/`mtllib` 忽略；`f` 支持 `v`、`v/vt`、`v//vn`、
 /// `v/vt/vn` 四种写法，点数 >3 时按扇形三角化）。
 pub fn import_obj(text: &str, options: &ImportOptions) -> Result<Imported, ImportError> {
+    validate_options(options)?;
     let mut vertices: Vec<[f64; 3]> = Vec::new();
     let mut faces: Vec<[usize; 3]> = Vec::new();
     for (idx, raw) in text.lines().enumerate() {
@@ -394,14 +417,13 @@ pub(crate) fn build_from_triangles(
     triangles: Vec<Triangle>,
     options: &ImportOptions,
 ) -> Result<Imported, ImportError> {
+    validate_options(options)?;
     let source_triangles = triangles.len();
     let mut vertices: Vec<[f64; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
     let mut dropped = 0usize;
-    let mut weld: Option<HashMap<(i64, i64, i64), u32>> = options
-        .weld_tolerance
-        .filter(|tol| *tol > 0.0)
-        .map(|_| HashMap::new());
+    let mut weld: Option<HashMap<(i64, i64, i64), u32>> =
+        options.weld_tolerance.map(|_| HashMap::new());
     let quantize = |p: [f64; 3], tol: f64| -> Option<(i64, i64, i64)> {
         let mut key = [0i64; 3];
         for (i, out) in key.iter_mut().enumerate() {
