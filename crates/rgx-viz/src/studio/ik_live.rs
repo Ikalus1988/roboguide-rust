@@ -416,6 +416,49 @@ fn validate_live_inputs(model: &RobotModel, target: &Pose) -> Result<(), String>
     Ok(())
 }
 
+fn validate_live_options(options: &LiveIkOptions) -> Result<(), String> {
+    if !options.singular_tol_deg.is_finite() || options.singular_tol_deg < 0.0 {
+        return Err(format!(
+            "singular_tol_deg 必须是有限且非负的角度（收到 {}）",
+            options.singular_tol_deg
+        ));
+    }
+    if !options.config_change_deg.is_finite() || options.config_change_deg < 0.0 {
+        return Err(format!(
+            "config_change_deg 必须是有限且非负的角度（收到 {}）",
+            options.config_change_deg
+        ));
+    }
+    if options.max_seeds == 0 {
+        return Err("max_seeds 必须 >= 1（收到 0）".to_string());
+    }
+    if let Some(limits) = options.limits {
+        for (i, [lo, hi]) in limits.iter().enumerate() {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return Err(format!(
+                    "limits 第 {} 轴非法：lo={} hi={}（须有限且 lo <= hi）",
+                    i + 1,
+                    lo,
+                    hi
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_current_joints(current_joints: [f64; 6]) -> Result<(), String> {
+    for (i, v) in current_joints.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!(
+                "current_joints 第 {} 轴必须是有限值（收到 {v}）",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 单次 TCP 实时检查（不修改任何状态）。
 ///
 /// `current_joints` 作为最近邻选支的种子；`obstacle` 为 `None` 时碰撞项
@@ -431,6 +474,8 @@ pub fn evaluate_live_ik(
     options: &LiveIkOptions,
 ) -> Result<LiveIkReport, String> {
     validate_live_inputs(model, target)?;
+    validate_live_options(options)?;
+    validate_current_joints(current_joints)?;
     let prepared = PreparedModel::new(model);
     let obstacles: &[ObstacleModel] = match obstacle {
         Some(ob) => std::slice::from_ref(ob),
@@ -452,12 +497,14 @@ pub fn evaluate_live_ik_with_prepared(
     current_joints: [f64; 6],
     options: &LiveIkOptions,
 ) -> Result<LiveIkReport, String> {
-    let started = Instant::now();
     validate_live_inputs(model, target)?;
+    validate_live_options(options)?;
+    validate_current_joints(current_joints)?;
+    let started = Instant::now();
     let outer_radius_mm = prepared.outer_radius_mm();
     let ik_options = IkOptions {
         limits: options.limits,
-        max_seeds: options.max_seeds.max(1),
+        max_seeds: options.max_seeds,
         extra_seeds: vec![current_joints],
         ..IkOptions::default()
     };
