@@ -123,6 +123,7 @@ def run(root: Path, env: dict[str, str], *args: str) -> tuple[int, str, str]:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
     return r.returncode, r.stdout, r.stderr
@@ -144,7 +145,7 @@ def tar_members(path: Path) -> dict[str, bytes]:
 
 def main() -> int:
     print("== 0 前提：package-release.sh 语法 OK")
-    r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+    r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     check("bash -n package-release.sh 通过", r.returncode == 0, r.stderr[:200])
     if r.returncode != 0:
         return 1
@@ -168,6 +169,8 @@ def main() -> int:
             cwd=str(root / "dist"),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         check("sha256sum -c 通过", v.returncode == 0, v.stdout + v.stderr)
     finally:

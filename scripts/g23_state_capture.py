@@ -97,7 +97,7 @@ def capture_window(title: str, dest: Path) -> bool:
     p = subprocess.run(
         [sys.executable, "-I", str(RGXDIR / "scripts" / "capture_offscreen.py"),
          "--title-like", title, "--out", str(dest)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     if p.returncode != 0:
         print(f"  capture '{title}' failed: {p.stdout.strip()}", flush=True)
