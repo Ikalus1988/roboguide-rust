@@ -188,13 +188,179 @@ pub fn is_software_renderer(gpu: &str) -> bool {
     .any(|k| g.contains(k))
 }
 
-/// 解析一行 JSONL 报告（严格：缺字段/类型错/多字段都算错）。
+/// v0.1/v0.2 报告共有的 21 个基础字段。
+const BASE_REPORT_KEYS: &[&str] = &[
+    "schema",
+    "ts",
+    "scene",
+    "tris",
+    "verts",
+    "frames",
+    "warmup_s",
+    "measure_s",
+    "fps_mean",
+    "frame_ms_p50",
+    "frame_ms_p95",
+    "frame_ms_max",
+    "gate_fps",
+    "verdict",
+    "width",
+    "height",
+    "vsync",
+    "present_mode",
+    "gpu",
+    "cpu",
+    "os",
+];
+
+/// v0.2 在基础字段之上新增的 14 个尖刺归因字段。
+const SPIKE_REPORT_KEYS: &[&str] = &[
+    "stall_threshold_ms",
+    "stall_frames",
+    "stall_frames_focused",
+    "stall_frames_occluded",
+    "raw_frame_ms_max",
+    "raw_frame_ms_p50",
+    "raw_frame_ms_p95",
+    "fps_raw_mean",
+    "spike_frame_idx",
+    "spike_focused",
+    "spike_occluded",
+    "focused_ratio",
+    "occluded_frames",
+    "window_state_known",
+];
+
+fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_string(b: &[u8], mut i: usize) -> Result<usize, String> {
+    if i >= b.len() || b[i] != b'"' {
+        return Err("报告 JSON 字符串格式非法".to_string());
+    }
+    i += 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return Ok(i + 1),
+            _ => i += 1,
+        }
+    }
+    Err("报告 JSON 字符串未闭合".to_string())
+}
+
+fn skip_json_value(b: &[u8], mut i: usize) -> Result<usize, String> {
+    let n = b.len();
+    if i >= n {
+        return Err("报告 JSON 值缺失".to_string());
+    }
+    match b[i] {
+        b'"' => skip_json_string(b, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while i < n {
+                match b[i] {
+                    b'"' => i = skip_json_string(b, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Ok(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            Err("报告 JSON 嵌套值未闭合".to_string())
+        }
+        _ => {
+            while i < n && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            Ok(i)
+        }
+    }
+}
+
+/// 顶层对象重复键检查（`serde_json::Value` 默认 last-wins，会把重复字段静默吞掉）。
+fn reject_duplicate_top_level_keys(s: &str) -> Result<(), String> {
+    let b = s.as_bytes();
+    let mut i = skip_json_ws(b, 0);
+    if i >= b.len() || b[i] != b'{' {
+        return Ok(());
+    }
+    i += 1;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        i = skip_json_ws(b, i);
+        if i >= b.len() {
+            return Err("报告 JSON 顶层对象未闭合".to_string());
+        }
+        if b[i] == b'}' {
+            return Ok(());
+        }
+        let start = i;
+        i = skip_json_string(b, i)?;
+        let key: String = serde_json::from_str(&s[start..i])
+            .map_err(|e| format!("报告 JSON 字段名解析失败: {e}"))?;
+        if !seen.insert(key.clone()) {
+            return Err(format!("报告 JSON 有重复字段 {key}"));
+        }
+        i = skip_json_ws(b, i);
+        if i >= b.len() || b[i] != b':' {
+            return Err(format!("报告 JSON 字段 {key} 后缺少冒号"));
+        }
+        i = skip_json_ws(b, i + 1);
+        i = skip_json_value(b, i)?;
+        i = skip_json_ws(b, i);
+        if i >= b.len() {
+            return Err("报告 JSON 顶层对象未闭合".to_string());
+        }
+        match b[i] {
+            b',' => i += 1,
+            b'}' => return Ok(()),
+            _ => return Err("报告 JSON 顶层对象格式非法".to_string()),
+        }
+    }
+}
+
+/// 解析一行 JSONL 报告（严格：缺字段/类型错/多字段/重复键都算错）。
 pub fn parse_report(line: &str) -> Result<BenchReport, String> {
+    let trimmed = line.trim();
     let v: serde_json::Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("报告不是合法 JSON: {e}"))?;
+        serde_json::from_str(trimmed).map_err(|e| format!("报告不是合法 JSON: {e}"))?;
     let obj = v
         .as_object()
         .ok_or_else(|| "报告顶层必须是 JSON 对象".to_string())?;
+    reject_duplicate_top_level_keys(trimmed)?;
+    let schema = obj
+        .get("schema")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "报告缺字段 schema".to_string())?
+        .to_string();
+    let allow_spike = schema == REPORT_SCHEMA;
+    for key in obj.keys() {
+        let known_base = BASE_REPORT_KEYS.contains(&key.as_str());
+        let known_spike = allow_spike && SPIKE_REPORT_KEYS.contains(&key.as_str());
+        if !known_base && !known_spike {
+            let hint = if allow_spike {
+                "基础 21 字段 + 尖刺 14 字段"
+            } else {
+                "仅基础 21 字段"
+            };
+            return Err(format!(
+                "报告字段 {key} 不在 schema={schema} 允许字段集内（允许：{hint}）"
+            ));
+        }
+    }
     let s = |k: &str| -> Result<String, String> {
         obj.get(k)
             .and_then(|x| x.as_str())
@@ -202,9 +368,14 @@ pub fn parse_report(line: &str) -> Result<BenchReport, String> {
             .ok_or_else(|| format!("报告缺字段 {k}"))
     };
     let n = |k: &str| -> Result<f64, String> {
-        obj.get(k)
+        let val = obj
+            .get(k)
             .and_then(|x| x.as_f64())
-            .ok_or_else(|| format!("报告缺数值字段 {k}"))
+            .ok_or_else(|| format!("报告缺数值字段 {k}"))?;
+        if !val.is_finite() {
+            return Err(format!("报告数值字段 {k} 非有限: {val}"));
+        }
+        Ok(val)
     };
     let i = |k: &str| -> Result<usize, String> {
         obj.get(k)
@@ -217,13 +388,20 @@ pub fn parse_report(line: &str) -> Result<BenchReport, String> {
             .and_then(|x| x.as_u64())
             .ok_or_else(|| format!("报告缺整数字段 {k}"))
     };
+    let u32_field = |k: &str| -> Result<u32, String> {
+        let val = obj
+            .get(k)
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("报告缺整数字段 {k}"))?;
+        u32::try_from(val).map_err(|_| format!("报告字段 {k} 超出 u32 范围: {val}"))
+    };
     let b = |k: &str| -> Result<bool, String> {
         obj.get(k)
             .and_then(|x| x.as_bool())
             .ok_or_else(|| format!("报告缺布尔字段 {k}"))
     };
     Ok(BenchReport {
-        schema: s("schema")?,
+        schema: schema.clone(),
         ts: s("ts")?,
         scene: s("scene")?,
         tris: i("tris")?,
@@ -237,14 +415,14 @@ pub fn parse_report(line: &str) -> Result<BenchReport, String> {
         frame_ms_max: n("frame_ms_max")?,
         gate_fps: n("gate_fps")?,
         verdict: s("verdict")?,
-        width: i("width")? as u32,
-        height: i("height")? as u32,
+        width: u32_field("width")?,
+        height: u32_field("height")?,
         vsync: b("vsync")?,
         present_mode: s("present_mode")?,
         gpu: s("gpu")?,
         cpu: s("cpu")?,
         os: s("os")?,
-        spike: if s("schema")? == REPORT_SCHEMA {
+        spike: if allow_spike {
             Some(SpikeProbe {
                 stall_threshold_ms: n("stall_threshold_ms")?,
                 stall_frames: u("stall_frames")?,
@@ -457,6 +635,16 @@ impl Default for GateOptions {
     }
 }
 
+fn parse_finite_seconds(flag: &str, raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("FAIL {flag} needs seconds, got {raw}"))?;
+    if !v.is_finite() {
+        return Err(format!("FAIL {flag} must be finite, got {raw}"));
+    }
+    Ok(v)
+}
+
 /// 门禁参数解析（不含 argv[0]）。
 pub fn parse_gate_args<I>(args: I) -> Result<GateOptions, String>
 where
@@ -473,35 +661,59 @@ where
             "--bench-bin" => o.bench_bin = Some(PathBuf::from(need("--bench-bin")?)),
             "--build" => o.build = true,
             "--tris" => {
-                o.tris = need("--tris")?
+                let raw = need("--tris")?;
+                let v: usize = raw
                     .parse()
-                    .map_err(|_| "FAIL --tris needs an integer".to_string())?
+                    .map_err(|_| format!("FAIL --tris needs a positive integer, got {raw}"))?;
+                if v == 0 {
+                    return Err(format!("FAIL --tris must be > 0, got {raw}"));
+                }
+                o.tris = v;
             }
             "--scene" => o.scene = need("--scene")?,
             "--gltf" => o.gltf = Some(PathBuf::from(need("--gltf")?)),
             "--warmup" => {
-                o.warmup_s = need("--warmup")?
-                    .parse()
-                    .map_err(|_| "FAIL --warmup needs seconds".to_string())?
+                let raw = need("--warmup")?;
+                let v = parse_finite_seconds("--warmup", &raw)?;
+                if v < 0.0 {
+                    return Err(format!("FAIL --warmup must be >= 0, got {raw}"));
+                }
+                o.warmup_s = v;
             }
             "--seconds" => {
-                o.measure_s = need("--seconds")?
-                    .parse()
-                    .map_err(|_| "FAIL --seconds needs seconds".to_string())?
+                let raw = need("--seconds")?;
+                let v = parse_finite_seconds("--seconds", &raw)?;
+                if v <= 0.0 {
+                    return Err(format!("FAIL --seconds must be > 0, got {raw}"));
+                }
+                o.measure_s = v;
             }
             "--size" => {
                 let v = need("--size")?;
                 let (w, h) = v
                     .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                    .ok_or_else(|| "FAIL --size needs WxH, e.g. 1200x700".to_string())?;
+                    .ok_or_else(|| format!("FAIL --size needs WxH, e.g. 1200x700, got {v}"))?;
+                let w: u32 = w
+                    .parse()
+                    .map_err(|_| format!("FAIL --size width must be a u32, got {w}"))?;
+                let h: u32 = h
+                    .parse()
+                    .map_err(|_| format!("FAIL --size height must be a u32, got {h}"))?;
+                if w == 0 || h == 0 {
+                    return Err(format!("FAIL --size width/height must be > 0, got {v}"));
+                }
                 o.width = w;
                 o.height = h;
             }
             "--gate" => {
-                o.gate_fps = need("--gate")?
+                let raw = need("--gate")?;
+                let v: f64 = raw
                     .parse()
-                    .map_err(|_| "FAIL --gate needs fps".to_string())?
+                    .map_err(|_| format!("FAIL --gate needs fps, got {raw}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("FAIL --gate must be finite and > 0, got {raw}"));
+                }
+                o.gate_fps = v;
             }
             "--no-vsync" => o.vsync = false,
             "--require-gpu" => o.require_gpu = true,
@@ -512,9 +724,12 @@ where
             "--report-path" => o.report_path = Some(PathBuf::from(need("--report-path")?)),
             "--json" => o.json_out = Some(PathBuf::from(need("--json")?)),
             "--timeout" => {
-                o.timeout_s = need("--timeout")?
-                    .parse()
-                    .map_err(|_| "FAIL --timeout needs seconds".to_string())?
+                let raw = need("--timeout")?;
+                let v = parse_finite_seconds("--timeout", &raw)?;
+                if v < 0.0 {
+                    return Err(format!("FAIL --timeout must be >= 0, got {raw}"));
+                }
+                o.timeout_s = v;
             }
             "-h" | "--help" => {
                 return Err(usage());
@@ -522,8 +737,20 @@ where
             other => return Err(format!("FAIL unknown arg {other}")),
         }
     }
-    if o.tris == 0 || o.measure_s <= 0.0 || o.warmup_s < 0.0 {
-        return Err("FAIL --tris/--seconds must be positive, --warmup non-negative".to_string());
+    if o.tris == 0
+        || !o.measure_s.is_finite()
+        || o.measure_s <= 0.0
+        || !o.warmup_s.is_finite()
+        || o.warmup_s < 0.0
+        || !o.gate_fps.is_finite()
+        || o.gate_fps <= 0.0
+        || !o.timeout_s.is_finite()
+        || o.timeout_s < 0.0
+    {
+        return Err(
+            "FAIL numeric args must be finite: --tris/--seconds/--gate positive, --warmup/--timeout non-negative"
+                .to_string(),
+        );
     }
     if !["heightfield", "links", "gltf-arm"].contains(&o.scene.as_str()) {
         return Err(format!(
@@ -556,12 +783,36 @@ pub fn usage() -> String {
 /// 4. GPU 是软件渲染器 ⇒ SKIP（默认）/ FAIL（`--require-gpu`）；
 /// 5. GPU 未知 ⇒ SKIP（无指纹 ⇒ 防不了两机两数，数字不可采信）；
 /// 6. 与基线指纹不同 ⇒ FAIL（默认）/ 仅告警（`--allow-fingerprint-mismatch`）。
+fn check_finite_field(hard: &mut Vec<String>, name: &str, value: f64) {
+    if !value.is_finite() {
+        hard.push(format!("报告数值字段 {name} 非有限，判 FAIL: {value}"));
+    }
+}
+
 pub fn evaluate(report: &BenchReport, opts: &GateOptions) -> GateOutcome {
     // 「真失败」与「环境测不出」分开：前者 FAIL，后者 SKIP（**SKIP ≠ PASS**）。
     let mut hard: Vec<String> = Vec::new();
     let mut env: Vec<String> = Vec::new();
     let mut notes = Vec::new();
     let mut mismatch = false;
+
+    // 非有限数值会让 `<`/`==` 比较逃逸（NaN 比较恒 false）⇒ 必须显式判硬失败。
+    check_finite_field(&mut hard, "warmup_s", report.warmup_s);
+    check_finite_field(&mut hard, "measure_s", report.measure_s);
+    check_finite_field(&mut hard, "fps_mean", report.fps_mean);
+    check_finite_field(&mut hard, "frame_ms_p50", report.frame_ms_p50);
+    check_finite_field(&mut hard, "frame_ms_p95", report.frame_ms_p95);
+    check_finite_field(&mut hard, "frame_ms_max", report.frame_ms_max);
+    check_finite_field(&mut hard, "gate_fps", report.gate_fps);
+    check_finite_field(&mut hard, "opts.gate_fps", opts.gate_fps);
+    if let Some(sp) = &report.spike {
+        check_finite_field(&mut hard, "stall_threshold_ms", sp.stall_threshold_ms);
+        check_finite_field(&mut hard, "raw_frame_ms_max", sp.raw_frame_ms_max);
+        check_finite_field(&mut hard, "raw_frame_ms_p50", sp.raw_frame_ms_p50);
+        check_finite_field(&mut hard, "raw_frame_ms_p95", sp.raw_frame_ms_p95);
+        check_finite_field(&mut hard, "fps_raw_mean", sp.fps_raw_mean);
+        check_finite_field(&mut hard, "focused_ratio", sp.focused_ratio);
+    }
 
     if !SUPPORTED_SCHEMAS.contains(&report.schema.as_str()) {
         hard.push(format!(
@@ -853,14 +1104,30 @@ fn build_bench() -> Result<PathBuf, String> {
 
 /// 起进程 + 等（可选超时；超时 ⇒ 杀掉并报 Err）。
 fn spawn_and_wait(cmd: &mut Command, timeout_s: f64) -> Result<i32, String> {
+    if !timeout_s.is_finite() {
+        return Err(format!("timeout_s 非有限，拒绝执行: {timeout_s}"));
+    }
+    if timeout_s < 0.0 {
+        return Err(format!("timeout_s 不得为负: {timeout_s}"));
+    }
+    // timeout_s == 0.0（含 -0.0）保持「不限时」语义；正数先校验可表示范围再起进程。
+    let deadline = if timeout_s == 0.0 {
+        None
+    } else {
+        let dur = std::time::Duration::try_from_secs_f64(timeout_s)
+            .map_err(|_| format!("timeout_s 超出可表示范围: {timeout_s}"))?;
+        let deadline = std::time::Instant::now()
+            .checked_add(dur)
+            .ok_or_else(|| format!("timeout_s 溢出截止时间: {timeout_s}"))?;
+        Some(deadline)
+    };
     let mut child = cmd.spawn().map_err(|e| format!("起不来 rgx-bench: {e}"))?;
-    if timeout_s <= 0.0 {
+    let Some(deadline) = deadline else {
         let st = child
             .wait()
             .map_err(|e| format!("等 rgx-bench 失败: {e}"))?;
         return Ok(st.code().unwrap_or(-1));
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_s);
+    };
     loop {
         match child
             .try_wait()
@@ -870,6 +1137,7 @@ fn spawn_and_wait(cmd: &mut Command, timeout_s: f64) -> Result<i32, String> {
             None => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(format!("rgx-bench 超时（{timeout_s}s）被杀掉"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
