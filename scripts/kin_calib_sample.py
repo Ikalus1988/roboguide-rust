@@ -458,7 +458,7 @@ def controller_identity() -> dict:
     try:
         out = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq RGCore.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10).stdout
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
         m = re.search(r'"RGCore\.exe","(\d+)"', out)
         if m:
             pid = int(m.group(1))

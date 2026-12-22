@@ -25,7 +25,7 @@ def iexplore_pids():
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
          "(Get-CimInstance Win32_Process -Filter \"Name='iexplore.exe'\").ProcessId"],
-        capture_output=True, text=True, timeout=20).stdout
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20).stdout
     pids = set()
     for line in out.split():
         if line.strip().isdigit():

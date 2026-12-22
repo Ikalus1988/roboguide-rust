@@ -19,7 +19,7 @@ def short_path(path: str) -> str:
     ps = ("$s = New-Object -ComObject Scripting.FileSystemObject; "
           f"$s.GetFolder(\"{path}\").ShortPath")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     s = out.stdout.strip()
     if not s:
         raise SystemExit(f"cannot resolve 8.3 short path for {path!r}: {out.stderr}")

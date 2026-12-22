@@ -83,7 +83,7 @@ def resolve_web(workcell: str) -> int:
         [sys.executable, "-c",
          "import sys; sys.path.insert(0, r'D:\\roboguide-mcp');"
          "import rg_core as rg; print(rg.find_workcell(sys.argv[1]).services.web)", workcell],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
     )
     return int(p.stdout.strip())
 
@@ -95,7 +95,7 @@ def capture_window(title: str, dest: Path) -> bool:
     r = subprocess.run(
         [sys.executable, "-I", str(RGXDIR / "scripts" / "capture_offscreen.py"),
          "--title-like", title, "--out", str(dest)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     if r.returncode != 0:
         print(f"  capture '{title}' failed: {r.stdout.strip()}")
