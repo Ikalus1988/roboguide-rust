@@ -89,7 +89,7 @@ pub fn frame_of(model: &StudioModel, joints: &[f64], wire_budget: usize) -> Resu
             .iter()
             .find(|l| l.link_index == placed.link_index)
         {
-            triangles_total += link.mesh.triangle_count();
+            triangles_total = triangles_total.saturating_add(link.mesh.triangle_count());
         }
         for v in &placed.vertices {
             for (m, x) in min.iter_mut().zip(v.iter()) {
@@ -199,7 +199,12 @@ fn wire_edges(
         return (Vec::new(), 0);
     }
     let stride = total.div_ceil(budget).max(1);
-    let mut out = Vec::with_capacity(budget * 3);
+    // 预分配容量必须按**实际可能写出的边数**（min(budget, total) 个面 × 3 条边）有界：
+    // 旧写法 `budget * 3` 在 budget = usize::MAX 时整数溢出 panic，在 budget 接近
+    // usize::MAX/3 时申请 isize::MAX 以上的字节直接 panic/OOM —— 而实际最多只写
+    // total*3 条边。抽样步长与边顺序不受影响。
+    let cap = budget.min(total).saturating_mul(3);
+    let mut out = Vec::with_capacity(cap);
     let mut seen = 0usize;
     for placed in &placement.links {
         let Some(link) = model
@@ -213,7 +218,7 @@ fn wire_edges(
         let color = palette(placed.link_index);
         for tri in link.mesh.triangles() {
             let take = seen.is_multiple_of(stride);
-            seen += 1;
+            seen = seen.saturating_add(1);
             if !take {
                 continue;
             }
