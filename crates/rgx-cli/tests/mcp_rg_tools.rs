@@ -248,8 +248,8 @@ fn tools_list_含_compat_ls_与_diff_rg_共十二个() {
     assert!(names.contains(&"diff_rg"), "{names:?}");
     assert_eq!(
         tools.len(),
-        13,
-        "工具面应为 13 个（#148 新增 studio_apply_ops）：{names:?}"
+        14,
+        "工具面应为 14 个（2026-12-23 新增 check_batch）：{names:?}"
     );
     // 两个新工具必须声明成 object 输入面（宿主会按 schema 校验）。
     for t in tools

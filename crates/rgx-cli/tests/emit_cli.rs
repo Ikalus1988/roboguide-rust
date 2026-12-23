@@ -383,11 +383,13 @@ fn mcp_stdio_lists_emit_ls_and_the_other_two() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    // 2026-12-09：装载兼容与 RG 对拍补进工具面（10 → 12）；#148 新增 studio_apply_ops（12 → 13）。
-    assert_eq!(names.len(), 13, "{names:?}");
+    // 2026-12-09：装载兼容与 RG 对拍补进工具面（10 → 12）；#148 新增 studio_apply_ops（12 → 13）；
+    // 2026-12-23 新增批量体检 check_batch（13 → 14）。
+    assert_eq!(names.len(), 14, "{names:?}");
     for want in [
         "emit_ls",
         "check_program",
+        "check_batch",
         "validate_chunk",
         "compat_ls",
         "diff_rg",

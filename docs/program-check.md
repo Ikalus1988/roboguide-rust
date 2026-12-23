@@ -39,6 +39,7 @@ rgx check <program.ls|moves.json|dir|files...> --model <label|def>
 ### 2.1 批量入口（PR #100，schema `rgx/check-batch/v0.1`）
 
 - **单文件兼容门**：恰好一个非目录路径仍走旧单文件入口（报告结构与退出码 0/1/2/3 不变，与 `rgx mcp check_program` 同源）。
+- **MCP 批量入口**：只读工具 `rgx mcp check_batch` 复用同一批量发现/体检/序列化路径，输出与 `rgx check <dir|files...> --json` 同 schema 逐字段一致；支持 `compat` / `jobs`（1..16）/ `max_files`（1..500，超限直接报错不部分体检），不提供 `--baseline`（走 CLI）。
 - **批量形态**：目录或 `files...` 走批量入口，递归发现目录内 `.ls` / `moves.json`（非候选/大写扩展名按候选规则处理并去重），按规范化路径字典序固定索引与输出顺序。
 - **共享选项/资源预检**：模型、PR 表（`--pr-table`）、帧表（`--frames`）、限位文件、rig、障碍+BVH、`--dt` / `--assume-seconds` 在启动 worker 前预校验并只加载一次；共享选项错误沿用单文件契约 **exit 2 且无 stdout**，不再被逐文件吞成 `ERROR`。
 - **逐文件错误隔离**：单份程序读/解析失败只把该条记为 `ERROR`（`report: null` + `error` 文本），不 panic、不中断整批；全部 `ERROR` 的批次汇总结论为 `FAIL`、退出码 1。

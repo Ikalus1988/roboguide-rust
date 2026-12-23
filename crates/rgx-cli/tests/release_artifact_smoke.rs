@@ -12,7 +12,7 @@
 //! 3. 用 `examples/m900ib/m900ib_rig_mm.json` 跑 `rgx check --json`，可达/本体碰撞/
 //!    刀尖碰撞三段全链跑通，结论非 `ERROR`（合成程序撞上开源网格可判 FAIL，但那是
 //!    完整结论，不是崩溃或 ERROR）；
-//! 4. `rgx mcp` 真实 stdio 子进程走 `initialize` + `tools/list`，返回 13 个工具，
+//! 4. `rgx mcp` 真实 stdio 子进程走 `initialize` + `tools/list`，返回 14 个工具，
 //!    关闭 stdin 后退出码为 0。
 
 use std::io::{BufRead, BufReader, Write};
@@ -330,8 +330,8 @@ fn mcp_initialize_and_tools_list_returns_twelve_tools_and_exit_zero() {
         .unwrap_or_else(|| panic!("tools/list 缺 tools 数组：{list}"));
     assert_eq!(
         tools.len(),
-        13,
-        "工具面应为 13 个（#148 新增 studio_apply_ops）：{list}"
+        14,
+        "工具面应为 14 个（2026-12-23 新增 check_batch）：{list}"
     );
     let mut names = Vec::new();
     for tool in tools {
@@ -347,11 +347,12 @@ fn mcp_initialize_and_tools_list_returns_twelve_tools_and_exit_zero() {
     }
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 13, "13 个工具名必须互不重复");
+    assert_eq!(names.len(), 14, "14 个工具名必须互不重复");
     for required in [
         "parse_ls",
         "check_collision",
         "check_program",
+        "check_batch",
         "diff_golden",
         "emit_ls",
         "validate_chunk",

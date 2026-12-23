@@ -155,7 +155,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 - 汇总退出码优先级 **`FAIL/ERROR`（1）> `INCOMPLETE`（3）> `PASS`（0）**（全部 `ERROR` ⇒ 汇总 `FAIL` / exit 1；`INCOMPLETE` 绝不计入 `pass_count`）；无匹配文件、用法错或共享输入错 ⇒ exit 2 且无 stdout；
 - `--jobs N|auto` 默认 auto（`--jobs 1` 真单线程，且与 `auto` 的 JSON 输出逐字节一致）；`--pr-table <file>` / `--frames <file>` 提供 PR 表 / 用户工具帧表输入；
 - 可选 `--compat`（默认关，仅批量模式；单文件带 `--compat` 以 exit 2 拒绝）：对每份 `.ls` 联跑与 `rgx compat ls` 同源的 RG 装载器兼容判据，结果写入每条 `results[].compat{loadable,exit_code,program,codes,reasons}`（`moves.json` 为 `null`；解析失败记为 `ERROR` 的 `.ls` 同样输出 `compat: null`，且不计入顶层 `compat.checked/loadable/not_loadable`）与顶层 `compat{checked,loadable,not_loadable}`；任一份 `loadable=false` 把批总结论压成 `FAIL`、退出码 `1`，遵循 **`FAIL/ERROR`（1）> `INCOMPLETE`（3）> `PASS`（0）** 联动口径；默认关时旧 JSON 不含 `compat` 键；
-- `rgx mcp check_program` 仍只做单文件三态体检，不暴露批量入口/逐文件 `ERROR`；批量体检走 CLI `rgx check <dir|files...>`。
+- MCP 批量入口：只读工具 `rgx mcp check_batch` 与 CLI `rgx check <dir|files...> --json` **同 schema 逐字段一致**（`rgx/check-batch/v0.1`，逐文件 `PASS/FAIL/INCOMPLETE/ERROR`、`summary`、`notes`；`compat: true` 对应 `--compat`）；`paths` 1..32 项、`jobs` 1..16（默认 1）、`max_files` 1..500（默认 200，超限直接 `isError=true` 不部分体检）；`check_program` 仍只做单文件三态体检；`--baseline` 文件对比仍走 CLI。
 
 铁律：**没查 ≠ 没事**。缺输入项一律 `SKIPPED`，总判最高 `INCOMPLETE`（批量汇总同理，除非还有 `FAIL/ERROR`）。想拿 `PASS` 就把它要的输入都给它
 （合成夹具示例：`--robot-mesh tests/fixtures/rig_synth_clear.json --obstacle tests/fixtures/obstacle_box_far_synth.json`）。
@@ -190,7 +190,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 
 > 路径按你机器上 `CARGO_TARGET_DIR/release/rgx` 的真实位置改（本仓铁律把产物放仓外，不在 `./target`）。
 
-### 工具面（**当前 13 个**）
+### 工具面（**当前 14 个**）
 
 | 工具 | 干什么 | 关键输出 |
 |---|---|---|
@@ -201,6 +201,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `check_collision` | TCP 标记 vs 障碍物网格窄相碰撞 | `collision.violations`、`verdict` |
 | `diff_golden` | 金标准差分（`rgx-golden/v0.1`） | `clean`、`violations` |
 | `check_program` | 程序一页体检（可达/本体/刀尖） | `verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`sections[]`、`context` |
+| `check_batch` | 程序批量体检（目录/多文件，与 `rgx check <dir|files...> --json` 同 schema） | `schema`（`rgx/check-batch/v0.1`）、`verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`summary`、`results[]`（逐文件 `PASS/FAIL/INCOMPLETE/ERROR`）、可选 `compat` |
 | `emit_ls` | 从 moves.json 生成 `.ls`（可选 `out` / `pr_table_out` 落盘；不给则只返回文本） | 生成的文本 + notes |
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
@@ -210,7 +211,13 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 `compat_ls` / `diff_rg` 是 2026-12-09 补进来的（三端同源：`rgx check --json` / `rgx compat ls --json` /
 `rgx diff-rg --json` 与 MCP 工具逐字段一致，回归见 `crates/rgx-cli/tests/mcp_rg_tools.rs`）。
 
-13 个工具全部纯离线、不联网、不碰控制器；其中 12 个只读，`emit_ls` 在传入 `out` / `pr_table_out` 时会原子落盘（不传则只返回文本）。
+`check_batch` 是批量体检的只读 MCP 入口：`paths`（1..32 项目录/文件）+ `model` 必需，可选与 `check_program` 相同的几何/数值参数，另有 `compat`（默认 false）、`jobs`（1..16，默认 1）、`max_files`（1..500，默认 200）；输入错误/空目录/超 `max_files`/资源加载失败一律 `isError=true` 且不返回部分报告。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_batch","arguments":{"paths":["/path/to/programs"],"model":"/path/to/model.def","compat":true,"jobs":1}}}
+```
+
+14 个工具全部纯离线、不联网、不碰控制器；其中 13 个只读，`emit_ls` 在传入 `out` / `pr_table_out` 时会原子落盘（不传则只返回文本）。
 
 `studio_apply_ops` 是 #148 新增的工作台事务入口，并与 #150 新增的 CLI 子命令
 `rgx studio apply` **共用同一份执行核**（`crates/rgx-cli/src/studio_cmd.rs`）：全部操作在**单事务**内

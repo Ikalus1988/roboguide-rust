@@ -405,6 +405,7 @@ fn tool_specs() -> Value {
             }, "required": ["a", "b"]}
         },
         crate::check::mcp_tool_spec(),
+        crate::check::batch_tool_spec(),
         crate::emit::mcp_tool_spec(),
         crate::validate_chunk::mcp_tool_spec(),
         compat_ls_tool_spec(),
@@ -426,6 +427,7 @@ fn tool_title(name: &str) -> &str {
         "check_collision" => "刀尖碰撞检查",
         "diff_golden" => "金标准差分",
         "check_program" => "程序一页体检",
+        "check_batch" => "程序批量体检",
         "emit_ls" => "生成 .ls 文本（可选落盘）",
         "validate_chunk" => "动作块安全裁判",
         "compat_ls" => "RG 装载兼容性检查",
@@ -437,7 +439,7 @@ fn tool_title(name: &str) -> &str {
 
 /// 为 `tools/list` 的每个工具补 MCP `title` 与 `annotations`。
 ///
-/// 口径：除 `emit_ls` 外的 12 个工具均为离线只读纯计算（只读文件/内存，无写盘、无联网）；
+/// 口径：除 `emit_ls` 外的 13 个工具均为离线只读纯计算（只读文件/内存，无写盘、无联网）；
 /// `emit_ls` 虽默认只回内存文本，但 `out`/`pr_table_out` 参数会经 `atomic_write_batch`
 /// 真实落盘（可覆写已存在目标），故标 `readOnlyHint=false` + `destructiveHint=true`。
 fn annotate_tool_specs(tools: &mut Value) {
@@ -541,6 +543,7 @@ fn call_tool(req: &Value) -> Result<Value, (i64, String)> {
         "check_collision" => tool_check_collision(args),
         "diff_golden" => tool_diff_golden(args),
         "check_program" => crate::check::tool_check_program(args),
+        "check_batch" => crate::check::tool_check_batch(args),
         "emit_ls" => crate::emit::tool_emit_ls(args),
         "validate_chunk" => crate::validate_chunk::tool_validate_chunk(args),
         "compat_ls" => tool_compat_ls(args),
@@ -1659,6 +1662,7 @@ mod tests {
         assert!(names.contains(&"ik"), "{names:?}");
         // B3：三件套必须在同一份 tools/list 里（打包指纹也靠这三名字）。
         assert!(names.contains(&"check_program"), "{names:?}");
+        assert!(names.contains(&"check_batch"), "{names:?}");
         assert!(names.contains(&"emit_ls"), "{names:?}");
         assert!(names.contains(&"validate_chunk"), "{names:?}");
         // 2026-12-09：装载兼容与 RG 对拍补进 MCP（三端同源）。
@@ -1667,8 +1671,8 @@ mod tests {
         assert!(names.contains(&"studio_apply_ops"), "{names:?}");
         assert_eq!(
             tools.len(),
-            13,
-            "工具面应为 13 个（#148 新增 studio_apply_ops）：{names:?}"
+            14,
+            "工具面应为 14 个（2026-12-23 新增 check_batch）：{names:?}"
         );
         // instructions 三句：单位 / 离线边界 / 三端同源。
         let init = call(9, "initialize", json!({}));
