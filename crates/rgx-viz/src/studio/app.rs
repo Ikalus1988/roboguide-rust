@@ -1062,7 +1062,9 @@ fn write_project_json_atomic_with(
 ///
 /// 与 `rgx-fmt::emit::check_program_name` 同源：首字符 ASCII 字母，其余字母/数字/下划线，
 /// ≤12 与必须含数字是团队约定（真机长度上限待实测；#276 已确认中间下划线合法）。
-/// 这里仍沿用历史净化策略（只留字母数字、去下划线、纯字母补 `01`）以保持既有归一结果。
+/// 这里仍沿用历史净化策略（只留字母数字、去下划线、纯字母补 `01`）以保持既有归一结果；
+/// 净化后若首字符不是 ASCII 字母（数字开头文件，如 `2026_weld.ls`）补合法前缀 `P`，
+/// 并保证最终名字 ≤12 且含数字，避免生成的名字被同源校验拒收。
 /// `<内置演示：J 段>` 没有 stem ⇒ 回落成 `RGXDEMO01`。
 fn derive_program_name(source: &str) -> String {
     if source.starts_with('<') {
@@ -1079,6 +1081,11 @@ fn derive_program_name(source: &str) -> String {
         .collect();
     if name.is_empty() {
         return "RGXDEMO01".to_string();
+    }
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        // 净化只保留 ASCII 字母数字，非空且首字符非字母 ⇒ 首字符必为数字。
+        // 补前缀后再统一按 ≤12 截断，保证不会因补位超长。
+        name.insert(0, 'P');
     }
     if name.len() > 12 {
         name.truncate(12);
@@ -1146,6 +1153,59 @@ mod tests {
         assert_eq!(derive_program_name("RGXDEMO04.ls"), "RGXDEMO04");
         assert_eq!(derive_program_name("FA_M1.ls"), "FAM1");
         assert_eq!(derive_program_name("abcdefghijklmnop1.ls"), "ABCDEFGHIJ01");
+    }
+
+    #[test]
+    fn derive_program_name_fixes_digit_leading_stems_after_validation_tightening() {
+        let cases = [
+            ("2026_weld.ls", "P2026WELD"),
+            ("01_pick.json", "P01PICK"),
+            ("1234567890123.ls", "P12345678901"),
+            ("_prog.ls", "PROG01"),
+            ("中文.ls", "RGXDEMO01"),
+            ("PUREALPHA.ls", "PUREALPHA01"),
+        ];
+        for (source, expected) in cases {
+            let derived = derive_program_name(source);
+            assert_eq!(derived, expected, "{source}");
+            let check = validate_program_name(&derived);
+            assert!(
+                check.valid,
+                "{source} -> {derived:?} 必须通过 validate_program_name：{check:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_program_name_satisfies_program_name_contract() {
+        let starts = ["", "0", "9", "2026_", "_", "-", "a", "Z", "中文"];
+        let middles = ["", "weld", "pick_01", "A_B", "1234567890123", "中文"];
+        let exts = ["", ".ls", ".json"];
+        for start in starts {
+            for middle in middles {
+                for ext in exts {
+                    let source = format!("{start}{middle}{ext}");
+                    let derived = derive_program_name(&source);
+                    let check = validate_program_name(&derived);
+                    assert!(check.valid, "{source:?} -> {derived:?} 必须合规：{check:?}");
+                    assert!(
+                        derived
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic()),
+                        "{source:?} -> {derived:?} 首字符必须是 ASCII 字母"
+                    );
+                    assert!(
+                        derived.chars().any(|c| c.is_ascii_digit()),
+                        "{source:?} -> {derived:?} 必须含数字"
+                    );
+                    assert!(
+                        derived.chars().count() <= 12,
+                        "{source:?} -> {derived:?} 必须 ≤12 字符"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
