@@ -1258,7 +1258,7 @@ fn ui_layout(
                             }
                         });
                         ui.label(p.summary());
-                        ui.label("程序名（FANUC：ASCII 字母数字、≤12、不含下划线、必须含数字）：");
+                        ui.label("程序名（ASCII 字母开头，其余字母/数字/下划线；≤12 与必须含数字为团队约定）：");
                         {
                             let old_name = p.program_name.clone();
                             if ui

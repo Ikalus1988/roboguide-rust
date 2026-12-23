@@ -5,8 +5,11 @@
 //! （`PROGRAM my_prog` 编译成功）。因此 `rg_compat_bytes_named` / `rg_compat_bytes` 对
 //! 含下划线的 `/PROG` 名必须判 `loadable=true, codes=[]`，不再产生 `prog_name_underscore`。
 //! 文件名匹配规则照旧：只看 `/PROG` 名与文件名 stem（大小写不敏感），不检查文件名下划线。
+//!
+//! #276 生成期 `check_program_name` 同步改正：中间下划线接受、首字符 `_`/数字拒绝；
+//! 长度 ≤12 标待实测/团队约定，必含数字标团队防御约定（保行为、改文案）。
 
-use rgx_fmt::emit::{RgCompat, rg_compat_bytes, rg_compat_bytes_named};
+use rgx_fmt::emit::{RgCompat, check_program_name, rg_compat_bytes, rg_compat_bytes_named};
 use rgx_fmt::ls::LsFile;
 
 /// 一份只含合法形态的 CRLF `.ls` 基线（完整 `/ATTR`、`/MN` 行号、`/POS` 齐、无弧）。
@@ -255,4 +258,49 @@ fn 仓内夹具_program_synth_仍可解析且下划线名不再拒收() {
         c.reasons
     );
     assert_paired(&c, "program_synth.ls");
+}
+
+#[test]
+fn check_program_name_接受中间下划线并拒首字符非法与无数字() {
+    // 正控：真实产线形态（KTRANS V9.40 `PROGRAM my_prog` exit 0；ROBOGUIDE `FA_CTRL`）。
+    for good in [
+        "R01_SWH_XX",
+        "RGX_SYNTH01",
+        "my_prog1",
+        "A_B01",
+        "RGXDEMO01",
+    ] {
+        assert!(
+            check_program_name(good).is_ok(),
+            "{good:?} 应当通过（中间下划线不是拒收依据）"
+        );
+    }
+    // 负控：首字符 `_`、首字符数字、非法符号、空名、超 12、缺数字。
+    for bad in [
+        "_prog1",
+        "1prog",
+        "R01-SWH01",
+        "R01 SWH01",
+        "",
+        "RGXDEMOABCDE1",
+        "RGXDEMO",
+    ] {
+        let err = check_program_name(bad).expect_err("应当拒绝");
+        let text = err.to_string();
+        assert!(
+            !text.contains("Id expected"),
+            "错误文案不许再引用已证伪的 Id expected：{text}"
+        );
+    }
+    let leading = check_program_name("_prog1").unwrap_err().to_string();
+    assert!(
+        leading.contains("Character found is unexpected. Character: _"),
+        "首字符下划线要带 ktrans 原文依据：{leading}"
+    );
+    let no_digit = check_program_name("RGXDEMO").unwrap_err().to_string();
+    assert!(no_digit.contains("团队防御约定"), "{no_digit}");
+    assert!(no_digit.contains("COPY OVERWRITE"), "{no_digit}");
+    let too_long = check_program_name("RGXDEMOABCDE1").unwrap_err().to_string();
+    assert!(too_long.contains("待实测"), "{too_long}");
+    assert!(!too_long.contains("FANUC 规则"), "{too_long}");
 }

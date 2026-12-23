@@ -77,10 +77,14 @@ impl ProgramNameCheck {
     }
 }
 
-/// FANUC `.ls` 程序名规范：ASCII 字母数字、1..=12 字符、不许下划线、必须含序号。
+/// `.ls` 写面程序名校验（与 `rgx-fmt::emit::check_program_name` 同口径）。
 ///
-/// 与 `rgx-fmt::emit::check_program_name` 同一口径（本 crate 不引 `rgx-fmt` 的 UI 侧
-/// 也拿到同一判据；不截断、不修补，违规明确拦下并给建议名）。
+/// 真机实测依据：只收 ASCII、**中间下划线合法**（KTRANS V9.40 `PROGRAM my_prog` exit 0；
+/// ROBOGUIDE 接受 `/PROG FA_CTRL`，见 `docs/rg-accept-rules.md` §1.6 / #276）；
+/// 只拒首字符非法（`_prog` ⇒ `Character found is unexpected. Character: _`）。
+/// 团队约定（不是 FANUC 合法性）：长度 ≤12 **依据待实测**、**必须含数字**防同名
+/// `COPY OVERWRITE` 事故。本 crate 不引 `rgx-fmt` 的 UI 侧也拿到同一判据；
+/// 不截断、不修补，违规明确拦下并给建议名。
 pub fn validate_program_name(name: &str) -> ProgramNameCheck {
     let mut issues: Vec<String> = Vec::new();
     if name.is_empty() {
@@ -90,16 +94,24 @@ pub fn validate_program_name(name: &str) -> ProgramNameCheck {
         issues.push("只能 ASCII 字符".to_string());
     }
     if name.chars().count() > 12 {
-        issues.push("超过 12 字符".to_string());
+        issues.push("超过 12 字符（团队约定，真机长度上限待实测）".to_string());
     }
-    if name.contains('_') {
-        issues.push("不许下划线（ktrans 报 Id expected.）".to_string());
+    if !name.is_empty() && name.is_ascii() {
+        let first = name.chars().next().expect("非空");
+        if first == '_' {
+            issues.push(
+                "首字符不能是下划线（ktrans 报 Character found is unexpected. Character: _）"
+                    .to_string(),
+            );
+        } else if !first.is_ascii_alphabetic() {
+            issues.push("首字符必须是 ASCII 字母".to_string());
+        }
     }
-    if !name.is_empty() && !name.chars().all(|c| c.is_ascii_alphanumeric()) {
-        issues.push("只能用 ASCII 字母与数字".to_string());
+    if !name.is_empty() && !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        issues.push("只能用 ASCII 字母、数字与下划线".to_string());
     }
     if !name.is_empty() && name.is_ascii() && !name.chars().any(|c| c.is_ascii_digit()) {
-        issues.push("必须含序号（纯字母名会被 rgx emit ls 拒绝）".to_string());
+        issues.push("必须含数字（团队防御约定：同名 COPY OVERWRITE 不可靠）".to_string());
     }
     let valid = issues.is_empty();
     ProgramNameCheck {
@@ -1411,21 +1423,30 @@ mod tests {
     #[test]
     fn invalid_program_names_are_blocked_and_suggest_rgxdemo01() {
         let cases = [
-            ("BAD_NAME", "下划线"),
+            ("_RGXDEMO1", "首字符不能是下划线"),
             ("ABCDEFGHIJKLM1", "超过 12"),
-            ("RGXDEMO", "必须含序号"),
+            ("RGXDEMO", "必须含数字"),
+            ("BAD_NAME", "必须含数字"),
         ];
-        for (bad, _why) in cases {
+        for (bad, why) in cases {
             let chk = validate_program_name(bad);
             assert!(!chk.valid, "{bad:?} must be invalid: {chk:?}");
             assert_eq!(chk.suggestion.as_deref(), Some("RGXDEMO01"), "{bad:?}");
             assert!(chk.message().contains("RGXDEMO01"), "{}", chk.message());
+            assert!(chk.message().contains(why), "{bad:?}: {}", chk.message());
+            assert!(!chk.message().contains("Id expected"), "{}", chk.message());
         }
-        let ok = validate_program_name("RGXDEMO01");
-        assert!(ok.valid && ok.suggestion.is_none() && ok.message().contains("合规"));
+        // 正控：中间下划线合法（KTRANS V9.40 / ROBOGUIDE `FA_CTRL`）。
+        for good in ["RGXDEMO01", "R01_SWH_XX", "my_prog1"] {
+            let ok = validate_program_name(good);
+            assert!(
+                ok.valid && ok.suggestion.is_none() && ok.message().contains("合规"),
+                "{good:?}: {ok:?}"
+            );
+        }
 
         let mut t = table();
-        t.program_name = "BAD_NAME".to_string();
+        t.program_name = "_RGXDEMO1".to_string();
         let out = std::env::temp_dir().join("rgx-studio-invalid-name.moves.json");
         let _ = std::fs::remove_file(&out);
         let err = t
@@ -1454,7 +1475,7 @@ mod tests {
         assert_eq!(t.program_name, "RGXDEMO01");
         assert!(validate_program_name(&t.program_name).valid);
         assert!(t.undo());
-        assert_eq!(t.program_name, "BAD_NAME");
+        assert_eq!(t.program_name, "_RGXDEMO1");
     }
     #[test]
     fn non_finite_edits_are_rejected_without_pollution_or_dirty_undo() {

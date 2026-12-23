@@ -107,7 +107,7 @@ END {prog}
 
 
 def tp_registered_name(name: str) -> str:
-    """TP 注册名：**不允许下划线**、≤12 字符、大写（ktrans 与控制器都这么要求）。"""
+    """历史回退注册名：去下划线 + 大写 + 截 12（团队约定；#276 已证伪「不允许下划线」）。"""
     return name.upper().replace("_", "")[:12]
 
 

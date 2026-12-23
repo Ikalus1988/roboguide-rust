@@ -116,8 +116,8 @@ class Channel(Protocol):
     def abort(self, names: list[str]) -> int:
         """按**注册名** ABORT 掉给定任务，返回成功条数。
 
-        ⚠ 名字必须是控制器注册名（无下划线），传 .pc 文件名会回
-        "Task is not found" 而**静默不生效** ⇒ 运动组仍被占。
+        ⚠ 名字必须是控制器注册名（以清单 prog 为准），传 .pc 文件名会回
+        "Task is not found" 而**静默不生效** ⇒ 运动组仍被占（#276 已证伪「下划线非法」）。
         """
 
     # ⚠ **刻意不把 RESET 放进协议**（下面实现侧的 `reset()` 是可选能力）：
@@ -137,11 +137,11 @@ class Channel(Protocol):
 
 
 def _tp_registered_name(name: str) -> str:
-    """`.pc` 文件名 → 控制器注册名（FANUC TP 不允许下划线，≤12 字符）。
+    """`.pc` 文件名 → 历史回退注册名（去下划线 + 大写 + 截 12；团队约定，非 FANUC 规则）。
 
-    `sem_arm_down_0000` → `SEMARMDO0000`（截断 12 字符，与 ktrans 口径一致）。
-    逻辑与 `kin_calib_sample.tp_name` 相同——那边保留一份是因为它还要给
-    生成/编译用；这里去掉对它的依赖，让通道层自成一体。
+    `sem_arm_down_0000` → `SEMARMDO0000`（与 `kin_calib_sample.tp_name` 相同）。
+    #276 订正：KTRANS V9.40 实测接受中间下划线（`PROGRAM my_prog`），只拒首字符非法；
+    保留该回退只为兼容既有名单，权威名仍取清单 `prog` 字段/控制器程序表。
 
     ⚠ **这是回退规则，不是权威名**（2026-12-01 T-01 实测）：权威名来自生成时
     批量清单的 `prog` 字段。对**已经躺在控制器上**的旧程序，拿本函数反推会算错
