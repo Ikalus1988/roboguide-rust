@@ -277,6 +277,26 @@ fn tools_list_exposes_check_batch_with_schema_title_and_readonly_annotations() {
     assert_eq!(props["max_files"]["minimum"], json!(1));
     assert_eq!(props["max_files"]["maximum"], json!(500));
     assert_eq!(props["max_files"]["default"], json!(200));
+    assert_eq!(props["baseline"]["type"], json!("string"));
+    let baseline_json_types = props["baseline_json"]["type"]
+        .as_array()
+        .expect("baseline_json.type must list object|string");
+    for ty in ["object", "string"] {
+        assert!(
+            baseline_json_types.iter().any(|v| v == &json!(ty)),
+            "baseline_json schema must accept {ty}: {schema}"
+        );
+    }
+    assert!(
+        !required.contains("baseline") && !required.contains("baseline_json"),
+        "baseline fields must stay optional: {schema}"
+    );
+    let description = cb["description"].as_str().expect("description");
+    assert!(description.contains("baseline_json"), "{description}");
+    assert!(
+        !description.contains("不提供 --baseline"),
+        "stale baseline description: {description}"
+    );
     for numeric in ["dt_ms", "tcp_radius_mm", "gap_mm"] {
         assert_eq!(props[numeric]["type"], json!("number"), "{schema}");
     }
@@ -336,6 +356,10 @@ fn check_batch_matches_cli_json_and_compat_and_verdict_flip() {
     assert_eq!(
         mcp_v1, cli_v,
         "MCP check_batch must equal CLI `rgx check --json` field-for-field"
+    );
+    assert!(
+        mcp_v1.get("baseline_diff").is_none(),
+        "no baseline arg must not add baseline_diff: {mcp_v1}"
     );
     assert_eq!(mcp_v1["summary"]["total"], json!(4), "{}", mcp_v1);
     assert_eq!(mcp_v1["summary"]["error_count"], json!(1), "{}", mcp_v1);
@@ -642,6 +666,46 @@ fn check_batch_invalid_args_and_bounds_are_is_error_without_partial_report() {
         (
             "missing robot mesh",
             json!({"paths": [dir_s], "model": model, "robot_mesh": "/nonexistent/rig.json"}),
+        ),
+        (
+            "baseline wrong type",
+            json!({"paths": [dir_s], "model": model, "baseline": 42}),
+        ),
+        (
+            "baseline whitespace",
+            json!({"paths": [dir_s], "model": model, "baseline": "   "}),
+        ),
+        (
+            "baseline_json number",
+            json!({"paths": [dir_s], "model": model, "baseline_json": 42}),
+        ),
+        (
+            "baseline_json bool",
+            json!({"paths": [dir_s], "model": model, "baseline_json": true}),
+        ),
+        (
+            "baseline_json array",
+            json!({"paths": [dir_s], "model": model, "baseline_json": []}),
+        ),
+        (
+            "baseline_json empty string",
+            json!({"paths": [dir_s], "model": model, "baseline_json": "   "}),
+        ),
+        (
+            "baseline and baseline_json both given",
+            json!({
+                "paths": [dir_s], "model": model,
+                "baseline": "/nonexistent/baseline.json",
+                "baseline_json": {"schema": "rgx/check-batch/v0.1", "results": []}
+            }),
+        ),
+        (
+            "baseline missing file",
+            json!({"paths": [dir_s], "model": model, "baseline": "/nonexistent/baseline.json"}),
+        ),
+        (
+            "baseline_json wrong schema",
+            json!({"paths": [dir_s], "model": model, "baseline_json": "{\"schema\":\"rgx/check-batch/v0.0\",\"results\":[]}"}),
         ),
     ];
 
