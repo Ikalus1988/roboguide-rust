@@ -50,6 +50,11 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        ["-h"] | ["--help"] | ["help"] => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        ["help", topic, ..] => help_topic(topic),
         // 拖放/单路径：目录整扫或单文件检查，双击形态驻窗等回车
         [p] if !p.starts_with('-') && (Path::new(p).is_dir() || Path::new(p).is_file()) => {
             let code = scan_entry(Path::new(p));
@@ -58,7 +63,7 @@ fn main() -> ExitCode {
         }
         ["scan", p] => scan_entry(Path::new(p)),
         ["gates"] => {
-            println!("gate commands land with each phase gate (see docs/acceptance-gates.md)");
+            print_gates();
             ExitCode::SUCCESS
         }
         ["golden", "validate", path] => golden_validate(Path::new(path)),
@@ -110,16 +115,151 @@ fn main() -> ExitCode {
         ["validate-chunk", rest @ ..] => validate_chunk::run(rest),
         ["studio", "apply", rest @ ..] => studio_cmd::run(rest),
         _ => {
-            print_usage();
+            let token = argv.first().copied().unwrap_or("");
+            eprintln!("rgx: unknown command or arguments: {token}");
+            eprintln!("usage: rgx <command> [args]  (run `rgx --help` for grouped commands)");
             ExitCode::from(2)
         }
     }
 }
 
+const HELP_USAGE_LINE: &str =
+    "Usage: rgx <command> [args] | rgx help [topic] | rgx --version | rgx -h | --help";
+
+const HELP_GROUPS: &[(&str, &str, &str)] = &[
+    (
+        "core",
+        "核心检查",
+        r#"  rgx scan <dir|file>  扫描 .ls/.tp/.sv 解析保真与字节验证
+  rgx check <program.ls|moves.json|dir> --model <label|def> [--compat] [--json]
+  rgx compat ls <program.ls> [--name <PROG>] [--json]
+  rgx compat scan <dir|file> [--json]
+  rgx selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--json]
+  rgx reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]
+  rgx reach dataset --out <file> --model <label|def> --limits <limits.json> [--json]
+  rgx plan <program.ls|moves.json> --model <label|def> [--obstacle <mesh>] [--json]
+  rgx validate-chunk --model <label|def> --joints 'j1,..,j6;...' [--json]"#,
+    ),
+    (
+        "format",
+        "格式/生成",
+        r#"  rgx fmt roundtrip <file-or-dir>
+  rgx fmt crosscheck <jsonl> [report.jsonl]
+  rgx fmt tpcheck <jsonl>
+  rgx fmt tpbytes <jsonl>
+  rgx fmt tpbody <tp>
+  rgx fmt svcheck <sv> <kconvars_txt>
+  rgx fmt syntax-coverage [--json] [--source <ruler.json>]
+  rgx emit ls <moves.json> --name <PROG> [--out <file.ls>] [--json]
+  rgx ktrans probe [--json]
+  rgx ktrans compile <source.kl> [--cwd <dir>] [--timeout-ms <ms>] [--json]"#,
+    ),
+    (
+        "kin",
+        "运动学/对拍",
+        r#"  rgx kin models [filter]
+  rgx kin fk <model|def-path> [--j j1,..,j6] [--tool <json>] [--json]
+  rgx kin trace <golden.json> [--model <label|def>] [--out <file>]
+  rgx kin traj <moves.json|program.ls> [--model <label|def>] [--out <file>]
+  rgx kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--json]
+  rgx kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>'] [--json]
+  rgx kin selrate --samples <jsonl> --model <label|def> [--json]
+  rgx kin cfit --in <jsonl> [--out <convention.json>] [--report-only]
+  rgx kin efit --samples <jsonl> --out <model.json> [--report-only] [--diagnose]
+  rgx kin augment --samples <jsonl> --model <label|def> --transforms <json> --out <jsonl>
+  rgx golden validate <report.json>
+  rgx golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]
+  rgx golden selfcheck <file|dir>...
+  rgx diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]
+  rgx c2 report --rgx <rgx.json> --rg <rg.json> --out <report.json>
+  rgx g24 interop --ours <frames.json> --rg <frames.json> [--json <out.jsonl>]
+  rgx g24 merge --layout <frames.json> --controller <mnuframe.json> --out <merged.json>
+  rgx scene frames --scene <scene.gltf> [--out <frames.json>] [--json]
+  rgx gen poses --out <dir> [--count N] [--seed N] [--model <equiv.json>]"#,
+    ),
+    (
+        "studio",
+        "回放/工作台",
+        r#"  rgx studio apply --ops <file|-> [--project <file>] [--out-project <file>] [--emit-ls <file>] [--json]
+  rgx-gui      桌面工作台（独立二进制，crate rgx-viz）
+  rgx-replay   回放工具（独立二进制，crate rgx-viz）"#,
+    ),
+    (
+        "meta",
+        "服务/元信息",
+        r#"  rgx mcp        启动只读 MCP stdio 服务（13 个离线工具）
+  rgx gates      打印本地门禁/验收命令清单（只打印，不执行）
+  rgx --version  打印版本
+  rgx --help | rgx -h | rgx help [topic]  显示总帮助或分组帮助"#,
+    ),
+];
+
+const HELP_FOOTER: &str = "\
+示例:
+  rgx scan D:\\backup\\prog
+  rgx check my.ls --model M-10iA --json
+  rgx compat ls my.ls --json
+  rgx studio apply --ops ops.json --out-project out.json
+
+退出码: 0 成功或通过；1 检查发现问题或执行失败；2 用法/参数错误。
+提示: 子命令参数也可用 `rgx <command> --help` 查看；完整口径见 docs/ 与 scripts/gate_core.py。";
+
+fn print_help() {
+    println!("rgx — roboguide-rust 离线命令行工具");
+    println!();
+    println!("{HELP_USAGE_LINE}");
+    for (_, title, body) in HELP_GROUPS {
+        println!();
+        println!("{title}:");
+        println!("{body}");
+    }
+    println!();
+    println!("{HELP_FOOTER}");
+}
+
 fn print_usage() {
-    eprintln!(
-        "usage: rgx [--version|gates|scan <dir|file>|golden validate <file>|golden diff <a> <b> [joint_tol_deg] [cycle_tol_pct] [--model <label|def>] [--tcp-gate]|golden selfcheck <file|dir>...|fmt roundtrip <file-or-dir>|fmt crosscheck <jsonl> [report.jsonl]|fmt tpcheck <jsonl>|fmt tpbytes <jsonl>|fmt tpbody <tp>|fmt svcheck <sv> <kconvars_txt>|fmt syntax-coverage [--json] [--source <ruler.json>]|kin models [filter]|kin fk <model|def-path> [--j j1,..,j6] [--json]|kin trace <golden.json> [--model <label|def-path>] [--out <file>]|kin ik <model|def> --pose x,y,z,w,p,r [--seed j1..j6] [--config '<cfg>'] [--convention <json>] [--json]|kin cfg '<N U T, 0, 0, 0>' [--joints j1..j6] [--compare '<cfg>'] [--model <label|def>] [--convention <json>] [--json]|kin selrate --samples <jsonl> --model <label|def> [--convention <json>] [--joint-tol deg] [--pos-tol mm] [--min-rate r] [--json]|kin augment --samples <jsonl> --model <label|def> --transforms <json> --limits-file <json> --robot-mesh <rig.json> --out <jsonl> [--report <json>] [--factory-out <dir>] [--convention <json>] [--max-seeds n] [--gap mm] [--json]|kin traj <moves.json|program.ls> [--dt ms] [--model <label|def>] [--out <file>] [--cnt stop|reject] [--assume-seconds d]|plan <program.ls|moves.json> [--dt ms] [--model <label|def>] [--out <jsonl>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--json]|reach dataset --out <file> --model <label|def> --limits <limits.json> [--seed n] [--counts r,g,b,e] [--json]|c2 report --rgx <rgx.json> --rg <rg.json> [--attrib <attrib.json>] [--limits <limits.json>] --out <report.json>|scene frames --scene <scene.gltf> [--out <frames.json>] [--json]|g24 interop --ours <frames.json> --rg <frames.json> [--gate-mm 0.5] [--gate-deg 0.1] [--json <out.jsonl>]|g24 merge --layout <frames.json> --controller <mnuframe.json> --out <merged.json> [--tol 1e-6]|reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]|selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--dt ms] [--gap mm] [--check-adjacent] [--json]|check <program.ls|moves.json|dir|files...> --model <label|def> [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] [--assume-seconds d] [--pr-table <file>] [--frames <file>] [--jobs <N|auto>] [--compat] [--json]|validate-chunk --model <label|def> (--joints 'j1,..,j6;…'|--joints-file <json>) [--limits-file <json>] [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--max-jump-deg deg] [--gap mm] [--tcp-radius mm] [--json]|ktrans probe [--json]|ktrans compile <source.kl> [--cwd <dir>] [--timeout-ms <ms>] [--json]|emit ls <moves.json> --name <PROG> [--out <file.ls>] [--uf N] [--ut N] [--comment S] [--joint-speed <100%|200mm/sec|0.5sec>] [--config '<CFG>'] [--positions-to-pr] [--pr-table-out <path>] [--loop] [--json]|diff-rg <rg-report.json> [--ls <program.ls>] [--check <rgx-check.json>] [--json]|studio apply --ops <file|-> [--project <file>] [--out-project <file>] [--emit-ls <file>] [--json]|compat ls <program.ls> [--name <PROG>] [--json]|compat scan <dir|file> [--json]|mcp]"
-    );
+    eprintln!("usage: rgx <command> [args]");
+    eprintln!("run `rgx --help` for grouped commands and examples");
+}
+
+fn help_topic(topic: &str) -> ExitCode {
+    let key = match topic {
+        "core" | "checks" | "check" | "scan" | "compat" | "selfcheck" | "reach" | "plan"
+        | "validate-chunk" => "core",
+        "format" | "fmt" | "emit" | "ktrans" => "format",
+        "kin" | "golden" | "diff-rg" | "diff" | "c2" | "g24" | "scene" | "gen" | "motion" => "kin",
+        "studio" | "workbench" | "gui" | "replay" | "rgx-gui" | "rgx-replay" => "studio",
+        "meta" | "mcp" | "gates" | "version" | "--version" | "help" => "meta",
+        _ => {
+            eprintln!("rgx: unknown help topic '{topic}'");
+            eprintln!("run `rgx --help` to list help topics");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some((_, title, body)) = HELP_GROUPS.iter().find(|(k, _, _)| *k == key) {
+        println!("{HELP_USAGE_LINE}");
+        println!("{title}（topic: {topic}）:");
+        println!("{body}");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("rgx: unknown help topic '{topic}'");
+        ExitCode::from(2)
+    }
+}
+
+fn print_gates() {
+    println!("rgx gates — 本地门禁命令（仅打印，不执行）");
+    println!();
+    println!("在仓库根目录执行（固定 6 门 + 语料 4 门）：");
+    println!("  cargo fmt --all -- --check");
+    println!("  cargo clippy --workspace --all-targets -- -D warnings");
+    println!("  cargo test --workspace");
+    println!("  cargo build --release -p rgx-cli --bin rgx");
+    println!("  python3 scripts/gate_core.py");
+    println!("  python3 scripts/gate_core.py --require-corpus   # 采集机/发版签收（SKIP 判 FAIL）");
+    println!();
+    println!("说明: 门禁口径以 scripts/gate_core.py 与 docs/release-checklist-v0.2.1.md 为准；");
+    println!("      无语料机器上 gate_core 只有 6 门 + 4 SKIP，不等于 10/10。");
 }
 
 /// 双击/拖放形态：终端交互 stdin 时结束后驻窗，等回车再关（防闪退）。
