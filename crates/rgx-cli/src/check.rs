@@ -23,7 +23,7 @@ const USAGE: &str = "usage: rgx check <program.ls|moves.json|dir|files...> --mod
     [--robot-mesh <rig.json>] [--obstacle <mesh.json|stl|obj>] [--tcp-radius mm] \
     [--gap mm] [--dt ms] [--check-adjacent] [--limits-file <json>] \
     [--assume-seconds d] [--pr-table <file>] [--frames <file>] \
-    [--jobs <N|auto>] [--compat] [--json]";
+    [--jobs <N|auto>] [--compat] [--baseline <batch.json>] [--json]";
 
 /// 命令行选项（`pub` 是因为 `rgx mcp` 的 `check_program` 与 CLI 共用同一个 [`run_check`]）。
 pub struct CheckOpts {
@@ -43,6 +43,8 @@ pub struct CheckOpts {
     pub json: bool,
     /// 批量模式：额外联跑 `rgx compat ls` 级别的 RG 装载器兼容性判据（默认关）。
     pub compat: bool,
+    /// 批量模式：与上一次 `rgx/check-batch/v0.1` 报告按规范化 `program` 路径对比（仅批量）。
+    pub baseline: Option<String>,
 }
 
 impl Default for CheckOpts {
@@ -61,6 +63,7 @@ impl Default for CheckOpts {
             frames: None,
             json: false,
             compat: false,
+            baseline: None,
         }
     }
 }
@@ -307,6 +310,11 @@ pub fn run(args: &[&str]) -> ExitCode {
     if cli.positionals.len() == 1 && !Path::new(&cli.positionals[0]).is_dir() {
         if cli.opts.compat {
             eprintln!("--compat 仅用于批量模式（目录或多个文件）；单文件契约保持不变");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        if cli.opts.baseline.is_some() {
+            eprintln!("--baseline 仅用于批量模式（目录或多个文件）；单文件契约保持不变");
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
@@ -1191,6 +1199,14 @@ fn parse_cli(args: &[&str]) -> Result<CliArgs, String> {
                     .ok_or("--jobs needs a positive integer or 'auto'")?;
                 jobs = parse_jobs(raw)?;
             }
+            "--baseline" => {
+                i += 1;
+                opts.baseline = Some(
+                    args.get(i)
+                        .ok_or("--baseline needs a batch report JSON path")?
+                        .to_string(),
+                );
+            }
             "--check-adjacent" => opts.check_adjacent = true,
             "--compat" => opts.compat = true,
             "--json" => opts.json = true,
@@ -1470,6 +1486,12 @@ fn discover_batch_inputs(
 }
 
 fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, String> {
+    // baseline 是只读前置输入：先严格校验（存在/UTF-8/JSON/schema/字段/重复 program），
+    // 任何错误都快速 exit 2 且不运行当前体检、不输出半份报告。
+    let baseline = match opts.baseline.as_deref() {
+        Some(path) => Some(load_baseline(path)?),
+        None => None,
+    };
     let Some(model_spec) = opts.model.clone() else {
         return Err(format!(
             "rgx check 需要 --model（要用 FK/IK 把程序算成位姿）\n{USAGE}"
@@ -1484,16 +1506,246 @@ fn run_batch_cli(inputs: &[String], opts: &CheckOpts, jobs: Jobs) -> Result<u8, 
     // 共享选项/资源在启动 worker 前预校验并只加载一次：错误按单文件口径 exit 2 且无 stdout。
     let resources = SharedCheckResources::load(opts, entry)?;
     let report = run_batch_check(&entries, opts, &resources, jobs, notes);
+    let baseline_diff = match &baseline {
+        Some(base) => {
+            let current = current_verdict_map(&report)?;
+            Some(baseline_diff_json(base, &current))
+        }
+        None => None,
+    };
     if opts.json {
-        let value = batch_report_json(&report);
+        let mut value = batch_report_json(&report);
+        if let Some(diff) = &baseline_diff {
+            value["baseline_diff"] = diff.clone();
+        }
         println!(
             "{}",
             serde_json::to_string(&value).map_err(|e| format!("serialize batch report: {e}"))?
         );
     } else {
         print_batch_report(&report);
+        if let Some(diff) = &baseline_diff {
+            print_baseline_diff(diff);
+        }
     }
     Ok(report.exit_code)
+}
+
+/// baseline 校验后的一行结论：`verdict` 用于 `changed`，`compat_bad` 让 `--compat`
+/// 压出的 FAIL 也能参与 `new_failures`/`resolved_failures`（不改变 results 旧字段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerdictEntry {
+    verdict: String,
+    compat_bad: bool,
+}
+
+impl VerdictEntry {
+    fn is_bad(&self) -> bool {
+        matches!(self.verdict.as_str(), "FAIL" | "ERROR") || self.compat_bad
+    }
+}
+
+fn load_baseline(path: &str) -> Result<std::collections::BTreeMap<String, VerdictEntry>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read baseline {path}: {e}"))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("baseline {path} is not valid UTF-8: {e}"))?;
+    parse_baseline(text).map_err(|e| format!("invalid baseline {path}: {e}"))
+}
+
+fn parse_baseline(text: &str) -> Result<std::collections::BTreeMap<String, VerdictEntry>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("baseline is not valid JSON: {e}"))?;
+    let obj = value.as_object().ok_or("baseline must be a JSON object")?;
+    match obj.get("schema").and_then(|v| v.as_str()) {
+        Some("rgx/check-batch/v0.1") => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported schema '{other}' (expected 'rgx/check-batch/v0.1')"
+            ));
+        }
+        None => {
+            return Err(
+                "missing string field 'schema' (expected 'rgx/check-batch/v0.1')".to_string(),
+            );
+        }
+    }
+    let results = obj
+        .get("results")
+        .and_then(|v| v.as_array())
+        .ok_or("field 'results' must be an array")?;
+    let mut map = std::collections::BTreeMap::new();
+    for (i, item) in results.iter().enumerate() {
+        let item_obj = item
+            .as_object()
+            .ok_or_else(|| format!("results[{i}] must be an object"))?;
+        let program = item_obj
+            .get("program")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("results[{i}].program must be a string"))?;
+        if program.is_empty() {
+            return Err(format!("results[{i}].program must be non-empty"));
+        }
+        let verdict = item_obj
+            .get("verdict")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("results[{i}].verdict must be a string"))?;
+        if !matches!(verdict, "PASS" | "FAIL" | "INCOMPLETE" | "ERROR") {
+            return Err(format!(
+                "results[{i}].verdict '{verdict}' is invalid (expected PASS|FAIL|INCOMPLETE|ERROR)"
+            ));
+        }
+        let compat_bad = item_obj
+            .get("compat")
+            .and_then(|v| v.as_object())
+            .and_then(|c| c.get("loadable"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        let key = program.replace('\\', "/");
+        if map
+            .insert(
+                key.clone(),
+                VerdictEntry {
+                    verdict: verdict.to_string(),
+                    compat_bad,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("duplicate program after path normalization: {key}"));
+        }
+    }
+    Ok(map)
+}
+
+fn current_verdict_map(
+    r: &BatchReport,
+) -> Result<std::collections::BTreeMap<String, VerdictEntry>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for it in &r.items {
+        let key = it.display.replace('\\', "/");
+        let compat_bad = it.compat.as_ref().is_some_and(|c| !c.loadable);
+        if map
+            .insert(
+                key.clone(),
+                VerdictEntry {
+                    verdict: it.verdict.to_string(),
+                    compat_bad,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("duplicate program after path normalization: {key}"));
+        }
+    }
+    Ok(map)
+}
+
+fn baseline_diff_json(
+    baseline: &std::collections::BTreeMap<String, VerdictEntry>,
+    current: &std::collections::BTreeMap<String, VerdictEntry>,
+) -> Value {
+    let mut added: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut new_failures: Vec<String> = Vec::new();
+    let mut resolved_failures: Vec<String> = Vec::new();
+    let mut changed: Vec<Value> = Vec::new();
+    for (program, cur) in current {
+        match baseline.get(program) {
+            None => {
+                added.push(program.clone());
+                if cur.is_bad() {
+                    new_failures.push(program.clone());
+                }
+            }
+            Some(prev) => {
+                if prev.verdict != cur.verdict {
+                    changed.push(json!({
+                        "program": program,
+                        "before": prev.verdict,
+                        "after": cur.verdict,
+                    }));
+                    if cur.is_bad() && !prev.is_bad() {
+                        new_failures.push(program.clone());
+                    }
+                    if !cur.is_bad() && prev.is_bad() {
+                        resolved_failures.push(program.clone());
+                    }
+                } else if cur.is_bad() && !prev.is_bad() {
+                    // 同 verdict，但 --compat 压出 FAIL（例如 compat.loadable false）变化。
+                    new_failures.push(program.clone());
+                } else if !cur.is_bad() && prev.is_bad() {
+                    resolved_failures.push(program.clone());
+                }
+            }
+        }
+    }
+    for (program, prev) in baseline {
+        if !current.contains_key(program) {
+            removed.push(program.clone());
+            if prev.is_bad() {
+                resolved_failures.push(program.clone());
+            }
+        }
+    }
+    added.sort();
+    removed.sort();
+    new_failures.sort();
+    resolved_failures.sort();
+    changed.sort_by(|a, b| {
+        a["program"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["program"].as_str().unwrap_or(""))
+    });
+    let summary = json!({
+        "added": added.len(),
+        "removed": removed.len(),
+        "new_failures": new_failures.len(),
+        "resolved_failures": resolved_failures.len(),
+        "changed": changed.len(),
+        "total_baseline": baseline.len(),
+        "total_current": current.len(),
+    });
+    json!({
+        "added": added,
+        "removed": removed,
+        "new_failures": new_failures,
+        "resolved_failures": resolved_failures,
+        "changed": changed,
+        "summary": summary,
+    })
+}
+
+fn print_baseline_diff(diff: &Value) {
+    let summary = &diff["summary"];
+    println!("──────── baseline 对比 ────────────────────");
+    println!(
+        "baseline: added={} removed={} new_failures={} resolved_failures={} changed={}（新增/删除/新增失败/已解决/结论变化）",
+        summary["added"],
+        summary["removed"],
+        summary["new_failures"],
+        summary["resolved_failures"],
+        summary["changed"]
+    );
+    for key in ["added", "removed", "new_failures", "resolved_failures"] {
+        let names: Vec<&str> = diff[key]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        if !names.is_empty() {
+            println!("  {key}: {}", names.join("、"));
+        }
+    }
+    if let Some(changed) = diff["changed"].as_array() {
+        for c in changed {
+            println!(
+                "  changed: {} {}→{}",
+                c["program"].as_str().unwrap_or(""),
+                c["before"].as_str().unwrap_or(""),
+                c["after"].as_str().unwrap_or("")
+            );
+        }
+    }
 }
 
 /// 并行批量体检：入口按规范化路径字典序固定索引；thread::scope 原子动态领任务，
@@ -1899,6 +2151,125 @@ mod tests {
                 entry.clone()
             )
             .is_ok()
+        );
+    }
+
+    fn verdict_map(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, VerdictEntry> {
+        entries
+            .iter()
+            .map(|(p, v)| {
+                (
+                    (*p).to_string(),
+                    VerdictEntry {
+                        verdict: (*v).to_string(),
+                        compat_bad: false,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn baseline_diff_boundary_semantics() {
+        let base = verdict_map(&[
+            ("same_pass.ls", "PASS"),
+            ("same_fail.ls", "FAIL"),
+            ("pass_to_incomplete.ls", "PASS"),
+            ("incomplete_to_pass.ls", "INCOMPLETE"),
+            ("fail_to_error.ls", "FAIL"),
+            ("error_to_fail.ls", "ERROR"),
+            ("incomplete_to_fail.ls", "INCOMPLETE"),
+            ("fail_to_incomplete.ls", "FAIL"),
+            ("fail_to_pass.ls", "FAIL"),
+            ("pass_to_fail.ls", "PASS"),
+        ]);
+        let cur = verdict_map(&[
+            ("same_pass.ls", "PASS"),
+            ("same_fail.ls", "FAIL"),
+            ("pass_to_incomplete.ls", "INCOMPLETE"),
+            ("incomplete_to_pass.ls", "PASS"),
+            ("fail_to_error.ls", "ERROR"),
+            ("error_to_fail.ls", "FAIL"),
+            ("incomplete_to_fail.ls", "FAIL"),
+            ("fail_to_incomplete.ls", "INCOMPLETE"),
+            ("fail_to_pass.ls", "PASS"),
+            ("pass_to_fail.ls", "FAIL"),
+        ]);
+        let diff = baseline_diff_json(&base, &cur);
+        assert_eq!(
+            diff["changed"],
+            json!([
+                {"program": "error_to_fail.ls", "before": "ERROR", "after": "FAIL"},
+                {"program": "fail_to_error.ls", "before": "FAIL", "after": "ERROR"},
+                {"program": "fail_to_incomplete.ls", "before": "FAIL", "after": "INCOMPLETE"},
+                {"program": "fail_to_pass.ls", "before": "FAIL", "after": "PASS"},
+                {"program": "incomplete_to_fail.ls", "before": "INCOMPLETE", "after": "FAIL"},
+                {"program": "incomplete_to_pass.ls", "before": "INCOMPLETE", "after": "PASS"},
+                {"program": "pass_to_fail.ls", "before": "PASS", "after": "FAIL"},
+                {"program": "pass_to_incomplete.ls", "before": "PASS", "after": "INCOMPLETE"},
+            ])
+        );
+        // 相同 verdict 不进 changed；PASS→INCOMPLETE 不是 new_failure；
+        // FAIL→ERROR 两侧都 bad，不算 new/resolved；INCOMPLETE→FAIL 是 new_failure；
+        // FAIL→INCOMPLETE 是 resolved_failure；INCOMPLETE→PASS 只 changed。
+        assert_eq!(
+            diff["new_failures"],
+            json!(["incomplete_to_fail.ls", "pass_to_fail.ls"])
+        );
+        assert_eq!(
+            diff["resolved_failures"],
+            json!(["fail_to_incomplete.ls", "fail_to_pass.ls"])
+        );
+        assert_eq!(diff["summary"]["changed"], 8);
+        assert_eq!(diff["summary"]["total_baseline"], 10);
+        assert_eq!(diff["summary"]["total_current"], 10);
+    }
+
+    #[test]
+    fn baseline_parser_validates_schema_and_duplicate_normalized_programs() {
+        let ok = parse_baseline(
+            r#"{"schema":"rgx/check-batch/v0.1","results":[
+                {"program":"dir\\a.ls","verdict":"FAIL"},
+                {"program":"dir/b.ls","verdict":"PASS"}
+            ],"baseline_diff":{"ignored":true}}"#,
+        )
+        .expect("valid baseline");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok["dir/a.ls"].verdict, "FAIL");
+        assert_eq!(ok["dir/b.ls"].verdict, "PASS");
+
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"results":[]}"#,
+            r#"{"schema":"rgx/check-batch/v0.0","results":[]}"#,
+            r#"{"schema":"rgx/check-batch/v0.1","results":{}}"#,
+            r#"{"schema":"rgx/check-batch/v0.1","results":[{"verdict":"PASS"}]}"#,
+            r#"{"schema":"rgx/check-batch/v0.1","results":[{"program":"","verdict":"PASS"}]}"#,
+            r#"{"schema":"rgx/check-batch/v0.1","results":[{"program":"a.ls"}]}"#,
+            r#"{"schema":"rgx/check-batch/v0.1","results":[{"program":"a.ls","verdict":"OK"}]}"#,
+            r#"{"schema":"rgx/check-batch/v0.1","results":[
+                {"program":"a/a.ls","verdict":"PASS"},
+                {"program":"a\\a.ls","verdict":"FAIL"}
+            ]}"#,
+        ] {
+            assert!(parse_baseline(bad).is_err(), "must reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn baseline_compat_bad_participates_in_new_and_resolved_failures() {
+        let mut base = verdict_map(&[("a.ls", "PASS"), ("b.ls", "PASS")]);
+        base.get_mut("a.ls").unwrap().compat_bad = true;
+        let mut cur = verdict_map(&[("a.ls", "PASS"), ("b.ls", "PASS")]);
+        cur.get_mut("b.ls").unwrap().compat_bad = true;
+        let diff = baseline_diff_json(&base, &cur);
+        assert_eq!(diff["new_failures"], json!(["b.ls"]));
+        assert_eq!(diff["resolved_failures"], json!(["a.ls"]));
+        assert_eq!(
+            diff["changed"],
+            json!([]),
+            "compat-only changes are not verdict changes"
         );
     }
 
