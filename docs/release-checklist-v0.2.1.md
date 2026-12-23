@@ -44,7 +44,7 @@
 | ① | `rgx --version` 含包版本 | 退出码 0、输出以 `rgx ` 开头、含 `env!("CARGO_PKG_VERSION")`（当前 `0.2.1`） |
 | ② | `ktrans probe --json` 无 RG 环境优雅降级 | 清空 `RGX_KTRANS_BIN` 后真子进程运行：退出码 0、stdout 是合法 JSON、不 panic；无 ktrans 时 `found=false` + `degraded=true` + `status` 含「未发现 ktrans，离线只能交付 .ls」；若本机确有 ktrans 则 `found=true` 且 `status` 说明来源 |
 | ③ | 开源网格 `m900ib` 走通 `rgx check --json` 全链 | 用 `examples/m900ib/m900ib_rig_mm.json` + 合成程序/模型/远障碍物运行：合法 JSON、verdict 非 `ERROR`、三段（`reach` / `self_collision` / `tool_collision`）按序全部出现且无一被 `SKIPPED`；`links_with_mesh` 必须恰好载入 0..6 共 7 节。合成程序撞上开源网格时本体碰撞可判 `FAIL`（完整结论），但不得是崩溃/`ERROR` |
-| ④ | `rgx mcp` 协议握手 | 真 stdio 子进程发 `initialize` + `notifications/initialized` + `tools/list`：`serverInfo.name=rgx`、版本与包版本一致、返回 **12 个工具**（名字唯一且含 `parse_ls` / `check_collision` / `check_program` / `diff_golden` / `emit_ls` / `validate_chunk`）；关闭 stdin 后退出码 0、无 panic |
+| ④ | `rgx mcp` 协议握手 | 真 stdio 子进程发 `initialize` + `notifications/initialized` + `tools/list`：`serverInfo.name=rgx`、版本与包版本一致、返回 **13 个工具**（名字唯一且含 `list_models` / `fk` / `ik` / `parse_ls` / `sample_program` / `check_collision` / `diff_golden` / `check_program` / `emit_ls` / `validate_chunk` / `compat_ls` / `diff_rg` / `studio_apply_ops`）；关闭 stdin 后退出码 0、无 panic |
 
 同时由 `crates/rgx-cli/tests/docs_desensitize.rs` 守住文档去敏（本文件不得出现本机用户名、
 本机用户目录绝对路径、WSL 用户目录挂载路径、Cindy 工作区固定目录名）。
