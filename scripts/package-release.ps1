@@ -1,4 +1,4 @@
-# Package release for roboguide-rust (dev-snapshot / versioned zip + hashes).
+﻿# Package release for roboguide-rust (dev-snapshot / versioned zip + hashes).
 # Usage: pwsh scripts/package-release.ps1 [-SkipGate] [-NoKtrans] [-KtransPath <path>]
 # Produces in dist/:
 #   rgx.exe                    - fixed-name internal deliverable
@@ -125,7 +125,7 @@ if ($out -notmatch [regex]::Escape($ver)) {
 # capability fingerprint: guard against a version-identical stale binary
 # (happened once: an identical version string hid a one-commit-old build).
 # every shipped subcommand must appear in the binary's usage line.
-$usage = & (Join-Path $stage "rgx.exe") __fingerprint__ 2>&1 | Out-String
+$usage = & (Join-Path $stage "rgx.exe") --help 2>&1 | Out-String
 foreach ($cap in @(
     "scan",
     "golden selfcheck",
