@@ -201,7 +201,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `check_collision` | TCP 标记 vs 障碍物网格窄相碰撞 | `collision.violations`、`verdict` |
 | `diff_golden` | 金标准差分（`rgx-golden/v0.1`） | `clean`、`violations` |
 | `check_program` | 程序一页体检（可达/本体/刀尖） | `verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`sections[]`、`context` |
-| `emit_ls` | 从 moves.json 生成 `.ls` | 生成的文本 + notes |
+| `emit_ls` | 从 moves.json 生成 `.ls`（可选 `out` / `pr_table_out` 落盘；不给则只返回文本） | 生成的文本 + notes |
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
 | `diff_rg` | 与 RG 现场报告逐字段对拍（等价 `rgx diff-rg --json`） | `fields[]`（五态）、`gaps`、`fully_compared`、**`overall_verdict` / `success` / `c1_closed` / `exit_code_meaning`** |
@@ -209,6 +209,8 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 
 `compat_ls` / `diff_rg` 是 2026-12-09 补进来的（三端同源：`rgx check --json` / `rgx compat ls --json` /
 `rgx diff-rg --json` 与 MCP 工具逐字段一致，回归见 `crates/rgx-cli/tests/mcp_rg_tools.rs`）。
+
+13 个工具全部纯离线、不联网、不碰控制器；其中 12 个只读，`emit_ls` 在传入 `out` / `pr_table_out` 时会原子落盘（不传则只返回文本）。
 
 `studio_apply_ops` 是 #148 新增的工作台事务入口，并与 #150 新增的 CLI 子命令
 `rgx studio apply` **共用同一份执行核**（`crates/rgx-cli/src/studio_cmd.rs`）：全部操作在**单事务**内

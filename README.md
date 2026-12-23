@@ -111,7 +111,7 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 ```bash
 cargo run -p rgx-viz --bin rgx-studio-selftest   # Studio 无头冒烟（13 步；无需显示器与 Bevy）
 cargo run -p rgx-viz --features workbench --bin rgx-gui -- [--model <def>] [--program <ls|moves.json>] [--traj <jsonl>] [report.json|dir]...
-rgx mcp                             # MCP 工具服务（stdio；Agent 与人类共用同一内核）
+rgx mcp                             # MCP 工具服务（stdio；当前 13 个离线 MCP 工具（其中 12 个只读、emit_ls 可选落盘），表见 docs/mcp-guide.md）
 rgx emit ls <moves.json> --name RGXDEMO01 --joint-speed 100% --config "N U T, 0, 0, 0" --out <file.ls>   # 生成 .ls（写法见 docs/mcp-guide.md）
 rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀尖碰撞（CLEAR/COLLIDING）
 rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰撞（CONTINUOUS / 干涉对）
@@ -126,6 +126,10 @@ rgx kin augment --samples <kin_calib.jsonl> --model <M> --transforms <transforms
 rgx kin selrate --samples <jsonl> --model <label|def>   # IK 选解一致率（G3.1 分母；支命中/解一致分开报）
 rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>]  # 程序体检一页结论（PASS/FAIL/INCOMPLETE）
 rgx check <dir|files...> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>] [--jobs <N|auto>] [--json]  # 目录/多文件并行全检表（FAIL > INCOMPLETE > PASS；INCOMPLETE 不计入 PASS）
+rgx check <dir> --model <M> --compat --json     # 批量体检并附带 RG 装载器兼容判据（任一份不可装载压成 FAIL）
+rgx compat ls <program.ls> [--name <PROG>] --json   # 单文件 RG 装载器兼容判据（与 rgx mcp compat_ls 同源）
+rgx compat scan <dir|file> --json               # 目录/单文件批量兼容扫描
+rgx studio apply --ops <file|-> [--project <file>] --out-project <file> --emit-ls <file> [--json]   # 受控 StudioOp 事务补丁（与 rgx mcp studio_apply_ops 同源）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）
 rgx golden diff <a> <b> [jt] [ct]   # 轨迹差分（默认运动起始对齐，P0 口径 0.5°/15%）
 rgx fmt roundtrip <file-or-dir>     # .ls 解析+逐字节往返横扫（语料级）
