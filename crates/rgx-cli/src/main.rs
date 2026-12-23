@@ -187,7 +187,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
     (
         "meta",
         "服务/元信息",
-        r#"  rgx mcp        启动只读 MCP stdio 服务（13 个离线工具）
+        r#"  rgx mcp        启动只读 MCP stdio 服务（14 个离线工具）
   rgx gates      打印本地门禁/验收命令清单（只打印，不执行）
   rgx --version  打印版本
   rgx --help | rgx -h | rgx help [topic]  显示总帮助或分组帮助"#,

@@ -1107,6 +1107,168 @@ pub fn tool_check_program(args: &Value) -> Result<Value, String> {
     Ok(report_json(&report))
 }
 
+/// MCP 工具 `check_batch` 的 schema（与 `rgx check <dir|files...> --json` 同一口径）。
+pub fn batch_tool_spec() -> Value {
+    json!({
+        "name": "check_batch",
+        "description": "程序批量体检：对目录或多个程序文件（.ls / moves.json）执行与 `rgx check <paths...> --json` 相同的批量检查，\
+                        逐文件返回 PASS/FAIL/INCOMPLETE/ERROR 与共享资源缓存结果。只读不写盘、不联网；\
+                        compat=true 时额外联跑 RG 装载器兼容判据并把兼容问题压成 FAIL；\
+                        max_files 限制发现到的程序数（默认 200，上限 500）以防大目录拖垮常驻服务；\
+                        jobs 为并发 worker 数（1..16，默认 1；输出与 jobs 固定/自动确定性一致）。\
+                        不提供 --baseline 文件对比（走 CLI）。",
+        "inputSchema": {"type": "object", "properties": {
+            "paths": {
+                "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32,
+                "description": "目录或程序文件路径（1..32 项；目录递归发现 .ls / moves.json）"
+            },
+            "model": {"type": "string", "description": "机型标签或 .def 路径"},
+            "robot_mesh": {"type": "string", "description": "可选：连杆网格 ↔ 关节绑定（rig.json）；不给则本体碰撞 SKIPPED"},
+            "obstacle": {"type": "string", "description": "可选：障碍物网格（json/stl/obj）；不给则刀尖碰撞 SKIPPED"},
+            "limits_file": {"type": "string", "description": "可选：机型关节限位表 JSON；不给则可达性不套限位"},
+            "tcp_radius_mm": {"type": "number", "default": 20},
+            "gap_mm": {"type": "number", "default": 0},
+            "dt_ms": {"type": "number", "default": 50, "minimum": 0.5},
+            "assume_seconds": {"type": "number", "description": "% 速度无法换算时长时，按每段固定秒数采样（输出会标注是假设）"},
+            "check_adjacent": {"type": "boolean", "default": false},
+            "pr_table": {"type": "string", "description": "可选：控制器回读的 PR 表（.va 文本或 JSON），有它 J PR[n] 才能算"},
+            "frames": {"type": "string", "description": "可选：$MNUFRAME/$MNUTOOL 帧表（.va 或 JSON）"},
+            "compat": {"type": "boolean", "default": false, "description": "可选：联跑与 rgx compat ls 同源的 RG 装载器兼容判据；任一份不可装载压成 FAIL"},
+            "jobs": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1, "description": "并发 worker 数（1..16）"},
+            "max_files": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "允许发现到的程序文件数上限（1..500）；超过直接报错不部分体检"}
+        }, "required": ["paths", "model"]}
+    })
+}
+
+fn strict_bool_arg(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("'{key}' must be a boolean")),
+    }
+}
+
+fn strict_int_arg(
+    args: &Value,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .ok_or_else(|| format!("'{key}' must be an integer between {min} and {max}"))?;
+            if v < min || v > max {
+                return Err(format!("'{key}' must be between {min} and {max}, got {v}"));
+            }
+            Ok(v)
+        }
+        Some(_) => Err(format!(
+            "'{key}' must be an integer between {min} and {max}"
+        )),
+    }
+}
+
+fn strict_optional_string_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        Some(Value::String(_)) => Err(format!("'{key}' must be a non-empty string")),
+        Some(_) => Err(format!("'{key}' must be a string")),
+    }
+}
+
+/// MCP 工具 `check_batch` 的实现：复用 CLI 批量入口的发现/体检/序列化函数，不复制逻辑。
+pub fn tool_check_batch(args: &Value) -> Result<Value, String> {
+    let raw_paths = args
+        .get("paths")
+        .ok_or("missing 'paths' (non-empty array of program paths or directories)")?;
+    let path_items = raw_paths
+        .as_array()
+        .ok_or("'paths' must be an array of strings")?;
+    if path_items.is_empty() {
+        return Err("'paths' must contain at least one path".to_string());
+    }
+    if path_items.len() > 32 {
+        return Err(format!(
+            "'paths' accepts at most 32 items, got {}",
+            path_items.len()
+        ));
+    }
+    let mut paths = Vec::with_capacity(path_items.len());
+    for (i, item) in path_items.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("paths[{i}] must be a string"))?;
+        if s.trim().is_empty() {
+            return Err(format!("paths[{i}] must be a non-empty path"));
+        }
+        paths.push(s.to_string());
+    }
+    let model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("missing 'model' (label or .def path)")?;
+    if model.trim().is_empty() {
+        return Err("'model' must be a non-empty string".to_string());
+    }
+    let jobs = strict_int_arg(args, "jobs", 1, 1, 16)?;
+    let max_files = strict_int_arg(args, "max_files", 200, 1, 500)?;
+    let compat = strict_bool_arg(args, "compat", false)?;
+    let check_adjacent = strict_bool_arg(args, "check_adjacent", false)?;
+    let (dt_ms, assume_seconds) = crate::mcp::sample_params(args)?;
+    let tcp_radius = crate::mcp::positive_f64_arg(args, "tcp_radius_mm", 20.0)?;
+    let gap = crate::mcp::non_negative_f64_arg(args, "gap_mm", 0.0)?;
+    let robot_mesh = strict_optional_string_arg(args, "robot_mesh")?;
+    let obstacle = strict_optional_string_arg(args, "obstacle")?;
+    let limits_file = strict_optional_string_arg(args, "limits_file")?;
+    let pr_table = strict_optional_string_arg(args, "pr_table")?;
+    let frames = strict_optional_string_arg(args, "frames")?;
+
+    let opts = CheckOpts {
+        model: Some(model.to_string()),
+        json: true,
+        compat,
+        tcp_radius,
+        gap,
+        dt_ms,
+        assume_seconds,
+        check_adjacent,
+        robot_mesh,
+        obstacle,
+        limits_file,
+        pr_table,
+        frames,
+        ..CheckOpts::default()
+    };
+
+    let mut notes = Vec::new();
+    let entries = discover_batch_inputs(&paths, &mut notes)?;
+    if entries.is_empty() {
+        return Err("没有匹配的程序文件（目录内需包含 .ls 或 moves.json）".to_string());
+    }
+    if entries.len() > max_files as usize {
+        return Err(format!(
+            "discovered {} program files, exceeding max_files limit {}; narrow the input paths or raise max_files",
+            entries.len(),
+            max_files
+        ));
+    }
+    let entry = crate::mcp::cached_model(model)?;
+    let resources = SharedCheckResources::load(&opts, entry)?;
+    let report = run_batch_check(
+        &entries,
+        &opts,
+        &resources,
+        Jobs::Fixed(jobs as usize),
+        notes,
+    );
+    Ok(batch_report_json(&report))
+}
+
 /// `.ls` 输入？（moves.json 输入走运动指令取点）
 fn is_ls(spec: &Path) -> bool {
     spec.extension()

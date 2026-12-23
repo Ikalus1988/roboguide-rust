@@ -111,7 +111,7 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 ```bash
 cargo run -p rgx-viz --bin rgx-studio-selftest   # Studio 无头冒烟（13 步；无需显示器与 Bevy）
 cargo run -p rgx-viz --features workbench --bin rgx-gui -- [--model <def>] [--program <ls|moves.json>] [--traj <jsonl>] [report.json|dir]...
-rgx mcp                             # MCP 工具服务（stdio；当前 13 个离线 MCP 工具（其中 12 个只读、emit_ls 可选落盘），表见 docs/mcp-guide.md）
+rgx mcp                             # MCP 工具服务（stdio；当前 14 个离线 MCP 工具（其中 13 个只读、emit_ls 可选落盘），表见 docs/mcp-guide.md）
 rgx emit ls <moves.json> --name RGXDEMO01 --joint-speed 100% --config "N U T, 0, 0, 0" --out <file.ls>   # 生成 .ls（写法见 docs/mcp-guide.md）
 rgx plan <program.ls> --obstacle <mesh.json>   # 程序 → 轨迹采样 → 刀尖碰撞（CLEAR/COLLIDING）
 rgx selfcheck <program.ls> --model <M> --robot-mesh <rig.json>   # 本体自碰撞（CONTINUOUS / 干涉对）
