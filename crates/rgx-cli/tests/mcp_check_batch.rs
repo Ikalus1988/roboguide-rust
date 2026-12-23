@@ -1,7 +1,7 @@
 //! `rgx mcp` 新只读工具 `check_batch` 的真 stdio JSON-RPC 集成测试。
 //!
 //! 判据：
-//! 1. `tools/list` 返回 14 个工具（含 `check_program` / `check_batch`），`check_batch` 的
+//! 1. `tools/list` 返回 15 个工具（含 `check_program` / `check_batch` / `scan`），`check_batch` 的
 //!    title/annotations/inputSchema 完整且为只读，`emit_ls` 仍是唯一非只读例外；
 //! 2. 同 fixture/参数下 MCP `tools/call check_batch` 的载荷与真实 CLI
 //!    `rgx check <dir|files...> --json` 的 stdout 解析结果**对象深度相等**（含 `compat:true`
@@ -227,7 +227,7 @@ fn tools_list_exposes_check_batch_with_schema_title_and_readonly_annotations() {
     );
     let list = response_by_id(&responses, 2);
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "tools/list must have 14 tools");
+    assert_eq!(tools.len(), 15, "tools/list must have 15 tools");
 
     let mut names = BTreeSet::new();
     for t in tools {
@@ -235,7 +235,7 @@ fn tools_list_exposes_check_batch_with_schema_title_and_readonly_annotations() {
         assert!(names.insert(name.to_string()), "duplicate tool name {name}");
         assert_eq!(t["inputSchema"]["type"], json!("object"), "{t}");
     }
-    for want in ["check_program", "check_batch", "emit_ls"] {
+    for want in ["check_program", "check_batch", "scan", "emit_ls"] {
         assert!(names.contains(want), "missing tool {want}: {names:?}");
     }
 

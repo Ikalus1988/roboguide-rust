@@ -190,7 +190,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 
 > 路径按你机器上 `CARGO_TARGET_DIR/release/rgx` 的真实位置改（本仓铁律把产物放仓外，不在 `./target`）。
 
-### 工具面（**当前 14 个**）
+### 工具面（**当前 15 个**）
 
 | 工具 | 干什么 | 关键输出 |
 |---|---|---|
@@ -202,6 +202,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `diff_golden` | 金标准差分（`rgx-golden/v0.1`） | `clean`、`violations` |
 | `check_program` | 程序一页体检（可达/本体/刀尖） | `verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`sections[]`、`context` |
 | `check_batch` | 程序批量体检（目录/多文件，与 `rgx check <dir|files...> --json` 同 schema） | `schema`（`rgx/check-batch/v0.1`）、`verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`summary`、`results[]`（逐文件 `PASS/FAIL/INCOMPLETE/ERROR`）、可选 `compat`、可选 `baseline_diff` |
+| `scan` | 备份保真扫描（文件或目录，等价 `rgx scan <file|dir> --json`） | `schema`（`rgx/scan/v0.1`）、`mode`（`file`/`dir`）、`verdict`（`PASS`/`FAIL`）、`exit_code`、`issues`（**全量不截断**）、`summary`（文件解析/字节验证摘要或目录计数 + `issues_count`） |
 | `emit_ls` | 从 moves.json 生成 `.ls`（可选 `out` / `pr_table_out` 落盘；不给则只返回文本） | 生成的文本 + notes |
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
@@ -223,7 +224,13 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_batch","arguments":{"paths":["/path/to/programs"],"model":"/path/to/model.def","baseline_json":{"schema":"rgx/check-batch/v0.1","results":[{"program":"/path/to/programs/a.ls","verdict":"PASS"}]}}}}
 ```
 
-14 个工具全部纯离线、不联网、不碰控制器；其中 13 个只读，`emit_ls` 在传入 `out` / `pr_table_out` 时会原子落盘（不传则只返回文本）。
+`scan` 是备份保真扫描的只读 MCP 入口：`path` 为单个 `.ls/.tp/.sv` 文件或目录，返回与 CLI `rgx scan <path> --json` **同 schema 逐字段一致**的 `rgx/scan/v0.1` 报告（全量 `issues` 不截断，`verdict`/`exit_code`/`ok` 同源；目录含坏项仍返回 `Ok` 载荷且 `verdict="FAIL"`，不是工具错误）；路径不存在、既非文件也非目录、不支持扩展名或文件读取失败一律 `isError=true` 且不产生半份报告。扫描复用 CLI 同一套解析/字节验证口径，只读、不写盘、不联网、不碰控制器。
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan","arguments":{"path":"/path/to/programs"}}}
+```
+
+15 个工具全部纯离线、不联网、不碰控制器；其中 14 个只读，`emit_ls` 在传入 `out` / `pr_table_out` 时会原子落盘（不传则只返回文本）。
 
 `studio_apply_ops` 是 #148 新增的工作台事务入口，并与 #150 新增的 CLI 子命令
 `rgx studio apply` **共用同一份执行核**（`crates/rgx-cli/src/studio_cmd.rs`）：全部操作在**单事务**内
