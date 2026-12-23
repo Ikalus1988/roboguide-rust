@@ -334,7 +334,7 @@ pub fn handle(line: &str) -> Option<String> {
 }
 
 fn tool_specs() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "list_models",
             "description": "列 ROBOGUIDE 机器人库（RGX_ROBOT_LIB）里的机型与关节数；filter 为大小写不敏感子串。",
@@ -410,7 +410,67 @@ fn tool_specs() -> Value {
         compat_ls_tool_spec(),
         diff_rg_tool_spec(),
         studio_apply_ops_tool_spec()
-    ])
+    ]);
+    annotate_tool_specs(&mut tools);
+    tools
+}
+
+/// 工具的人类可读短标题（按 `name` 映射；未知 name 用 name 自身兜底）。
+fn tool_title(name: &str) -> &str {
+    match name {
+        "list_models" => "列出机器人机型",
+        "fk" => "正运动学 FK",
+        "ik" => "逆运动学 IK",
+        "parse_ls" => "解析 .ls 程序",
+        "sample_program" => "采样程序轨迹",
+        "check_collision" => "刀尖碰撞检查",
+        "diff_golden" => "金标准差分",
+        "check_program" => "程序一页体检",
+        "emit_ls" => "生成 .ls 文本（可选落盘）",
+        "validate_chunk" => "动作块安全裁判",
+        "compat_ls" => "RG 装载兼容性检查",
+        "diff_rg" => "RG 报告逐字段对拍",
+        "studio_apply_ops" => "工作台事务补丁",
+        _ => name,
+    }
+}
+
+/// 为 `tools/list` 的每个工具补 MCP `title` 与 `annotations`。
+///
+/// 口径：除 `emit_ls` 外的 12 个工具均为离线只读纯计算（只读文件/内存，无写盘、无联网）；
+/// `emit_ls` 虽默认只回内存文本，但 `out`/`pr_table_out` 参数会经 `atomic_write_batch`
+/// 真实落盘（可覆写已存在目标），故标 `readOnlyHint=false` + `destructiveHint=true`。
+fn annotate_tool_specs(tools: &mut Value) {
+    let Some(items) = tools.as_array_mut() else {
+        return;
+    };
+    for tool in items {
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        obj.insert("title".into(), json!(tool_title(&name)));
+        let annotations = if name == "emit_ls" {
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
+            })
+        } else {
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            })
+        };
+        obj.insert("annotations".into(), annotations);
+    }
 }
 
 /// MCP 工具 `studio_apply_ops` 的 schema。
