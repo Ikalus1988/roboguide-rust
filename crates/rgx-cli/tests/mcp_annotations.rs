@@ -1,9 +1,9 @@
 //! `rgx mcp` 工具元数据（`title` + `annotations`）的子进程集成测试。
 //!
 //! 走真实 stdio 子进程与 JSON-RPC（不 mock 内部函数）：
-//! 1. `initialize` → `notifications/initialized` → `tools/list`：14 个工具、name 唯一、
+//! 1. `initialize` → `notifications/initialized` → `tools/list`：15 个工具、name 唯一、
 //!    `title` 非空、`annotations` 四字段齐全且为 bool；
-//! 2. 口径区分 13 个只读工具与 `emit_ls`：`emit_ls` 的 `out`/`pr_table_out` 会落盘，
+//! 2. 口径区分 14 个只读工具与 `emit_ls`：`emit_ls` 的 `out`/`pr_table_out` 会落盘，
 //!    必须标 `readOnlyHint=false` / `destructiveHint=true`，不得混进只读组；
 //! 3. 校验 helper 本身有牙：缺 annotations / 类型不是 bool / 只读标错 / 数量错 /
 //!    标题空 / name 重复都必须判失败；
@@ -18,11 +18,11 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
-/// 14 个工具的期望元数据：(name, title, readOnlyHint)。
+/// 15 个工具的期望元数据：(name, title, readOnlyHint)。
 ///
 /// `emit_ls` 单独为 `readOnlyHint=false`：它暴露 `out`/`pr_table_out`，会原子写盘
 /// （包括覆写已存在目标文件），不能当纯只读工具。
-const EXPECTED: [(&str, &str, bool); 14] = [
+const EXPECTED: [(&str, &str, bool); 15] = [
     ("list_models", "列出机器人机型", true),
     ("fk", "正运动学 FK", true),
     ("ik", "逆运动学 IK", true),
@@ -32,6 +32,7 @@ const EXPECTED: [(&str, &str, bool); 14] = [
     ("diff_golden", "金标准差分", true),
     ("check_program", "程序一页体检", true),
     ("check_batch", "程序批量体检", true),
+    ("scan", "备份保真扫描", true),
     ("emit_ls", "生成 .ls 文本（可选落盘）", false),
     ("validate_chunk", "动作块安全裁判", true),
     ("compat_ls", "RG 装载兼容性检查", true),
@@ -240,8 +241,8 @@ fn initialize_and_tools_list_include_titles_and_annotations() {
         .find(|r| r["id"] == json!(2))
         .expect("tools/list 响应");
     let tools = list["result"]["tools"].as_array().expect("tools 数组");
-    assert_eq!(tools.len(), 14, "工具数必须仍是 14");
-    // 工具名唯一且与 14 个已知名单完全一致。
+    assert_eq!(tools.len(), 15, "工具数必须仍是 15");
+    // 工具名唯一且与 15 个已知名单完全一致。
     let names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     let expected_names: BTreeSet<&str> = EXPECTED.iter().map(|(n, _, _)| *n).collect();
     assert_eq!(names, expected_names, "工具名单与期望不一致");
@@ -249,7 +250,7 @@ fn initialize_and_tools_list_include_titles_and_annotations() {
     // 完整元数据校验（title + annotations 全字段/类型/口径）。
     check_tools_result(&list["result"]).expect("真实 tools/list 必须通过元数据校验");
 
-    // 显式钉住 13 只读 + emit_ls 的唯一例外，防止被统一标成 true。
+    // 显式钉住 14 只读 + emit_ls 的唯一例外，防止被统一标成 true。
     let by_name = |name: &str| {
         tools
             .iter()
@@ -353,11 +354,11 @@ fn metadata_validator_rejects_missing_wrong_typed_and_misclassified() {
     let err = check_tools_result(&bad).expect_err("缺 title 必须判失败");
     assert!(err.contains("title"), "{err}");
 
-    // 8) 数量错（13 个）必须判失败。
+    // 8) 数量错（14 个）必须判失败。
     let mut bad = real.clone();
     bad["tools"].as_array_mut().expect("tools array").pop();
-    let err = check_tools_result(&bad).expect_err("只有 13 个工具必须判失败");
-    assert!(err.contains("14") && err.contains("13"), "{err}");
+    let err = check_tools_result(&bad).expect_err("只有 14 个工具必须判失败");
+    assert!(err.contains("15") && err.contains("14"), "{err}");
 
     // 9) name 重复必须判失败。
     let mut bad = real.clone();

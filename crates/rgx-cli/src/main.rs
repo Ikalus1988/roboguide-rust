@@ -187,7 +187,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
     (
         "meta",
         "服务/元信息",
-        r#"  rgx mcp        启动只读 MCP stdio 服务（14 个离线工具）
+        r#"  rgx mcp        启动只读 MCP stdio 服务（15 个离线工具）
   rgx gates      打印本地门禁/验收命令清单（只打印，不执行）
   rgx --version  打印版本
   rgx --help | rgx -h | rgx help [topic]  显示总帮助或分组帮助"#,
@@ -611,40 +611,37 @@ fn scan_file(f: &Path) -> ExitCode {
     }
 }
 
-/// 单文件 / 目录的 `--json` 入口：输入错误（路径不存在/不支持扩展名）走 rc2 且无 stdout。
-fn scan_json_entry(path: &Path) -> ExitCode {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("rgx scan: cannot read {}: {e}", path.display());
-            return ExitCode::from(2);
-        }
-    };
+/// 校验扫描路径：目录 / 普通文件；不支持的类型或读取失败直接返回可读错误。
+fn classify_scan_path(path: &Path) -> Result<bool, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if meta.is_dir() {
-        return scan_dir_json(path);
+        return Ok(true);
     }
     if !meta.is_file() {
-        eprintln!(
-            "rgx scan: {} is neither a file nor a directory",
+        return Err(format!(
+            "{} is neither a file nor a directory",
             path.display()
-        );
-        return ExitCode::from(2);
+        ));
     }
+    Ok(false)
+}
+
+/// 单文件 `rgx/scan/v0.1` JSON 构造函数（CLI --json 与 MCP scan 共用唯一来源）。
+fn scan_file_json_value(path: &Path) -> Result<(serde_json::Value, i32), String> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if !matches!(ext.as_str(), "ls" | "tp" | "sv") {
-        eprintln!(
-            "rgx scan: {} 不支持的文件类型：.{ext}（支持 .ls / .tp / .sv）",
+        return Err(format!(
+            "{} 不支持的文件类型：.{ext}（支持 .ls / .tp / .sv）",
             path.display()
-        );
-        return ExitCode::from(2);
+        ));
     }
     let report = scan_file_data(path);
     if let FileOutcome::ReadError(e) = &report.outcome {
-        eprintln!("rgx scan: cannot read {}: {e}", path.display());
-        return ExitCode::from(2);
+        return Err(format!("cannot read {}: {e}", path.display()));
     }
     let ok = report.issues.is_empty();
     let exit_code = if ok { 0 } else { 1 };
@@ -660,8 +657,64 @@ fn scan_json_entry(path: &Path) -> ExitCode {
         "issues": report.issues,
         "summary": report.summary,
     });
+    Ok((value, exit_code))
+}
+
+/// 单文件 / 目录的 `--json` 入口：输入错误（路径不存在/不支持扩展名）走 rc2 且无 stdout。
+fn scan_json_entry(path: &Path) -> ExitCode {
+    let is_dir = match classify_scan_path(path) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("rgx scan: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let (value, code) = if is_dir {
+        match scan_dir_json_value(path) {
+            Ok((v, c)) => (v, c),
+            Err(msg) => {
+                eprintln!("rgx scan: {msg}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        match scan_file_json_value(path) {
+            Ok((v, c)) => (v, c),
+            Err(msg) => {
+                eprintln!("rgx scan: {msg}");
+                return ExitCode::from(2);
+            }
+        }
+    };
     println!("{value}");
-    ExitCode::from(exit_code as u8)
+    ExitCode::from(code as u8)
+}
+
+/// MCP 工具 `scan` 的 schema（备份保真扫描，与 CLI `rgx scan --json` 同源同口径）。
+pub(crate) fn scan_tool_spec() -> serde_json::Value {
+    serde_json::json!({
+        "name": "scan",
+        "description": "备份保真扫描（等价 `rgx scan <file|dir> --json`，schema `rgx/scan/v0.1`）：扫描 `.ls/.tp/.sv` 解析保真与字节验证、同名对计数，返回全量 issues（不截断）与 PASS/FAIL verdict；输入错误（不存在/不支持扩展名/读取失败）返回 isError=true 且不产生半份报告。只读、不写盘、不联网、不碰控制器。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "文件（.ls/.tp/.sv）或目录路径"}
+        }, "required": ["path"]}
+    })
+}
+
+/// MCP 工具 `scan` 的调用入口：复用 CLI 同一套扫描与 JSON 构造，不产生半份报告。
+pub(crate) fn tool_scan(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing 'path' (string)".to_string())?;
+    let p = Path::new(path);
+    let is_dir = classify_scan_path(p).map_err(|e| format!("rgx scan: {e}"))?;
+    let (value, _code) = if is_dir {
+        scan_dir_json_value(p).map_err(|e| format!("rgx scan: {e}"))?
+    } else {
+        scan_file_json_value(p).map_err(|e| format!("rgx scan: {e}"))?
+    };
+    Ok(value)
 }
 
 fn verdict(issues: usize) -> ExitCode {
@@ -861,7 +914,8 @@ fn scan_dir(root: &Path) -> ExitCode {
     }
 }
 
-fn scan_dir_json(root: &Path) -> ExitCode {
+/// 目录 `rgx/scan/v0.1` JSON 构造函数（全量 issues 不截断，CLI --json 与 MCP scan 共用）。
+fn scan_dir_json_value(root: &Path) -> Result<(serde_json::Value, i32), String> {
     let report = scan_dir_data(root);
     let ok = report.issues.is_empty();
     let exit_code = if ok { 0 } else { 1 };
@@ -888,8 +942,7 @@ fn scan_dir_json(root: &Path) -> ExitCode {
             "issues_count": issues_count,
         },
     });
-    println!("{value}");
-    ExitCode::from(exit_code as u8)
+    Ok((value, exit_code))
 }
 
 fn load_report(path: &Path) -> Result<golden::GoldenReport, String> {

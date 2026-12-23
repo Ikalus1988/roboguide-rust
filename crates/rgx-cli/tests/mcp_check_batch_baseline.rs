@@ -223,7 +223,7 @@ fn tools_list_schema_exposes_optional_baseline_and_baseline_json() {
         .find(|r| r["id"] == json!(2))
         .expect("tools/list response");
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "tool surface must stay 14");
+    assert_eq!(tools.len(), 15, "tool surface must stay 15");
     let cb = tools
         .iter()
         .find(|t| t["name"] == json!("check_batch"))
