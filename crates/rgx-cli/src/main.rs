@@ -61,7 +61,7 @@ fn main() -> ExitCode {
             pause_if_interactive();
             code
         }
-        ["scan", p] => scan_entry(Path::new(p)),
+        ["scan", rest @ ..] => scan_cli(rest),
         ["gates"] => {
             print_gates();
             ExitCode::SUCCESS
@@ -130,7 +130,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
     (
         "core",
         "核心检查",
-        r#"  rgx scan <dir|file>  扫描 .ls/.tp/.sv 解析保真与字节验证
+        r#"  rgx scan <dir|file> [--json]  扫描 .ls/.tp/.sv 解析保真与字节验证
   rgx check <program.ls|moves.json|dir> --model <label|def> [--compat] [--json]
   rgx compat ls <program.ls> [--name <PROG>] [--json]
   rgx compat scan <dir|file> [--json]
@@ -309,6 +309,8 @@ fn interactive_scan() -> ExitCode {
     code
 }
 
+const SCAN_USAGE: &str = "usage: rgx scan <file|dir> [--json]";
+
 fn scan_entry(path: &Path) -> ExitCode {
     if path.is_dir() {
         scan_dir(path)
@@ -317,100 +319,349 @@ fn scan_entry(path: &Path) -> ExitCode {
     }
 }
 
-/// 单文件检查（拖放单个 .ls/.tp/.sv 时）。
-fn scan_file(f: &Path) -> ExitCode {
+/// `rgx scan <file|dir> [--json]`：本子命令一表一项（路径可放在 --json 前/后）。
+fn scan_cli(args: &[&str]) -> ExitCode {
+    let mut json_out = false;
+    let mut path: Option<&str> = None;
+    let mut err: Option<String> = None;
+    for a in args {
+        match *a {
+            "--json" => json_out = true,
+            other if other.starts_with('-') => {
+                err = Some(format!("unknown flag {other}"));
+                break;
+            }
+            other => {
+                if path.is_some() {
+                    err = Some("expected exactly one path".to_string());
+                    break;
+                }
+                path = Some(other);
+            }
+        }
+    }
+    if err.is_none() && path.is_none() {
+        err = Some("missing path".to_string());
+    }
+    if let Some(msg) = err {
+        eprintln!("rgx scan: {msg}");
+        eprintln!("{SCAN_USAGE}");
+        return ExitCode::from(2);
+    }
+    let path = Path::new(path.unwrap_or(""));
+    if json_out {
+        scan_json_entry(path)
+    } else {
+        scan_entry(path)
+    }
+}
+
+/// 单文件结构化扫描结果（文本与 --json 共用，解析口径只此一份）。
+enum FileOutcome {
+    ReadError(String),
+    Unsupported,
+    LsParseError(String),
+    Ls {
+        statements: usize,
+        motions: usize,
+        positions: usize,
+    },
+    TpBlank,
+    TpParseError(String),
+    Tp {
+        instructions: usize,
+        positions: usize,
+    },
+    SvParseError(String),
+    Sv {
+        types: usize,
+    },
+}
+
+struct FileReport {
+    kind: &'static str,
+    ext: String,
+    outcome: FileOutcome,
+    issues: Vec<String>,
+    summary: serde_json::Value,
+}
+
+fn scan_file_data(f: &Path) -> FileReport {
     let ext = f
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    let kind = match ext.as_str() {
+        "ls" => "ls",
+        "tp" => "tp",
+        "sv" => "sv",
+        _ => "",
+    };
     let raw = match std::fs::read(f) {
         Ok(b) => b,
         Err(e) => {
-            println!("✗ 读取失败 {}：{e}", f.display());
-            return ExitCode::FAILURE;
+            return FileReport {
+                kind,
+                ext,
+                outcome: FileOutcome::ReadError(e.to_string()),
+                issues: Vec::new(),
+                summary: serde_json::Value::Null,
+            };
         }
     };
-    println!("检查：{}", f.display());
     match ext.as_str() {
         "ls" => match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
-            Err(e) => {
-                println!("  ✗ 不是可解析的 .ls 程序：{e}");
-                ExitCode::FAILURE
-            }
+            Err(e) => FileReport {
+                kind,
+                ext,
+                outcome: FileOutcome::LsParseError(e.to_string()),
+                issues: vec![format!("不是可解析的 .ls 程序：{e}")],
+                summary: serde_json::json!({
+                    "statements": 0,
+                    "motions": 0,
+                    "positions": 0,
+                    "pos_blocks_seen": 0,
+                    "roundtrip_ok": false,
+                }),
+            },
             Ok(ls) => {
-                let mut issues = 0;
-                if ls.to_bytes() != &raw[..] {
-                    println!("  ✗ 字节往返不保真（读写有丢失）");
-                    issues += 1;
+                let roundtrip_ok = ls.to_bytes() == &raw[..];
+                let statements = ls.statements.len();
+                let motions = ls
+                    .statements
+                    .iter()
+                    .filter(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Motion(_)))
+                    .count();
+                let positions = ls.positions.len();
+                let mut issues = Vec::new();
+                if !roundtrip_ok {
+                    issues.push("字节往返不保真（读写有丢失）".to_string());
                 }
-                if ls.pos_blocks_seen != ls.positions.len() {
-                    println!(
-                        "  ✗ 位置块静默丢失：看到 {} 解析 {}",
-                        ls.pos_blocks_seen,
-                        ls.positions.len()
-                    );
-                    issues += 1;
+                if ls.pos_blocks_seen != positions {
+                    issues.push(format!(
+                        "位置块静默丢失：看到 {} 解析 {}",
+                        ls.pos_blocks_seen, positions
+                    ));
                 }
-                println!(
-                    "  ✓ 程序解析 OK：语句 {} / 运动 {} / 位置 {}",
-                    ls.statements.len(),
-                    ls.statements
-                        .iter()
-                        .filter(|s| matches!(s.kind, rgx_fmt::ls::StatementKind::Motion(_)))
-                        .count(),
-                    ls.positions.len()
-                );
-                verdict(issues)
+                FileReport {
+                    kind,
+                    ext,
+                    outcome: FileOutcome::Ls {
+                        statements,
+                        motions,
+                        positions,
+                    },
+                    issues,
+                    summary: serde_json::json!({
+                        "statements": statements,
+                        "motions": motions,
+                        "positions": positions,
+                        "pos_blocks_seen": ls.pos_blocks_seen,
+                        "roundtrip_ok": roundtrip_ok,
+                    }),
+                }
             }
         },
         "tp" => match rgx_fmt::tp::TpFile::parse(&raw) {
-            Err(e) if e.starts_with("blank") => {
-                println!("  – 空白 .tp（全 0xFF），无可检查内容");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                println!("  ✗ .tp 解析失败：{e}");
-                ExitCode::FAILURE
-            }
+            Err(e) if e.starts_with("blank") => FileReport {
+                kind,
+                ext,
+                outcome: FileOutcome::TpBlank,
+                issues: Vec::new(),
+                summary: serde_json::json!({
+                    "instructions": 0,
+                    "positions": 0,
+                    "blank": true,
+                    "byte_bad": 0,
+                }),
+            },
+            Err(e) => FileReport {
+                kind,
+                ext,
+                outcome: FileOutcome::TpParseError(e.to_string()),
+                issues: vec![format!(".tp 解析失败：{e}")],
+                summary: serde_json::json!({
+                    "instructions": 0,
+                    "positions": 0,
+                    "blank": false,
+                    "byte_bad": 0,
+                }),
+            },
             Ok(tp) => {
-                let mut issues = 0;
-                let mut positions = 0;
+                let mut issues = Vec::new();
+                let positions = tp.positions.len();
                 for p in &tp.positions {
-                    positions += 1;
                     let diffs = p.verify_bytes();
                     if !diffs.is_empty() {
-                        issues += 1;
-                        println!(
-                            "  ✗ P[{}] 字节验证 {} 处：{}",
+                        issues.push(format!(
+                            "P[{}] 字节验证 {} 处：{}",
                             p.index,
                             diffs.len(),
                             diffs[0]
-                        );
+                        ));
                     }
                 }
-                println!(
-                    "  ✓ .tp 解析 OK：指令 {} / 位置 {}（字节验证）",
-                    tp.instructions.len(),
-                    positions
-                );
-                verdict(issues)
+                let byte_bad = issues.len();
+                FileReport {
+                    kind,
+                    ext,
+                    outcome: FileOutcome::Tp {
+                        instructions: tp.instructions.len(),
+                        positions,
+                    },
+                    issues,
+                    summary: serde_json::json!({
+                        "instructions": tp.instructions.len(),
+                        "positions": positions,
+                        "blank": false,
+                        "byte_bad": byte_bad,
+                    }),
+                }
             }
         },
         "sv" => match rgx_fmt::sv::SvFile::parse(&raw) {
-            Err(e) => {
-                println!("  ✗ .sv 解析失败：{e}");
-                ExitCode::FAILURE
-            }
-            Ok(sv) => {
-                println!("  ✓ .sv 解析 OK：类型 {}", sv.types.len());
-                ExitCode::SUCCESS
-            }
+            Err(e) => FileReport {
+                kind,
+                ext,
+                outcome: FileOutcome::SvParseError(e.to_string()),
+                issues: vec![format!(".sv 解析失败：{e}")],
+                summary: serde_json::json!({"types": 0}),
+            },
+            Ok(sv) => FileReport {
+                kind,
+                ext,
+                outcome: FileOutcome::Sv {
+                    types: sv.types.len(),
+                },
+                issues: Vec::new(),
+                summary: serde_json::json!({"types": sv.types.len()}),
+            },
         },
-        _ => {
-            println!("  不支持的文件类型：.{ext}（支持 .ls / .tp / .sv）");
-            ExitCode::from(2)
-        }
+        _ => FileReport {
+            kind,
+            ext,
+            outcome: FileOutcome::Unsupported,
+            issues: Vec::new(),
+            summary: serde_json::Value::Null,
+        },
     }
+}
+
+/// 单文件检查（拖放单个 .ls/.tp/.sv 时）。
+fn scan_file(f: &Path) -> ExitCode {
+    let report = scan_file_data(f);
+    match &report.outcome {
+        FileOutcome::ReadError(e) => {
+            println!("✗ 读取失败 {}：{e}", f.display());
+            return ExitCode::FAILURE;
+        }
+        FileOutcome::Unsupported => {
+            println!(
+                "  不支持的文件类型：.{}（支持 .ls / .tp / .sv）",
+                report.ext
+            );
+            return ExitCode::from(2);
+        }
+        _ => {}
+    }
+    println!("检查：{}", f.display());
+    match &report.outcome {
+        FileOutcome::LsParseError(e) => {
+            println!("  ✗ 不是可解析的 .ls 程序：{e}");
+            ExitCode::FAILURE
+        }
+        FileOutcome::Ls {
+            statements,
+            motions,
+            positions,
+        } => {
+            for i in &report.issues {
+                println!("  ✗ {i}");
+            }
+            println!("  ✓ 程序解析 OK：语句 {statements} / 运动 {motions} / 位置 {positions}");
+            verdict(report.issues.len())
+        }
+        FileOutcome::TpParseError(e) => {
+            println!("  ✗ .tp 解析失败：{e}");
+            ExitCode::FAILURE
+        }
+        FileOutcome::TpBlank => {
+            println!("  – 空白 .tp（全 0xFF），无可检查内容");
+            ExitCode::SUCCESS
+        }
+        FileOutcome::Tp {
+            instructions,
+            positions,
+        } => {
+            for i in &report.issues {
+                println!("  ✗ {i}");
+            }
+            println!("  ✓ .tp 解析 OK：指令 {instructions} / 位置 {positions}（字节验证）");
+            verdict(report.issues.len())
+        }
+        FileOutcome::SvParseError(e) => {
+            println!("  ✗ .sv 解析失败：{e}");
+            ExitCode::FAILURE
+        }
+        FileOutcome::Sv { types } => {
+            println!("  ✓ .sv 解析 OK：类型 {types}");
+            ExitCode::SUCCESS
+        }
+        FileOutcome::ReadError(_) | FileOutcome::Unsupported => unreachable!(),
+    }
+}
+
+/// 单文件 / 目录的 `--json` 入口：输入错误（路径不存在/不支持扩展名）走 rc2 且无 stdout。
+fn scan_json_entry(path: &Path) -> ExitCode {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("rgx scan: cannot read {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    if meta.is_dir() {
+        return scan_dir_json(path);
+    }
+    if !meta.is_file() {
+        eprintln!(
+            "rgx scan: {} is neither a file nor a directory",
+            path.display()
+        );
+        return ExitCode::from(2);
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "ls" | "tp" | "sv") {
+        eprintln!(
+            "rgx scan: {} 不支持的文件类型：.{ext}（支持 .ls / .tp / .sv）",
+            path.display()
+        );
+        return ExitCode::from(2);
+    }
+    let report = scan_file_data(path);
+    if let FileOutcome::ReadError(e) = &report.outcome {
+        eprintln!("rgx scan: cannot read {}: {e}", path.display());
+        return ExitCode::from(2);
+    }
+    let ok = report.issues.is_empty();
+    let exit_code = if ok { 0 } else { 1 };
+    let value = serde_json::json!({
+        "schema": "rgx/scan/v0.1",
+        "path": path.display().to_string(),
+        "mode": "file",
+        "file": path.display().to_string(),
+        "kind": report.kind,
+        "verdict": if ok { "PASS" } else { "FAIL" },
+        "exit_code": exit_code,
+        "ok": ok,
+        "issues": report.issues,
+        "summary": report.summary,
+    });
+    println!("{value}");
+    ExitCode::from(exit_code as u8)
 }
 
 fn verdict(issues: usize) -> ExitCode {
@@ -423,8 +674,23 @@ fn verdict(issues: usize) -> ExitCode {
     }
 }
 
+/// 目录扫描的结构化结果（文本与 --json 共用）。
+struct DirReport {
+    issues: Vec<String>,
+    ls_files: usize,
+    ls_programs: usize,
+    ls_skipped_non_program: usize,
+    motions: usize,
+    positions: usize,
+    tp_files: usize,
+    tp_blank: usize,
+    tp_positions_bad: usize,
+    sv_files: usize,
+    ls_tp_pairs: usize,
+}
+
 /// 目录整扫：.ls 读写保真 / .tp 解析+位置字节验证 / .sv 解析，同名对计数。
-fn scan_dir(root: &Path) -> ExitCode {
+fn scan_dir_data(root: &Path) -> DirReport {
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -440,7 +706,6 @@ fn scan_dir(root: &Path) -> ExitCode {
         }
     }
     files.sort();
-    println!("扫描：{}", root.display());
     let mut issues: Vec<String> = Vec::new();
     let (mut ls_n, mut ls_prog, mut ls_skip, mut tp_n, mut tp_blank, mut sv_n) =
         (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -546,25 +811,85 @@ fn scan_dir(root: &Path) -> ExitCode {
             s.ends_with(".ls") && stems.contains(&(d.clone(), s.replace(".ls", ".tp")))
         })
         .count();
+    DirReport {
+        issues,
+        ls_files: ls_n,
+        ls_programs: ls_prog,
+        ls_skipped_non_program: ls_skip,
+        motions,
+        positions,
+        tp_files: tp_n,
+        tp_blank,
+        tp_positions_bad: byte_bad,
+        sv_files: sv_n,
+        ls_tp_pairs: pairs,
+    }
+}
+
+fn scan_dir(root: &Path) -> ExitCode {
+    let report = scan_dir_data(root);
+    println!("扫描：{}", root.display());
     println!(
-        "  .ls  文件 {ls_n}：程序 {ls_prog} / 非程序跳过 {ls_skip}，运动 {motions}，位置 {positions}"
+        "  .ls  文件 {}：程序 {} / 非程序跳过 {}，运动 {}，位置 {}",
+        report.ls_files,
+        report.ls_programs,
+        report.ls_skipped_non_program,
+        report.motions,
+        report.positions
     );
-    println!("  .tp  文件 {tp_n}：空白 {tp_blank}，位置字节验证坏 {byte_bad}");
-    println!("  .sv  文件 {sv_n}");
-    println!("  同名 .ls/.tp 对 {pairs}（字段级对拍需 oracle 环境，本模式只做解析保真）");
-    for i in issues.iter().take(20) {
+    println!(
+        "  .tp  文件 {}：空白 {}，位置字节验证坏 {}",
+        report.tp_files, report.tp_blank, report.tp_positions_bad
+    );
+    println!("  .sv  文件 {}", report.sv_files);
+    println!(
+        "  同名 .ls/.tp 对 {}（字段级对拍需 oracle 环境，本模式只做解析保真）",
+        report.ls_tp_pairs
+    );
+    for i in report.issues.iter().take(20) {
         println!("  ✗ {i}");
     }
-    if issues.len() > 20 {
-        println!("  ……（其余 {} 处省略）", issues.len() - 20);
+    if report.issues.len() > 20 {
+        println!("  ……（其余 {} 处省略）", report.issues.len() - 20);
     }
-    if issues.is_empty() {
+    if report.issues.is_empty() {
         println!("结果：✓ 全部通过");
         ExitCode::SUCCESS
     } else {
-        println!("结果：✗ 发现 {} 处问题", issues.len());
+        println!("结果：✗ 发现 {} 处问题", report.issues.len());
         ExitCode::FAILURE
     }
+}
+
+fn scan_dir_json(root: &Path) -> ExitCode {
+    let report = scan_dir_data(root);
+    let ok = report.issues.is_empty();
+    let exit_code = if ok { 0 } else { 1 };
+    let issues_count = report.issues.len();
+    let value = serde_json::json!({
+        "schema": "rgx/scan/v0.1",
+        "path": root.display().to_string(),
+        "mode": "dir",
+        "verdict": if ok { "PASS" } else { "FAIL" },
+        "exit_code": exit_code,
+        "ok": ok,
+        "issues": report.issues,
+        "summary": {
+            "ls_files": report.ls_files,
+            "ls_programs": report.ls_programs,
+            "ls_skipped_non_program": report.ls_skipped_non_program,
+            "motions": report.motions,
+            "positions": report.positions,
+            "tp_files": report.tp_files,
+            "tp_blank": report.tp_blank,
+            "tp_positions_bad": report.tp_positions_bad,
+            "sv_files": report.sv_files,
+            "ls_tp_pairs": report.ls_tp_pairs,
+            "issues_count": issues_count,
+        },
+    });
+    println!("{value}");
+    ExitCode::from(exit_code as u8)
 }
 
 fn load_report(path: &Path) -> Result<golden::GoldenReport, String> {
