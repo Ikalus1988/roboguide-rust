@@ -44,8 +44,12 @@ pub const DEFAULT_UF: u32 = 0;
 /// （`roboguide-mcp/docs/knowledge-map.md` CA，2026-12-03 探针矩阵；⚠ 该码是历史记录，
 /// **待实测验证**——2026-12-08 真机那轮没测这条）。
 pub const DEFAULT_UT: u32 = 1;
-/// FANUC 程序名上限。**不许下划线**：`ktrans` 报 `Id expected.`
-/// （本仓 `rgx-kin/src/posegen.rs` 的单测 `program_names_have_no_underscore_and_carry_an_index`）。
+/// rgx 写面程序名长度上限（团队约定，**FANUC 合法性依据待实测**）。
+///
+/// 未查到真机 ASBN 装载回执；采集机 2928 个真实 `/PROG` 名中 42.1% 超 12、最长 35
+/// （issue #276）。当前保留 `<= 12` 行为，不把它写成 FANUC 厂商规则；是否放宽待主人裁决/实测。
+/// 注意：**中间下划线合法**（ktrans V9.40 `PROGRAM my_prog` exit 0；ROBOGUIDE 接受 `FA_CTRL`），
+/// 只拒首字符非法（`_prog` ⇒ `Character found is unexpected. Character: _`）。
 pub const MAX_PROG_NAME_LEN: usize = 12;
 /// `/POS` 数值小数位（0.001 mm / 0.001 deg，与 `make_tp_ls.py::joint_point` 一致）。
 pub const POS_DECIMALS: usize = 3;
@@ -60,7 +64,8 @@ pub enum EmitError {
     /// `/ATTR` 的 COMMENT（或程序名）里出现非 ASCII 字节。
     /// 控制器按 latin-1 解释这些字节；写 UTF-8 会「编码炸裂」成乱码/拒收。
     NonAscii { field: &'static str, value: String },
-    /// 程序名不合 FANUC 规则（空 / 超 12 字符 / 含下划线 / 非字母数字 / 无序号）。
+    /// 程序名不合 rgx 写面规则（空 / 超 12 字符 / 首字符或字符非法 / 缺数字）；
+    /// 其中长度上限与必含数字是团队约定，不是 FANUC 合法性。
     BadProgramName { name: String, why: &'static str },
     /// `--out` 的文件名（去 `.ls`）与 `/PROG` 名不一致 ⇒ 控制器拒收
     /// （`docs/issues/issue-30.md`：`/PROG` 名须与文件名一致）。
@@ -131,7 +136,7 @@ impl std::fmt::Display for EmitError {
                 "{field} 含非 ASCII 字符（{value:?}）：控制器按 latin-1 解释，请改成 ASCII"
             ),
             EmitError::BadProgramName { name, why } => {
-                write!(f, "程序名 {name:?} 不合 FANUC 规则：{why}")
+                write!(f, "程序名 {name:?} 不合规：{why}")
             }
             EmitError::NameFileMismatch { name, file } => write!(
                 f,
@@ -322,11 +327,21 @@ pub struct EmitOutput {
 
 // ---------------------------------------------------------------- 名字与引用校验
 
-/// 校验 FANUC 程序名。
+/// 校验 rgx 写面程序名（`emit ls --name` / MCP `emit_ls` / GUI 导出共用口径）。
 ///
-/// 规则来自实测，不是发明：**字母数字**、`1..=12` 字符、**不许下划线**
-/// （`ktrans` 报 `Id expected.`）、**必带序号**（同名 `COPY OVERWRITE` 不可靠，
-/// 会跑到别的程序上）。不截断、不修补：违规就是 `Err`。
+/// 规则分两类，文案与文档不许混写：
+/// - **真机实测依据**：只收 ASCII；**中间下划线合法**（KTRANS V9.40 实测
+///   `PROGRAM my_prog` exit 0；ROBOGUIDE V9.40179 接受 `/PROG FA_CTRL`，见
+///   `docs/rg-accept-rules.md` §1.6 / issue #275/#276）；**只拒首字符非法**——
+///   `_prog` 报 `Character found is unexpected. Character: _`、`1prog` 报错。
+///   ⇒ 首字符必须是 ASCII 字母，其余字符可以是字母、数字或下划线。
+/// - **rgx 团队约定（不是 FANUC 合法性）**：
+///   1. 长度 `1..=12`：**上限依据待实测**（无真机 ASBN 回执，真实语料 42.1% 超 12），
+///      暂保持行为，是否放宽待主人裁决；
+///   2. **必须含数字**：防同名 `COPY OVERWRITE` 不可靠的事故（实测发「零位」却跑到
+///      `J2=51.32`，见 `docs/handoff-2026-12-01.md`）。
+///
+/// 不截断、不修补：违规就是 `Err`。
 pub fn check_program_name(name: &str) -> Result<(), EmitError> {
     if name.is_empty() {
         return Err(EmitError::BadProgramName {
@@ -343,25 +358,32 @@ pub fn check_program_name(name: &str) -> Result<(), EmitError> {
     if name.chars().count() > MAX_PROG_NAME_LEN {
         return Err(EmitError::BadProgramName {
             name: name.to_string(),
-            why: "超过 12 字符",
+            why: "超过 12 字符（团队约定，真机长度上限待实测）",
         });
     }
-    if name.contains('_') {
+    let first = name.chars().next().expect("non-empty checked above");
+    if first == '_' {
         return Err(EmitError::BadProgramName {
             name: name.to_string(),
-            why: "不许下划线（ktrans 报 Id expected.）",
+            why: "首字符不能是下划线（ktrans 报 Character found is unexpected. Character: _）",
         });
     }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if !first.is_ascii_alphabetic() {
         return Err(EmitError::BadProgramName {
             name: name.to_string(),
-            why: "只能用 ASCII 字母与数字",
+            why: "首字符必须是 ASCII 字母（ktrans 拒 1prog 等非法开头）",
+        });
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(EmitError::BadProgramName {
+            name: name.to_string(),
+            why: "只能用 ASCII 字母、数字与下划线",
         });
     }
     if !name.chars().any(|c| c.is_ascii_digit()) {
         return Err(EmitError::BadProgramName {
             name: name.to_string(),
-            why: "必须含序号（同名 COPY OVERWRITE 不可靠）",
+            why: "必须含数字（团队防御约定：同名 COPY OVERWRITE 不可靠，会跑到别的程序）",
         });
     }
     Ok(())
@@ -1850,15 +1872,42 @@ mod tests {
 
     #[test]
     fn program_name_rules() {
-        for bad in ["", "A_B01", "RGXDEMOABCDE1", "RGXDEMO", "RGX DEMO1"] {
+        for bad in [
+            "",
+            "_prog1",
+            "1prog",
+            "R01-SWH01",
+            "RGXDEMOABCDE1",
+            "RGXDEMO",
+            "RGX DEMO1",
+        ] {
             assert!(
                 check_program_name(bad).is_err(),
-                "{bad:?} 应当被拒（空/下划线/超长/无序号/空格）"
+                "{bad:?} 应当被拒（空/首字符非法/非法字符/超长/无数字）"
             );
         }
-        for good in ["RGXDEMO01", "A1", "XYZ123456789"] {
+        // 正控：中间下划线合法（KTRANS V9.40 / true controller `FA_CTRL`）。
+        for good in [
+            "RGXDEMO01",
+            "A1",
+            "XYZ123456789",
+            "R01_SWH_XX",
+            "my_prog1",
+            "A_B01",
+        ] {
             assert!(check_program_name(good).is_ok(), "{good:?} 应当通过");
         }
+        // 团队约定：长度上限与必含数字都不是「FANUC 规则」，文案要如实写。
+        let no_digit = check_program_name("RGXDEMO").unwrap_err().to_string();
+        assert!(no_digit.contains("团队防御约定"), "{no_digit}");
+        assert!(!no_digit.contains("Id expected"), "{no_digit}");
+        let too_long = check_program_name("RGXDEMOABCDE1").unwrap_err().to_string();
+        assert!(too_long.contains("待实测"), "{too_long}");
+        let lead_underscore = check_program_name("_prog1").unwrap_err().to_string();
+        assert!(
+            lead_underscore.contains("首字符不能是下划线"),
+            "{lead_underscore}"
+        );
     }
 
     #[test]

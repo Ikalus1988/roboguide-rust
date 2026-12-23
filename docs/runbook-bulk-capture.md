@@ -148,7 +148,7 @@ rgx kin selrate --samples D:/roboguide-rust-data/kin_calib/bulk_slot2.jsonl \
 | `rgx` 报 `INVALID ...config_convention.json` | 约定文件没按 §0.② 生成 ⇒ 重跑那条命令 |
 | 机器人**纹丝不动、无报警**、程序 `ABORTED @ Line 22`（MOVE 那行） | ①TP 客户端还连着（`MCTL-001 TP is enabled`）⇒ 关 IE 面板；②起点姿态走不通（伸展/折叠）⇒ 先回零位；③控制器是**通用镜像**（logfile 刷 `cannot find $SVOFF`）⇒ 恢复原镜像 |
 | `Program does not exist` | 用**注册名**（程序内部名）而不是 `.pc` 文件名去 Run（两者不同！） |
-| `ktrans` 报 `Id expected.` | FANUC TP **程序名不允许下划线** ⇒ 用纯字母数字（≤12 字符） |
+| `ktrans` 报 `Character found is unexpected. Character: _`（或 `Id expected.` 等） | KTRANS 拒**首字符非法**（如 `_prog`）；**中间下划线合法**（V9.40 `PROGRAM my_prog` exit 0，#276） | 首字符用 ASCII 字母，其余字母/数字/下划线；≤12 与带序号为团队约定 |
 | `COPY UD1:...` 报 `File not found` | UD1 缺件 ⇒ 先 `--stage-ud1` 把 `.pc` 拷进工位 `Robot_1/UD1` |
 | `File not found` / 跑的是别的程序 | 同名 `COPY OVERWRITE` 不一定替换 ⇒ **每站用唯一程序名**（生成器已发 `prog`/`kl` 字段） |
 | 旧程序没被替换 | KCL 删程序要用 **`DELETE FILE MD:<x>.pc`**（不是 `DELETE MD:<x>.pc`） |
@@ -212,7 +212,7 @@ bash scripts/selrate_local330l_def.sh <D>/bulk.jsonl
 |---|---|---|
 | 程序跑完一直 `PAUSED @ 23`（MOVE 那行） | **正常**：虚拟控制器上每个程序都停在 PAUSED、不 END | 按**注册名** `ABORT` 释放运动组；**不要**拿「没有活跃任务」当静止判据 |
 | `MCTL-001 TP is enabled` ⇒ 整批远程运动被拒 | 控制器进了 TP 使能态 | **关 IE 面板、杀 ROBOGUIDE GUI 都清不掉** ⇒ 只能 `python tools/restart_workcell.py <工位> --relaunch`（≈3 分钟）⇒ 脚本会**自动停批**（不空烧几小时）⇒ 重启后 `--skip-existing` 续跑 |
-| `Program does not exist`（机器人纹丝不动） | `.KL` 的 `PROGRAM` 行写了**文件名**（带下划线）⇒ 注册名对不上（**ktrans 仍 rc=0**） | `PROGRAM` 行用 `prog`（无下划线、≤12 字符） |
+| `Program does not exist`（机器人纹丝不动） | `.KL` 的 `PROGRAM` 行写了**文件名** ⇒ 注册名对不上（**ktrans 仍 rc=0**）；#276 订正：根因是注册名/调用名不一致，不是下划线非法 | `PROGRAM` 行用 `prog`（清单唯一注册名；≤12 与带序号为团队约定） |
 | `MOTN-017 Limit error (G:1, A:2,3)` | **J2/J3 关联限位**（不是两根轴各自的软限位）⇒ 「J3 单独能到多少」**依赖起点** | 探针必须每站先回零位并确认；生成时按实测限位采样 |
 | `INTP-313 Motion statement failed` + `MCTL-001` | 两个采集进程抢运动组 | 单实例锁（`kin_calib.lock`）已加；**别手工再开一个采集进程** |
 

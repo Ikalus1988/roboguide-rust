@@ -1058,11 +1058,12 @@ fn write_project_json_atomic_with(
     Ok(())
 }
 
-/// 从数据源路径推程序名，并归一成 FANUC 可写面合法的名字。
+/// 从数据源路径推程序名，并归一成 rgx 写面可接受的名字。
 ///
-/// 规则与 `rgx-fmt::emit` 同源：ASCII 字母+数字、≤12 字符、不含下划线、必须含序号
-/// （「RGXDEMO」这类纯字母名会被 `rgx emit ls` 拒绝，实测 2026-12-16）。
-/// `<内置演示：J 段>` 没有合法 stem ⇒ 回落成 `RGXDEMO01`。
+/// 与 `rgx-fmt::emit::check_program_name` 同源：首字符 ASCII 字母，其余字母/数字/下划线，
+/// ≤12 与必须含数字是团队约定（真机长度上限待实测；#276 已确认中间下划线合法）。
+/// 这里仍沿用历史净化策略（只留字母数字、去下划线、纯字母补 `01`）以保持既有归一结果。
+/// `<内置演示：J 段>` 没有 stem ⇒ 回落成 `RGXDEMO01`。
 fn derive_program_name(source: &str) -> String {
     if source.starts_with('<') {
         return "RGXDEMO01".to_string();
@@ -1139,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_program_name_is_fanuc_valid() {
+    fn derive_program_name_is_rgx_valid() {
         assert_eq!(derive_program_name("<内置演示：J 段>"), "RGXDEMO01");
         assert_eq!(derive_program_name("PROG.LS"), "PROG01");
         assert_eq!(derive_program_name("RGXDEMO04.ls"), "RGXDEMO04");
@@ -1257,6 +1258,14 @@ mod tests {
                 "{bad} must be blocked"
             );
             assert!(!out.exists());
+        }
+        // 正控：中间下划线合法（KTRANS V9.40 / ROBOGUIDE `FA_CTRL`）。
+        for good in ["RGXDEMO01", "R01_SWH_XX", "my_prog1"] {
+            s.points.as_mut().unwrap().program_name = good.to_string();
+            assert!(
+                s.program_name_check().is_some_and(|c| c.valid),
+                "{good} 应当合规"
+            );
         }
         s.points.as_mut().unwrap().program_name = "BAD_NAME".to_string();
         assert!(s.apply_program_name_suggestion());

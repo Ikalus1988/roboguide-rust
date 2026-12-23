@@ -4,7 +4,8 @@
 //!
 //! 1. **输出契约**：`index.jsonl` 的字段（`id/group/j_deg/prog/kl`）与 `.KL` 文件数
 //!    —— 采集链（`kin_calib_sample.py`）按这个契约读；
-//! 2. **程序名铁律**：无下划线 + 带序号 + 唯一（两条都是实测血债）；
+//! 2. **程序名约束**：合法开头/字符 + 带序号 + 唯一（#276：中间下划线不是拒收依据；
+//!    带序号防同名 COPY OVERWRITE 是团队防御约定）；
 //! 3. **可复现**：同种子同输出；
 //! 4. **不猜**：没给 `--model` 就**不做**可达过滤，且必须明说。
 //!
@@ -140,9 +141,9 @@ fn the_index_and_kl_files_follow_the_collection_contract() {
 }
 
 #[test]
-fn program_names_are_underscore_free_indexed_and_unique() {
-    // 两条实测血债：① TP 程序名不许下划线（ktrans 报 Id expected.）；
-    // ② 必须带序号且唯一（同名 COPY OVERWRITE 不一定替换 ⇒ 会跑到别的程序）
+fn program_names_are_legal_indexed_and_unique() {
+    // #276：中间下划线合法（KTRANS V9.40 接受 `PROGRAM my_prog`），不再断言「不许下划线」；
+    // 必须带序号且唯一是团队防御约定（同名 COPY OVERWRITE 不一定替换 ⇒ 会跑到别的程序）。
     let dir = tmp_parent("prognames");
     let (code, text) = rgx(&[
         "gen",
@@ -160,11 +161,19 @@ fn program_names_are_underscore_free_indexed_and_unique() {
     for line in index.lines().filter(|l| !l.trim().is_empty()) {
         let v: serde_json::Value = serde_json::from_str(line).expect("json");
         let prog = v["prog"].as_str().expect("prog");
-        assert!(!prog.contains('_'), "程序名不许下划线：{prog}");
-        assert!(prog.len() <= 12, "程序名 ≤12 字符：{prog}");
+        let first = prog.chars().next().expect("程序名非空");
+        assert!(
+            first.is_ascii_alphabetic(),
+            "首字符必须是 ASCII 字母：{prog}"
+        );
+        assert!(
+            prog.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "只能是 ASCII 字母/数字/下划线：{prog}"
+        );
+        assert!(prog.len() <= 12, "程序名 ≤12 字符（团队约定）：{prog}");
         assert!(
             prog.chars().any(|c| c.is_ascii_digit()),
-            "程序名必须带序号：{prog}"
+            "程序名必须带序号（团队防御约定）：{prog}"
         );
         assert!(seen.insert(prog.to_string()), "程序名必须唯一：{prog}");
     }

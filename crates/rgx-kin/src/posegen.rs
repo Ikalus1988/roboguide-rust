@@ -25,9 +25,11 @@
 //! 1. **可达性过滤必须在生成时做**：J2/J3 网格会造出「完全伸展」或「贴着奇异」的姿态
 //!    ⇒ 控制器**直接拒运动**（`INTP-313`，且**没有别的错误信息**）⇒ 机器人纹丝不动
 //!    ⇒ 看着像采集脚本坏了。实测：93 站只有 2 站到位、根因就是这些点。
-//! 2. **TP 程序名不许下划线**（`ktrans` 报 `Id expected.`），**且必须带序号**：
-//!    同名程序的 `COPY ... OVERWRITE` **不一定替换**控制器里的旧版本
-//!    ⇒ 实测发「零位」却跑到 `J2=51.32`（跑的是别的程序）。
+//! 2. **程序名带序号（团队防御约定）**：同名程序的 `COPY ... OVERWRITE` **不一定替换**
+//!    控制器里的旧版本 ⇒ 实测发「零位」却跑到 `J2=51.32`（跑的是别的程序）。
+//!    生成器仍沿用历史「去下划线 + 带序号」命名（**不是** FANUC 合法性要求：KTRANS V9.40
+//!    实测接受中间下划线 `PROGRAM my_prog`，只拒首字符 `_`；见 issue #276）；保留去下划线
+//!    只为向后兼容既有 `prog` 名单，不再把下划线写成拒收依据。
 //! 3. **判定组排在前面**：控制器时段是稀缺资源，时段不够时先跑到的是判决性的那些。
 //!
 //! 另有一条**机型数据**级的约束走 [`crate::limits::CouplingLimit`]：J2/J3 耦合包络
@@ -110,7 +112,7 @@ pub struct Pose {
     pub id: String,
     pub group: String,
     pub j_deg: [f64; 6],
-    /// 控制器里用的程序名（**去下划线 + 带序号**，见模块文档的约束 2）。
+    /// 控制器里用的程序名（历史约定去下划线 + 带序号，见模块文档的约束 2）。
     pub prog: String,
     /// `.KL` 文件名主干。
     pub kl: String,
@@ -487,7 +489,7 @@ pub fn generate(opts: &Options, fit_set: &[[f64; 6]]) -> GenResult {
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // **程序名生成**（去下划线 + 带序号，见模块文档的约束 2）
+    // **程序名生成**（沿用历史去下划线 + 带序号命名，见模块文档的约束 2）
     for (i, p) in poses.iter_mut().enumerate() {
         let stem: String = p.id.to_uppercase().chars().filter(|c| *c != '_').collect();
         // 程序名 ≤12 字符：前 8 字符 + 4 位序号
@@ -853,9 +855,10 @@ mod tests {
     }
 
     #[test]
-    fn program_names_have_no_underscore_and_carry_an_index() {
-        // 实测教训：TP 程序名不许下划线（ktrans 报 Id expected.）；
-        // 且必须带序号（同名 COPY OVERWRITE 不一定替换 ⇒ 会跑到别的程序）
+    fn program_names_are_legal_and_carry_an_index() {
+        // #276：中间下划线合法（ktrans 接受 `PROGRAM my_prog`），不再断言「不许下划线」；
+        // 生成器仍沿用历史去下划线命名。必须带序号是团队防御约定：
+        // 同名 COPY OVERWRITE 不一定替换 ⇒ 会跑到别的程序。
         let o = Options {
             count: 10,
             groups: vec!["bulk".into(), "semantic".into()],
@@ -864,11 +867,23 @@ mod tests {
         let r = generate(&o, &[]);
         let mut seen = HashSet::new();
         for p in &r.poses {
-            assert!(!p.prog.contains('_'), "程序名不许带下划线：{}", p.prog);
+            let first = p.prog.chars().next().expect("程序名非空");
+            assert!(
+                first.is_ascii_alphabetic(),
+                "首字符必须是 ASCII 字母：{}",
+                p.prog
+            );
+            assert!(
+                p.prog
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "只能是 ASCII 字母/数字/下划线：{}",
+                p.prog
+            );
             assert!(p.prog.chars().count() <= 12, "程序名 ≤12 字符：{}", p.prog);
             assert!(
                 p.prog.chars().any(|c| c.is_ascii_digit()),
-                "程序名必须带序号：{}",
+                "程序名必须带序号（团队防御约定）：{}",
                 p.prog
             );
             assert!(seen.insert(p.prog.clone()), "程序名必须唯一：{}", p.prog);

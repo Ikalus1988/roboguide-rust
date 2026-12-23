@@ -118,6 +118,53 @@ fn emit_from_moves_synth_is_parseable_and_roundtrips() {
 }
 
 #[test]
+fn middle_underscore_name_is_accepted_and_leading_underscore_is_rejected() {
+    let dir = tmp_dir("underscore_name");
+    let input = fixture("moves_synth.json");
+    let good = dir.join("R01_SWH_XX.ls");
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "R01_SWH_XX",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--out",
+        good.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let text = std::fs::read_to_string(&good).expect("read good .ls");
+    assert!(
+        text.starts_with("/PROG  R01_SWH_XX\r\n"),
+        "中间下划线名应写出：{text}"
+    );
+
+    // 首字符下划线仍拒（KTRANS V9.40 实测 `_prog` 报 Character found is unexpected）。
+    let bad = dir.join("_prog1.ls");
+    let (code, _stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "_prog1",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--out",
+        bad.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "stderr={stderr}");
+    assert!(stderr.contains("首字符不能是下划线"), "{stderr}");
+    assert!(!stderr.contains("Id expected"), "{stderr}");
+    assert!(!bad.exists(), "非法名不得落盘");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn out_basename_must_equal_name() {
     let dir = tmp_dir("name");
     let out = dir.join("other.ls");

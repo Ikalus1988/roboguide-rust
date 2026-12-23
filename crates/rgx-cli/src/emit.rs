@@ -201,7 +201,10 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
         return Err("缺 moves.json 路径".to_string());
     }
     if opts.name.is_none() {
-        return Err("缺 --name（FANUC 程序名：字母数字、≤12、不许下划线、必带序号）".to_string());
+        return Err(
+            "缺 --name（rgx 程序名：首字符 ASCII 字母，其余 ASCII 字母/数字/下划线；≤12 与必带数字为团队约定）"
+                .to_string(),
+        );
     }
     Ok(opts)
 }
@@ -877,7 +880,7 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("missing 'path' (moves.json)")?;
     let name = args.get("name").and_then(|v| v.as_str()).ok_or(
-        "missing 'name' (FANUC program name: alnum, <=12, no underscore, must carry a number)",
+        "missing 'name' (rgx program name: starts with ASCII letter; ASCII alnum/underscore; <=12 and must contain a digit are team conventions)",
     )?;
     let mut opts = Opts {
         input: Some(path.to_string()),
@@ -924,7 +927,7 @@ pub fn mcp_tool_spec() -> Value {
                         需要控制器执行/建工位时去用 roboguide-mcp。",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "description": "moves.json 路径"},
-            "name": {"type": "string", "description": "FANUC 程序名：字母数字、≤12、不许下划线、必带序号"},
+            "name": {"type": "string", "description": "rgx 程序名：首字符 ASCII 字母，其余 ASCII 字母/数字/下划线；≤12 与必带数字为团队约定"},
             "out": {"type": "string", "description": "可选：写入 .ls 的路径；文件名（去 .ls）必须等于 name"},
             "uf": {"type": "integer", "minimum": 0, "default": 0},
             "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022（历史记录，2026-12-08 未复测）"},
