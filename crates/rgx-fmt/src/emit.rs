@@ -949,7 +949,7 @@ pub struct RgCompat {
     /// `arc_c`（圆弧）/ `bare_lf`（裸 LF）/ `lone_cr`（孤立 CR）/ `double_cr`（双 CR
     /// `\r\r\n`）/ `joint_config`（关节块带 CONFIG）/
     /// `attr_incomplete`（`/ATTR` 缺字段或 `DEFAULT_GROUP` 写错）/ `prog_file_mismatch`
-    /// （`/PROG` 名 ≠ 文件名）/ `prog_name_underscore`（`/PROG` 名含下划线）/
+    /// （`/PROG` 名 ≠ 文件名）/
     /// `gp2_unsupported`（外部轴 `GP2`）/ `ut_zero`（`UT : 0`）/
     /// `joint_multi_per_line`（一行多个 J）/ `cartesian_no_config`（笛卡尔块缺 CONFIG）/
     /// `pos_section_comment`（`/POS` 里的 `!` 注释行）/ `pos_section_missing`
@@ -1073,11 +1073,11 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
     let lines: Vec<&str> = normalized.split('\n').collect();
 
     // ② `/PROG` 名 == 文件名去扩展名（规则 2）：同一份字节，改名即拒收。
-    let prog = lines
-        .iter()
-        .find_map(|l| l.trim().strip_prefix("/PROG"))
-        .map(|r| r.split_whitespace().next().unwrap_or(""));
     if let Some(stem) = file_stem {
+        let prog = lines
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("/PROG"))
+            .map(|r| r.split_whitespace().next().unwrap_or(""));
         match prog {
             Some(name) if name.eq_ignore_ascii_case(stem) => {}
             Some(name) if !name.is_empty() => fail!(
@@ -1095,16 +1095,6 @@ pub fn rg_compat_bytes_named(bytes: &[u8], file_stem: Option<&str>) -> RgCompat 
                 )
             ),
         }
-    }
-
-    // ②b `/PROG` 名含下划线（规则 2b，2026-12-22 对齐 roboguide-mcp `ls_lint` / ktrans）：
-    //   ktrans 报 `Id expected.`；下划线判定只看 `/PROG` 名，与文件名 stem 是否匹配**无关**
-    //   （名字含下划线即使与文件名一致也必须拒收）。顺序固定：先上面的文件名匹配，再本条。
-    if let Some(name) = prog.filter(|n| !n.is_empty() && n.contains('_')) {
-        fail!(
-            "prog_name_underscore",
-            format!("TP 程序名 `{name}` 含下划线（ktrans 报 `Id expected.`），程序名只许字母数字")
-        );
     }
 
     // ③ `/ATTR` 头字段必须齐（规则 3）：实测只写 3 个字段 ⇒ ASBN-009 + ASBN-092
