@@ -7,7 +7,7 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 不与 FANUC 争 cycle time 权威性：节拍输出一律标注估算口径与误差带。
 
 - 启动：2026-11-17（P0）
-- 版本状态：`v0.2.0` 为最近已发布包（`rgx-v0.2.0-win-x64.zip`）；当前 `main` 为 **v0.2.1 候选**（`Cargo.toml = 0.2.1`，尚未发 Release/tag），候选新增见「Windows 桌面版」。
+- 版本状态：`v0.2.1` 为最近已发布包（`rgx-v0.2.1-win-x64.zip`，`Cargo.toml = 0.2.1`）；相对 v0.2.0 的新增见「Windows 桌面版」与 `docs/release-notes/v0.2.1.md`。
 - 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
 - 需求真源与变更历史（要什么）：[docs/requirements.md](docs/requirements.md)
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
@@ -88,11 +88,11 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 
 > v0.2.0 已发包范围冻结：占位线框（不做真模型着色渲染）；C2 残留 6 点 / C1 / C3 / C6 /
 > Rerun 嵌入 / Mac 发版均后置。内网包随包带 `ktrans.exe`（许可提醒见包内 `BUNDLED.txt`）。
-> 发包流程与检查单：[docs/release-process.md](docs/release-process.md) · [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md)
+> 发包流程与检查单：[docs/release-process.md](docs/release-process.md) · [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md) · [docs/release-notes/v0.2.1.md](docs/release-notes/v0.2.1.md)
 
-### main / v0.2.1 候选新增（尚未发 Release/tag）
+### v0.2.1 新增（相对 v0.2.0）
 
-当前 `main`（`Cargo.toml = 0.2.1`）在 v0.2.0 之上新增以下能力：
+`v0.2.1`（`Cargo.toml = 0.2.1`）在 v0.2.0 之上新增以下能力：
 
 - **原生文件选择/保存对话框**（`rfd`，仅 `workbench` feature）：模型 `.def` / 程序 / `traj.jsonl` / 网格 / rig 载入与保存位置选择，保留手填框兜底；
 - **三套零依赖教学场景**：正常搬运（绿 · PASS）/ 碰障碍（红 · FAIL）/ 越界（黄 · WARN+FAIL，不算 PASS）；`INCOMPLETE` 黄灯同样绝不冒充 `PASS`；
@@ -101,7 +101,7 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 - **实时 TCP 拖动**：拖动 `X/Y/Z/W/P/R` 触发快 IK（`PreparedModel` + `solve_early` + 球壳预拒），毫秒级红/黄/绿可达与障碍碰撞反馈；以当前关节角为种子就近选支，近奇异/构型变化标黄；障碍模型走 `rgx-geom` BVH + TCP 标记球，缺障碍模型显示黄 `INCOMPLETE` 而非 PASS；
 - **无头冒烟**：`cargo run -p rgx-viz --bin rgx-studio-selftest` 扩为 13 步（不需要显示器和 Bevy）。
 
-> 候选边界：仍是**占位线框**（不做真模型着色渲染/厂商 CAD）；无头 selftest 与 Release 性能门为本地证据，真显示器窗口手感仍需实机复核。旧条目中 C2 残留 / C1 / C3 / C6 / Rerun 嵌入 / Mac 发版仍后置。
+> v0.2.1 边界：仍是**占位线框**（不做真模型着色渲染/厂商 CAD）；无头 selftest 与 Release 性能门为本地证据，真显示器窗口手感仍需实机复核。旧条目中 C2 残留 / C1 / C3 / C6 / Rerun 嵌入 / Mac 发版仍后置。
 
 ⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`
 ——**SKIP ≠ PASS**，落卷只能写「N 门绿 + M 门 SKIP」。

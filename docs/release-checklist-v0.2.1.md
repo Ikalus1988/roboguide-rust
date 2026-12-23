@@ -1,7 +1,7 @@
 # rgx v0.2.1 离线签收清单
 
-> 适用范围：**本地打包产物 / 离线内核**的 v0.2.1 签收。只覆盖离线命令行与无头仿真链，
-> 不涉及真机、ROBOGUIDE 控制器、发布 tag/Release 或厂商私有资产。版本单一真源是
+> 适用范围：**本地打包产物 / 离线内核**的 v0.2.1 签收。覆盖离线命令行与无头仿真链，
+> 不涉及真机、ROBOGUIDE 控制器或厂商私有资产；发布 tag/Release 记录见 `docs/release-notes/v0.2.1.md`。版本单一真源是
 > 根 `Cargo.toml` 的 `workspace.package.version`（当前 `0.2.1`）。
 
 ## 一、先分清三种「绿」——不许混写
@@ -98,7 +98,7 @@ python3 scripts/gate_core.py --require-corpus
   非产线数据/金标准），只作可视化与冒烟夹具，不是门禁真源。
 - 无头 `rgx-studio-selftest` 13/13 证明的是离线仿真业务链与软光栅无头路径，
   **不等于**真显示器 Bevy 窗口视觉验收，也**不等于**采集机语料 10/10。
-- 本轮不碰真实控制器/ROBOGUIDE、不发版、不改 `scripts/*.py`、不改
+- 本轮不碰真实控制器/ROBOGUIDE、不改 `scripts/*.py`、不改
   `crates/rgx-cli/src/ktrans.rs` 与 `examples/m900ib/**`。
 
 ## 五、回退路径
