@@ -1116,7 +1116,10 @@ pub fn batch_tool_spec() -> Value {
                         compat=true 时额外联跑 RG 装载器兼容判据并把兼容问题压成 FAIL；\
                         max_files 限制发现到的程序数（默认 200，上限 500）以防大目录拖垮常驻服务；\
                         jobs 为并发 worker 数（1..16，默认 1；输出与 jobs 固定/自动确定性一致）。\
-                        不提供 --baseline 文件对比（走 CLI）。",
+                        可选 baseline（上一次 rgx/check-batch/v0.1 JSON 文件路径）或 baseline_json（内联 JSON 对象/JSON 字符串）\
+                        做回归对比（二者二选一；同时给/类型错/坏 JSON/错 schema/缺字段/重复 program 一律报错且不运行当前体检）；\
+                        传基线时顶层追加与 CLI `rgx check --baseline ... --json` 同 schema 的 baseline_diff，\
+                        不传基线时输出与旧版完全一致（无 baseline_diff）。",
         "inputSchema": {"type": "object", "properties": {
             "paths": {
                 "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32,
@@ -1135,7 +1138,9 @@ pub fn batch_tool_spec() -> Value {
             "frames": {"type": "string", "description": "可选：$MNUFRAME/$MNUTOOL 帧表（.va 或 JSON）"},
             "compat": {"type": "boolean", "default": false, "description": "可选：联跑与 rgx compat ls 同源的 RG 装载器兼容判据；任一份不可装载压成 FAIL"},
             "jobs": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1, "description": "并发 worker 数（1..16）"},
-            "max_files": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "允许发现到的程序文件数上限（1..500）；超过直接报错不部分体检"}
+            "max_files": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "允许发现到的程序文件数上限（1..500）；超过直接报错不部分体检"},
+            "baseline": {"type": "string", "description": "可选：上一次 rgx/check-batch/v0.1 JSON 文件路径（与 baseline_json 二选一；只读）"},
+            "baseline_json": {"type": ["object", "string"], "description": "可选：内联完整基线报告（JSON 对象或含该报告的 JSON 字符串；与 baseline 二选一）"}
         }, "required": ["paths", "model"]}
     })
 }
@@ -1179,6 +1184,60 @@ fn strict_optional_string_arg(args: &Value, key: &str) -> Result<Option<String>,
         Some(Value::String(_)) => Err(format!("'{key}' must be a non-empty string")),
         Some(_) => Err(format!("'{key}' must be a string")),
     }
+}
+
+/// 内联 baseline JSON 上限（防止超大对象拖垮常驻服务；与普通报告体积相比足够宽松）。
+const MAX_BASELINE_JSON_BYTES: usize = 5 * 1024 * 1024;
+
+/// 严格解析 `baseline` / `baseline_json` 两个可选字段（只做参数形状校验，内容校验另行）。
+fn strict_baseline_args(args: &Value) -> Result<(Option<String>, Option<Value>), String> {
+    let baseline = match args.get("baseline") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::String(_)) => return Err("'baseline' must be a non-empty string".to_string()),
+        Some(_) => return Err("'baseline' must be a string path".to_string()),
+    };
+    let baseline_json = match args.get("baseline_json") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Object(_)) => {
+            let encoded =
+                serde_json::to_string(v).map_err(|e| format!("serialize 'baseline_json': {e}"))?;
+            if encoded.len() > MAX_BASELINE_JSON_BYTES {
+                return Err(format!(
+                    "'baseline_json' exceeds the {} byte limit",
+                    MAX_BASELINE_JSON_BYTES
+                ));
+            }
+            Some(v.clone())
+        }
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err("'baseline_json' must be a non-empty JSON string".to_string());
+            }
+            if s.len() > MAX_BASELINE_JSON_BYTES {
+                return Err(format!(
+                    "'baseline_json' exceeds the {} byte limit",
+                    MAX_BASELINE_JSON_BYTES
+                ));
+            }
+            let parsed: Value =
+                serde_json::from_str(s).map_err(|e| format!("invalid baseline_json: {e}"))?;
+            if !parsed.is_object() {
+                return Err(
+                    "'baseline_json' must be a JSON object (or a string containing one)"
+                        .to_string(),
+                );
+            }
+            Some(parsed)
+        }
+        Some(_) => {
+            return Err("'baseline_json' must be an object or a non-empty JSON string".to_string());
+        }
+    };
+    if baseline.is_some() && baseline_json.is_some() {
+        return Err("provide either 'baseline' or 'baseline_json', not both".to_string());
+    }
+    Ok((baseline, baseline_json))
 }
 
 /// MCP 工具 `check_batch` 的实现：复用 CLI 批量入口的发现/体检/序列化函数，不复制逻辑。
@@ -1227,6 +1286,16 @@ pub fn tool_check_batch(args: &Value) -> Result<Value, String> {
     let limits_file = strict_optional_string_arg(args, "limits_file")?;
     let pr_table = strict_optional_string_arg(args, "pr_table")?;
     let frames = strict_optional_string_arg(args, "frames")?;
+    let (baseline_path, baseline_json) = strict_baseline_args(args)?;
+    // 基线是只读前置输入：与 CLI 一致，先于发现/模型加载严格校验，坏基线直接 Err
+    // （MCP isError=true），不运行当前体检、不产生半份报告。
+    let baseline = if let Some(path) = baseline_path.as_deref() {
+        Some(load_baseline(path)?)
+    } else if let Some(value) = baseline_json {
+        Some(parse_baseline_value(&value).map_err(|e| format!("invalid baseline_json: {e}"))?)
+    } else {
+        None
+    };
 
     let opts = CheckOpts {
         model: Some(model.to_string()),
@@ -1266,7 +1335,12 @@ pub fn tool_check_batch(args: &Value) -> Result<Value, String> {
         Jobs::Fixed(jobs as usize),
         notes,
     );
-    Ok(batch_report_json(&report))
+    let mut value = batch_report_json(&report);
+    if let Some(base) = &baseline {
+        let current = current_verdict_map(&report)?;
+        value["baseline_diff"] = baseline_diff_json(base, &current);
+    }
+    Ok(value)
 }
 
 /// `.ls` 输入？（moves.json 输入走运动指令取点）
@@ -1717,6 +1791,13 @@ fn load_baseline(path: &str) -> Result<std::collections::BTreeMap<String, Verdic
 fn parse_baseline(text: &str) -> Result<std::collections::BTreeMap<String, VerdictEntry>, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("baseline is not valid JSON: {e}"))?;
+    parse_baseline_value(&value)
+}
+
+/// 校验已解析的 baseline JSON 值（CLI 文件路径与 MCP 内联对象共用同一口径）。
+fn parse_baseline_value(
+    value: &Value,
+) -> Result<std::collections::BTreeMap<String, VerdictEntry>, String> {
     let obj = value.as_object().ok_or("baseline must be a JSON object")?;
     match obj.get("schema").and_then(|v| v.as_str()) {
         Some("rgx/check-batch/v0.1") => {}
