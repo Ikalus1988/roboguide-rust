@@ -8,7 +8,7 @@
 Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
 都调这里，避免双份脚本逻辑漂移。
 
-## 门禁清单（10 门 = 固定 6 门 + 语料 4 门；与 release-gate.ps1 对齐）
+## 门禁清单（11 门 = 固定 6 门 + 语料 5 门；与 release-gate.ps1 对齐）
 
 固定 6 门（缺一即 FAIL，不 SKIP；调试参数 --skip-release 只适用于本地调试，发版/签收不得使用）：
   1. cargo fmt --check
@@ -18,17 +18,24 @@ Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
   5. artifact smoke: rgx --version（与 Cargo.toml 版本对齐）
   6. python budget —— scripts/*.py（非 test_*）行数 ≤ docs/python-debt-budget.json
 
-语料 4 门（真源在 `RGX_CORPUS_DIR`，不在本机时 SKIP，**SKIP ≠ PASS**）：
+语料 5 门（真源在 `RGX_CORPUS_DIR`，不在本机时 SKIP，**SKIP ≠ PASS**）：
   7. tpcheck  —— .tp vs tpLs oracle
   8. tpbytes  —— position byte round-trip
   9. crosscheck —— .ls/.tp pairs vs tpLs oracle
  10. golden selfcheck —— G1.5 zero-claim
+ 11. compat 真机语料假拒收回归 —— `rgx compat scan` vs 登记基线（新增拒收 > 0 即 FAIL；
+     语料/基线缺 ⇒ SKIP。见 docs/acceptance-gates.md「compat 假拒收回归门」）
 
 ## 用法
 
-    python3 scripts/gate_core.py                 # 6 固定 + 4 语料（无语料则 SKIP）
+    python3 scripts/gate_core.py                 # 6 固定 + 5 语料（无语料则 SKIP）
     python3 scripts/gate_core.py --require-corpus  # SKIP 判 FAIL（发版/签收机）
     python3 scripts/gate_core.py --skip-release  # 跳过 build --release（调试用）
+    python3 scripts/gate_core.py --write-compat-baseline <out.json>  # 生成 compat 假拒收回归基线
+
+compat 假拒收回归门的语料位置（默认在 RGX_CORPUS_DIR 下，可用环境变量覆盖）：
+    RGX_COMPAT_SCAN_DIR   真实 .ls 目录（默认 <corpus>/compat_scan）
+    RGX_COMPAT_BASELINE   登记基线 JSON（默认 <corpus>/compat_scan_baseline.json）
 
 退出码：0 = 全绿（或 SKIP 且未 --require-corpus）；1 = 有 FAIL。
 """
@@ -115,7 +122,7 @@ class Gate:
         if not skipped:
             print(f"RELEASE GATE PASSED - ok to ship ({total}/{total} gates)")
             return 0
-        # 有 SKIP 就不是 10/10：不许把它写进落卷判据当全绿。
+        # 有 SKIP 就不是全绿：不许把它写进落卷判据当全绿。
         print(
             f"RELEASE GATE PASSED (PARTIAL) - {len(passed)}/{total} gates ran, "
             f"{len(skipped)} SKIPPED"
@@ -192,7 +199,9 @@ def gate_python_budget() -> int:
     """scripts/*.py（非 test_*）行数 ≤ docs/python-debt-budget.json 的 budget.lines。
 
     判据口径与 preflight.sh ⑥ 一致（ADR-005：绝对行数预算，比例只记录）。
-    读不出预算表 ⇒ FAIL（不能说「在预算内」）。
+    **零余量口径（#265）**：budget.lines 应始终等于实测 py_prod（不留余量）。判据仍是
+    py_prod > budget ⇒ FAIL；py_prod < budget 只提示偏松、不 FAIL（沿用既有策略，
+    不改主人未裁定的预算哲学）。读不出预算表 ⇒ FAIL（不能说「在预算内」）。
     """
     budget_file = REPO / "docs" / "python-debt-budget.json"
     if not budget_file.is_file():
@@ -211,8 +220,16 @@ def gate_python_budget() -> int:
         py_prod += sum(1 for _ in p.open(encoding="utf-8", errors="replace"))
     print(f"    py_prod={py_prod} budget={budget}")
     if py_prod > budget:
-        print(f"    OVER BUDGET by {py_prod - budget} lines")
+        print(
+            f"    OVER BUDGET by {py_prod - budget} lines"
+            "（零余量口径：请同一提交改 budget.lines 并写理由）"
+        )
         return 1
+    if py_prod < budget:
+        print(
+            f"    note: py_prod < budget（少 {budget - py_prod} 行）"
+            "——零余量口径建议同步收紧 budget.lines"
+        )
     return 0
 
 
@@ -234,6 +251,189 @@ def gate_corpus(name: str, rel: str, argv: list[str], g: Gate, require_corpus: b
     g.run(name, block)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# compat 真机语料假拒收回归门（issue #275 P1 下半程）
+#
+# 为什么是门而不是文档纪律：v0.2.1 的 prog_name_underscore 把 796 份真实产线 .ls
+# 从 loadable 判成 not（#275），release-gate 10 门全绿却没拦住——因为 10 门里没有
+# 任何一门碰 rg_compat 的 loadable 面。这里补的就是这一门。
+#
+# 判据不重复实现：装载判定只由 rgx_fmt 的 rg_compat_bytes_named（唯一实现）给，
+# 本门只做「基线 vs 现状」的回归记账，和 fmt 语料门一样是编排、不是第二套判据。
+# 新增拒收（基线 loadable=true → 现状 false）> 0 即 FAIL；语料/基线缺 ⇒ SKIP（≠PASS）。
+# ─────────────────────────────────────────────────────────────────────────────
+
+COMPAT_BASELINE_SCHEMA = "rgx/compat-baseline/v0.1"
+
+
+def _compat_scan_dir() -> Path:
+    env = os.environ.get("RGX_COMPAT_SCAN_DIR")
+    return Path(env) if env else _corpus_dir() / "compat_scan"
+
+
+def _compat_baseline_file() -> Path:
+    env = os.environ.get("RGX_COMPAT_BASELINE")
+    return Path(env) if env else _corpus_dir() / "compat_scan_baseline.json"
+
+
+def _rgx_cmd() -> list[str] | None:
+    """compat scan 的调用前缀：RGX_BIN > RGX_RELEASE_BIN > 已构建 release 产物 > cargo run。
+
+    优先直接用二进制（快、无需工具链）；都没有才 cargo run 兜底。返回 None ⇒ 无法扫描。
+    """
+    for env in ("RGX_BIN", "RGX_RELEASE_BIN"):
+        v = os.environ.get(env)
+        if v:
+            return [v]
+    binp = _rgx_release_bin()
+    if binp.is_file():
+        return [str(binp)]
+    cargo = _which_cargo()
+    if cargo:
+        return [cargo, "run", "-q", "-p", "rgx-cli", "--"]
+    return None
+
+
+def run_compat_scan(scan_dir: Path) -> dict | None:
+    """`rgx compat scan <dir> --json` → 解析后的 dict；无法出结论返回 None（不假绿）。
+
+    rgx compat scan 退出码：0=全可装载 / 1=有不可装载（两者都带 JSON）/ 2=用法/读错/空扫描。
+    ⇒ 只有 2 视为「无结论」；0 和 1 都按 JSON 比对。
+    """
+    cmd = _rgx_cmd()
+    if cmd is None:
+        print("    missing rgx binary / cargo — cannot run compat scan")
+        return None
+    proc = subprocess.run(
+        [*cmd, "compat", "scan", str(scan_dir), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode == 2:
+        print(f"    compat scan exit=2（无结论）: {proc.stderr.strip()}")
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except Exception as e:  # noqa: BLE001
+        print(f"    cannot parse compat scan JSON: {e}")
+        return None
+
+
+def _scan_items_by_rel(current: dict, scan_dir: Path) -> dict[str, dict]:
+    """把 rgx compat scan 的 items 按「相对扫描根」的路径建索引（跨机可复跑）。"""
+    out: dict[str, dict] = {}
+    root = str(scan_dir)
+    for it in current.get("items") or []:
+        p = it.get("path") or ""
+        try:
+            rel = os.path.relpath(p, root)
+        except Exception:  # noqa: BLE001
+            rel = p
+        out[rel.replace("\\", "/")] = it
+    return out
+
+
+def compare_compat_baseline(
+    baseline: dict, current: dict, scan_dir: Path
+) -> tuple[int, list[str]]:
+    """逐份比对，返回 (新增拒收数, 明细行)。纯函数，便于离线正/负控测试。
+
+    新增拒收 = 基线 loadable=true、现状 loadable=false 的文件（#275 的回归面）。基线有、
+    现状扫不到的文件单独报「缺失」，不计入新增拒收（避免把语料漂移算成 bug）。
+    """
+    base_files = baseline.get("files") or {}
+    cur = _scan_items_by_rel(current, scan_dir)
+    new_rejects: list[str] = []
+    missing = 0
+    for rel, rec in base_files.items():
+        item = cur.get(rel)
+        if item is None:
+            missing += 1
+            continue
+        if bool(rec.get("loadable")) and not bool(item.get("loadable")):
+            codes = ",".join(item.get("codes") or [])
+            new_rejects.append(f"{rel}  (基线可装载 → 现状拒收; codes={codes})")
+    details: list[str] = []
+    if new_rejects:
+        details.append(f"新增拒收 {len(new_rejects)} 份：")
+        details.extend("      - " + x for x in new_rejects)
+    if missing:
+        details.append(f"（基线有 {missing} 份在现状扫描里找不到，未计入新增拒收）")
+    return len(new_rejects), details
+
+
+def write_compat_baseline(scan_dir: Path, out_file: Path) -> int:
+    """扫描 scan_dir 并写出登记基线（`--write-compat-baseline`）。返回退出码。"""
+    current = run_compat_scan(scan_dir)
+    if current is None:
+        print("    无法生成基线：compat scan 无结论")
+        return 1
+    files = {
+        rel: {"loadable": bool(it.get("loadable")), "codes": it.get("codes") or []}
+        for rel, it in sorted(_scan_items_by_rel(current, scan_dir).items())
+    }
+    loadable = sum(1 for v in files.values() if v["loadable"])
+    doc = {
+        "schema": COMPAT_BASELINE_SCHEMA,
+        "scan_root": str(scan_dir),
+        "generated_at": time.strftime("%Y-%m-%d"),
+        "loadable": loadable,
+        "not_loadable": len(files) - loadable,
+        "files": files,
+    }
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text(
+        json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(
+        f"    wrote compat baseline: {out_file} "
+        f"({doc['loadable']} loadable / {doc['not_loadable']} not, {len(files)} files)"
+    )
+    return 0
+
+
+def gate_compat_false_reject(g: Gate, require_corpus: bool) -> None:
+    """compat 真机语料假拒收回归门（语料/基线缺 ⇒ SKIP，≠PASS）。"""
+    scan_dir = _compat_scan_dir()
+    baseline_file = _compat_baseline_file()
+    if not scan_dir.is_dir():
+        g.skip(
+            "compat: 真机语料假拒收回归",
+            f"{scan_dir} not found",
+            require_corpus=require_corpus,
+        )
+        return
+    if not baseline_file.is_file():
+        g.skip(
+            "compat: 真机语料假拒收回归",
+            f"{baseline_file} not found",
+            require_corpus=require_corpus,
+        )
+        return
+
+    def block() -> int:
+        current = run_compat_scan(scan_dir)
+        if current is None:
+            return 1
+        try:
+            baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print(f"    cannot read baseline {baseline_file}: {e}")
+            return 1
+        n, details = compare_compat_baseline(baseline, current, scan_dir)
+        for line in details:
+            print(("    " + line) if not line.startswith("      ") else line)
+        print(f"    scanned={current.get('scanned')} new_rejects={n}")
+        if n:
+            print("    ⇒ 有新增拒收（基线可装载的文件现在装不进）FAIL（issue #275 回归面）")
+            return 1
+        return 0
+
+    g.run("compat: 真机语料假拒收回归", block)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="OS-agnostic rgx release gate")
     ap.add_argument(
@@ -246,7 +446,15 @@ def main() -> int:
         action="store_true",
         help="skip cargo build --release (debug only)",
     )
+    ap.add_argument(
+        "--write-compat-baseline",
+        metavar="PATH",
+        default=None,
+        help="仅生成 compat 假拒收回归基线 JSON 后退出（不跑门）",
+    )
     args = ap.parse_args()
+    if args.write_compat_baseline:
+        return write_compat_baseline(_compat_scan_dir(), Path(args.write_compat_baseline))
     require_corpus = args.require_corpus
 
     g = Gate()
@@ -297,6 +505,8 @@ def main() -> int:
                 "run", "-q", "-p", "rgx-cli", "--", "golden", "selfcheck", str(golden)
             ),
         )
+
+    gate_compat_false_reject(g, require_corpus)
 
     return g.report(require_corpus=require_corpus)
 
