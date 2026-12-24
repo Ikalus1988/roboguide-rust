@@ -86,9 +86,14 @@ def main() -> int:
     print("== 0 前提：gate_core 可导入且含 compat 门")
     ok = all(
         hasattr(gc, n)
-        for n in ("gate_compat_false_reject", "compare_compat_baseline", "write_compat_baseline")
+        for n in (
+            "gate_compat_false_reject",
+            "compare_compat_baseline",
+            "evaluate_compat_baseline",
+            "write_compat_baseline",
+        )
     )
-    check("gate_core 暴露 compat 门函数", ok)
+    check("gate_core 暴露 compat 门函数（含 evaluate_compat_baseline）", ok)
 
     tmp = Path(tempfile.mkdtemp(prefix="rgx_gate_compat_"))
     fake = tmp / "fake_rgx.py"
@@ -190,6 +195,101 @@ def main() -> int:
         gc.gate_compat_false_reject(g6, require_corpus=False)
         r6 = last(g6)
         check("scan 无结论 ⇒ kind=gate 且 FAIL", r6["kind"] == "gate" and r6["ok"] is False, str(r6))
+
+        # ── R1 假绿修复的独立负控：全缺失 / 部分缺失 / 基线不可信 ──
+        # 恢复 fake rgx（第 7 节换成了 bad），env 指向第 1 节生成的 A.LS/B.LS 基线。
+        gc._rgx_cmd = lambda: [sys.executable, str(fake)]
+        os.environ["RGX_COMPAT_SCAN_DIR"] = str(scan_dir)
+        os.environ["RGX_COMPAT_BASELINE"] = str(baseline)
+
+        def valid_baseline(loadable_flags: dict[str, bool], scan_root: str = "/some/root") -> dict:
+            files = {
+                rel: {"loadable": bool(l), "codes": [] if l else ["x"]}
+                for rel, l in loadable_flags.items()
+            }
+            n = sum(1 for v in loadable_flags.values() if v)
+            return {
+                "schema": gc.COMPAT_BASELINE_SCHEMA,
+                "scan_root": scan_root,
+                "loadable": n,
+                "not_loadable": len(files) - n,
+                "files": files,
+            }
+
+        print("\n== 8 全缺失（现状扫描一个都没命中）⇒ 必须 FAIL（旧逻辑会假绿成 PASS）")
+        # 纯函数：基线 A/B 全 loadable，现状扫到 0 份 ⇒ 全缺失
+        ok_all, n_all, det_all = gc.evaluate_compat_baseline(
+            valid_baseline({"A.LS": True, "B.LS": True}), make_scan(scan_dir, {}), scan_dir
+        )
+        check("纯函数：全缺失（0 命中）⇒ ok=False", ok_all is False, f"ok={ok_all}")
+        check("纯函数：全缺失明细点出「全缺失」", any("全缺失" in d for d in det_all), str(det_all))
+        # 纯函数：路径全不匹配（现状有文件但相对路径都对不上）⇒ 也是全缺失 ⇒ FAIL
+        cur_mismatch = {
+            "scanned": 1,
+            "items": [{"path": str(scan_dir / "Z.LS"), "loadable": True, "codes": []}],
+        }
+        ok_mm, _, _ = gc.evaluate_compat_baseline(
+            valid_baseline({"A.LS": True, "B.LS": True}), cur_mismatch, scan_dir
+        )
+        check("纯函数：路径全不匹配 ⇒ 也判全缺失 ok=False", ok_mm is False, f"ok={ok_mm}")
+        # 过门：现状扫空（scan exit 0，items=[]）⇒ 门必须 kind=gate 且 FAIL
+        scan_json.write_text(json.dumps(make_scan(scan_dir, {})), encoding="utf-8")
+        g7 = gc.Gate()
+        gc.gate_compat_false_reject(g7, require_corpus=False)
+        r7 = last(g7)
+        check(
+            "过门：全缺失 ⇒ kind=gate 且 FAIL（不再是假绿 PASS）",
+            r7["kind"] == "gate" and r7["ok"] is False,
+            str(r7),
+        )
+
+        print("\n== 9 部分缺失（有几份基线文件现状里找不到）⇒ 仍可 PASS（保留可容忍语义）")
+        # 纯函数：基线 A/B/C 全 loadable，现状只有 A/B ⇒ C 缺失（部分），无新增拒收 ⇒ PASS
+        ok_part, n_part, _ = gc.evaluate_compat_baseline(
+            valid_baseline({"A.LS": True, "B.LS": True, "C.LS": True}),
+            make_scan(scan_dir, {"A.LS": True, "B.LS": True}),
+            scan_dir,
+        )
+        check("纯函数：部分缺失 ⇒ ok=True（不误判为 FAIL）", ok_part is True, f"ok={ok_part}")
+        check("纯函数：部分缺失无新增拒收 ⇒ n=0", n_part == 0, f"n={n_part}")
+        # 过门：把基线重写成 A/B/C（全 loadable），现状只扫到 A/B ⇒ 门 PASS
+        scan_json.write_text(
+            json.dumps(make_scan(scan_dir, {"A.LS": True, "B.LS": True, "C.LS": True})),
+            encoding="utf-8",
+        )
+        rc3 = gc.write_compat_baseline(scan_dir, baseline)
+        check("重写 A/B/C 基线返回 0", rc3 == 0, f"rc={rc3}")
+        scan_json.write_text(
+            json.dumps(make_scan(scan_dir, {"A.LS": True, "B.LS": True})), encoding="utf-8"
+        )
+        g8 = gc.Gate()
+        gc.gate_compat_false_reject(g8, require_corpus=False)
+        r8 = last(g8)
+        check(
+            "过门：部分缺失（C 找不到）⇒ kind=gate 且 PASS",
+            r8["kind"] == "gate" and r8["ok"] is True,
+            str(r8),
+        )
+
+        print("\n== 10 基线不可信（schema / scan_root / 计数不一致）⇒ FAIL，不静默放过")
+        bad_schema = valid_baseline({"A.LS": True})
+        bad_schema["schema"] = "rgx/compat-baseline/v9.9"
+        ok_bs, _, det_bs = gc.evaluate_compat_baseline(
+            bad_schema, make_scan(scan_dir, {"A.LS": True}), scan_dir
+        )
+        check("纯函数：schema 不符 ⇒ ok=False", ok_bs is False, f"ok={ok_bs}")
+        bad_root = valid_baseline({"A.LS": True})
+        bad_root["scan_root"] = ""
+        ok_br, _, _ = gc.evaluate_compat_baseline(
+            bad_root, make_scan(scan_dir, {"A.LS": True}), scan_dir
+        )
+        check("纯函数：scan_root 空 ⇒ ok=False", ok_br is False, f"ok={ok_br}")
+        bad_count = valid_baseline({"A.LS": True, "B.LS": True})
+        bad_count["loadable"] = 99  # 与 files 数不符
+        ok_bc, _, _ = gc.evaluate_compat_baseline(
+            bad_count, make_scan(scan_dir, {"A.LS": True, "B.LS": True}), scan_dir
+        )
+        check("纯函数：loadable+not_loadable 与 files 数不符 ⇒ ok=False", ok_bc is False, f"ok={ok_bc}")
 
     finally:
         gc._rgx_cmd = saved_cmd

@@ -335,13 +335,14 @@ def _scan_items_by_rel(current: dict, scan_dir: Path) -> dict[str, dict]:
     return out
 
 
-def compare_compat_baseline(
+def _compare_compat_detail(
     baseline: dict, current: dict, scan_dir: Path
-) -> tuple[int, list[str]]:
-    """逐份比对，返回 (新增拒收数, 明细行)。纯函数，便于离线正/负控测试。
+) -> tuple[int, int, list[str]]:
+    """逐份比对，返回 (新增拒收数, 缺失数, 明细行)。纯函数，便于离线正/负控测试。
 
     新增拒收 = 基线 loadable=true、现状 loadable=false 的文件（#275 的回归面）。基线有、
-    现状扫不到的文件单独报「缺失」，不计入新增拒收（避免把语料漂移算成 bug）。
+    现状扫不到的文件计入「缺失」，不计入新增拒收（避免把语料漂移算成 bug —— 但「全缺失」
+    由 `evaluate_compat_baseline` 单独判 FAIL，见那里的说明）。
     """
     base_files = baseline.get("files") or {}
     cur = _scan_items_by_rel(current, scan_dir)
@@ -361,7 +362,89 @@ def compare_compat_baseline(
         details.extend("      - " + x for x in new_rejects)
     if missing:
         details.append(f"（基线有 {missing} 份在现状扫描里找不到，未计入新增拒收）")
-    return len(new_rejects), details
+    return len(new_rejects), missing, details
+
+
+def compare_compat_baseline(
+    baseline: dict, current: dict, scan_dir: Path
+) -> tuple[int, list[str]]:
+    """逐份比对，返回 (新增拒收数, 明细行)。纯函数，便于离线正/负控测试。
+
+    新增拒收 = 基线 loadable=true、现状 loadable=false 的文件（#275 的回归面）。基线有、
+    现状扫不到的文件单独报「缺失」，不计入新增拒收（避免把语料漂移算成 bug）。
+
+    注意：本函数只数「新增拒收」，**不含**全缺失 / 基线可信度判据；门的完整判定走
+    `evaluate_compat_baseline`（它会在此基础上补全缺失与 schema/scan_root 校验）。
+    """
+    n, _missing, details = _compare_compat_detail(baseline, current, scan_dir)
+    return n, details
+
+
+def _validate_compat_baseline(baseline: dict) -> list[str]:
+    """校验基线结构是否可被信任；返回问题列表（空 = 可信任）。
+
+    为什么校验：compat 门的判据完全建立在 basline 的 schema / files / scan_root 上。
+    若 schema 漂移（例如格式改成 v0.2 却仍按 v0.1 解析）、files 为空、或 scan_root 缺失，
+    比对会退化成「什么都没比」却仍 PASS —— 又是一种假绿。这里把这些「判据自己失灵」
+    的情形显式判成 FAIL，而不是静默放过。
+    """
+    problems: list[str] = []
+    schema = baseline.get("schema")
+    if schema != COMPAT_BASELINE_SCHEMA:
+        problems.append(
+            f"baseline schema 不符：期望 {COMPAT_BASELINE_SCHEMA}，实得 {schema!r}"
+        )
+    files = baseline.get("files")
+    if not isinstance(files, dict) or not files:
+        problems.append("baseline.files 缺失或为空，无从比对")
+        return problems
+    scan_root = baseline.get("scan_root")
+    if not isinstance(scan_root, str) or not scan_root.strip():
+        problems.append("baseline.scan_root 缺失或为空（无法确认基线来源）")
+    # write_compat_baseline 保证 loadable + not_loadable == files 总数；不等说明被手改/损坏。
+    try:
+        declared = int(baseline.get("loadable")) + int(baseline.get("not_loadable"))
+        if declared != len(files):
+            problems.append(
+                f"baseline loadable+not_loadable={declared} 与 files 数 {len(files)} 不符"
+            )
+    except (TypeError, ValueError):
+        problems.append("baseline loadable/not_loadable 非整数或缺失")
+    return problems
+
+
+def evaluate_compat_baseline(
+    baseline: dict, current: dict, scan_dir: Path
+) -> tuple[bool, int, list[str]]:
+    """compat 门的完整判定，返回 (ok, 新增拒收数, 明细行)。ok=False ⇒ 门应 FAIL。
+
+    FAIL 条件（任一）：
+      1. 基线不可信（`_validate_compat_baseline` 报问题）——无法确认判据在判什么；
+      2. 有新增拒收（基线可装载 → 现状拒收，#275 回归面）；
+      3. **全缺失**：基线里的文件一个都没在现状扫描命中（`missing == files 总数`）。
+         这不是「语料漂移」而是判据自己失灵 —— 相对路径全不匹配通常意味着 schema/scan_root
+         漂移或 `rgx compat scan` 返回空，此时 new_rejects 必为 0，旧逻辑会静默 PASS，
+         正是 #275 假绿的同型盲点。
+
+    保留的语义：**部分缺失可容忍**（有命中、只是有几份基线文件在现状里找不到），那是真实
+    语料漂移，不判 FAIL；只有「一个都匹配不上」才是崩坏。
+    """
+    problems = _validate_compat_baseline(baseline)
+    if problems:
+        details = ["基线不可信（无法确认判据在判什么），FAIL："]
+        details.extend("      - " + p for p in problems)
+        return False, 0, details
+    n, missing, details = _compare_compat_detail(baseline, current, scan_dir)
+    total = len(baseline.get("files") or {})
+    if total and missing == total:
+        details.append(
+            f"全缺失：基线 {total} 份在现状扫描里一个都没命中（相对路径全不匹配 ⇒ "
+            "schema/scan_root 漂移或 scan 空转），判据自己失灵，FAIL"
+        )
+        return False, n, details
+    if n:
+        return False, n, details
+    return True, n, details
 
 
 def write_compat_baseline(scan_dir: Path, out_file: Path) -> int:
@@ -422,12 +505,12 @@ def gate_compat_false_reject(g: Gate, require_corpus: bool) -> None:
         except Exception as e:  # noqa: BLE001
             print(f"    cannot read baseline {baseline_file}: {e}")
             return 1
-        n, details = compare_compat_baseline(baseline, current, scan_dir)
+        ok, n, details = evaluate_compat_baseline(baseline, current, scan_dir)
         for line in details:
             print(("    " + line) if not line.startswith("      ") else line)
         print(f"    scanned={current.get('scanned')} new_rejects={n}")
-        if n:
-            print("    ⇒ 有新增拒收（基线可装载的文件现在装不进）FAIL（issue #275 回归面）")
+        if not ok:
+            print("    ⇒ compat 假拒收回归门 FAIL（issue #275 回归面 / 全缺失 / 基线不可信）")
             return 1
         return 0
 
