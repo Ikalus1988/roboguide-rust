@@ -161,19 +161,27 @@ fn program_names_are_legal_indexed_and_unique() {
     for line in index.lines().filter(|l| !l.trim().is_empty()) {
         let v: serde_json::Value = serde_json::from_str(line).expect("json");
         let prog = v["prog"].as_str().expect("prog");
+        // 与 rgx-fmt 分层同源：生成名硬合法性（hard_errors）与团队约定（team_warnings）
+        // 都应为空（生成器历史命名恰好同时满足两层）。
+        let c = rgx_fmt::emit::classify_program_name(prog);
+        assert!(c.hard_errors.is_empty(), "{prog}: 硬合法性：{c:?}");
+        assert!(c.team_warnings.is_empty(), "{prog}: 团队约定：{c:?}");
         let first = prog.chars().next().expect("程序名非空");
         assert!(
             first.is_ascii_alphabetic(),
-            "首字符必须是 ASCII 字母：{prog}"
+            "硬合法性：首字符必须是 ASCII 字母：{prog}"
         );
         assert!(
             prog.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-            "只能是 ASCII 字母/数字/下划线：{prog}"
+            "硬合法性：只能是 ASCII 字母/数字/下划线：{prog}"
         );
-        assert!(prog.len() <= 12, "程序名 ≤12 字符（团队约定）：{prog}");
+        assert!(
+            prog.len() <= 12,
+            "团队约定：程序名 ≤12 字符（默认策略保留）：{prog}"
+        );
         assert!(
             prog.chars().any(|c| c.is_ascii_digit()),
-            "程序名必须带序号（团队防御约定）：{prog}"
+            "团队约定：程序名必须带序号（默认策略保留）：{prog}"
         );
         assert!(seen.insert(prog.to_string()), "程序名必须唯一：{prog}");
     }

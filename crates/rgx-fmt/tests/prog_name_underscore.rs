@@ -9,7 +9,11 @@
 //! #276 生成期 `check_program_name` 同步改正：中间下划线接受、首字符 `_`/数字拒绝；
 //! 长度 ≤12 标待实测/团队约定，必含数字标团队防御约定（保行为、改文案）。
 
-use rgx_fmt::emit::{RgCompat, check_program_name, rg_compat_bytes, rg_compat_bytes_named};
+use rgx_fmt::emit::{
+    ProgramNameIssue, ProgramNamePolicy, RgCompat, check_program_name,
+    check_program_name_with_policy, classify_program_name, classify_program_name_with_policy,
+    rg_compat_bytes, rg_compat_bytes_named,
+};
 use rgx_fmt::ls::LsFile;
 
 /// 一份只含合法形态的 CRLF `.ls` 基线（完整 `/ATTR`、`/MN` 行号、`/POS` 齐、无弧）。
@@ -303,4 +307,91 @@ fn check_program_name_接受中间下划线并拒首字符非法与无数字() {
     let too_long = check_program_name("RGXDEMOABCDE1").unwrap_err().to_string();
     assert!(too_long.contains("待实测"), "{too_long}");
     assert!(!too_long.contains("FANUC 规则"), "{too_long}");
+}
+
+#[test]
+fn 分类记录_硬合法性负控仍拒且旧正控在硬合法性层仍收() {
+    // 旧负控：真机证实的合法性仍硬拒（hard_errors 非空）。
+    for bad in ["_prog1", "1prog", "my-prog", "my prog", "RGX程序1", ""] {
+        let c = classify_program_name(bad);
+        assert!(!c.is_legal(), "{bad:?} 必须不是硬合法：{c:?}");
+        assert!(!c.hard_errors.is_empty(), "{bad:?} 必须有硬错：{c:?}");
+        assert!(c.hard_errors.iter().all(ProgramNameIssue::is_hard));
+        assert!(check_program_name(bad).is_err(), "{bad:?} 默认入口必须拒");
+        assert!(
+            check_program_name_with_policy(bad, &ProgramNamePolicy::hard_legality_only()).is_err(),
+            "{bad:?} 硬错在任何策略下都不可放行"
+        );
+    }
+
+    // 旧正控：硬合法性层仍收（ASCII、首字符字母、其余字母/数字/下划线）。
+    // 注意默认策略保持现状：my_prog / FA_CTRL 缺数字，默认入口仍按团队约定拒；
+    // RGXDEMO01 两层都过。硬合法性分类与可配置策略都能收这三者。
+    for good in ["RGXDEMO01", "my_prog", "FA_CTRL"] {
+        let c = classify_program_name(good);
+        assert!(c.hard_errors.is_empty(), "{good:?} 硬合法性应通过：{c:?}");
+        assert!(c.is_legal(), "{good:?}");
+        let legal_only =
+            classify_program_name_with_policy(good, &ProgramNamePolicy::hard_legality_only());
+        assert!(legal_only.is_valid(), "{good:?} 硬合法性策略应通过");
+        assert!(
+            check_program_name_with_policy(good, &ProgramNamePolicy::hard_legality_only()).is_ok(),
+            "{good:?} 硬合法性策略应通过"
+        );
+    }
+    assert!(check_program_name("RGXDEMO01").is_ok());
+    // 默认不放宽：缺数字仍拒（与 #276 后的现状一致）。
+    for no_digit in ["my_prog", "FA_CTRL"] {
+        let c = classify_program_name(no_digit);
+        assert!(
+            c.team_warnings.iter().any(|i| i.code() == "missing_digit"),
+            "{no_digit:?} 应命中团队约定缺数字：{c:?}"
+        );
+        assert!(
+            check_program_name(no_digit).is_err(),
+            "{no_digit:?} 默认仍拒"
+        );
+    }
+}
+
+#[test]
+fn 真实产线名样本分类_拒收只来自团队约定而非硬合法性() {
+    // 真实产线样本（docs/rg-accept-rules.md §1.8）：名字含下划线（真机已证实合法）
+    // 且不含数字。分类记录：hard_errors=[]，team_warnings 只有 missing_digit。
+    // 这解释了 89.5% 的旧版拒收：旧版把中间下划线当硬拒、又叠加团队约定；
+    // 按新分层，这类拒收只由「必须含数字」等团队约定造成，不是控制器合法性。
+    let samples = [
+        ("CAP_PRESSURE", 12usize),
+        ("TIMER_START", 11),
+        ("MOVE_HOME", 9),
+    ];
+    for (name, len) in samples {
+        assert_eq!(name.chars().count(), len, "{name}");
+        let c = classify_program_name(name);
+        assert!(
+            c.hard_errors.is_empty(),
+            "{name:?} 硬合法性必须通过（含中间下划线是合法的）：{c:?}"
+        );
+        assert_eq!(
+            c.team_warnings
+                .iter()
+                .map(ProgramNameIssue::code)
+                .collect::<Vec<_>>(),
+            vec!["missing_digit"],
+            "{name:?} 只应命中团队约定缺数字（长度 {len} ≤12）：{c:?}"
+        );
+        assert!(!c.is_valid(), "{name:?} 默认策略仍拒（保持现状）");
+        assert!(check_program_name(name).is_err(), "{name:?}");
+        let legal_only =
+            classify_program_name_with_policy(name, &ProgramNamePolicy::hard_legality_only());
+        assert!(legal_only.is_valid(), "{name:?} 硬合法性策略应通过");
+        // 加载器面（/PROG 名 == 文件名 stem）一直收这些名字，不因数字拒收。
+        let ls = ok_ls(name);
+        let compat = named(&ls, Some(name));
+        assert!(
+            compat.loadable && compat.codes.is_empty(),
+            "{name:?} 装载器应接受：{:?}",
+            compat.reasons
+        );
+    }
 }

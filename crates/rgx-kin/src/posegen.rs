@@ -856,9 +856,11 @@ mod tests {
 
     #[test]
     fn program_names_are_legal_and_carry_an_index() {
-        // #276：中间下划线合法（ktrans 接受 `PROGRAM my_prog`），不再断言「不许下划线」；
-        // 生成器仍沿用历史去下划线命名。必须带序号是团队防御约定：
-        // 同名 COPY OVERWRITE 不一定替换 ⇒ 会跑到别的程序。
+        // 分两层校验，不混写依据：
+        // - 硬合法性（真机证实，#276）：ASCII、首字符 ASCII 字母、其余字母/数字/下划线；
+        //   中间下划线合法（ktrans 接受 `PROGRAM my_prog`），不再断言「不许下划线」；
+        // - 团队约定（非 FANUC 合法性）：≤12 字符、带序号（防同名 COPY OVERWRITE 不可靠）。
+        // 生成器仍沿用历史去下划线命名（向后兼容既有名单），不是合法性要求。
         let o = Options {
             count: 10,
             groups: vec!["bulk".into(), "semantic".into()],
@@ -870,20 +872,24 @@ mod tests {
             let first = p.prog.chars().next().expect("程序名非空");
             assert!(
                 first.is_ascii_alphabetic(),
-                "首字符必须是 ASCII 字母：{}",
+                "硬合法性：首字符必须是 ASCII 字母：{}",
                 p.prog
             );
             assert!(
                 p.prog
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                "只能是 ASCII 字母/数字/下划线：{}",
+                "硬合法性：只能是 ASCII 字母/数字/下划线：{}",
                 p.prog
             );
-            assert!(p.prog.chars().count() <= 12, "程序名 ≤12 字符：{}", p.prog);
+            assert!(
+                p.prog.chars().count() <= 12,
+                "团队约定：程序名 ≤12 字符（默认策略保留）：{}",
+                p.prog
+            );
             assert!(
                 p.prog.chars().any(|c| c.is_ascii_digit()),
-                "程序名必须带序号（团队防御约定）：{}",
+                "团队约定：程序名必须带序号（默认策略保留）：{}",
                 p.prog
             );
             assert!(seen.insert(p.prog.clone()), "程序名必须唯一：{}", p.prog);

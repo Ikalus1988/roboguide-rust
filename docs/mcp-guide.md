@@ -46,9 +46,14 @@ rgx emit ls <moves.json> --name RGXDEMO01 \
 必须知道的三件事：
 
 1. **`--name` 与 `--out` 的文件名必须一致**（`/PROG` 名 ≠ 文件名，控制器直接拒收）。文件名不符会当场报错。
-2. **程序名规则**：首字符必须是 ASCII 字母，其余可用 ASCII 字母、数字与**下划线（中间下划线合法）**；
-   **≤12 字符（真机上限待实测）** 与 **必须含数字** 是 **rgx 团队约定**（非 FANUC 合法性；后者防同名
-   `COPY OVERWRITE` 不可靠而跑到旧程序）。例：`RGXDEMO01`、`R01_SWH_XX` 可以，`_prog`、`rgx-demo` 不行。
+2. **程序名规则分两层**（同一判据源 `rgx_fmt::emit::classify_program_name_with_policy`）：
+   - **真机证实的硬合法性**：首字符必须是 ASCII 字母，其余可用 ASCII 字母、数字与**下划线（中间下划线合法）**；
+     `_prog`、`1prog`、`my-prog`、`my prog`、非 ASCII 一律硬拒（`hard_errors`）。
+   - **rgx 团队约定（非 FANUC 合法性）**：**≤12 字符（真机上限待实测）** 与 **必须含数字**（防同名
+     `COPY OVERWRITE` 不可靠而跑到旧程序）。默认策略仍执行这两条（行为保持现状），可在库层用
+     `ProgramNamePolicy` 配置；真实产线名如 `CAP_PRESSURE`/`TIMER_START`/`MOVE_HOME` 只命中
+     团队约定 `missing_digit`（`hard_errors=[]`），默认仍拒。
+   例：`RGXDEMO01`、`R01_SWH_XX` 可以，`_prog`、`rgx-demo` 不行。
 3. **`--joint-speed` 不给就不猜**：moves.json 的 J 段只有「整段秒数」，从秒**推不出**百分比 ⇒
    要么显式给 `100%`（或 `200mm/sec`、`0.5sec`），要么工具会报「需要 speed」而不是替你编一个数。
 
@@ -298,7 +303,7 @@ rgx 的工具全部纯离线，它们的结论只在「这套运动学 + 这份�
 
 | 报错 | 原因 | 怎么改 |
 |---|---|---|
-| `程序名 "…" 不合规：…` | 首字符非 ASCII 字母 / 中间出现非法字符 / 超 12（团队约定，上限待实测）/ 缺数字（团队防御约定） | 首字符用 ASCII 字母，其余用字母/数字/下划线 + ≤12 + 含数字，如 `RGXDEMO01` / `R01_SWH_XX` |
+| `程序名 "…" 不合规：…` | 硬合法性：首字符非 ASCII 字母 / 出现非法字符 / 非 ASCII；团队约定：超 12（上限待实测）/ 缺数字（默认仍执行，非 FANUC 合法性） | 首字符用 ASCII 字母，其余用字母/数字/下划线 + ≤12 + 含数字，如 `RGXDEMO01` / `R01_SWH_XX`；`hard_errors` 与 `team_warnings` 分类见 `rgx-fmt::emit` |
 | `文件名 "x" 必须等于程序名 "RGXDEMO01"` | `/PROG` 名 ≠ 文件名 | 让 `--out` 的 basename 与 `--name` 一致 |
 | `UT 从 1 起，收到 0；UT:0 会触发 ASBN-022` | `UT : 0` 会 `Out of range` | 用 `--ut 1`（默认就是 1） |
 | `笛卡尔点 P[…] 缺 CONFIG` | 解支语义不能在写面代编 | 给 `--config "N U T, 0, 0, 0"`，或该点改成关节表示 |
