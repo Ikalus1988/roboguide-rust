@@ -805,15 +805,28 @@ fn validate_point(p: &EmitPoint) -> Result<(), EmitError> {
 
 // ---------------------------------------------------------------- 渲染
 
-/// 生成 `.ls`。
+/// 生成 `.ls`（默认策略薄包装）。
+///
+/// 行为与历史一致：程序名按 [`ProgramNamePolicy::default`] 校验（硬合法性 + 团队约定都拒绝）。
+/// 需要显式放宽团队约定（保留硬合法性）时用 [`render_with_policy`]。
+pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
+    render_with_policy(req, &ProgramNamePolicy::default())
+}
+
+/// 生成 `.ls`，程序名的**团队约定**由 `policy` 决定（硬合法性始终生效）。
 ///
 /// 步骤（顺序即契约）：校验名字/注释/UT → 校验点与运动的引用关系 → 渲染
 /// `/PROG` `/ATTR` `/MN` `/POS` `/END`（**全文 CRLF**）→ **自检**（把产物用
 /// [`crate::ls::LsFile::parse_bytes`] 读回来，核对程序名与位置块数）。
 ///
+/// `policy` 只放宽**团队约定**（`max_len` / `require_digit`）；真机证实的硬合法性
+/// （ASCII、首字符 ASCII 字母、其余字母/数字/下划线）**始终拒绝**，不会被 `policy` 放行。
 /// 自检不是装饰：它把「写出来的自己读不回」挡在函数内，而不是留给调用方去猜。
-pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
-    check_program_name(&req.name)?;
+pub fn render_with_policy(
+    req: &EmitRequest,
+    policy: &ProgramNamePolicy,
+) -> Result<EmitOutput, EmitError> {
+    check_program_name_with_policy(&req.name, policy)?;
     if let Some(c) = &req.comment {
         validate_comment("COMMENT", None, c)?;
     }
