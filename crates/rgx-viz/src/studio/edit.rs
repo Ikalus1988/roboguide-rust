@@ -55,10 +55,20 @@ pub struct PointRow {
 pub const SUGGESTED_PROGRAM_NAME: &str = "RGXDEMO01";
 
 /// 程序名规范检查结果（实时提示与导出拦截共用同一份判据）。
+///
+/// 与 `rgx_fmt::emit::classify_program_name_with_policy` **同源**：`hard_errors`
+/// 是真机证实的合法性硬错，`team_warnings` 是 rgx 团队约定（非 FANUC 合法性）。
+/// `issues` 保留为两类合并后的展示列表（兼容既有调用方）；默认策略下两类都参与
+/// `valid` 判定（本 PR 不放宽默认行为）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramNameCheck {
     pub valid: bool,
+    /// 全部原因（hard_errors 在前、team_warnings 在后；兼容旧 UI/错误文案）。
     pub issues: Vec<String>,
+    /// 真机证实的合法性硬错（ASCII / 首字符 ASCII 字母 / 其余字母数字下划线）。
+    pub hard_errors: Vec<String>,
+    /// rgx 团队约定（长度 ≤12 待实测、必须含数字防 COPY OVERWRITE；非 FANUC 合法性）。
+    pub team_warnings: Vec<String>,
     /// 不合规时给用户的可直接采用的建议名；合规为 `None`。
     pub suggestion: Option<String>,
 }
@@ -77,46 +87,43 @@ impl ProgramNameCheck {
     }
 }
 
-/// `.ls` 写面程序名校验（与 `rgx-fmt::emit::check_program_name` 同口径）。
+/// `.ls` 写面程序名校验（与 `rgx-fmt::emit::check_program_name` 同源，不再本地另写规则）。
 ///
-/// 真机实测依据：只收 ASCII、**中间下划线合法**（KTRANS V9.40 `PROGRAM my_prog` exit 0；
-/// ROBOGUIDE 接受 `/PROG FA_CTRL`，见 `docs/rg-accept-rules.md` §1.6 / #276）；
-/// 只拒首字符非法（`_prog` ⇒ `Character found is unexpected. Character: _`）。
-/// 团队约定（不是 FANUC 合法性）：长度 ≤12 **依据待实测**、**必须含数字**防同名
-/// `COPY OVERWRITE` 事故。本 crate 不引 `rgx-fmt` 的 UI 侧也拿到同一判据；
-/// 不截断、不修补，违规明确拦下并给建议名。
+/// 真机实测依据（硬合法性）：只收 ASCII、**中间下划线合法**（KTRANS V9.40
+/// `PROGRAM my_prog` exit 0；ROBOGUIDE 接受 `/PROG FA_CTRL`，见
+/// `docs/rg-accept-rules.md` §1.6 / #276）；只拒首字符非法
+/// （`_prog` ⇒ `Character found is unexpected. Character: _`）。
+/// 团队约定（不是 FANUC 合法性，按 `rgx_fmt::emit::ProgramNamePolicy` 可配置）：
+/// 长度 ≤12 **依据待实测**、**必须含数字**防同名 `COPY OVERWRITE` 事故。
+/// 默认策略保持现状：硬错与团队约定都拦，不截断、不修补，并给建议名。
 pub fn validate_program_name(name: &str) -> ProgramNameCheck {
-    let mut issues: Vec<String> = Vec::new();
-    if name.is_empty() {
-        issues.push("不能为空".to_string());
-    }
-    if !name.is_ascii() {
-        issues.push("只能 ASCII 字符".to_string());
-    }
-    if name.chars().count() > 12 {
-        issues.push("超过 12 字符（团队约定，真机长度上限待实测）".to_string());
-    }
-    if !name.is_empty() && name.is_ascii() {
-        let first = name.chars().next().expect("非空");
-        if first == '_' {
-            issues.push(
-                "首字符不能是下划线（ktrans 报 Character found is unexpected. Character: _）"
-                    .to_string(),
-            );
-        } else if !first.is_ascii_alphabetic() {
-            issues.push("首字符必须是 ASCII 字母".to_string());
-        }
-    }
-    if !name.is_empty() && !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        issues.push("只能用 ASCII 字母、数字与下划线".to_string());
-    }
-    if !name.is_empty() && name.is_ascii() && !name.chars().any(|c| c.is_ascii_digit()) {
-        issues.push("必须含数字（团队防御约定：同名 COPY OVERWRITE 不可靠）".to_string());
-    }
+    validate_program_name_with_policy(name, &rgx_fmt::emit::ProgramNamePolicy::default())
+}
+
+/// 按给定团队约定策略校验程序名；硬合法性始终生效。
+pub fn validate_program_name_with_policy(
+    name: &str,
+    policy: &rgx_fmt::emit::ProgramNamePolicy,
+) -> ProgramNameCheck {
+    let classification = rgx_fmt::emit::classify_program_name_with_policy(name, policy);
+    let hard_errors: Vec<String> = classification
+        .hard_errors
+        .iter()
+        .map(rgx_fmt::emit::ProgramNameIssue::message)
+        .collect();
+    let team_warnings: Vec<String> = classification
+        .team_warnings
+        .iter()
+        .map(rgx_fmt::emit::ProgramNameIssue::message)
+        .collect();
+    let mut issues = hard_errors.clone();
+    issues.extend(team_warnings.clone());
     let valid = issues.is_empty();
     ProgramNameCheck {
         valid,
         issues,
+        hard_errors,
+        team_warnings,
         suggestion: if valid {
             None
         } else {
@@ -1477,6 +1484,85 @@ mod tests {
         assert!(t.undo());
         assert_eq!(t.program_name, "_RGXDEMO1");
     }
+    #[test]
+    fn program_name_check_separates_hard_errors_and_team_warnings() {
+        // 硬合法性负控：hard_errors 非空。
+        for bad in ["_RGXDEMO1", "1prog", "my-prog", "my prog", "RGX程序1", ""] {
+            let chk = validate_program_name(bad);
+            assert!(!chk.valid, "{bad:?} 默认应拒");
+            assert!(!chk.hard_errors.is_empty(), "{bad:?} 应报硬错：{chk:?}");
+            assert!(!chk.issues.is_empty(), "{bad:?}");
+        }
+        // 团队约定负控：hard_errors 必须为空，只命中 team_warnings。
+        for team_only in [
+            "RGXDEMO",
+            "RGXDEMOABCDE1",
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+        ] {
+            let chk = validate_program_name(team_only);
+            assert!(
+                chk.hard_errors.is_empty(),
+                "{team_only:?} 不应有硬错：{chk:?}"
+            );
+            assert!(
+                !chk.team_warnings.is_empty(),
+                "{team_only:?} 应命中团队约定：{chk:?}"
+            );
+            assert!(!chk.valid, "{team_only:?} 默认策略仍拒（保持现状）");
+            assert_eq!(chk.suggestion.as_deref(), Some("RGXDEMO01"));
+        }
+        // 正控：两层都空。
+        for good in ["RGXDEMO01", "my_prog1", "R01_SWH_XX", "A_B01"] {
+            let chk = validate_program_name(good);
+            assert!(
+                chk.valid && chk.hard_errors.is_empty() && chk.team_warnings.is_empty(),
+                "{good:?}: {chk:?}"
+            );
+            assert!(chk.issues.is_empty());
+        }
+        // GUI 判据与 rgx-fmt 同源：逐字段与 classify_program_name 一致。
+        for name in [
+            "RGXDEMO01",
+            "_RGXDEMO1",
+            "my-prog",
+            "CAP_PRESSURE",
+            "RGXDEMOABCDE1",
+            "my_prog",
+            "FA_CTRL",
+        ] {
+            let fmt = rgx_fmt::emit::classify_program_name(name);
+            let chk = validate_program_name(name);
+            let hard: Vec<String> = fmt.hard_errors.iter().map(|i| i.message()).collect();
+            let team: Vec<String> = fmt.team_warnings.iter().map(|i| i.message()).collect();
+            assert_eq!(chk.hard_errors, hard, "{name:?}");
+            assert_eq!(chk.team_warnings, team, "{name:?}");
+            assert_eq!(chk.valid, fmt.is_valid(), "{name:?}");
+        }
+        // 策略可配置：只按硬合法性时真实产线名可收；硬错仍不可放行。
+        let legal_only = rgx_fmt::emit::ProgramNamePolicy::hard_legality_only();
+        for name in [
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+        ] {
+            let chk = validate_program_name_with_policy(name, &legal_only);
+            assert!(
+                chk.valid && chk.hard_errors.is_empty() && chk.team_warnings.is_empty(),
+                "{name:?}"
+            );
+        }
+        for bad in ["_prog1", "1prog", "my-prog", "my prog", "RGX程序1"] {
+            let chk = validate_program_name_with_policy(bad, &legal_only);
+            assert!(!chk.valid && !chk.hard_errors.is_empty(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn non_finite_edits_are_rejected_without_pollution_or_dirty_undo() {
         let mut t = table();

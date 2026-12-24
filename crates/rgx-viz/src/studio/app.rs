@@ -1060,8 +1060,9 @@ fn write_project_json_atomic_with(
 
 /// 从数据源路径推程序名，并归一成 rgx 写面可接受的名字。
 ///
-/// 与 `rgx-fmt::emit::check_program_name` 同源：首字符 ASCII 字母，其余字母/数字/下划线，
-/// ≤12 与必须含数字是团队约定（真机长度上限待实测；#276 已确认中间下划线合法）。
+/// 与 `rgx-fmt::emit::check_program_name` 同源：硬合法性 = 首字符 ASCII 字母，其余
+/// 字母/数字/下划线（真机证实；#276 已确认中间下划线合法）；≤12 与必须含数字是
+/// 团队约定（默认仍保留，真机长度上限待实测），分类见 `ProgramNameClassification`。
 /// 这里仍沿用历史净化策略（只留字母数字、去下划线、纯字母补 `01`）以保持既有归一结果；
 /// 净化后若首字符不是 ASCII 字母（数字开头文件，如 `2026_weld.ls`）补合法前缀 `P`，
 /// 并保证最终名字 ≤12 且含数字，避免生成的名字被同源校验拒收。
@@ -1335,6 +1336,37 @@ mod tests {
         s.export_points_moves(&out)
             .expect("valid name export works");
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn program_name_check_exposes_hard_and_team_layers_through_studio() {
+        let mut s = Studio::new();
+        s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
+        s.load_demo().unwrap();
+        // 团队约定样本：Studio 实时检查与 rgx-fmt 分类同源，默认仍拦导出。
+        for team_only in ["CAP_PRESSURE", "TIMER_START", "MOVE_HOME"] {
+            s.points.as_mut().unwrap().program_name = team_only.to_string();
+            let chk = s.program_name_check().unwrap();
+            let fmt = rgx_fmt::emit::classify_program_name(team_only);
+            assert!(chk.hard_errors.is_empty(), "{team_only}: {chk:?}");
+            assert!(!chk.team_warnings.is_empty(), "{team_only}: {chk:?}");
+            assert!(!chk.valid, "{team_only} 默认仍拒");
+            assert_eq!(chk.valid, fmt.is_valid(), "{team_only}");
+            let out = std::env::temp_dir().join("rgx-t5-team-only.moves.json");
+            let _ = std::fs::remove_file(&out);
+            assert!(s.export_points_moves(&out).is_err(), "{team_only}");
+            assert!(!out.exists());
+        }
+        // 硬错样本：hard_errors 非空。
+        for hard_bad in ["_RGXDEMO1", "1prog", "my-prog", "RGX程序1"] {
+            s.points.as_mut().unwrap().program_name = hard_bad.to_string();
+            let chk = s.program_name_check().unwrap();
+            assert!(!chk.hard_errors.is_empty(), "{hard_bad}: {chk:?}");
+            assert!(!chk.valid, "{hard_bad}");
+        }
+        s.points.as_mut().unwrap().program_name = "RGXDEMO01".to_string();
+        let ok = s.program_name_check().unwrap();
+        assert!(ok.valid && ok.hard_errors.is_empty() && ok.team_warnings.is_empty());
     }
 
     #[test]

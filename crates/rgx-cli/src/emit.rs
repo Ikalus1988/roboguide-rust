@@ -202,7 +202,8 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
     }
     if opts.name.is_none() {
         return Err(
-            "缺 --name（rgx 程序名：首字符 ASCII 字母，其余 ASCII 字母/数字/下划线；≤12 与必带数字为团队约定）"
+            "缺 --name（rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线；\
+             团队约定默认仍要求 ≤12 且含数字，可用 ProgramNamePolicy 配置）"
                 .to_string(),
         );
     }
@@ -880,7 +881,7 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("missing 'path' (moves.json)")?;
     let name = args.get("name").and_then(|v| v.as_str()).ok_or(
-        "missing 'name' (rgx program name: starts with ASCII letter; ASCII alnum/underscore; <=12 and must contain a digit are team conventions)",
+        "missing 'name' (rgx program name: hard legality = ASCII letter first, then ASCII alnum/underscore; <=12 and digit are team conventions, enforced by default policy)",
     )?;
     let mut opts = Opts {
         input: Some(path.to_string()),
@@ -927,7 +928,7 @@ pub fn mcp_tool_spec() -> Value {
                         需要控制器执行/建工位时去用 roboguide-mcp。",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "description": "moves.json 路径"},
-            "name": {"type": "string", "description": "rgx 程序名：首字符 ASCII 字母，其余 ASCII 字母/数字/下划线；≤12 与必带数字为团队约定"},
+            "name": {"type": "string", "description": "rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线（真机证实）；≤12 与必带数字为团队约定（非 FANUC 合法性，默认仍执行，可经 ProgramNamePolicy 配置）"},
             "out": {"type": "string", "description": "可选：写入 .ls 的路径；文件名（去 .ls）必须等于 name"},
             "uf": {"type": "integer", "minimum": 0, "default": 0},
             "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022（历史记录，2026-12-08 未复测）"},
@@ -971,6 +972,79 @@ mod tests {
         ])
         .expect("parse");
         assert_eq!(o.joint_speed, Some(Speed::Percent(100.0)));
+    }
+
+    #[test]
+    fn cli_mcp_and_gui_program_name_checks_share_one_classification_source() {
+        let moves = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/moves_synth.json"
+        );
+        let names = [
+            // 正控：两层都通过
+            "RGXDEMO01",
+            "my_prog1",
+            "R01_SWH_XX",
+            // 硬合法性负控
+            "_prog1",
+            "1prog",
+            "my-prog",
+            "my prog",
+            "RGX程序1",
+            // 团队约定负控（硬合法性通过，默认策略仍拒）
+            "RGXDEMO",
+            "RGXDEMOABCDE1",
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+        ];
+        for name in names {
+            let fmt = rgx_fmt::emit::classify_program_name(name);
+            let gui = rgx_viz::studio::validate_program_name(name);
+
+            let cli = execute(
+                &Opts {
+                    input: Some(moves.to_string()),
+                    name: Some(name.to_string()),
+                    joint_speed: Some(Speed::Percent(100.0)),
+                    config: Some("N U T, 0, 0, 0".to_string()),
+                    json: true,
+                    ..Opts::default()
+                },
+                false,
+            );
+            let mcp = tool_emit_ls(&json!({
+                "path": moves,
+                "name": name,
+                "joint_speed": "100%",
+                "config": "N U T, 0, 0, 0",
+            }));
+
+            assert_eq!(
+                cli.is_ok(),
+                fmt.is_valid(),
+                "{name:?}: CLI 与分类默认口径不一致: cli={cli:?} fmt={fmt:?}"
+            );
+            assert_eq!(
+                mcp.is_ok(),
+                fmt.is_valid(),
+                "{name:?}: MCP emit_ls 与分类默认口径不一致: mcp={mcp:?} fmt={fmt:?}"
+            );
+            assert_eq!(
+                gui.valid,
+                fmt.is_valid(),
+                "{name:?}: GUI 与分类默认口径不一致: gui={gui:?} fmt={fmt:?}"
+            );
+            let hard: Vec<String> = fmt.hard_errors.iter().map(|i| i.message()).collect();
+            let team: Vec<String> = fmt.team_warnings.iter().map(|i| i.message()).collect();
+            assert_eq!(gui.hard_errors, hard, "{name:?}");
+            assert_eq!(gui.team_warnings, team, "{name:?}");
+            if let (Err(cli_err), Err(mcp_err)) = (&cli, &mcp) {
+                assert_eq!(cli_err, mcp_err, "{name:?}: CLI/MCP 错误文案必须同源");
+            }
+        }
     }
 
     #[test]

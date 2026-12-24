@@ -64,9 +64,9 @@ pub enum EmitError {
     /// `/ATTR` 的 COMMENT（或程序名）里出现非 ASCII 字节。
     /// 控制器按 latin-1 解释这些字节；写 UTF-8 会「编码炸裂」成乱码/拒收。
     NonAscii { field: &'static str, value: String },
-    /// 程序名不合 rgx 写面规则（空 / 超 12 字符 / 首字符或字符非法 / 缺数字）；
+    /// 程序名不合 rgx 写面规则（空 / 首字符或字符非法 / 超团队约定长度 / 缺数字）；
     /// 其中长度上限与必含数字是团队约定，不是 FANUC 合法性。
-    BadProgramName { name: String, why: &'static str },
+    BadProgramName { name: String, why: String },
     /// `--out` 的文件名（去 `.ls`）与 `/PROG` 名不一致 ⇒ 控制器拒收
     /// （`docs/issues/issue-30.md`：`/PROG` 名须与文件名一致）。
     NameFileMismatch { name: String, file: String },
@@ -327,64 +327,255 @@ pub struct EmitOutput {
 
 // ---------------------------------------------------------------- 名字与引用校验
 
+/// 程序名规则的团队约定策略（**不是 FANUC 合法性**）。
+///
+/// 真机证实的硬合法性（ASCII、首字符 ASCII 字母、其余字母/数字/下划线）不在这里配置，
+/// 始终生效。这里只配置 rgx 团队约定：
+/// - `max_len`：默认 `Some(12)`（上限依据待实测；`None` 表示不限制长度）；
+/// - `require_digit`：默认 `true`（防同名 `COPY OVERWRITE` 不可靠；`false` 表示不要求含数字）。
+///
+/// **默认值保持现状**：默认策略仍会拒绝超长/缺数字的名字，不因分层而放宽默认行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramNamePolicy {
+    /// 团队约定的最大字符数；`None` 表示不检查长度。
+    pub max_len: Option<usize>,
+    /// 是否要求必须含 ASCII 数字（团队防御约定）。
+    pub require_digit: bool,
+}
+
+impl Default for ProgramNamePolicy {
+    fn default() -> Self {
+        Self {
+            max_len: Some(MAX_PROG_NAME_LEN),
+            require_digit: true,
+        }
+    }
+}
+
+impl ProgramNamePolicy {
+    /// 只按真机证实的硬合法性判定（不执行团队约定）。
+    ///
+    /// 供后续按主人裁决放宽默认策略时使用；本 PR 的默认入口不用它。
+    pub fn hard_legality_only() -> Self {
+        Self {
+            max_len: None,
+            require_digit: false,
+        }
+    }
+}
+
+/// 程序名单条问题（硬合法性错误或团队约定提醒）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramNameIssue {
+    /// 空名（硬错）。
+    Empty,
+    /// 非 ASCII 字符（硬错；控制器按 latin-1 解释）。
+    NonAscii,
+    /// 首字符是下划线（硬错；ktrans 报 `Character found is unexpected. Character: _`）。
+    LeadingUnderscore,
+    /// 首字符不是 ASCII 字母（硬错；含首字符为数字/符号/非 ASCII 的情形）。
+    FirstNotAsciiLetter(char),
+    /// 出现 ASCII 字母、数字、下划线以外的字符（硬错）。
+    InvalidChar(char),
+    /// 超过团队约定长度上限（团队约定；真机长度上限待实测）。
+    TooLong { len: usize, max: usize },
+    /// 不含 ASCII 数字（团队防御约定，非 FANUC 合法性）。
+    MissingDigit,
+}
+
+impl ProgramNameIssue {
+    /// 稳定机器码（脚本/对拍用；文案可改，码是判据身份）。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::NonAscii => "non_ascii",
+            Self::LeadingUnderscore => "leading_underscore",
+            Self::FirstNotAsciiLetter(_) => "first_not_ascii_letter",
+            Self::InvalidChar(_) => "invalid_char",
+            Self::TooLong { .. } => "too_long",
+            Self::MissingDigit => "missing_digit",
+        }
+    }
+
+    /// 是否真机证实的硬合法性错误。
+    pub fn is_hard(&self) -> bool {
+        matches!(
+            self,
+            Self::Empty
+                | Self::NonAscii
+                | Self::LeadingUnderscore
+                | Self::FirstNotAsciiLetter(_)
+                | Self::InvalidChar(_)
+        )
+    }
+
+    /// 是否 rgx 团队约定（非 FANUC 合法性）。
+    pub fn is_team(&self) -> bool {
+        matches!(self, Self::TooLong { .. } | Self::MissingDigit)
+    }
+
+    /// 人读原因（文案如实标注依据类别）。
+    pub fn message(&self) -> String {
+        match self {
+            Self::Empty => "不能为空".to_string(),
+            Self::NonAscii => "只能 ASCII 字符（控制器按 latin-1 解释，请改成 ASCII）".to_string(),
+            Self::LeadingUnderscore => {
+                "首字符不能是下划线（ktrans 报 Character found is unexpected. Character: _）"
+                    .to_string()
+            }
+            Self::FirstNotAsciiLetter(_) => {
+                "首字符必须是 ASCII 字母（ktrans 拒 1prog 等非法开头）".to_string()
+            }
+            Self::InvalidChar(_) => "只能用 ASCII 字母、数字与下划线".to_string(),
+            Self::TooLong { max, .. } => {
+                format!("超过 {max} 字符（团队约定，真机长度上限待实测）")
+            }
+            Self::MissingDigit => {
+                "必须含数字（团队防御约定：同名 COPY OVERWRITE 不可靠，会跑到别的程序）".to_string()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ProgramNameIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+/// 程序名分类结果：**真机证实的合法性**与**团队约定**分开，便于分别断言/解释。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProgramNameClassification {
+    /// 真机证实的合法性硬错（空名、非 ASCII、首字符不是 ASCII 字母、出现非法字符）。
+    pub hard_errors: Vec<ProgramNameIssue>,
+    /// rgx 团队约定（超长、缺数字）——非 FANUC 合法性，按 [`ProgramNamePolicy`] 配置。
+    pub team_warnings: Vec<ProgramNameIssue>,
+}
+
+impl ProgramNameClassification {
+    /// 是否满足真机证实的硬合法性（忽略团队约定）。
+    pub fn is_legal(&self) -> bool {
+        self.hard_errors.is_empty()
+    }
+
+    /// 是否同时满足硬合法性与当前策略下的团队约定（默认入口口径）。
+    pub fn is_valid(&self) -> bool {
+        self.hard_errors.is_empty() && self.team_warnings.is_empty()
+    }
+
+    /// 全部原因（硬错在前、团队约定在后；兼容旧 `issues` 展示顺序）。
+    pub fn messages(&self) -> Vec<String> {
+        self.hard_errors
+            .iter()
+            .chain(self.team_warnings.iter())
+            .map(ProgramNameIssue::message)
+            .collect()
+    }
+}
+
+/// 按默认策略（保持现状：长度 ≤12、必须含数字）分类程序名。
+pub fn classify_program_name(name: &str) -> ProgramNameClassification {
+    classify_program_name_with_policy(name, &ProgramNamePolicy::default())
+}
+
+/// 按给定策略分类程序名：硬合法性始终生效，团队约定由 `policy` 控制。
+pub fn classify_program_name_with_policy(
+    name: &str,
+    policy: &ProgramNamePolicy,
+) -> ProgramNameClassification {
+    let mut out = ProgramNameClassification::default();
+    if name.is_empty() {
+        out.hard_errors.push(ProgramNameIssue::Empty);
+        return out;
+    }
+    if !name.is_ascii() {
+        out.hard_errors.push(ProgramNameIssue::NonAscii);
+    }
+    let first = name.chars().next().expect("non-empty checked above");
+    if first == '_' {
+        out.hard_errors.push(ProgramNameIssue::LeadingUnderscore);
+    } else if !first.is_ascii_alphabetic() {
+        out.hard_errors
+            .push(ProgramNameIssue::FirstNotAsciiLetter(first));
+    }
+    if let Some(ch) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+    {
+        out.hard_errors.push(ProgramNameIssue::InvalidChar(ch));
+    }
+    if let Some(max) = policy.max_len {
+        let len = name.chars().count();
+        if len > max {
+            out.team_warnings
+                .push(ProgramNameIssue::TooLong { len, max });
+        }
+    }
+    if policy.require_digit && !name.chars().any(|c| c.is_ascii_digit()) {
+        out.team_warnings.push(ProgramNameIssue::MissingDigit);
+    }
+    out
+}
+
+fn program_name_issue_to_error(name: &str, issue: &ProgramNameIssue) -> EmitError {
+    match issue {
+        ProgramNameIssue::NonAscii => EmitError::NonAscii {
+            field: "程序名",
+            value: name.to_string(),
+        },
+        other => EmitError::BadProgramName {
+            name: name.to_string(),
+            why: other.message(),
+        },
+    }
+}
+
 /// 校验 rgx 写面程序名（`emit ls --name` / MCP `emit_ls` / GUI 导出共用口径）。
 ///
-/// 规则分两类，文案与文档不许混写：
-/// - **真机实测依据**：只收 ASCII；**中间下划线合法**（KTRANS V9.40 实测
+/// 规则分两类，文案与文档不许混写（分类结果见 [`ProgramNameClassification`]）：
+/// - **真机实测依据（硬合法性）**：只收 ASCII；**中间下划线合法**（KTRANS V9.40 实测
 ///   `PROGRAM my_prog` exit 0；ROBOGUIDE V9.40179 接受 `/PROG FA_CTRL`，见
 ///   `docs/rg-accept-rules.md` §1.6 / issue #275/#276）；**只拒首字符非法**——
 ///   `_prog` 报 `Character found is unexpected. Character: _`、`1prog` 报错。
 ///   ⇒ 首字符必须是 ASCII 字母，其余字符可以是字母、数字或下划线。
-/// - **rgx 团队约定（不是 FANUC 合法性）**：
+/// - **rgx 团队约定（不是 FANUC 合法性，按 [`ProgramNamePolicy`] 可配置）**：
 ///   1. 长度 `1..=12`：**上限依据待实测**（无真机 ASBN 回执，真实语料 42.1% 超 12），
 ///      暂保持行为，是否放宽待主人裁决；
 ///   2. **必须含数字**：防同名 `COPY OVERWRITE` 不可靠的事故（实测发「零位」却跑到
 ///      `J2=51.32`，见 `docs/handoff-2026-12-01.md`）。
 ///
-/// 不截断、不修补：违规就是 `Err`。
+/// 默认入口 [`check_program_name`] 使用默认策略：**行为保持现状**，硬错与团队约定
+/// 都拒绝（不截断、不修补）。
 pub fn check_program_name(name: &str) -> Result<(), EmitError> {
-    if name.is_empty() {
-        return Err(EmitError::BadProgramName {
-            name: name.to_string(),
-            why: "不能为空",
-        });
+    check_program_name_with_policy(name, &ProgramNamePolicy::default())
+}
+
+/// 按给定策略校验程序名：硬合法性始终拒绝；团队约定按 `policy` 决定是否拒绝。
+pub fn check_program_name_with_policy(
+    name: &str,
+    policy: &ProgramNamePolicy,
+) -> Result<(), EmitError> {
+    let classification = classify_program_name_with_policy(name, policy);
+    // 保持分层前的报错优先级（非 ASCII → 超长 → 首字符 → 非法字符 → 缺数字），
+    // 让默认入口的报错文案/先后顺序也保持不变。
+    fn issue_rank(issue: &ProgramNameIssue) -> u8 {
+        match issue {
+            ProgramNameIssue::Empty => 0,
+            ProgramNameIssue::NonAscii => 1,
+            ProgramNameIssue::TooLong { .. } => 2,
+            ProgramNameIssue::LeadingUnderscore => 3,
+            ProgramNameIssue::FirstNotAsciiLetter(_) => 4,
+            ProgramNameIssue::InvalidChar(_) => 5,
+            ProgramNameIssue::MissingDigit => 6,
+        }
     }
-    if !name.is_ascii() {
-        return Err(EmitError::NonAscii {
-            field: "程序名",
-            value: name.to_string(),
-        });
-    }
-    if name.chars().count() > MAX_PROG_NAME_LEN {
-        return Err(EmitError::BadProgramName {
-            name: name.to_string(),
-            why: "超过 12 字符（团队约定，真机长度上限待实测）",
-        });
-    }
-    let first = name.chars().next().expect("non-empty checked above");
-    if first == '_' {
-        return Err(EmitError::BadProgramName {
-            name: name.to_string(),
-            why: "首字符不能是下划线（ktrans 报 Character found is unexpected. Character: _）",
-        });
-    }
-    if !first.is_ascii_alphabetic() {
-        return Err(EmitError::BadProgramName {
-            name: name.to_string(),
-            why: "首字符必须是 ASCII 字母（ktrans 拒 1prog 等非法开头）",
-        });
-    }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(EmitError::BadProgramName {
-            name: name.to_string(),
-            why: "只能用 ASCII 字母、数字与下划线",
-        });
-    }
-    if !name.chars().any(|c| c.is_ascii_digit()) {
-        return Err(EmitError::BadProgramName {
-            name: name.to_string(),
-            why: "必须含数字（团队防御约定：同名 COPY OVERWRITE 不可靠，会跑到别的程序）",
-        });
+    if let Some(issue) = classification
+        .hard_errors
+        .iter()
+        .chain(classification.team_warnings.iter())
+        .min_by_key(|issue| issue_rank(issue))
+    {
+        return Err(program_name_issue_to_error(name, issue));
     }
     Ok(())
 }
@@ -1908,6 +2099,127 @@ mod tests {
             lead_underscore.contains("首字符不能是下划线"),
             "{lead_underscore}"
         );
+    }
+
+    #[test]
+    fn program_name_classification_separates_hard_and_team_layers() {
+        // 硬合法性负控：hard_errors 非空；团队约定另行分类（不混写）。
+        let cases = [
+            ("", "empty"),
+            ("_prog1", "leading_underscore"),
+            ("1prog", "first_not_ascii_letter"),
+            ("my-prog", "invalid_char"),
+            ("my prog", "invalid_char"),
+            ("RGX程序1", "non_ascii"),
+        ];
+        for (name, want_code) in cases {
+            let c = classify_program_name(name);
+            assert!(
+                c.hard_errors.iter().any(|i| i.code() == want_code),
+                "{name:?} 应命中硬错 {want_code}：{:?}",
+                c.hard_errors
+            );
+            assert!(
+                c.hard_errors.iter().all(ProgramNameIssue::is_hard),
+                "{name:?} hard_errors 必须全是硬错"
+            );
+            assert!(!c.is_legal(), "{name:?} 不是硬合法");
+        }
+
+        // 团队约定负控：hard_errors 必须为空，只命中 team_warnings。
+        for (name, want_code) in [
+            ("RGXDEMO", "missing_digit"),
+            ("RGXDEMOABCDE1", "too_long"),
+            ("CAP_PRESSURE", "missing_digit"),
+            ("TIMER_START", "missing_digit"),
+            ("MOVE_HOME", "missing_digit"),
+            ("my_prog", "missing_digit"),
+            ("FA_CTRL", "missing_digit"),
+        ] {
+            let c = classify_program_name(name);
+            assert!(
+                c.hard_errors.is_empty(),
+                "{name:?} 不应有硬错：{:?}",
+                c.hard_errors
+            );
+            assert!(c.is_legal(), "{name:?} 应满足真机合法性");
+            assert!(
+                c.team_warnings.iter().any(|i| i.code() == want_code),
+                "{name:?} 应命中团队约定 {want_code}：{:?}",
+                c.team_warnings
+            );
+            assert!(
+                c.team_warnings.iter().all(ProgramNameIssue::is_team),
+                "{name:?} team_warnings 必须全是团队约定"
+            );
+            assert!(!c.is_valid(), "{name:?} 默认策略仍应拒绝（保持现状）");
+        }
+
+        // 正控：两层都空（旧正控 RGXDEMO01 / my_prog / FA_CTRL 的硬合法性均为收）。
+        for good in ["RGXDEMO01", "my_prog1", "R01_SWH_XX", "A_B01"] {
+            let c = classify_program_name(good);
+            assert!(
+                c.hard_errors.is_empty() && c.team_warnings.is_empty(),
+                "{good:?}: {c:?}"
+            );
+            assert!(check_program_name(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn program_name_policy_is_configurable_but_default_stays_strict() {
+        // 默认策略保持现状：团队约定仍拒（不放宽默认）。
+        for name in [
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+        ] {
+            let c = classify_program_name(name);
+            assert!(c.hard_errors.is_empty(), "{name:?}");
+            assert!(!c.team_warnings.is_empty(), "{name:?}");
+            assert!(check_program_name(name).is_err(), "{name:?} 默认仍拒");
+        }
+        // 只按硬合法性策略：真实产线名可收（配置能力存在，但默认入口未改）。
+        let legal_only = ProgramNamePolicy::hard_legality_only();
+        for name in [
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+        ] {
+            let c = classify_program_name_with_policy(name, &legal_only);
+            assert!(
+                c.hard_errors.is_empty() && c.team_warnings.is_empty(),
+                "{name:?}: {c:?}"
+            );
+            assert!(
+                check_program_name_with_policy(name, &legal_only).is_ok(),
+                "{name:?}"
+            );
+        }
+        // 硬错在自定义策略下仍不可放行。
+        for bad in ["_prog1", "1prog", "my-prog", "my prog", "RGX程序1"] {
+            assert!(
+                check_program_name_with_policy(bad, &legal_only).is_err(),
+                "{bad:?} 硬错不可配置放行"
+            );
+        }
+        // 单独放宽长度/数字两个团队约定也能工作。
+        let long_ok = ProgramNamePolicy {
+            max_len: Some(32),
+            require_digit: true,
+        };
+        assert!(
+            check_program_name_with_policy("ABCDEFGHIJKLMNOPQRSTUVWXYZ12345", &long_ok).is_ok()
+        );
+        let no_digit_ok = ProgramNamePolicy {
+            max_len: Some(12),
+            require_digit: false,
+        };
+        assert!(check_program_name_with_policy("CAP_PRESSURE", &no_digit_ok).is_ok());
     }
 
     #[test]

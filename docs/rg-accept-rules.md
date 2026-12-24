@@ -150,13 +150,38 @@ SHOW PROG RGXOK01
 原文自己也写着那次事故 `ktrans 仍然 rc=0`；真实根因是注册名与调用名不一致）。同结论也适用于
 `rg_compat` 面（#275：ROBOGUIDE V9.40179 真机接受 `/PROG FA_CTRL`）。
 
-**现行口径（两类必须分开表述）：**
+**现行口径（两类必须分开表述，代码里也分字段输出）：**
 
 | 规则 | 现行行为 | 归类 | 依据/状态 |
 |---|---|---|---|
-| ASCII + 首字符 ASCII 字母 + 其余字母/数字/下划线 | 硬拒首字符 `_`/数字、拒绝非 ASCII 与空格/连字符等 | **真机实测依据** | 上表 KTRANS 探针；#275 `FA_CTRL` 真机回执 |
-| 长度 `1..=12` | **暂保持**（不擅自放宽） | **团队约定，上限依据待实测** | 未找到真机 ASBN 回执；采集机 2928 个真实 `/PROG` 名中 42.1% 超 12、最长 35；是否放宽待主人裁决/实测 |
-| 必须含数字（带序号） | **保留** | **rgx 团队防御约定，非 FANUC 合法性** | 同名 `COPY OVERWRITE` 不可靠，实测发「零位」却跑到 `J2=51.32`（`docs/handoff-2026-12-01.md:215`）；真机 41.8% 程序名不含数字 |
+| ASCII + 首字符 ASCII 字母 + 其余字母/数字/下划线 | 硬拒首字符 `_`/数字、拒绝非 ASCII 与空格/连字符等 | **真机证实的硬合法性**（`hard_errors`） | 上表 KTRANS 探针；#275 `FA_CTRL` 真机回执 |
+| 长度 `1..=12` | **暂保持**（不擅自放宽） | **团队约定，上限依据待实测**（`team_warnings`） | 未找到真机 ASBN 回执；采集机 2928 个真实 `/PROG` 名中 42.1% 超 12、最长 35；是否放宽待主人裁决/实测 |
+| 必须含数字（带序号） | **保留** | **rgx 团队防御约定，非 FANUC 合法性**（`team_warnings`） | 同名 `COPY OVERWRITE` 不可靠，实测发「零位」却跑到 `J2=51.32`（`docs/handoff-2026-12-01.md:215`）；真机 41.8% 程序名不含数字 |
+
+**代码分层（issue #276A）：** `rgx-fmt::emit` 是唯一判据来源：
+`classify_program_name_with_policy(name, &ProgramNamePolicy)` 返回
+`ProgramNameClassification { hard_errors, team_warnings }`，每条 issue 带稳定 `code`
+（`empty` / `non_ascii` / `leading_underscore` / `first_not_ascii_letter` / `invalid_char` /
+`too_long` / `missing_digit`）与人读 `message()`；`check_program_name` /
+`check_program_name_with_policy`（CLI `rgx emit ls`、MCP `emit_ls`）与
+`rgx-viz::studio::validate_program_name` / `validate_program_name_with_policy`（GUI 实时提示与导出拦截）
+都调用同一分类函数，不再各写一份规则。`ProgramNamePolicy` 只配置团队约定
+（默认 `max_len = Some(12)`、`require_digit = true`；`hard_legality_only()` 可关闭团队约定）。
+**默认入口保持现状**：硬错与团队约定都拒绝，本 PR 不放宽默认。
+
+**真实产线名样本分类记录（证明拒收来源）：**
+
+| 真实 `/PROG` 名 | 长度 | `hard_errors` | `team_warnings` | 默认入口 | 仅硬合法性策略 |
+|---|---:|---|---|---|---|
+| `CAP_PRESSURE` | 12 | `[]` | `[missing_digit]` | 拒（团队约定） | 收 |
+| `TIMER_START` | 11 | `[]` | `[missing_digit]` | 拒（团队约定） | 收 |
+| `MOVE_HOME` | 9 | `[]` | `[missing_digit]` | 拒（团队约定） | 收 |
+
+这三个样本含中间下划线（真机已证实合法）且不含数字，分类结果全部是 `hard_errors=[]`、
+只命中 `missing_digit`。采集机 2928 个真实 `/PROG` 名中旧版拒收 89.5%：旧版把中间下划线
+也当硬拒（已由 #275/#276 证伪），同时叠加「≤12」「必须含数字」两条团队约定（42.1% 超 12、
+41.8% 不含数字）。分层后的记录表明：这类真实产线名的拒收只能由团队约定解释，**不是**
+控制器合法性拒收；默认仍按团队约定拒收是保留现状，不代表 FANUC 规则如此。
 
 - 错误文案不再统称「不合 FANUC 规则」：通用前缀为「程序名 … 不合规：…」，长度上限注明
   「团队约定，真机长度上限待实测」，缺数字注明「团队防御约定：同名 COPY OVERWRITE 不可靠」。
@@ -243,7 +268,9 @@ P[1]{
 - 上表是 **V9.40179 + R558 工位**的实测结论；换控制器版本需要重测。
 - **`UT : 0` 尚未实测**（见 §1 前注）：代码按历史记录硬拒，但真拒收回执还没拿到。
 - **生成期程序名规则（§1.8）有团队约定成分**：长度 ≤12 待实测，必含数字为防 `COPY OVERWRITE`
-  事故的团队防御约定；两者都不是 FANUC 合法性。真机语料 89.5% 旧版会被拒收，见 issue #276。
+  事故的团队防御约定；两者都不是 FANUC 合法性。旧版（把中间下划线也当硬拒）在 2928 个真实
+  `/PROG` 名中拒收 89.5%；分层后 `CAP_PRESSURE`/`TIMER_START`/`MOVE_HOME` 等真实产线名
+  `hard_errors=[]`、只命中 `team_warnings=[missing_digit]`，见 §1.8 分类记录与 issue #276/#276A。
 - **`Lines: N` 口径 = `/MN` 语句数（含 `END ;`）**：2026-12-08 第二轮实测（2 运动+`END ;` ⇒ 3）。
 - **规则 11/12 是 2026-12-12 实测**（5 份定向探针，见 §1.6）；161 份真实语料的
   离线判定在加这两条前后**逐份不变**（66 loadable / 95 not）。
