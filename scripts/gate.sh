@@ -5,7 +5,7 @@
 # 避免双份脚本逻辑漂移。判据、SKIP 口径（SKIP ≠ PASS）与 Windows 侧完全一致。
 #
 # 用法：
-#   bash scripts/gate.sh                  # 5+1 固定 + 4 语料（无语料则 SKIP）
+#   bash scripts/gate.sh                  # 6 固定 + 5 语料 = 11 门（无语料则 SKIP）
 #   bash scripts/gate.sh --require-corpus # SKIP 判 FAIL（发版/签收机）
 #   bash scripts/gate.sh --skip-release   # 跳过 cargo build --release（调试用）
 #
