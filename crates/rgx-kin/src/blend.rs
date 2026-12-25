@@ -222,3 +222,102 @@ pub fn blended_transit_seconds(
     }
     Ok(seconds)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn linear_cnt_blend_is_uncalibrated_and_linear_in_cnt() {
+        let m = LinearCntBlend::uncalibrated(10.0);
+        assert!(!m.is_calibrated());
+        assert!(close(m.blend_radius_mm(0, 100.0), 0.0, 1e-12));
+        assert!(close(m.blend_radius_mm(50, 100.0), 5.0, 1e-12));
+        assert!(close(m.blend_radius_mm(100, 100.0), 10.0, 1e-12));
+        // 超过 100 被 clamp 到 100%。
+        assert!(close(m.blend_radius_mm(255, 100.0), 10.0, 1e-12));
+    }
+
+    #[test]
+    fn corner_geometry_right_angle() {
+        // 直角：切线长 = r·tan(π/4) = r，弧长 = r·π/2。
+        let geo = corner_geometry([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], 2.0)
+            .expect("right angle");
+        assert!(close(
+            geo.turn_angle_rad,
+            std::f64::consts::FRAC_PI_2,
+            1e-12
+        ));
+        assert!(close(geo.tangent_mm, 2.0, 1e-12));
+        assert!(close(
+            geo.arc_len_mm,
+            2.0 * std::f64::consts::FRAC_PI_2,
+            1e-12
+        ));
+    }
+
+    #[test]
+    fn corner_geometry_rejects_degenerate_and_bad_inputs() {
+        // 重合点。
+        assert_eq!(
+            corner_geometry([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], 1.0),
+            Err(BlendError::DegeneratePoint)
+        );
+        // 共线（θ≈0）。
+        assert_eq!(
+            corner_geometry([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], 1.0),
+            Err(BlendError::DegeneratePoint)
+        );
+        // 反向（θ≈π）。
+        assert_eq!(
+            corner_geometry([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0),
+            Err(BlendError::DegeneratePoint)
+        );
+        // 半径非法。
+        assert_eq!(
+            corner_geometry([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], 0.0),
+            Err(BlendError::BadRadius { radius_mm: 0.0 })
+        );
+        // 非有限点。
+        assert!(matches!(
+            corner_geometry(
+                [0.0, 0.0, 0.0],
+                [f64::NAN, 0.0, 0.0],
+                [10.0, 10.0, 0.0],
+                1.0
+            ),
+            Err(BlendError::NonFinite { .. })
+        ));
+    }
+
+    #[test]
+    fn blended_transit_is_shorter_than_two_fine_legs() {
+        let geo = corner_geometry([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], 2.0)
+            .expect("right angle");
+        let leg = 10.0;
+        let secs = blended_transit_seconds(100.0, &geo, leg).unwrap();
+        // 混合路径 = 2·(leg − tangent) + arc_len。
+        let expect = (2.0 * (leg - geo.tangent_mm) + geo.arc_len_mm) / 100.0;
+        assert!(close(secs, expect, 1e-12));
+        // 严格短于两条 FINE 腿之和（arc_len < 2·tangent）。
+        assert!(secs < 2.0 * leg / 100.0);
+    }
+
+    #[test]
+    fn blended_transit_rejects_bad_inputs() {
+        let geo = corner_geometry([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], 2.0)
+            .expect("right angle");
+        assert!(matches!(
+            blended_transit_seconds(0.0, &geo, 10.0),
+            Err(BlendError::NonFinite { .. })
+        ));
+        assert_eq!(
+            blended_transit_seconds(100.0, &geo, 0.0),
+            Err(BlendError::ZeroLengthLeg { leg_mm: 0.0 })
+        );
+    }
+}

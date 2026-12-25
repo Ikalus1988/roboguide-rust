@@ -7,6 +7,13 @@
 
 ### Added
 
+- **`rgx-kin::traj` 类型加性切片：`Speed::Percent` / `CntPolicy::Blend` 变体（#R1）**
+  `traj::Speed` 新增 `Percent(f64)`（J 运动 FANUC `%` 口径，`duration_s` 报
+  `TrajError::PercentNeedsEnvelope`，需 opt-in `Move::duration_with_envelope(&SpeedEnvelope)`
+  经包络换算）；`traj::CntPolicy` 新增 `Blend`（`sample_with` 报 `TrajError::BlendNeedsModel`，
+  真混合采样待模型）。给二者补 `Display`。`Seconds`/`MmPerSec` 的时长/采样逐位不变，`sample_with`
+  签名不变。**对外 semver 提示**：给 public `traj::Speed`/`CntPolicy` 加变体属 breaking change
+  （下游 exhaustive `match` 需补 arm；内部可控）。
 - **`rgx compat scan --baseline` 回归判定 + release-gate 第 11 门（#284）**
   `rgx compat scan` 新增 `--baseline <json>`：与登记基线（schema `rgx/compat-baseline/v0.1`）
   逐份比对，新增拒收（基线 `loadable=true` → 现状 `false`）> 0 即 `exit 1`；`--json` 追加
