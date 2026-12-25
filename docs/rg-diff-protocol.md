@@ -171,7 +171,7 @@
 ### 4.1 C2：可达性对拍（对应 G2.2：`≥100` 随机点位，一致率 `≥98%`，不一致项裁定归档）
 
 - **验收判据真源**：`docs/requirements.md:142`、`docs/acceptance-gates.md:31`、`docs/reach.md:3-4,35-43`。
-- **rgx 侧现成入口**：`rgx reach [<program.ls>] --poses 'x,y,z,w,p,r;...' --model <def> --limits-file <json> --json`（`crates/rgx-cli/src/reach.rs:48-120`），每点输出四态之一：`OK`（可达且在限位内）/ `LIMIT`（几何可达但全部解超关节限位）/ `FAIL`（几何不可达，带最好残差）/ `ERR`（FK 失败，模型未校准，`docs/reach.md:19-26`）。
+- **rgx 侧现成入口**：`rgx reach [<program.ls>] [--poses 'x,y,z,w,p,r;...'] --model <def> --limits-file <json> [--frames <file>] --json`（`crates/rgx-cli/src/reach.rs`），每点输出四态之一：`OK`（可达且在限位内）/ `LIMIT`（几何可达但全部解超关节限位）/ `FAIL`（几何不可达，带最好残差）/ `ERR`（FK 失败，模型未校准，`docs/reach.md:19-26`）。
 
 #### 需要 RG 侧提供的数据（入口草案：`rgx-reach-ref/v0.1`）
 

@@ -51,8 +51,9 @@
    - `grid` 桶至少交替覆写 4 组典型工装朝向（如水平前伸、竖直向下、侧向 90°、大滚转角 `±135°`）；
    - `boundary` 桶单列 ≥2 个接近万向锁的点（`|p| ∈ [87°, 89.9°]`），用于观察 WPR 数值稳定性（不混淆分支翻转与不可达，见 `docs/error-bands.md:12,29`）。
 2. **帧基线（`uframe` / `utool`）**：
-   - 现行 `rgx reach`（`crates/rgx-cli/src/reach.rs:48-109`）尚未接收 `--frames` 参数，默认在基座法兰坐标系（`UF=0, UT=0`）下求解；
-   - 因此 **C2 首轮基线必须锁定 `uframe = [0, 0, 0, 0, 0, 0]`、`utool = [0, 0, 0, 0, 0, 0]`**（与 `scripts/rg-probe/RGPCHK4.kl:13-24` 完全一致）；后续若扩展非零 `UF/UT` 批次，须在两侧同时传入同一六元组并写入报告 `snapshot`。
+   - `rgx reach` 已接收 `--frames <file>`（`crates/rgx-cli/src/reach.rs`，与 `rgx check --frames` 共用同一解析器与语义）：帧表支持 `$MNUFRAME`/`$MNUTOOL` 回读文本或 JSON；程序里带非零 `UF/UT` 的笛卡尔点会换算到基座系（用户系 ⇒ 基座系 `p_base = UF ∘ p_user`，工具点 ⇒ 法兰 `p_flange = p_tcp ∘ T⁻¹`，依次作用），并在输出里标明已应用；缺表条目不按零帧顶替，逐条点名。不带 `--frames` 时保持原口径（按原始 XYZWPR 求解，即基座法兰 `UF=0, UT=0`）。
+   - 用法：`rgx reach <program.ls> --model <label|def> --frames <frames.va|json> --limits-file <limits.json> --json`（`--poses` 是显式基座系目标，不需要 `--frames`）。
+   - **C2 首轮基线仍锁定 `uframe = [0, 0, 0, 0, 0, 0]`、`utool = [0, 0, 0, 0, 0, 0]`**（与 `scripts/rg-probe/RGPCHK4.kl:13-24` 完全一致）；扩展非零 `UF/UT` 批次时，rgx 侧传 `--frames <file>`，RG 侧传同一组六元组/帧变换，并写入报告 `snapshot`。
 3. **构型字段（`config`）**：
    - 点集每点显式携带 `config` 字段（如 `"N U T, 0, 0, 0"` 或 `null`），用于记录/对照口径（详见 §2.2 边界 2）；
    - `any_standard_config` 模式下该字段**只是记录/占位**，不决定探针行为（探针对每点固定扫 8 组标准构型；当前 `rgx reach dataset` 对所有点写 `"N U T, 0, 0, 0"`，不得当作该点真实解支）；`fixed_config` 模式才需要真实构型。
@@ -178,6 +179,7 @@
 
 2. **不能只看 `reachable` 布尔——必须同时核查四项约束**：
    - **必须启用 `--limits-file`（`limits_applied == true`）**：未传限位表时，`rgx reach` 只把解归一化到 `(-180, 180]`，不查各轴真实上下限（`docs/reach.md:23,32-33`、`crates/rgx-cli/src/reach.rs:206`）。C2 正式对拍**强制传与目标工位同源的 `--limits-file`**（数值取自工位 `$MRR_GRP[1].$LOWERLIMS/$UPPERLIMS`，`docs/rg-check-probe-plan.md:95-105`），若 `limits_applied == false`，整批报告无效。
+   - **程序含非零 UF/UT 时必须传 `--frames <file>`**：否则 `rgx reach` 按原始 XYZWPR 求解（把未知帧当成零帧，会让 C2 对拍算错坐标系）；传了帧表后已应用条数会以 `note:` 说明，缺表条目不静默。
    - **IK 收敛容差（写死口径）**：`pos_tol_mm = 1e-4 mm`、`ori_tol_deg = 1e-4°`、`max_iterations = 200`、`max_seeds = 76`、`seed_step_deg = 30.0°`、`seed_levels = 5`、`dedupe_deg = 0.5°`（`crates/rgx-kin/src/ik.rs:67-76`）。
    - **不比最优姿态/关节选解**：`rgx reach` 只回答「是否存在至少 1 个满足容差与限位的解」，不指定目标构型（`crates/rgx-kin/src/ik.rs:24-25`）；多解选哪一支归 **G3.1②**，不混进 C2 / G2.2。
    - **单轴限位 vs J2/J3 耦合限位现状**：现行 `IkOptions::limits`（`crates/rgx-kin/src/ik.rs:57`）只接 6 轴单轴限位 `[[f64; 2]; 6]`，`CouplingLimit`（`crates/rgx-kin/src/limits.rs:70-90`）当前仅接入 `posegen`、**尚未接入 `rgx reach`**。在接入前，单轴合法但 J2/J3 耦合越界的点在 `rgx` 侧会报 `OK`、在 RG 侧会报非 0（`FP`），按 §3.2 归入 `model_side`。
@@ -517,6 +519,8 @@ rgx reach dataset --out D:/roboguide-rust-data/c2-reach/datasets/c2_<model>_s202
 
 # ② 两侧跑（rgx 侧 / RG 侧 KAREL 探针）——rgx 侧逐点 verdict 四态
 rgx reach --poses '<从点集导出>' --model <label|.def> --limits-file <limits.json> --json
+# 若直接对 .ls 程序跑可达（程序含非零 UF/UT 时必须给与控制器同源的帧表）：
+rgx reach <program.ls> --model <label|.def> --limits-file <limits.json> --frames <frames.va|json> --json
 
 # ③ 归集：三态 + 归因 + 一致率 + 过门（不一致点必须先在 attributions 里归因）
 rgx c2 report --rgx <rgx-out.json> --rg <rg-out.json> \

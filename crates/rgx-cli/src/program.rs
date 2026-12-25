@@ -17,6 +17,8 @@ use rgx_kin::model::RobotModel;
 use rgx_kin::pose::Pose;
 use rgx_kin::traj::{CntPolicy, Move, Sample, Segment};
 
+use crate::frames::{FrameOutcome, FrameRefs, FrameSet};
+
 /// 一个程序的全部采样点（关节角已补齐）。
 #[derive(Debug, Clone)]
 pub struct ProgramSamples {
@@ -127,6 +129,7 @@ fn sample_program_impl(
 /// 没有对应记录。要让 PR 点位也进可达性统计，必须把控制器回读的表传进来
 /// （[`ls_targets_with_prs`]）——否则「12/13 点可达」的分母是 `/POS` 记录数，
 /// 跟运动语句数并不对应，读报告的人会算错覆盖率。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ls_targets(spec: &Path, model: &RobotModel) -> Result<Vec<(String, Pose)>, String> {
     ls_targets_with_prs(spec, model, None)
 }
@@ -140,10 +143,32 @@ pub fn ls_targets_with_prs(
     model: &RobotModel,
     prs: Option<&rgx_fmt::va::PrTable>,
 ) -> Result<Vec<(String, Pose)>, String> {
+    ls_targets_with_prs_and_frames(spec, model, prs, None).map(|(points, _)| points)
+}
+
+/// 同 [`ls_targets_with_prs`]，但会把带非零 `UF/UT` 的笛卡尔位置按 `--frames`
+/// 帧表换算到基座系，返回 `(points, notes)`。
+///
+/// 口径与 `rgx check` 的运动解析（`moves_from_ls_with_prepared`）一致：
+/// - 关节表示的位置本来就是基座系关节角，用 FK 反算位姿，不做帧变换；
+/// - 笛卡尔表示且 `UF/UT` 非零：用户系 ⇒ 基座系 `p_base = UF ∘ p_user`，
+///   工具点 ⇒ 法兰 `p_flange = p_tcp ∘ T⁻¹`（依次作用）；
+/// - 缺表条目不按零帧顶替：位姿保持原样，并在 `notes` 里点名缺哪张表哪一号。
+///
+/// 没给 `frames` 时不产生 notes，行为与旧接口完全一致。
+pub fn ls_targets_with_prs_and_frames(
+    spec: &Path,
+    model: &RobotModel,
+    prs: Option<&rgx_fmt::va::PrTable>,
+    frames: Option<&FrameSet>,
+) -> Result<(Vec<(String, Pose)>, Vec<String>), String> {
     let raw = std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
     let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
         .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
     let mut out = Vec::new();
+    let mut notes = Vec::new();
+    let mut frames_applied = 0usize;
+    let mut frames_missing: Vec<(&'static str, u32)> = Vec::new();
     // 程序里引用到的 PR 号（按出现顺序去重）——只有这些才该进分母。
     let used_prs: Vec<u32> = {
         let mut seen: Vec<u32> = Vec::new();
@@ -166,11 +191,48 @@ pub fn ls_targets_with_prs(
             out.push((format!("P[{}]", rec.index), chain.tcp_pose()));
         }
         if let Some(p) = rec.xyzwpr {
-            out.push((
-                format!("P[{}]", rec.index),
-                Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]),
-            ));
+            let mut pose = Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]);
+            if let Some(fs) = frames {
+                let refs = FrameRefs {
+                    uf: rec.uf,
+                    ut: rec.ut,
+                };
+                if refs.any_nonzero() {
+                    match fs.to_base(pose, refs) {
+                        FrameOutcome::Applied(q) => {
+                            pose = q;
+                            frames_applied += 1;
+                        }
+                        FrameOutcome::Unchanged => {}
+                        FrameOutcome::MissingFrame { which, index } => {
+                            if !frames_missing
+                                .iter()
+                                .any(|(w, i)| *w == which && *i == index)
+                            {
+                                frames_missing.push((which, index));
+                            }
+                        }
+                    }
+                }
+            }
+            out.push((format!("P[{}]", rec.index), pose));
         }
+    }
+    if frames_applied > 0 {
+        notes.push(format!(
+            "{frames_applied} 个位置记录了非零 UF/UT：已按 --frames 表换算到基座系（用户系 ⇒ 基座系 `p_base = UF ∘ p_user`；工具点 ⇒ 法兰 `p_tcp ∘ T⁻¹`）"
+        ));
+    }
+    if !frames_missing.is_empty() {
+        let list: Vec<String> = frames_missing
+            .iter()
+            .map(|(which, i)| format!("{which}[{i}]"))
+            .collect();
+        notes.push(format!(
+            "**{} 个帧在 --frames 表里不存在**：{} ⇒ 这些位置仍按原始 XYZWPR 采样、**未应用**帧变换（缺表时不当零帧处理：那样等于把「不知道」当成「没影响」）",
+            frames_missing.len(),
+            list.join("、")
+        ));
     }
     // PR 点：与 `P[n]` 同口径（关节表示用 FK 反算，笛卡尔表示直接用）。
     if let Some(table) = prs {
@@ -191,7 +253,7 @@ pub fn ls_targets_with_prs(
             }
         }
     }
-    Ok(out)
+    Ok((out, notes))
 }
 
 /// 运动指令里的笛卡尔目标点（moves.json 输入时用；`.ls` 输入走 [`ls_targets`]）。

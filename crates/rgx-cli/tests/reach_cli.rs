@@ -190,3 +190,255 @@ fn acceptance_surface_outside_is_outside_limits_not_reachable() {
         serde_json::json!("outside_limits")
     );
 }
+
+// ---- `rgx reach --frames`：非零 UF/UT 程序必须换算到基座系（C2 对拍坐标系）----
+
+fn temp_case(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rgx-reach-frames-{}-{}-{}",
+        name,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir temp case");
+    dir
+}
+
+fn reach_ls_json(
+    ls: &std::path::Path,
+    frames: Option<&std::path::Path>,
+) -> (i32, serde_json::Value, String) {
+    let frames_s = frames.map(|p| p.to_string_lossy().replace('\\', "/"));
+    let mut args = vec![
+        "reach".to_string(),
+        ls.to_string_lossy().replace('\\', "/"),
+        "--model".to_string(),
+        fx("synth6-3d.def"),
+        "--limits-file".to_string(),
+        fx("limits_synth6.json"),
+        "--json".to_string(),
+    ];
+    if let Some(f) = &frames_s {
+        args.push("--frames".to_string());
+        args.push(f.clone());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args(&arg_refs)
+        .output()
+        .expect("rgx binary must run");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let v = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("bad --json: {e}\nstdout={stdout}\nstderr={stderr}"));
+    (code, v, stderr)
+}
+
+fn framed_ls_uf_only() -> &'static str {
+    "/PROG FRAMEDUF
+/ATTR
+/MN
+   1:  L P[1] 200mm/sec FINE    ;
+   2:  END
+/POS
+P[1]{
+   GP1:
+   UF : 1, UT : 0,
+   X = 500.000, Y = 0.000, Z = 400.000,
+   W = 0.000, P = 0.000, R = 180.000
+};
+/END
+"
+}
+
+/// 正控 + 反假绿：同一份 UF:1 程序，不给 `--frames` 保持原始 XYZWPR（x=500 可达）；
+/// 给零位帧表仍可达但必须报「已按 --frames 表换算」；把帧错设为 X+5000 后目标必须变成
+/// x=5500 且判不可达（exit 1）——若实现忽略帧表或算错变换，此断言必红。
+#[test]
+fn reach_uses_frames_for_nonzero_uf_and_wrong_frame_is_caught() {
+    let dir = temp_case("uf");
+    let ls = dir.join("p.ls");
+    std::fs::write(&ls, framed_ls_uf_only()).expect("write ls");
+    let frames_zero = dir.join("frames_zero.txt");
+    std::fs::write(
+        &frames_zero,
+        "$MNUFRAME[1]  X: 0.000  Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n",
+    )
+    .expect("write zero frames");
+    let frames_far = dir.join("frames_far.txt");
+    std::fs::write(
+        &frames_far,
+        "$MNUFRAME[1]  X: 5000.000  Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n",
+    )
+    .expect("write far frames");
+
+    // ① 无 --frames：行为不变（原始 XYZWPR 直接求解）。
+    let (code, v, stderr) = reach_ls_json(&ls, None);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let p = &v["points"][0];
+    assert_eq!(p["target"]["x"], serde_json::json!(500.0), "{p}");
+    assert_eq!(p["verdict"], serde_json::json!("reachable"), "{p}");
+    assert!(
+        !stderr.contains("已按 --frames"),
+        "没给帧表就不该声称已应用：{stderr}"
+    );
+
+    // ② 给零位帧表：应用了恒等帧，目标不变，但必须说清已按表换算。
+    let (code, v, stderr) = reach_ls_json(&ls, Some(&frames_zero));
+    assert_eq!(code, 0, "stderr={stderr}");
+    let p = &v["points"][0];
+    assert_eq!(p["target"]["x"], serde_json::json!(500.0), "{p}");
+    assert_eq!(p["verdict"], serde_json::json!("reachable"), "{p}");
+    assert!(
+        stderr.contains("已按 --frames 表换算") && stderr.contains("1 个位置"),
+        "应报告已应用帧：{stderr}"
+    );
+
+    // ③ 错帧（用户系 X+5000）⇒ 目标进基座系应加回 5000，变成 x=5500 不可达。
+    // 若 `--frames` 被忽略，这里会仍是 x=500/reachable/exit 0 ⇒ 立即暴露假绿。
+    let (code, v, stderr) = reach_ls_json(&ls, Some(&frames_far));
+    assert_eq!(code, 1, "错帧换算后应不可达：{stderr}");
+    let p = &v["points"][0];
+    assert_eq!(
+        p["target"]["x"],
+        serde_json::json!(5500.0),
+        "用户系 ⇒ 基座系 p_base = UF ∘ p_user：{p}"
+    );
+    assert_eq!(p["reachable"], serde_json::json!(false), "{p}");
+    assert_eq!(p["verdict"], serde_json::json!("unreachable"), "{p}");
+    assert!(
+        stderr.contains("已按 --frames 表换算"),
+        "应用帧必须留痕：{stderr}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// UF 与 UT 同时非零时按顺序作用：先用户系（`p_base = UF ∘ p_user`），
+/// 再把工具点退到法兰（`p_flange = p_tcp ∘ T⁻¹`）。
+///
+/// 数值钉死可抓三类错：只应用 UF、只应用 UT、把 UF/UT 顺序反了。
+#[test]
+fn reach_frames_apply_user_then_tool_to_cartesian_targets() {
+    let dir = temp_case("uf_ut");
+    let ls = dir.join("p.ls");
+    std::fs::write(
+        &ls,
+        "/PROG FRAMED2
+/ATTR
+/MN
+   1:  L P[1] 200mm/sec FINE    ;
+   2:  L P[2] 200mm/sec FINE    ;
+   3:  END
+/POS
+P[1]{
+   GP1:
+   UF : 1, UT : 1,
+   X = 500.000, Y = 0.000, Z = 400.000,
+   W = 0.000, P = 0.000, R = 180.000
+};
+P[2]{
+   GP1:
+   UF : 0, UT : 1,
+   X = 500.000, Y = 100.000, Z = 400.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+/END
+",
+    )
+    .expect("write ls");
+    let frames = dir.join("frames.txt");
+    std::fs::write(
+        &frames,
+        "$MNUFRAME[1]  X: 100.000  Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n$MNUTOOL[1]   X: 10.000   Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n",
+    )
+    .expect("write frames");
+
+    // 无帧表 ⇒ 原始值，原样进求解。
+    let (_, v, _stderr) = reach_ls_json(&ls, None);
+    assert_eq!(v["points"][0]["target"]["x"], serde_json::json!(500.0));
+    assert_eq!(v["points"][1]["target"]["z"], serde_json::json!(400.0));
+
+    // 有帧表：P[1] 先 +100 再在 R=180 下退 10mm 工具 → x=610；P[2] 只退工具 →
+    // W180/P-90 下法兰 X 指向世界 -Z，工具 X+10 ⇒ 法兰 z 少 10 变成 390。
+    let (_, v, stderr) = reach_ls_json(&ls, Some(&frames));
+    assert_eq!(
+        v["points"][0]["target"]["x"],
+        serde_json::json!(610.0),
+        "UF+UT 依次作用应得 610：{}",
+        v["points"][0]
+    );
+    assert_eq!(
+        v["points"][1]["target"]["z"],
+        serde_json::json!(390.0),
+        "UT 按法兰系退工具应得 z=390：{}",
+        v["points"][1]
+    );
+    assert!(
+        stderr.contains("已按 --frames 表换算") && stderr.contains("2 个位置"),
+        "两条非零帧都要计入：{stderr}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 缺表条目不按零帧顶替（保留原位姿但必须点名缺哪张表哪一号）；
+/// 坏帧表是输入错（exit 2、stdout 零 JSON），绝不允许假绿成 PASS/可达报告。
+#[test]
+fn reach_missing_frame_is_reported_and_bad_frames_file_fails_closed() {
+    let dir = temp_case("missing_bad");
+    let ls = dir.join("p.ls");
+    std::fs::write(&ls, framed_ls_uf_only()).expect("write ls");
+    let frames_missing = dir.join("frames_missing.txt");
+    std::fs::write(
+        &frames_missing,
+        "$MNUFRAME[2]  X: 0.000  Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n",
+    )
+    .expect("write missing frames");
+
+    let (code, v, stderr) = reach_ls_json(&ls, Some(&frames_missing));
+    assert_eq!(code, 0, "缺表仅报告不中断：{stderr}");
+    assert_eq!(
+        v["points"][0]["target"]["x"],
+        serde_json::json!(500.0),
+        "缺表不许偷偷改位姿：{}",
+        v["points"][0]
+    );
+    assert!(
+        stderr.contains("$MNUFRAME[1]") && stderr.contains("不当零帧"),
+        "必须点名缺哪张表哪一号且说明不当零帧：{stderr}"
+    );
+
+    let frames_bad = dir.join("frames_bad.txt");
+    std::fs::write(&frames_bad, "not a frames table\n").expect("write bad frames");
+    let out = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .args([
+            "reach",
+            &ls.to_string_lossy().replace('\\', "/"),
+            "--model",
+            &fx("synth6-3d.def"),
+            "--limits-file",
+            &fx("limits_synth6.json"),
+            "--frames",
+            &frames_bad.to_string_lossy().replace('\\', "/"),
+            "--json",
+        ])
+        .output()
+        .expect("rgx binary must run");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(code, 2, "坏 --frames 是输入错：{stderr}");
+    assert!(
+        stdout.trim().is_empty(),
+        "坏 --frames 不得输出 JSON 报告：{stdout}"
+    );
+    assert!(stderr.contains("INVALID"), "{stderr}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
