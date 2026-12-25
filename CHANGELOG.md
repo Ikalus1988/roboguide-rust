@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`rgx compat scan --baseline` 回归判定 + release-gate 第 11 门（#284）**
+  `rgx compat scan` 新增 `--baseline <json>`：与登记基线（schema `rgx/compat-baseline/v0.1`）
+  逐份比对，新增拒收（基线 `loadable=true` → 现状 `false`）> 0 即 `exit 1`；`--json` 追加
+  `baseline_diff`（`added` / `missing` / `new_rejects` / `resolved_rejects` / `changed` / `summary`）。
+  坏基线 / 全缺失不假绿。`scripts/gate_core.py` 第 11 门改调 `rgx compat scan --baseline --json`
+  （Python 只编排/呈现，判据在 Rust 侧单一实现），语料/基线缺仍 SKIP（`--require-corpus` 判 FAIL）。
+- **`rgx reach --frames`：非零 UF/UT 的 C2 对拍（#285）**
+  `rgx reach` 接入 `--frames <file>`，与 `rgx check` 共用同一 `load_frames` 解析器与
+  `program::ls_targets_with_prs_and_frames` 取点口径（先 UF 后 UT，再对笛卡尔目标求解）；
+  帧表缺失/坏文件按输入错 `exit 2`（fail-closed，不静默按 UF=0 算）；`--json` 时帧表说明走
+  stderr，stdout 仍是单个纯 JSON。
+
+### Changed
+
+- **README / release-notes 标注 v0.2.1 已知 #275 回归（#283）**
+  README 顶部与 Windows 桌面版两处新增「已知回归提示（v0.2.1 Latest）」：`v0.2.1` tag 二进制
+  `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`），修复 `a6fa6c7`（#277）
+  仅在 `main`、尚未入 tag；同步更新 v0.2.1 下载资产名/大小/SHA256SUMS/sha256，v0.2.0 降为历史版本，
+  `docs/release-notes/v0.2.1.md` 同步回归提示。
+
 ### Tests
 
 - **issue #5（G2.1 碰撞判对 — 穷举 + 实时双模式）：新增离线随机 fuzz 回归**

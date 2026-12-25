@@ -131,6 +131,23 @@ fn check_no_local_paths(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+const CHANGELOG_UNRELEASED: &str = "## [Unreleased]";
+
+fn check_changelog(text: &str) -> Result<(), String> {
+    let count = text.matches(CHANGELOG_UNRELEASED).count();
+    if count != 1 {
+        return Err(format!(
+            "CHANGELOG 必须恰有一个 '{CHANGELOG_UNRELEASED}'（现在 {count} 个）"
+        ));
+    }
+    for needle in ["compat scan --baseline", "reach --frames"] {
+        if !text.contains(needle) {
+            return Err(format!("CHANGELOG [Unreleased] 缺少 '{needle}'"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn release_checklist_claims_15_tools() {
     let text = read_doc("docs/release-checklist-v0.2.1.md");
@@ -199,6 +216,7 @@ fn docs_exist_valid_utf8_and_desensitized() {
         "README.md",
         "docs/mcp-guide.md",
         "docs/release-checklist-v0.2.1.md",
+        "CHANGELOG.md",
     ] {
         let path = repo_root().join(name);
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -209,4 +227,20 @@ fn docs_exist_valid_utf8_and_desensitized() {
 
     // 负例有牙：本机路径标记必须被拦下。
     assert!(check_no_local_paths("see file:///c:/users/someone/doc.md").is_err());
+}
+
+#[test]
+fn changelog_unreleased_tracks_baseline_and_frames() {
+    let text = read_doc("CHANGELOG.md");
+    check_changelog(&text).unwrap_or_else(|e| panic!("{e}"));
+
+    // 负例有牙：缺 'compat scan --baseline' 必须被拦下。
+    let missing_baseline = text.replace("compat scan --baseline", "compat scan");
+    assert!(check_changelog(&missing_baseline).is_err());
+    // 负例有牙：缺 'reach --frames' 必须被拦下。
+    let missing_frames = text.replace("reach --frames", "reach");
+    assert!(check_changelog(&missing_frames).is_err());
+    // 负例有牙：出现两个 [Unreleased] 标题必须被拦下。
+    let double_heading = format!("{text}\n{CHANGELOG_UNRELEASED}\n");
+    assert!(check_changelog(&double_heading).is_err());
 }
