@@ -19,14 +19,6 @@
   帧表缺失/坏文件按输入错 `exit 2`（fail-closed，不静默按 UF=0 算）；`--json` 时帧表说明走
   stderr，stdout 仍是单个纯 JSON。
 
-### Changed
-
-- **README / release-notes 标注 v0.2.1 已知 #275 回归（#283）**
-  README 顶部与 Windows 桌面版两处新增「已知回归提示（v0.2.1 Latest）」：`v0.2.1` tag 二进制
-  `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`），修复 `a6fa6c7`（#277）
-  仅在 `main`、尚未入 tag；同步更新 v0.2.1 下载资产名/大小/SHA256SUMS/sha256，v0.2.0 降为历史版本，
-  `docs/release-notes/v0.2.1.md` 同步回归提示。
-
 ### Tests
 
 - **issue #5（G2.1 碰撞判对 — 穷举 + 实时双模式）：新增离线随机 fuzz 回归**
@@ -46,3 +38,20 @@
   - **边界（未变）**：真连杆网格（`.csb` 本体 / 连杆 STL ↔ 关节绑定）仍受 **D6**
     约束（`docs/error-bands.md` D6：owner/data-gate —— 缺真机连杆网格资产），本 fuzz
     只强化**合成夹具**下的双模式一致性，不改变判据口径，也不代表真机本体无干涉。
+
+## [v0.2.2] - 2026-12-26
+
+### Fixed
+
+- **撤销 `rgx compat` 的 `prog_name_underscore` 误拒（#275 / #277，提交 `a6fa6c7`）**
+  v0.2.1 的 `rgx compat` 曾把 `/PROG` 名含下划线的 `.ls` 判为不可装载，依据不成立。
+  修复提交 `a6fa6c7`（#277）已并入 `main`，移除该规则，`rgx compat ls/scan` 恢复接受含下划线的
+  `/PROG` 名（采集机 796 份真实 `.ls` 误拒由此消除）；生成期 `emit ls --name` 程序名规则另见 #276。
+
+### Changed
+
+- **README / release-notes 标注 v0.2.1 已知 #275 回归（#283）**
+  README 顶部与 Windows 桌面版两处新增「已知回归提示（v0.2.1 Latest）」：`v0.2.1` tag 二进制
+  `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`），修复 `a6fa6c7`（#277）
+  仅在 `main`、尚未入 tag；同步更新 v0.2.1 下载资产名/大小/SHA256SUMS/sha256，v0.2.0 降为历史版本，
+  `docs/release-notes/v0.2.1.md` 同步回归提示。
