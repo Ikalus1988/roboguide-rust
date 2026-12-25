@@ -128,3 +128,84 @@ impl SpeedEnvelope {
         Ok(max_seconds)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn new_rejects_non_positive_and_non_finite_axis_speeds() {
+        assert_eq!(
+            SpeedEnvelope::new([100.0, 0.0, 100.0, 100.0, 100.0, 100.0]),
+            Err(EnvelopeError::NonPositiveAxisSpeed {
+                axis: 1,
+                value: 0.0
+            })
+        );
+        assert_eq!(
+            SpeedEnvelope::new([100.0, 100.0, -5.0, 100.0, 100.0, 100.0]),
+            Err(EnvelopeError::NonPositiveAxisSpeed {
+                axis: 2,
+                value: -5.0
+            })
+        );
+        assert!(matches!(
+            SpeedEnvelope::new([100.0, 100.0, 100.0, f64::NAN, 100.0, 100.0]),
+            Err(EnvelopeError::NonPositiveAxisSpeed { axis: 3, .. })
+        ));
+        assert!(SpeedEnvelope::new([100.0; 6]).is_ok());
+    }
+
+    #[test]
+    fn percent_scale_range_boundaries() {
+        let env = SpeedEnvelope::from_uniform(200.0).expect("envelope");
+        // 100% 合法（闭区间上界）；50% 得一半速度。
+        assert!(close(env.axis_speed_deg_s(100.0, 0).unwrap(), 200.0, 1e-12));
+        assert!(close(env.axis_speed_deg_s(50.0, 0).unwrap(), 100.0, 1e-12));
+        assert_eq!(
+            env.axis_speed_deg_s(0.0, 0),
+            Err(EnvelopeError::PercentOutOfRange { percent: 0.0 })
+        );
+        assert_eq!(
+            env.axis_speed_deg_s(100.0001, 0),
+            Err(EnvelopeError::PercentOutOfRange { percent: 100.0001 })
+        );
+        assert_eq!(
+            env.axis_speed_deg_s(-1.0, 0),
+            Err(EnvelopeError::PercentOutOfRange { percent: -1.0 })
+        );
+    }
+
+    #[test]
+    fn joint_move_seconds_uses_slowest_axis_constant_velocity_lower_bound() {
+        let env = SpeedEnvelope::from_uniform(100.0).expect("envelope");
+        // 每轴 10 deg @ 50% (=50 deg/s) ⇒ 0.2 s。
+        let secs = env.joint_move_seconds(&[0.0; 6], &[10.0; 6], 50.0).unwrap();
+        assert!(close(secs, 0.2, 1e-12), "{secs}");
+        // 某轴移动更大 ⇒ 取该轴的最长时长。J1 移动 10deg@50deg/s=0.2s，J3 移动 30deg ⇒ 0.6s。
+        let mut to = [0.0; 6];
+        to[0] = 10.0;
+        to[2] = 30.0;
+        let secs = env.joint_move_seconds(&[0.0; 6], &to, 50.0).unwrap();
+        assert!(close(secs, 0.6, 1e-12), "{secs}");
+    }
+
+    #[test]
+    fn joint_move_seconds_rejects_bad_inputs() {
+        let env = SpeedEnvelope::from_uniform(100.0).expect("envelope");
+        assert_eq!(
+            env.joint_move_seconds(&[0.0; 6], &[1.0; 6], 0.0),
+            Err(EnvelopeError::PercentOutOfRange { percent: 0.0 })
+        );
+        let mut bad = [0.0; 6];
+        bad[4] = f64::NAN;
+        assert!(matches!(
+            env.joint_move_seconds(&[0.0; 6], &bad, 50.0),
+            Err(EnvelopeError::NonFinite { .. })
+        ));
+    }
+}

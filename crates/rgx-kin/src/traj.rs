@@ -15,6 +15,7 @@
 
 use std::fmt;
 
+use crate::envelope::SpeedEnvelope;
 use crate::fk;
 use crate::model::RobotModel;
 use crate::pose::{self, Pose};
@@ -37,6 +38,19 @@ pub enum Speed {
     Seconds(f64),
     /// 线速度 mm/s（仅 L / C）。
     MmPerSec(f64),
+    /// FANUC 关节速度百分比（仅 J）。需配合 [`SpeedEnvelope`] 才换算成时长，
+    /// 见 [`Move::duration_with_envelope`]。
+    Percent(f64),
+}
+
+impl fmt::Display for Speed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Speed::Seconds(v) => write!(f, "{v}sec"),
+            Speed::MmPerSec(v) => write!(f, "{v}mm/sec"),
+            Speed::Percent(v) => write!(f, "{v}%"),
+        }
+    }
 }
 
 /// 终止类型。
@@ -55,6 +69,19 @@ pub enum CntPolicy {
     Reject,
     /// 按 FINE 处理，但每个样本标记 `blend_ignored = true`。
     StopAtTarget,
+    /// 真正的转角混合采样（需要转角混合 + 速度包络模型）。当前未建模，采样时报
+    /// [`TrajError::BlendNeedsModel`]。
+    Blend,
+}
+
+impl fmt::Display for CntPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CntPolicy::Reject => write!(f, "reject"),
+            CntPolicy::StopAtTarget => write!(f, "stop-at-target"),
+            CntPolicy::Blend => write!(f, "blend"),
+        }
+    }
 }
 
 /// 一条运动指令。
@@ -89,6 +116,12 @@ pub enum TrajError {
     NonPositiveDt { value: f64 },
     /// 关节运动不支持 mm/s（FANUC 侧是 % 口径）。
     SpeedUndefinedForJointMotion,
+    /// `Speed::Percent` 需要速度包络（vmax）才能换算成时长。
+    PercentNeedsEnvelope { percent: f64 },
+    /// `CntPolicy::Blend` 需要真转角混合模型。
+    BlendNeedsModel,
+    /// 速度包络换算失败（包络本身或换算中间量非法）。
+    Envelope(String),
     /// `CNT` 混合未建模。
     CntNeedsBlendModel(u8),
     /// 圆弧三点共线/重合，构不出圆。
@@ -112,6 +145,17 @@ impl fmt::Display for TrajError {
                 f,
                 "joint motion has no mm/s meaning (FANUC uses % speed); pass Speed::Seconds"
             ),
+            TrajError::PercentNeedsEnvelope { percent } => write!(
+                f,
+                "speed {percent}% needs a speed envelope to convert to seconds; call \
+                 Move::duration_with_envelope(&SpeedEnvelope)"
+            ),
+            TrajError::BlendNeedsModel => write!(
+                f,
+                "CNT blending sampling needs a corner-blend model; pass \
+                 CntPolicy::StopAtTarget to sample it as FINE and record blend_ignored"
+            ),
+            TrajError::Envelope(msg) => write!(f, "speed-envelope error: {msg}"),
             TrajError::CntNeedsBlendModel(pct) => write!(
                 f,
                 "CNT {pct}% corner blending is not modelled yet (needs a speed-envelope \
@@ -213,6 +257,7 @@ impl Move {
             Termination::Cnt(pct) => match cnt {
                 CntPolicy::Reject => return Err(TrajError::CntNeedsBlendModel(pct)),
                 CntPolicy::StopAtTarget => true,
+                CntPolicy::Blend => return Err(TrajError::BlendNeedsModel),
             },
         };
         let total = ensure_finite("segment duration", self.duration_s()?)?;
@@ -274,6 +319,7 @@ impl Move {
                 let _ = v;
                 Err(TrajError::SpeedUndefinedForJointMotion)
             }
+            (Speed::Percent(p), _) => Err(TrajError::PercentNeedsEnvelope { percent: p }),
             (Speed::MmPerSec(v), seg) => {
                 if !v.is_finite() {
                     return Err(TrajError::NonFiniteInput {
@@ -288,6 +334,29 @@ impl Move {
                 ensure_finite("segment duration", duration)
             }
         }
+    }
+
+    /// 带速度包络的段时长（秒）——opt-in，不改变 [`Move::duration_s`] / [`Move::sample_with`]
+    /// 的现有签名与行为。
+    ///
+    /// - `Speed::Seconds` / `Speed::MmPerSec` 直接委托 [`Move::duration_s`]（逐位不变）；
+    /// - `Speed::Percent(p)`（仅 J 运动有意义）经 [`SpeedEnvelope::joint_move_seconds`]
+    ///   换算：`max_i |Δj_i| / (p/100 · vmax_i)`（恒速下界，真实 ≥ 此值）。
+    ///   J 以外段给 `Percent` 仍报 [`TrajError::PercentNeedsEnvelope`]。
+    pub fn duration_with_envelope(&self, envelope: &SpeedEnvelope) -> Result<f64, TrajError> {
+        if let Speed::Percent(p) = self.speed {
+            self.segment.validate_finite()?;
+            return match &self.segment {
+                Segment::Joint { from, to } => {
+                    let secs = envelope
+                        .joint_move_seconds(from, to, p)
+                        .map_err(|e| TrajError::Envelope(e.to_string()))?;
+                    ensure_finite("segment duration", secs)
+                }
+                _ => Err(TrajError::PercentNeedsEnvelope { percent: p }),
+            };
+        }
+        self.duration_s()
     }
 
     /// 进度 `s ∈ [0, 1]` 处的采样点（`t_s` 未填）。
@@ -829,6 +898,115 @@ mod tests {
             .sample_with(None, 0.5, CntPolicy::StopAtTarget)
             .expect("explicit policy must sample");
         assert!(samples.iter().all(|s| s.blend_ignored));
+    }
+
+    #[test]
+    fn percent_speed_needs_envelope_then_converts() {
+        let mv = Move {
+            segment: Segment::Joint {
+                from: [0.0; 6],
+                to: [10.0; 6],
+            },
+            speed: Speed::Percent(50.0),
+            termination: Termination::Fine,
+        };
+        // duration_s 不带包络：无法换算，显式报错而不是猜测。
+        assert_eq!(
+            mv.duration_s(),
+            Err(TrajError::PercentNeedsEnvelope { percent: 50.0 })
+        );
+        // vmax=100 deg/s, 50% ⇒ 50 deg/s 每轴，10 deg ⇒ 0.2 s。
+        let env = SpeedEnvelope::from_uniform(100.0).expect("envelope");
+        assert!(close(mv.duration_with_envelope(&env).unwrap(), 0.2, 1e-12));
+    }
+
+    #[test]
+    fn percent_on_cartesian_segment_is_rejected() {
+        let mv = Move {
+            segment: Segment::Linear {
+                from: Pose::ZERO,
+                to: Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            },
+            speed: Speed::Percent(50.0),
+            termination: Termination::Fine,
+        };
+        let env = SpeedEnvelope::from_uniform(100.0).expect("envelope");
+        assert_eq!(
+            mv.duration_with_envelope(&env),
+            Err(TrajError::PercentNeedsEnvelope { percent: 50.0 })
+        );
+    }
+
+    #[test]
+    fn percent_with_bad_envelope_percent_is_an_envelope_error() {
+        let mv = Move {
+            segment: Segment::Joint {
+                from: [0.0; 6],
+                to: [10.0; 6],
+            },
+            speed: Speed::Percent(0.0),
+            termination: Termination::Fine,
+        };
+        let env = SpeedEnvelope::from_uniform(100.0).expect("envelope");
+        assert!(matches!(
+            mv.duration_with_envelope(&env),
+            Err(TrajError::Envelope(_))
+        ));
+    }
+
+    #[test]
+    fn seconds_and_mm_per_sec_duration_bit_for_bit_under_envelope() {
+        let env = SpeedEnvelope::from_uniform(100.0).expect("envelope");
+        let sec = Move {
+            segment: Segment::Joint {
+                from: [0.0; 6],
+                to: [10.0; 6],
+            },
+            speed: Speed::Seconds(1.25),
+            termination: Termination::Fine,
+        };
+        assert_eq!(
+            sec.duration_with_envelope(&env).unwrap().to_bits(),
+            sec.duration_s().unwrap().to_bits()
+        );
+        let lin = Move {
+            segment: Segment::Linear {
+                from: Pose::ZERO,
+                to: Pose::new(100.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            },
+            speed: Speed::MmPerSec(50.0),
+            termination: Termination::Fine,
+        };
+        assert_eq!(
+            lin.duration_with_envelope(&env).unwrap().to_bits(),
+            lin.duration_s().unwrap().to_bits()
+        );
+    }
+
+    #[test]
+    fn blend_policy_reports_needs_model() {
+        let mv = Move {
+            segment: Segment::Linear {
+                from: Pose::ZERO,
+                to: Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            },
+            speed: Speed::Seconds(1.0),
+            termination: Termination::Cnt(50),
+        };
+        assert_eq!(
+            mv.sample_with(None, 0.5, CntPolicy::Blend),
+            Err(TrajError::BlendNeedsModel)
+        );
+    }
+
+    #[test]
+    fn speed_and_cnt_policy_display() {
+        assert_eq!(Speed::Seconds(0.5).to_string(), "0.5sec");
+        assert_eq!(Speed::MmPerSec(200.0).to_string(), "200mm/sec");
+        assert_eq!(Speed::Percent(100.0).to_string(), "100%");
+        assert_eq!(CntPolicy::Reject.to_string(), "reject");
+        assert_eq!(CntPolicy::StopAtTarget.to_string(), "stop-at-target");
+        assert_eq!(CntPolicy::Blend.to_string(), "blend");
     }
 
     #[test]
