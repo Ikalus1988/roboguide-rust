@@ -135,7 +135,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
   rgx compat ls <program.ls> [--name <PROG>] [--json]
   rgx compat scan <dir|file> [--baseline <json>] [--json]
   rgx selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--json]
-  rgx reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]
+  rgx reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--frames <file>] [--json]
   rgx reach dataset --out <file> --model <label|def> --limits <limits.json> [--json]
   rgx plan <program.ls|moves.json> --model <label|def> [--obstacle <mesh>] [--json]
   rgx validate-chunk --model <label|def> --joints 'j1,..,j6;...' [--json]"#,

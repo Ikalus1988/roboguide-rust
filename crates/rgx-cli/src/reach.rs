@@ -2,7 +2,8 @@
 //!
 //! 两种输入：
 //! - `<program.ls>`：把程序里 `/POS` 段的**笛卡尔点**逐个当目标（关节表示的点直接算可达，
-//!   不经过 IK）。
+//!   不经过 IK）。带非零 `UF/UT` 的位置需配 `--frames <file>` 换算到基座系，否则按
+//!   原始 XYZWPR 求解（与 `rgx check` 同一帧表语义）。
 //! - `--poses x,y,z,w,p,r[;x,y,z,w,p,r...]`：直接给点位（脚本/CI 用）。
 //!
 //! 输出：可达率 + 逐点结论（不可达点带最好残差）；`--json` 给机器读。
@@ -56,11 +57,12 @@ pub(crate) fn apply_limits(
     }
 }
 
-/// `rgx reach <program.ls> [--model M] [--poses ...] [--keep-solutions n] [--limits-file <json>] [--json]`
+/// `rgx reach <program.ls> [--model M] [--poses ...] [--keep-solutions n] [--limits-file <json>] [--frames <file>] [--json]`
 pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
     let mut model_spec: Option<&str> = None;
     let mut poses_arg: Option<&str> = None;
     let mut limits_path: Option<&str> = None;
+    let mut frames_path: Option<&str> = None;
     let mut keep = 1usize;
     let mut json = false;
     let mut i = 0usize;
@@ -106,11 +108,21 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
                     }
                 }
             }
+            "--frames" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => frames_path = Some(v),
+                    None => {
+                        eprintln!("--frames needs a path (.va text or .json)");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--json" => json = true,
             other => {
                 eprintln!("unknown flag {other}");
                 eprintln!(
-                    "usage: rgx reach <program.ls> [--model <label|def>] [--json]\n       \
+                    "usage: rgx reach <program.ls> [--model <label|def>] [--frames <file>] [--limits-file <json>] [--json]\n       \
                      rgx reach --poses 'x,y,z,w,p,r;...' --model <label|def> [--keep-solutions n] [--limits-file <json>] [--json]"
                 );
                 return ExitCode::from(2);
@@ -129,9 +141,22 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // 帧表：非零 UF/UT 的位姿要换算到基座系（语义来自控制器 A/B 实测；
+    // 与 `rgx check --frames` 共用同一解析器与同一口径）。坏文件是输入错 ⇒ exit 2。
+    let frames = match frames_path {
+        Some(path) => match crate::load_frames(Path::new(path)) {
+            Ok(fs) => Some(fs),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
 
     // 收集点位
     let mut points: Vec<(String, Pose)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     if let Some(poses) = poses_arg {
         for (idx, chunk) in poses
             .split(';')
@@ -152,10 +177,14 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
         }
     }
     if let Some(path) = spec {
-        // 取点口径与 `rgx check` 共用（program::ls_targets）：关节表示的点用 FK 反算位姿
-        // 当目标（等价于「这个点自身可达」）。
-        match crate::program::ls_targets(path, &model) {
-            Ok(v) => points.extend(v),
+        // 取点口径与 `rgx check` 共用（program::ls_targets_with_prs_and_frames）：
+        // 关节表示的点用 FK 反算位姿当目标（等价于「这个点自身可达」）；带 `--frames`
+        // 时非零 UF/UT 的笛卡尔点按帧表换算到基座系（无 `--frames` 时原样返回）。
+        match crate::program::ls_targets_with_prs_and_frames(path, &model, None, frames.as_ref()) {
+            Ok(res) => {
+                points.extend(res.points);
+                notes.extend(res.notes);
+            }
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
@@ -186,6 +215,14 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
             // 明确失败，不回落成「不限位」——那会把「没查」说成「能到」
             eprintln!("{e}");
             return ExitCode::FAILURE;
+        }
+    }
+    // 帧表应用/缺表说明：`--json` 时只能走 stderr（保持 stdout 是单个纯 JSON）。
+    for note in &notes {
+        if json {
+            eprintln!("note: {note}");
+        } else {
+            println!("note: {note}");
         }
     }
     let report = check_points(&model, &points, &options);

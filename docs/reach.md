@@ -7,6 +7,7 @@
 
 ```bash
 rgx reach <program.ls> --model <M>                    # 程序 /POS 段的所有笛卡尔点
+rgx reach <program.ls> --model <M> --frames <file>   # 非零 UF/UT 位置先换算到基座系
 rgx reach --poses "x,y,z,w,p,r;x,y,z,w,p,r" --model <M>
 rgx reach ... --keep-solutions 3 --json
 ```
@@ -14,6 +15,9 @@ rgx reach ... --keep-solutions 3 --json
 - 程序里的**关节表示**点：直接用 FK 反算位姿当目标（等价于「该点自身可达」），不经过 IK。
 - `--limits-file <json>`：机型关节限位表（见下），给了之后 `OK` 才等于「真机能执行」。
 - 程序里的**笛卡尔**点：走 IK，收敛即可达，容差与 `ik::IkOptions` 一致。
+- `--frames <file>`：`$MNUFRAME`/`$MNUTOOL` 帧表（`.va` 文本或 JSON，与 `rgx check --frames` 同一解析器/语义）。
+  带非零 `UF/UT` 的位置按 `p_base = UF ∘ p_user`（用户系）、`p_flange = p_tcp ∘ T⁻¹`（工具系）换算到基座系；
+  缺表条目不按零帧顶替并逐条点名。不给 `--frames` 时行为与旧版一致（原始 XYZWPR，`UF=0, UT=0`）。
 - 有不可达点 → 退出码 1（可进 CI/脚本）。
 
 ## 2. 三种结论，不许混
