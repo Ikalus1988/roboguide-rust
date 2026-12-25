@@ -88,6 +88,39 @@ fn check_readme(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+const README_V021_ASSET: &str = "rgx-v0.2.1-win-x64.zip";
+const README_V021_SHA256: &str = "09791931d18dea90edc925d7daa85704d97e923667324228ee6a2c733149d9c9";
+
+fn check_readme_release_claims(text: &str) -> Result<(), String> {
+    if text.contains("已发布 v0.2.0") {
+        return Err("README 不得仍把 v0.2.0 写成当前发布标题".to_string());
+    }
+    for needle in [
+        "### 已发布 v0.2.1",
+        README_V021_ASSET,
+        "28,244,333 B",
+        "SHA256SUMS",
+        README_V021_SHA256,
+        "历史版本 v0.2.0",
+        "rgx-v0.2.0-win-x64.zip",
+        "已知回归提示",
+        "#275",
+        "796",
+        "a6fa6c7",
+        "main",
+        "tag",
+        "v0.2.2",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!("README 缺少 v0.2.1 发布/已知回归声明 '{needle}'"));
+        }
+    }
+    if text.matches("已知回归提示").count() < 2 || text.matches("#275").count() < 2 {
+        return Err("README 需在顶部与 Windows 桌面版两处标注 #275 已知回归提示".to_string());
+    }
+    Ok(())
+}
+
 fn check_no_local_paths(text: &str) -> Result<(), String> {
     let lower = text.to_ascii_lowercase();
     for marker in LOCAL_PATH_MARKERS {
@@ -136,6 +169,28 @@ fn readme_commands_cover_new_surface() {
     // 负例有牙：把 15 个工具全说成只读必须被拦下。
     let all_readonly = text.replace("其中 14 个只读、emit_ls 可选落盘", "15 个只读");
     assert!(check_readme(&all_readonly).is_err());
+}
+
+#[test]
+fn readme_v021_release_claims_and_known_regression_notice() {
+    let text = read_doc("README.md");
+    check_readme_release_claims(&text).unwrap_or_else(|e| panic!("{e}"));
+
+    // 负例有牙：删掉 #275 已知回归提示必须被拦下。
+    let without_notice = text
+        .replace("已知回归提示", "发布提示")
+        .replace("#275", "#000");
+    assert!(check_readme_release_claims(&without_notice).is_err());
+
+    // 负例有牙：标题改回「已发布 v0.2.0」必须被拦下。
+    let stale_title = text.replace("### 已发布 v0.2.1", "### 已发布 v0.2.0");
+    assert!(check_readme_release_claims(&stale_title).is_err());
+
+    // 负例有牙：资产 hash 漂移 / 缺 v0.2.1 资产名都必须被拦下。
+    let bad_hash = text.replace(README_V021_SHA256, "0000");
+    assert!(check_readme_release_claims(&bad_hash).is_err());
+    let missing_asset = text.replace(README_V021_ASSET, "rgx-missing.zip");
+    assert!(check_readme_release_claims(&missing_asset).is_err());
 }
 
 #[test]
