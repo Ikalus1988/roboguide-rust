@@ -8,9 +8,9 @@
 
 | 口径 | 命令 | 通过长什么样 | 含义 |
 |---|---|---|---|
-| 本地完整门禁（缺语料真源） | `python3 scripts/gate_core.py`（或 `bash scripts/gate.sh`） | `RELEASE GATE PASSED (PARTIAL) - 6/10 gates ran, 4 SKIPPED` | **6 门固定门绿 + 4 条语料门 SKIP**。SKIP ≠ PASS，**不叫 10/10** |
-| 本地调试（跳过 release 构建） | `python3 scripts/gate_core.py --skip-release` | 固定门里 release build 也 SKIP，只跑 5 门 | 仅本地调试用；**不得用于发版/签收**，更不是 6/10 |
-| 采集机签收（语料真源齐全） | `python3 scripts/gate_core.py --require-corpus` 或 `pwsh scripts/release-gate.ps1 -RequireCorpus` | `RELEASE GATE PASSED - ok to ship (10/10 gates)` | 固定 6 门 + 语料 4 门全绿；任何 SKIP 都会判 FAIL |
+| 本地完整门禁（缺语料真源） | `python3 scripts/gate_core.py`（或 `bash scripts/gate.sh`） | `RELEASE GATE PASSED (PARTIAL) - 6/11 gates ran, 5 SKIPPED` | **6 门固定门绿 + 5 条语料门 SKIP**。SKIP ≠ PASS，**不叫 11/11** |
+| 本地调试（跳过 release 构建） | `python3 scripts/gate_core.py --skip-release` | 固定门里 release build 也 SKIP，只跑 5 门 | 仅本地调试用；**不得用于发版/签收**，更不是 6/11 |
+| 采集机签收（语料真源齐全） | `python3 scripts/gate_core.py --require-corpus` 或 `pwsh scripts/release-gate.ps1 -RequireCorpus` | `RELEASE GATE PASSED - ok to ship (11/11 gates)` | 固定 6 门 + 语料 5 门全绿；任何 SKIP 都会判 FAIL |
 | 无头 3D 自检 | `cargo run -p rgx-viz --bin rgx-studio-selftest` | `13 PASS / 0 FAIL / 1 NOTE`（退出码 0；NOTE 不算失败） | 本机离线无头仿真链（软光栅 + 业务链），**不是**真显示器窗口验收，也**不能替代**语料门 |
 
 固定 6 门（`scripts/gate_core.py` 内固定顺序）：
@@ -22,16 +22,17 @@
 5. artifact smoke（`rgx --version` 与 `Cargo.toml` 版本对齐；本轮新增的 Rust 集成冒烟见下节）
 6. python budget（`scripts/*.py` 非 `test_*` 行数 ≤ `docs/python-debt-budget.json` 的 `budget.lines`）
 
-语料 4 门（真源在 `RGX_CORPUS_DIR`，默认 `D:\roboguide-rust-data\`，不在本机时 SKIP）：
+语料 5 门（真源在 `RGX_CORPUS_DIR`，默认 `D:\roboguide-rust-data\`，不在本机时 SKIP）：
 
 7. tpcheck：`.tp` vs tpLs oracle
 8. tpbytes：position byte round-trip
 9. crosscheck：`.ls`/`.tp` pairs vs tpLs oracle
 10. golden selfcheck：G1.5 zero-claim
+11. compat 假拒收回归：`rgx compat scan --baseline`（新增拒收 > 0 即 FAIL；语料/基线缺仍 SKIP）
 
 > 诚实口径：本机无 `D:\roboguide-rust-data\` 语料真源时只能得到
-> 「**6 门绿 + 4 条语料门 SKIP = PARTIAL**」。落卷必须写清 6 门 + 4 SKIP；
-> 只有采集机 `--require-corpus` 全过才可写 10/10。
+> 「**6 门绿 + 5 条语料门 SKIP = PARTIAL**」。落卷必须写清 6 门 + 5 SKIP；
+> 只有采集机 `--require-corpus` 全过才可写 11/11。
 
 ## 二、本轮新增：打包产物端到端冒烟（Rust 集成测试，Python 零净增）
 
@@ -62,7 +63,7 @@ cargo clippy -p rgx-cli --all-targets -- -D warnings
 cargo test -p rgx-cli --test release_artifact_smoke --test docs_desensitize
 cargo build --release -p rgx-cli -p rgx-viz
 
-# 本地调试器专用（会跳过 release build，不是签收 6/10）
+# 本地调试器专用（会跳过 release build，不是签收 6/11）
 python3 scripts/gate_core.py --skip-release
 ```
 
@@ -70,7 +71,7 @@ python3 scripts/gate_core.py --skip-release
 
 ```bash
 python3 scripts/gate_core.py
-# 期望：RELEASE GATE PASSED (PARTIAL) - 6/10 gates ran, 4 SKIPPED
+# 期望：RELEASE GATE PASSED (PARTIAL) - 6/11 gates ran, 5 SKIPPED
 ```
 
 无头 3D 仿真自检（可选；需要本机 Robot Library 中的 `.def` 时才跑机型冒烟）：
@@ -80,12 +81,12 @@ cargo run --release -p rgx-viz --bin rgx-studio-selftest
 # 期望：13 PASS / 0 FAIL / 1 NOTE（退出码 0）
 ```
 
-采集机真 10/10 签收（需 `RGX_CORPUS_DIR` 指向 `tpcheck_corpus.jsonl`、
-`ls_pairs_rg_all.jsonl`、`golden/` 真源目录）：
+采集机真 11/11 签收（需 `RGX_CORPUS_DIR` 指向 `tpcheck_corpus.jsonl`、
+`ls_pairs_rg_all.jsonl`、`golden/` 与 `compat_scan/` + `compat_scan_baseline.json` 真源目录）：
 
 ```bash
 python3 scripts/gate_core.py --require-corpus
-# 期望：RELEASE GATE PASSED - ok to ship (10/10 gates)
+# 期望：RELEASE GATE PASSED - ok to ship (11/11 gates)
 ```
 
 ## 四、产物检查与边界
@@ -97,7 +98,7 @@ python3 scripts/gate_core.py --require-corpus
 - `examples/m900ib/` 是 BSD-3-Clause 开源视觉网格示例（非 FANUC 私有 `.csb`/`.def`、
   非产线数据/金标准），只作可视化与冒烟夹具，不是门禁真源。
 - 无头 `rgx-studio-selftest` 13/13 证明的是离线仿真业务链与软光栅无头路径，
-  **不等于**真显示器 Bevy 窗口视觉验收，也**不等于**采集机语料 10/10。
+  **不等于**真显示器 Bevy 窗口视觉验收，也**不等于**采集机语料 11/11。
 - 本轮不碰真实控制器/ROBOGUIDE、不改 `scripts/*.py`、不改
   `crates/rgx-cli/src/ktrans.rs` 与 `examples/m900ib/**`。
 

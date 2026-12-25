@@ -1,7 +1,7 @@
 ﻿# Package release for roboguide-rust (dev-snapshot / versioned zip + hashes).
 # Usage: pwsh scripts/package-release.ps1 [-SkipGate] [-RequireCorpus] [-NoKtrans] [-KtransPath <path>]
 #   -RequireCorpus: 透传给 release-gate.ps1 —— 语料门 SKIP 判 FAIL（生产打包/签收用，
-#                   防止默默放行 6/10 PARTIAL）。不传时保持默认调试行为（无语料则 SKIP）。
+#                   防止默默放行 6/11 PARTIAL）。不传时保持默认调试行为（无语料则 SKIP）。
 # Produces in dist/:
 #   rgx.exe                    - fixed-name internal deliverable
 #   rgx-gui.exe                - workbench GUI (M1, built with feature=workbench)

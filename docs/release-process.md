@@ -19,7 +19,13 @@
 1. 版本号 bump：只改 `workspace.package.version` 一处，新增 `docs/release-notes/v{X.Y.Z}.md`
 2. **门禁全绿**——`bash scripts/gate.sh`（Unix/WSL）与 `pwsh scripts/release-gate.ps1`（Windows）
    调的是**同一份** `scripts/gate_core.py`，判据只有一份；红了不可发版。
-   ⚠ 无真源语料的机器只能得到 `PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`：**SKIP ≠ PASS**。
+   ⚠ 无真源语料的机器只能得到 `PASSED (PARTIAL) - N/11 gates ran, M SKIPPED`：**SKIP ≠ PASS**。
+   发版/签收必须强制语料门：`bash scripts/gate.sh --require-corpus` /
+   `pwsh scripts/release-gate.ps1 -RequireCorpus`；Windows 打包入口
+   `pwsh scripts/package-release.ps1 -RequireCorpus` 会把该开关透传给 `release-gate.ps1`
+   （无 `RGX_CORPUS_DIR` 时语料门 SKIP 判 FAIL，不会打印 PARTIAL 放行）。
+   第 11 门「compat 真机语料假拒收回归」跑 `rgx compat scan <dir> --baseline <json>`：
+   新增拒收 > 0 即 FAIL；语料/基线缺仍 SKIP（签收开关下判 FAIL）。
 3. 产物交付：固定名 `rgx`（Windows 为 `rgx.exe`）+ SHA256 实测校验 + `--version` 冒烟。
    **产物位置不看写死的 `target/release`**：门禁侧真源是 `gate_core.py::_rgx_release_bin()`
    （`RGX_RELEASE_BIN` > `CARGO_TARGET_DIR/release` > 仓内 `target/release`）；
@@ -36,7 +42,7 @@
 | 阶段 | release-gate 追加层 | 对应判据 |
 |---|---|---|
 | P0（当前） | fmt / clippy / test / build / 产物冒烟 | G0.1 |
-| P1 | + .ls/.tp 对拍横扫（tpLs.js oracle）+ 语料 ≥200 横扫 | G1.1/G1.2 |
+| P1 | + .ls/.tp 对拍横扫（tpLs.js oracle）+ 语料 ≥200 横扫 + compat 假拒收回归（`rgx compat scan --baseline`） | G1.1/G1.2、#275 |
 | P2 | + 碰撞构造用例 + 工位互导抽检 | G2.1/G2.4 |
 | P3 | + 金标准差分回归（轨迹 ≤0.1° / 节拍 ≤7%） | G3.2/G3.3 |
 

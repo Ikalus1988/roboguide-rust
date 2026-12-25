@@ -19,7 +19,9 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: rgx compat ls <program.ls> [--name <PROG>] [--json]";
-const SCAN_USAGE: &str = "usage: rgx compat scan <dir|file> [--json]";
+const SCAN_USAGE: &str = "usage: rgx compat scan <dir|file> [--baseline <json>] [--json]";
+/// 登记基线 schema（与 `scripts/gate_core.py` 的 `--write-compat-baseline` 同口径）。
+const COMPAT_BASELINE_SCHEMA: &str = "rgx/compat-baseline/v0.1";
 
 /// 命令行选项。
 #[derive(Debug, Default)]
@@ -156,22 +158,32 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
 struct ScanItem {
     /// 展示用路径（相对扫描根；单文件输入就是它自己）。
     shown: String,
+    /// 相对扫描根的归一化路径（`\` → `/`），基线比对用。
+    rel: String,
     path: String,
     program: String,
     loadable: bool,
     codes: Vec<&'static str>,
 }
 
-/// `rgx compat scan <dir|file> [--json]`（递归找 `*.ls` / `*.LS`）。
+/// `scan` 的选项。
+#[derive(Debug, Default)]
+struct ScanOpts {
+    json: bool,
+    baseline: Option<PathBuf>,
+}
+
+/// `rgx compat scan <dir|file> [--baseline <json>] [--json]`（递归找 `*.ls` / `*.LS`）。
 pub fn run_scan(spec: &Path, args: &[&str]) -> ExitCode {
-    let json_out = match parse_scan_args(args) {
-        Ok(j) => j,
+    let opts = match parse_scan_args(args) {
+        Ok(o) => o,
         Err(e) => {
             eprintln!("{e}");
             eprintln!("{SCAN_USAGE}");
             return ExitCode::from(2);
         }
     };
+    let json_out = opts.json;
     let files = match collect_ls_files(spec) {
         Ok(f) => f,
         Err(e) => {
@@ -209,12 +221,20 @@ pub fn run_scan(spec: &Path, args: &[&str]) -> ExitCode {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let compat = rgx_fmt::emit::rg_compat_bytes_named(&bytes, Some(&program));
-        items.push(ScanItem {
-            shown: path
-                .strip_prefix(spec)
+        let shown = if spec.is_file() {
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            path.strip_prefix(spec)
                 .unwrap_or(path)
                 .display()
-                .to_string(),
+                .to_string()
+        };
+        let rel = normalize_rel_path(&shown);
+        items.push(ScanItem {
+            shown,
+            rel,
             path: path.display().to_string(),
             program,
             loadable: compat.loadable,
@@ -226,8 +246,24 @@ pub fn run_scan(spec: &Path, args: &[&str]) -> ExitCode {
     let loadable = items.iter().filter(|i| i.loadable).count();
     let not_loadable = total - loadable;
 
+    // 基线在输出任何结论前加载；坏基线走 exit 2（不产生半份结论）。
+    let baseline_diff = match &opts.baseline {
+        None => None,
+        Some(path) => {
+            let baseline = match load_compat_baseline(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("cannot use baseline {}: {e}", path.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let diff = compare_compat_baseline(&baseline, &items);
+            Some((path, diff))
+        }
+    };
+
     if json_out {
-        let value = json!({
+        let mut value = json!({
             "scanned": total,
             "loadable": loadable,
             "not_loadable": not_loadable,
@@ -238,6 +274,9 @@ pub fn run_scan(spec: &Path, args: &[&str]) -> ExitCode {
                 "codes": i.codes,
             })).collect::<Vec<_>>(),
         });
+        if let Some((path, diff)) = &baseline_diff {
+            value["baseline_diff"] = baseline_diff_json(diff, path, total);
+        }
         println!("{value}");
     } else {
         println!("compat scan: {}（递归 *.ls / *.LS）", spec.display());
@@ -259,23 +298,309 @@ pub fn run_scan(spec: &Path, args: &[&str]) -> ExitCode {
                 println!("错因码汇总：{}", summary.join("、"));
             }
         }
+        if let Some((path, diff)) = &baseline_diff {
+            print_baseline_diff(diff, path);
+        }
         println!(
             "note: 只判「装载器接受」，不等于「程序能跑」（ASCII 装载器注册的程序 RUN 即 ABORTED）"
         );
     }
+    if let Some((_, diff)) = &baseline_diff {
+        // 带 --baseline：判的是「新增拒收回归」（含全缺失/基线不可信），不是「当前有没有拒收」。
+        return ExitCode::from(if diff.ok { 0 } else { 1 });
+    }
     ExitCode::from(if not_loadable == 0 { 0 } else { 1 })
 }
 
-/// 解析 `scan` 的选项：只接受 `--json`。
-fn parse_scan_args(args: &[&str]) -> Result<bool, String> {
-    let mut json_out = false;
-    for a in args {
-        match *a {
-            "--json" => json_out = true,
+/// 解析 `scan` 的选项：`--json` / `--baseline <json>`。
+fn parse_scan_args(args: &[&str]) -> Result<ScanOpts, String> {
+    let mut opts = ScanOpts::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i] {
+            "--json" => opts.json = true,
+            "--baseline" => {
+                i += 1;
+                opts.baseline = Some(PathBuf::from(
+                    args.get(i).ok_or("--baseline needs a baseline JSON path")?,
+                ));
+            }
             other => return Err(format!("unknown flag {other}")),
         }
+        i += 1;
     }
-    Ok(json_out)
+    Ok(opts)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `--baseline <json>`：compat 假拒收回归（#275 回归面）
+//
+// 基线 schema 与 `scripts/gate_core.py --write-compat-baseline` 一致（
+// `rgx/compat-baseline/v0.1`）。判定只在这里做一份，gate_core 只负责编排/呈现。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 基线里一份文件的登记状态。
+struct BaselineEntry {
+    loadable: bool,
+    codes: Vec<String>,
+}
+
+/// 解析后的登记基线。
+struct CompatBaseline {
+    files: BTreeMap<String, BaselineEntry>,
+}
+
+/// 一条回归/解决记录（机器可读）。
+struct DiffReject {
+    path: String,
+    program: String,
+    codes: Vec<String>,
+}
+
+/// 一份「两侧都在、loadable 未变但 codes 变了」的记录。
+struct DiffChanged {
+    path: String,
+    before_loadable: bool,
+    after_loadable: bool,
+    before_codes: Vec<String>,
+    after_codes: Vec<String>,
+}
+
+/// 基线比对结果（`ok=false` ⇒ 回归门应 exit 1）。
+struct BaselineDiff {
+    ok: bool,
+    all_missing: bool,
+    baseline_files: usize,
+    added: Vec<String>,
+    missing: Vec<String>,
+    new_rejects: Vec<DiffReject>,
+    resolved_rejects: Vec<DiffReject>,
+    changed: Vec<DiffChanged>,
+}
+
+/// 归一化相对路径：`\` → `/`，去掉开头的 `./`。
+fn normalize_rel_path(s: &str) -> String {
+    let mut out = s.replace('\\', "/");
+    while let Some(stripped) = out.strip_prefix("./") {
+        out = stripped.to_string();
+    }
+    out
+}
+
+/// 读取并严格校验基线 JSON（坏基线走 exit 2，不静默当成空基线）。
+fn load_compat_baseline(path: &Path) -> Result<CompatBaseline, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read baseline: {e}"))?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("baseline is not valid JSON: {e}"))?;
+    parse_compat_baseline(&value)
+}
+
+fn parse_compat_baseline(value: &Value) -> Result<CompatBaseline, String> {
+    let obj = value.as_object().ok_or("baseline must be a JSON object")?;
+    match obj.get("schema").and_then(|v| v.as_str()) {
+        Some(COMPAT_BASELINE_SCHEMA) => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported schema '{other}' (expected '{COMPAT_BASELINE_SCHEMA}')"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "missing string field 'schema' (expected '{COMPAT_BASELINE_SCHEMA}')"
+            ));
+        }
+    }
+    let scan_root = obj.get("scan_root").and_then(|v| v.as_str()).unwrap_or("");
+    if scan_root.trim().is_empty() {
+        return Err("baseline.scan_root 缺失或为空（无法确认基线来源）".to_string());
+    }
+    let files = obj
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or("field 'files' must be an object")?;
+    if files.is_empty() {
+        return Err("baseline.files 缺失或为空，无从比对".to_string());
+    }
+    let mut map: BTreeMap<String, BaselineEntry> = BTreeMap::new();
+    for (key, val) in files {
+        let entry = val
+            .as_object()
+            .ok_or_else(|| format!("files['{key}'] must be an object"))?;
+        let loadable = entry
+            .get("loadable")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| format!("files['{key}'].loadable must be a boolean"))?;
+        let codes = match entry.get("codes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, c) in arr.iter().enumerate() {
+                    let s = c
+                        .as_str()
+                        .ok_or_else(|| format!("files['{key}'].codes[{i}] must be a string"))?;
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(_) => return Err(format!("files['{key}'].codes must be an array")),
+        };
+        let norm = normalize_rel_path(key);
+        if map
+            .insert(norm.clone(), BaselineEntry { loadable, codes })
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate baseline path after normalization: {norm}"
+            ));
+        }
+    }
+    // 计数校验：writer 保证 loadable + not_loadable == files 总数；不等说明被手改/损坏。
+    let declared_l = obj
+        .get("loadable")
+        .and_then(|v| v.as_u64())
+        .ok_or("baseline.loadable must be a non-negative integer")?;
+    let declared_n = obj
+        .get("not_loadable")
+        .and_then(|v| v.as_u64())
+        .ok_or("baseline.not_loadable must be a non-negative integer")?;
+    if declared_l + declared_n != map.len() as u64 {
+        return Err(format!(
+            "baseline loadable+not_loadable={} 与 files 数 {} 不符",
+            declared_l + declared_n,
+            map.len()
+        ));
+    }
+    Ok(CompatBaseline { files: map })
+}
+
+/// 逐份比对：新增拒收 = 基线 loadable=true → 现状 false（#275 回归面）。
+fn compare_compat_baseline(baseline: &CompatBaseline, items: &[ScanItem]) -> BaselineDiff {
+    let cur: BTreeMap<&str, &ScanItem> = items.iter().map(|i| (i.rel.as_str(), i)).collect();
+    let mut added: Vec<String> = cur
+        .keys()
+        .filter(|k| !baseline.files.contains_key(**k))
+        .map(|k| (*k).to_string())
+        .collect();
+    added.sort();
+    let mut missing: Vec<String> = Vec::new();
+    let mut new_rejects: Vec<DiffReject> = Vec::new();
+    let mut resolved_rejects: Vec<DiffReject> = Vec::new();
+    let mut changed: Vec<DiffChanged> = Vec::new();
+    for (rel, base) in &baseline.files {
+        match cur.get(rel.as_str()) {
+            None => missing.push(rel.clone()),
+            Some(item) => {
+                let cur_codes: Vec<String> = item.codes.iter().map(|c| (*c).to_string()).collect();
+                if base.loadable && !item.loadable {
+                    new_rejects.push(DiffReject {
+                        path: rel.clone(),
+                        program: item.program.clone(),
+                        codes: cur_codes,
+                    });
+                } else if !base.loadable && item.loadable {
+                    resolved_rejects.push(DiffReject {
+                        path: rel.clone(),
+                        program: item.program.clone(),
+                        codes: cur_codes,
+                    });
+                } else if cur_codes != base.codes {
+                    changed.push(DiffChanged {
+                        path: rel.clone(),
+                        before_loadable: base.loadable,
+                        after_loadable: item.loadable,
+                        before_codes: base.codes.clone(),
+                        after_codes: cur_codes,
+                    });
+                }
+            }
+        }
+    }
+    missing.sort();
+    new_rejects.sort_by(|a, b| a.path.cmp(&b.path));
+    resolved_rejects.sort_by(|a, b| a.path.cmp(&b.path));
+    changed.sort_by(|a, b| a.path.cmp(&b.path));
+    let total = baseline.files.len();
+    let all_missing = total > 0 && missing.len() == total;
+    let ok = !all_missing && new_rejects.is_empty();
+    BaselineDiff {
+        ok,
+        all_missing,
+        baseline_files: total,
+        added,
+        missing,
+        new_rejects,
+        resolved_rejects,
+        changed,
+    }
+}
+
+fn baseline_diff_json(diff: &BaselineDiff, baseline_path: &Path, scanned: usize) -> Value {
+    json!({
+        "baseline": baseline_path.display().to_string(),
+        "ok": diff.ok,
+        "all_missing": diff.all_missing,
+        "baseline_files": diff.baseline_files,
+        "added": diff.added,
+        "missing": diff.missing,
+        "new_rejects": diff.new_rejects.iter().map(|r| json!({
+            "path": r.path,
+            "program": r.program,
+            "codes": r.codes,
+        })).collect::<Vec<_>>(),
+        "resolved_rejects": diff.resolved_rejects.iter().map(|r| json!({
+            "path": r.path,
+            "program": r.program,
+            "codes": r.codes,
+        })).collect::<Vec<_>>(),
+        "changed": diff.changed.iter().map(|c| json!({
+            "path": c.path,
+            "before_loadable": c.before_loadable,
+            "after_loadable": c.after_loadable,
+            "before_codes": c.before_codes,
+            "after_codes": c.after_codes,
+        })).collect::<Vec<_>>(),
+        "summary": {
+            "baseline_files": diff.baseline_files,
+            "scanned": scanned,
+            "added": diff.added.len(),
+            "missing": diff.missing.len(),
+            "new_rejects": diff.new_rejects.len(),
+            "resolved_rejects": diff.resolved_rejects.len(),
+            "changed": diff.changed.len(),
+        },
+    })
+}
+
+fn print_baseline_diff(diff: &BaselineDiff, baseline_path: &Path) {
+    println!("baseline 对比：{}", baseline_path.display());
+    println!(
+        "基线文件 {} / 新增 {} / 缺失 {} / 新增拒收 {} / 解决拒收 {} / 码变化 {}",
+        diff.baseline_files,
+        diff.added.len(),
+        diff.missing.len(),
+        diff.new_rejects.len(),
+        diff.resolved_rejects.len(),
+        diff.changed.len()
+    );
+    if diff.all_missing {
+        println!(
+            "全缺失：基线 {} 份在现状扫描里一个都没命中（判据自己失灵）",
+            diff.baseline_files
+        );
+    }
+    if !diff.new_rejects.is_empty() {
+        println!("新增拒收（回归）：");
+        for r in &diff.new_rejects {
+            println!("  - {:<40} codes={}", r.path, r.codes.join(","));
+        }
+    }
+    if !diff.missing.is_empty() && !diff.all_missing {
+        println!("缺失（基线有、现状扫不到；部分缺失不单独判 FAIL）：");
+        for m in &diff.missing {
+            println!("  - {m}");
+        }
+    }
+    println!("note: 带 --baseline 时退出码判「新增拒收回归」；基线已有的拒收不判 1。");
 }
 
 /// 扫描根下所有 `.ls`（大小写不敏感）文件；输入本身是文件就直接用它。

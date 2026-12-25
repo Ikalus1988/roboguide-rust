@@ -116,8 +116,8 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 > Rerun 嵌入 / Mac 发版均后置。内网包随包带 `ktrans.exe`（许可提醒见包内 `BUNDLED.txt`）。
 > 历史发布说明：[docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md)
 
-⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`
-——**SKIP ≠ PASS**，落卷只能写「N 门绿 + M 门 SKIP」。
+⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/11 gates ran, M SKIPPED`
+——**SKIP ≠ PASS**，落卷只能写「N 门绿 + M 门 SKIP」；签收机跑 `--require-corpus` / `-RequireCorpus` 让 SKIP 判 FAIL。
 
 常用命令：
 
@@ -141,7 +141,7 @@ rgx check <program.ls> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.j
 rgx check <dir|files...> --model <M> [--robot-mesh <rig.json>] [--obstacle <mesh.json>] [--jobs <N|auto>] [--json]  # 目录/多文件并行全检表（FAIL > INCOMPLETE > PASS；INCOMPLETE 不计入 PASS）
 rgx check <dir> --model <M> --compat --json     # 批量体检并附带 RG 装载器兼容判据（任一份不可装载压成 FAIL）
 rgx compat ls <program.ls> [--name <PROG>] --json   # 单文件 RG 装载器兼容判据（与 rgx mcp compat_ls 同源）
-rgx compat scan <dir|file> --json               # 目录/单文件批量兼容扫描
+rgx compat scan <dir|file> [--baseline <json>] --json   # 批量兼容扫描；--baseline 对比登记基线，新增拒收即 exit 1（机器可读 baseline_diff）
 rgx scan <dir|file> --json                      # 备份保真扫描（.ls/.tp/.sv 解析保真/字节验证/全量 issues；与 rgx mcp scan 同源性逐字段一致）
 rgx studio apply --ops <file|-> [--project <file>] --out-project <file> --emit-ls <file> [--json]   # 受控 StudioOp 事务补丁（与 rgx mcp studio_apply_ops 同源）
 rgx golden validate <file>          # 金标准校验（rgx-golden/v0.1）

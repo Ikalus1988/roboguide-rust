@@ -431,3 +431,281 @@ fn 批扫单文件与_ls_结论一致() {
     assert_eq!(v["items"][0]["loadable"], v_ls["loadable"], "{v} vs {v_ls}");
     assert_eq!(v["items"][0]["codes"], v_ls["codes"], "{v} vs {v_ls}");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// `rgx compat scan <dir|file> --baseline <json>`：compat 假拒收回归（#275 回归面）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 写一份与 `gate_core.py --write-compat-baseline` 同 schema 的登记基线。
+fn write_baseline(path: &std::path::Path, scan_root: &str, files: &[(&str, bool, &[&str])]) {
+    let mut map = serde_json::Map::new();
+    let mut loadable = 0usize;
+    for (rel, ok, codes) in files {
+        if *ok {
+            loadable += 1;
+        }
+        map.insert(
+            (*rel).to_string(),
+            serde_json::json!({"loadable": ok, "codes": codes}),
+        );
+    }
+    let doc = serde_json::json!({
+        "schema": "rgx/compat-baseline/v0.1",
+        "scan_root": scan_root,
+        "generated_at": "2026-12-25",
+        "loadable": loadable,
+        "not_loadable": files.len() - loadable,
+        "files": map,
+    });
+    std::fs::write(path, serde_json::to_string_pretty(&doc).expect("json"))
+        .expect("write baseline");
+}
+
+/// 一份含圆弧的不可装载样本（与 `valid_ls` 只差 /MN 多一行 C）。
+fn arc_ls(prog: &str) -> String {
+    valid_ls(prog).replace(
+        "   1:  J P[1] 100% FINE    ;",
+        "   1:  J P[1] 100% FINE    ;\r\n   2:  C P[1] 100mm/sec FINE    ;",
+    )
+}
+
+#[test]
+fn 批扫_baseline_正控_基线已有拒收不算新增退出0() {
+    let dir = scan_dir("baseline_pos");
+    write_at(&dir.join("OK0001.LS"), &valid_ls("OK0001"));
+    write_at(&dir.join("ARC0001.LS"), &arc_ls("ARC0001"));
+    let base = dir.join("baseline.json");
+    write_baseline(
+        &base,
+        &dir.to_string_lossy(),
+        &[("OK0001.LS", true, &[]), ("ARC0001.LS", false, &["arc_c"])],
+    );
+
+    // 不带 baseline：有不可装载 ⇒ exit 1（旧语义不变）。
+    let (plain_code, plain_v) = compat_json(&["compat", "scan", &dir.to_string_lossy(), "--json"]);
+    assert_eq!(plain_code, 1, "无 baseline 时保持旧语义：{plain_v}");
+
+    // 带 baseline：ARC0001 在基线里本就拒收，不算新增拒收 ⇒ exit 0。
+    let (code, v) = compat_json(&[
+        "compat",
+        "scan",
+        &dir.to_string_lossy(),
+        "--baseline",
+        &base.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "基线已有拒收不是回归：{v}");
+    assert_eq!(v["baseline_diff"]["ok"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["baseline_diff"]["new_rejects"],
+        serde_json::json!([]),
+        "{v}"
+    );
+    assert_eq!(
+        v["baseline_diff"]["summary"]["baseline_files"],
+        serde_json::json!(2),
+        "{v}"
+    );
+    assert_eq!(
+        v["baseline_diff"]["summary"]["new_rejects"],
+        serde_json::json!(0),
+        "{v}"
+    );
+    assert_eq!(
+        v["baseline_diff"]["summary"]["scanned"],
+        serde_json::json!(2),
+        "{v}"
+    );
+}
+
+#[test]
+fn 批扫_baseline_负控_新增拒收回归必须红_恢复后绿() {
+    let dir = scan_dir("baseline_red_green");
+    let ls = dir.join("OK0001.LS");
+    write_at(&ls, &valid_ls("OK0001"));
+    let base = dir.join("baseline.json");
+    write_baseline(&base, &dir.to_string_lossy(), &[("OK0001.LS", true, &[])]);
+    let scan = || {
+        compat_json(&[
+            "compat",
+            "scan",
+            &dir.to_string_lossy(),
+            "--baseline",
+            &base.to_string_lossy(),
+            "--json",
+        ])
+    };
+
+    // 绿：基线可装载、现状仍可装载 ⇒ exit 0。
+    let (code0, v0) = scan();
+    assert_eq!(code0, 0, "正控应绿：{v0}");
+    assert_eq!(v0["baseline_diff"]["ok"], serde_json::json!(true), "{v0}");
+
+    // 红：把同一份文件换成含圆弧形态（真实新增拒收）⇒ 必须 exit 1 + 机器可读差异。
+    write_at(&ls, &arc_ls("OK0001"));
+    let (code1, v1) = scan();
+    assert_eq!(code1, 1, "新增拒收必须红：{v1}");
+    assert_eq!(v1["baseline_diff"]["ok"], serde_json::json!(false), "{v1}");
+    assert_eq!(
+        v1["baseline_diff"]["summary"]["new_rejects"],
+        serde_json::json!(1),
+        "{v1}"
+    );
+    let nr = v1["baseline_diff"]["new_rejects"]
+        .as_array()
+        .expect("new_rejects array");
+    assert_eq!(nr.len(), 1, "{v1}");
+    assert_eq!(nr[0]["path"], serde_json::json!("OK0001.LS"), "{v1}");
+    assert_eq!(nr[0]["codes"], serde_json::json!(["arc_c"]), "{v1}");
+
+    // 人读形态也要能一眼看到回归点与码。
+    let (human_code, human, _) = rgx(&[
+        "compat",
+        "scan",
+        &dir.to_string_lossy(),
+        "--baseline",
+        &base.to_string_lossy(),
+    ]);
+    assert_eq!(human_code, 1, "{human}");
+    assert!(human.contains("新增拒收"), "{human}");
+    assert!(
+        human.contains("OK0001.LS") && human.contains("arc_c"),
+        "{human}"
+    );
+
+    // 恢复：同一份文件恢复可装载 ⇒ 必须重新转绿（反假绿闭环）。
+    write_at(&ls, &valid_ls("OK0001"));
+    let (code2, v2) = scan();
+    assert_eq!(code2, 0, "恢复后必须转绿：{v2}");
+    assert_eq!(
+        v2["baseline_diff"]["new_rejects"],
+        serde_json::json!([]),
+        "{v2}"
+    );
+    assert_eq!(v2["baseline_diff"]["ok"], serde_json::json!(true), "{v2}");
+}
+
+#[test]
+fn 批扫_baseline_全缺失与坏基线不得假绿() {
+    let dir = scan_dir("baseline_bad");
+    write_at(&dir.join("OK0001.LS"), &valid_ls("OK0001"));
+    let base = dir.join("baseline.json");
+
+    // 全缺失：基线里的文件在现状扫描一个都没命中 ⇒ exit 1（不是 0）。
+    write_baseline(&base, &dir.to_string_lossy(), &[("GONE01.LS", true, &[])]);
+    let (code, v) = compat_json(&[
+        "compat",
+        "scan",
+        &dir.to_string_lossy(),
+        "--baseline",
+        &base.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code, 1, "全缺失必须红：{v}");
+    assert_eq!(
+        v["baseline_diff"]["all_missing"],
+        serde_json::json!(true),
+        "{v}"
+    );
+    assert_eq!(v["baseline_diff"]["ok"], serde_json::json!(false), "{v}");
+
+    // 坏 schema / 空 scan_root / 空 files / 计数不符 / 读不到 ⇒ 全部 exit 2（无结论）。
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "bad schema",
+            serde_json::json!({"schema": "rgx/compat-baseline/v9.9", "scan_root": "x",
+                "loadable": 1, "not_loadable": 0,
+                "files": {"OK0001.LS": {"loadable": true, "codes": []}}}),
+        ),
+        (
+            "empty scan_root",
+            serde_json::json!({"schema": "rgx/compat-baseline/v0.1", "scan_root": "",
+                "loadable": 1, "not_loadable": 0,
+                "files": {"OK0001.LS": {"loadable": true, "codes": []}}}),
+        ),
+        (
+            "empty files",
+            serde_json::json!({"schema": "rgx/compat-baseline/v0.1", "scan_root": "x",
+                "loadable": 0, "not_loadable": 0, "files": {}}),
+        ),
+        (
+            "count mismatch",
+            serde_json::json!({"schema": "rgx/compat-baseline/v0.1", "scan_root": "x",
+                "loadable": 99, "not_loadable": 0,
+                "files": {"OK0001.LS": {"loadable": true, "codes": []}}}),
+        ),
+    ];
+    for (name, doc) in cases {
+        std::fs::write(&base, serde_json::to_string(&doc).unwrap()).unwrap();
+        let (code, stdout, err) = rgx(&[
+            "compat",
+            "scan",
+            &dir.to_string_lossy(),
+            "--baseline",
+            &base.to_string_lossy(),
+            "--json",
+        ]);
+        assert_eq!(code, 2, "{name} 必须 exit 2：{err}");
+        assert!(stdout.is_empty(), "{name} 不许打半份 JSON：{stdout}");
+        assert!(!err.is_empty(), "{name} 必须有错误信息");
+    }
+
+    // 读不到基线 / --baseline 缺值 ⇒ exit 2。
+    let missing = dir.join("nope.json");
+    let (code, _, err) = rgx(&[
+        "compat",
+        "scan",
+        &dir.to_string_lossy(),
+        "--baseline",
+        &missing.to_string_lossy(),
+    ]);
+    assert_eq!(code, 2, "基线读不到必须 exit 2：{err}");
+    assert!(err.contains("cannot read baseline"), "{err}");
+
+    let (code, _, err) = rgx(&["compat", "scan", &dir.to_string_lossy(), "--baseline"]);
+    assert_eq!(code, 2, "--baseline 缺值必须 exit 2：{err}");
+    assert!(err.contains("--baseline"), "{err}");
+}
+
+#[test]
+fn 批扫_baseline_部分缺失可容忍_新增文件只记账不算回归() {
+    let dir = scan_dir("baseline_partial");
+    write_at(&dir.join("A00001.LS"), &valid_ls("A00001"));
+    write_at(&dir.join("B00001.LS"), &valid_ls("B00001"));
+    write_at(&dir.join("EXTRA1.LS"), &valid_ls("EXTRA1"));
+    let base = dir.join("baseline.json");
+    write_baseline(
+        &base,
+        &dir.to_string_lossy(),
+        &[
+            ("A00001.LS", true, &[]),
+            ("B00001.LS", true, &[]),
+            ("C00001.LS", true, &[]),
+        ],
+    );
+    let (code, v) = compat_json(&[
+        "compat",
+        "scan",
+        &dir.to_string_lossy(),
+        "--baseline",
+        &base.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "部分缺失 + 新增文件不算回归：{v}");
+    assert_eq!(v["baseline_diff"]["ok"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["baseline_diff"]["missing"],
+        serde_json::json!(["C00001.LS"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["baseline_diff"]["added"],
+        serde_json::json!(["EXTRA1.LS"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["baseline_diff"]["all_missing"],
+        serde_json::json!(false),
+        "{v}"
+    );
+}

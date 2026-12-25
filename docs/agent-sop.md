@@ -9,7 +9,7 @@
 | 轴 | 内容 | 可并行 | 主判据 |
 |---|---|---|---|
 | rgx-kin | FK/IK/插补/节拍（P3 关键路径） | ✅ 首选外派 | 金标准差分 |
-| rgx-viz（bin `rgx-gui`，feature `workbench`） | P2 工作台（Bevy+egui） | ✅ | gate 10/10 + 截图验收 |
+| rgx-viz（bin `rgx-gui`，feature `workbench`） | P2 工作台（Bevy+egui） | ✅ | gate 11/11 + 截图验收 |
 | rgx-fmt | 格式层收尾/横扫 | ✅ | tpLs.js 对拍零丢失 |
 | 工具链/文档 | scripts/、handoff、release | ✅ | 12 套件测试绿 |
 | **控制器专场** | ROBOGUIDE 采集/GUI 远征 | ❌ **单线程** | 协议文档（如 g23-sampling.md） |
@@ -103,13 +103,13 @@ python scripts/rg_lease.py release --owner cindy
 ## 4. 开发与验证底线
 
 - **每次落卷全绿**：`cargo fmt --check` + `cargo clippy --workspace -- -D warnings`
-  + 全量测试 + `release-gate.ps1` 10/10（打包面改动时）。
+  + 全量测试 + `release-gate.ps1` 11/11（打包面改动时）。
 - **工具链随仓走**：`rust-toolchain.toml` 钉 channel，各机 `rustup update` 对齐；
   低于 pin 会在依赖解析阶段失败（rgx-viz 锁 rerun 0.43.2 = rustc 1.98，见 issue #1）。
-- **10/10 得是真 10/10**：10 门 = 固定 6 门（fmt / clippy / test / release build /
-  artifact smoke / python budget）+ 4 条 corpus 门；corpus 门要 `RGX_CORPUS_DIR` 有真源。
-  无真源的机器上脚本会打印 `PASSED (PARTIAL) - 6/10 gates ran, 4 SKIPPED`，落卷写
-  「6 门绿 + 4 门 SKIP」；
+- **11/11 得是真 11/11**：11 门 = 固定 6 门（fmt / clippy / test / release build /
+  artifact smoke / python budget）+ 5 条 corpus 门（含 compat 假拒收回归）；corpus 门要 `RGX_CORPUS_DIR` 有真源。
+  无真源的机器上脚本会打印 `PASSED (PARTIAL) - 6/11 gates ran, 5 SKIPPED`，落卷写
+  「6 门绿 + 5 门 SKIP」；
   发版/签收在采集机跑 `pwsh scripts/release-gate.ps1 -RequireCorpus`（SKIP 判 FAIL）。
   本机连 `cargo` 都没有时第一门就 FAIL，不存在假绿。
 - **轴专属判据**（改了什么就跑什么，两样都改两样都跑）：

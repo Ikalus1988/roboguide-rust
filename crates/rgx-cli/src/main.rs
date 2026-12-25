@@ -133,7 +133,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
         r#"  rgx scan <dir|file> [--json]  扫描 .ls/.tp/.sv 解析保真与字节验证
   rgx check <program.ls|moves.json|dir> --model <label|def> [--compat] [--json]
   rgx compat ls <program.ls> [--name <PROG>] [--json]
-  rgx compat scan <dir|file> [--json]
+  rgx compat scan <dir|file> [--baseline <json>] [--json]
   rgx selfcheck <program.ls|moves.json> --model <label|def> --robot-mesh <rig.json> [--json]
   rgx reach [<program.ls>] --model <label|def> [--poses 'x,y,z,w,p,r;...'] [--json]
   rgx reach dataset --out <file> --model <label|def> --limits <limits.json> [--json]
@@ -250,7 +250,7 @@ fn help_topic(topic: &str) -> ExitCode {
 fn print_gates() {
     println!("rgx gates — 本地门禁命令（仅打印，不执行）");
     println!();
-    println!("在仓库根目录执行（固定 6 门 + 语料 4 门）：");
+    println!("在仓库根目录执行（固定 6 门 + 语料 5 门 = 11 门）：");
     println!("  cargo fmt --all -- --check");
     println!("  cargo clippy --workspace --all-targets -- -D warnings");
     println!("  cargo test --workspace");
@@ -259,7 +259,7 @@ fn print_gates() {
     println!("  python3 scripts/gate_core.py --require-corpus   # 采集机/发版签收（SKIP 判 FAIL）");
     println!();
     println!("说明: 门禁口径以 scripts/gate_core.py 与 docs/release-checklist-v0.2.1.md 为准；");
-    println!("      无语料机器上 gate_core 只有 6 门 + 4 SKIP，不等于 10/10。");
+    println!("      无语料机器上 gate_core 只有 6 门 + 5 SKIP，不等于 11/11。");
 }
 
 /// 双击/拖放形态：终端交互 stdin 时结束后驻窗，等回车再关（防闪退）。
