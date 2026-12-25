@@ -65,7 +65,7 @@ cargo test -p rgx-cli --test scene_cli
 实测输出：
 
 ```
-   Compiling rgx-cli v0.2.1 (C:\Users\Eric Jia\roboguide-rust\crates\rgx-cli)
+   Compiling rgx-cli v0.2.1 (<repo>\crates\rgx-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.05s
      Running tests\scene_cli.rs (E:\cargo-target\debug\deps\scene_cli-7f0facfc8d6bd265.exe)
 
