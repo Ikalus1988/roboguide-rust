@@ -33,8 +33,10 @@
 //! - 金标准里 `robot_model` 是采集 CLI 标签（非真机名），模型文件名对照见
 //!   `docs/g23-sampling.md` 一类协议文档。
 
+pub mod blend;
 pub mod config;
 pub mod config_fit;
+pub mod envelope;
 pub mod equiv;
 pub mod equiv_fit;
 pub mod fk;
