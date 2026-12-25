@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **程序名校验默认放宽到真机名（#276，API/CLI/MCP/GUI 同源）**
+  `rgx-fmt::emit` 新增硬长度上限常量 `MAX_PROG_NAME_HARD_LEN = 36`（保留旧
+  `MAX_PROG_NAME_LEN = 12` legacy 值不改）；`ProgramNamePolicy::default()` 改为
+  `{ max_len: Some(36), require_digit: false }`（真机 2928 个 `/PROG` 名最长 35、41.8% 不含数字，
+  旧「≤12 + 必含数字」默认会拒掉 89.5% 真机名）；新增 `ProgramNamePolicy::strict()`
+  （`{ Some(12), true }`，旧团队约定 opt-in）与 `lint_program_name(name) -> Vec<ProgramNameIssue>`
+  （把「必须含数字」降为 advisory，绝不 `Err`）。`check_program_name*` 只拦
+  `hard_errors ∪ TooLong`，`MissingDigit` 不再 `Err`；超过 36 一律硬拒（进 `hard_errors`）。
+  GUI `validate_program_name` 的 `valid` 只由 `hard_errors` 决定（>36 硬拒，`team_warnings` 仅提示）。
+  CLI 新增 `--strict-name`（走旧严格），`--allow-nonstandard-name` 变 no-op/deprecated（默认已宽）；
+  MCP `emit_ls` 增 `strict_name`、`allow_nonstandard_name` 标废弃；`--json.name_policy` 取值改为
+  `default`|`strict`。**这是对 R-RUST-1（v88）默认严格口径的修正**：#276 按真机实测把默认由严格
+  改为宽，旧严格约定保留为 `strict()`/`--strict-name` 显式 opt-in。
+
 ### Added
 
 - **`rgx-kin::traj` 类型加性切片：`Speed::Percent` / `CntPolicy::Blend` 变体（#R1）**

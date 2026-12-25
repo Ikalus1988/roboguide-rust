@@ -976,7 +976,7 @@ mod tests {
             (
                 "invalid program name",
                 Box::new(|v| {
-                    v["program_name"] = serde_json::json!("BAD_NAME");
+                    v["program_name"] = serde_json::json!("_BAD_NAME");
                 }),
                 "不合规",
             ),

@@ -44,13 +44,23 @@ pub const DEFAULT_UF: u32 = 0;
 /// （`roboguide-mcp/docs/knowledge-map.md` CA，2026-12-03 探针矩阵；⚠ 该码是历史记录，
 /// **待实测验证**——2026-12-08 真机那轮没测这条）。
 pub const DEFAULT_UT: u32 = 1;
-/// rgx 写面程序名长度上限（团队约定，**FANUC 合法性依据待实测**）。
+/// rgx 团队约定的“严格”程序名长度上限（**旧团队约定，opt-in 保留**）。
 ///
-/// 未查到真机 ASBN 装载回执；采集机 2928 个真实 `/PROG` 名中 42.1% 超 12、最长 35
-/// （issue #276）。当前保留 `<= 12` 行为，不把它写成 FANUC 厂商规则；是否放宽待主人裁决/实测。
-/// 注意：**中间下划线合法**（ktrans V9.40 `PROGRAM my_prog` exit 0；ROBOGUIDE 接受 `FA_CTRL`），
-/// 只拒首字符非法（`_prog` ⇒ `Character found is unexpected. Character: _`）。
+/// **注意：这不是默认上限，也不是 FANUC 厂商规则**。默认入口已改用
+/// [`MAX_PROG_NAME_HARD_LEN`]（36）；本常量（12）只由 [`ProgramNamePolicy::strict`]
+/// 显式选回（向后兼容旧团队约定）。采集机 2928 个真实 `/PROG` 名里 42.1% 超 12、
+/// 最长 35（issue #276），所以 12 会拒掉大量真机名，故不再作默认。
+///
+/// 历史记录：**中间下划线合法**（ktrans V9.40 `PROGRAM my_prog` exit 0；ROBOGUIDE
+/// `FA_CTRL`），只拒首字符非法（`_prog` ⇒ `Character found is unexpected. Character: _`）。
 pub const MAX_PROG_NAME_LEN: usize = 12;
+
+/// rgx 写面程序名的**硬长度上限**（issue #276 新规则：`len 1..=36`）。
+///
+/// 采集机 2928 个真实 `/PROG` 名最长 35，「必须含数字」被证伪；36 = 35 + 1 留一格
+/// （真机边界仍标注待实测）。超 36 一律硬拒（进 `hard_errors`），与团队约定的
+/// [`MAX_PROG_NAME_LEN`]（12，opt-in）分层。
+pub const MAX_PROG_NAME_HARD_LEN: usize = 36;
 /// `/POS` 数值小数位（0.001 mm / 0.001 deg，与 `make_tp_ls.py::joint_point` 一致）。
 pub const POS_DECIMALS: usize = 3;
 /// COMMENT 上限（ASCII 可见字符数）。
@@ -64,8 +74,8 @@ pub enum EmitError {
     /// `/ATTR` 的 COMMENT（或程序名）里出现非 ASCII 字节。
     /// 控制器按 latin-1 解释这些字节；写 UTF-8 会「编码炸裂」成乱码/拒收。
     NonAscii { field: &'static str, value: String },
-    /// 程序名不合 rgx 写面规则（空 / 首字符或字符非法 / 超团队约定长度 / 缺数字）；
-    /// 其中长度上限与必含数字是团队约定，不是 FANUC 合法性。
+    /// 程序名不合 rgx 写面规则（空 / 首字符或字符非法 / 超硬长度上限 36 / 超团队长度约定）；
+    /// 长度上限与“必须含数字”都不是 FANUC 合法性（后者仅 advisory，不入此错）。
     BadProgramName { name: String, why: String },
     /// `--out` 的文件名（去 `.ls`）与 `/PROG` 名不一致 ⇒ 控制器拒收
     /// （`docs/issues/issue-30.md`：`/PROG` 名须与文件名一致）。
@@ -329,33 +339,46 @@ pub struct EmitOutput {
 
 /// 程序名规则的团队约定策略（**不是 FANUC 合法性**）。
 ///
-/// 真机证实的硬合法性（ASCII、首字符 ASCII 字母、其余字母/数字/下划线）不在这里配置，
-/// 始终生效。这里只配置 rgx 团队约定：
-/// - `max_len`：默认 `Some(12)`（上限依据待实测；`None` 表示不限制长度）；
-/// - `require_digit`：默认 `true`（防同名 `COPY OVERWRITE` 不可靠；`false` 表示不要求含数字）。
+/// 真机证实的硬合法性（非空、ASCII、首字符 ASCII 字母、其余字母/数字/下划线、
+/// 长度 1..=36）不在这里配置，始终生效。这里只配置可选的 rgx 团队约定：
+/// - `max_len`：`Some(n)` 表示再叠加一层“≤n”的团队长度提醒；`None` 表示不叠加。
+///   默认 `Some(MAX_PROG_NAME_HARD_LEN)`（即不再比硬上限更严）；`strict()` 用 `Some(12)`。
+/// - `require_digit`：是否把“必须含数字”作为团队提醒；默认 `false`。
 ///
-/// **默认值保持现状**：默认策略仍会拒绝超长/缺数字的名字，不因分层而放宽默认行为。
+/// 注意：**“必须含数字”只产生 advisory 提醒，绝不 Err**（见 [`lint_program_name`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgramNamePolicy {
     /// 团队约定的最大字符数；`None` 表示不检查长度。
     pub max_len: Option<usize>,
-    /// 是否要求必须含 ASCII 数字（团队防御约定）。
+    /// 是否把“必须含 ASCII 数字”作为团队提醒（advisory，绝不 Err）。
     pub require_digit: bool,
 }
 
 impl Default for ProgramNamePolicy {
     fn default() -> Self {
+        // #276：默认放宽到硬上限 36，不要求数字（真机 41.8% 程序名不含数字）。
         Self {
-            max_len: Some(MAX_PROG_NAME_LEN),
-            require_digit: true,
+            max_len: Some(MAX_PROG_NAME_HARD_LEN),
+            require_digit: false,
         }
     }
 }
 
 impl ProgramNamePolicy {
-    /// 只按真机证实的硬合法性判定（不执行团队约定）。
+    /// 旧团队约定的**严格**策略（opt-in）：长度 ≤12、必须含数字。
     ///
-    /// 供后续按主人裁决放宽默认策略时使用；本 PR 的默认入口不用它。
+    /// 供仍想沿用旧“≤12 + 带序号”团队约定的调用方显式选回；默认入口不再用。
+    pub fn strict() -> Self {
+        Self {
+            max_len: Some(MAX_PROG_NAME_LEN),
+            require_digit: true,
+        }
+    }
+
+    /// 只按真机证实的硬合法性判定（不叠加任何团队约定）。
+    ///
+    /// 与 `default()` 的区别：`default()` 的 `max_len` 也等于硬上限 36，行为等价，
+    /// 但语义上这里显式声明“不叠加团队约定”。
     pub fn hard_legality_only() -> Self {
         Self {
             max_len: None,
@@ -398,20 +421,28 @@ impl ProgramNameIssue {
     }
 
     /// 是否真机证实的硬合法性错误。
+    ///
+    /// 超过硬长度上限 [`MAX_PROG_NAME_HARD_LEN`] 的 `TooLong` 也算硬错；只有
+    /// 低于/等于硬上限的 `TooLong`（如 `strict()` 的 12）才算团队提醒。
     pub fn is_hard(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Empty
-                | Self::NonAscii
-                | Self::LeadingUnderscore
-                | Self::FirstNotAsciiLetter(_)
-                | Self::InvalidChar(_)
-        )
+            | Self::NonAscii
+            | Self::LeadingUnderscore
+            | Self::FirstNotAsciiLetter(_)
+            | Self::InvalidChar(_) => true,
+            Self::TooLong { max, .. } => *max >= MAX_PROG_NAME_HARD_LEN,
+            Self::MissingDigit => false,
+        }
     }
 
     /// 是否 rgx 团队约定（非 FANUC 合法性）。
     pub fn is_team(&self) -> bool {
-        matches!(self, Self::TooLong { .. } | Self::MissingDigit)
+        match self {
+            Self::TooLong { max, .. } => *max < MAX_PROG_NAME_HARD_LEN,
+            Self::MissingDigit => true,
+            _ => false,
+        }
     }
 
     /// 人读原因（文案如实标注依据类别）。
@@ -428,7 +459,11 @@ impl ProgramNameIssue {
             }
             Self::InvalidChar(_) => "只能用 ASCII 字母、数字与下划线".to_string(),
             Self::TooLong { max, .. } => {
-                format!("超过 {max} 字符（团队约定，真机长度上限待实测）")
+                if *max >= MAX_PROG_NAME_HARD_LEN {
+                    format!("超过 {max} 字符上限（真机最长 35，36 为 +1 边界仍待实测）")
+                } else {
+                    format!("超过 {max} 字符（团队约定，真机长度上限待实测）")
+                }
             }
             Self::MissingDigit => {
                 "必须含数字（团队防御约定：同名 COPY OVERWRITE 不可靠，会跑到别的程序）".to_string()
@@ -473,9 +508,21 @@ impl ProgramNameClassification {
     }
 }
 
-/// 按默认策略（保持现状：长度 ≤12、必须含数字）分类程序名。
+/// 按默认策略（#276：长度≤36、不要求数字）分类程序名。
 pub fn classify_program_name(name: &str) -> ProgramNameClassification {
     classify_program_name_with_policy(name, &ProgramNamePolicy::default())
+}
+
+/// Advisory lint（**永不报错**）：把“必须含数字”等团队防御性提醒列出，供 UI/CLI 提示。
+///
+/// 只返回 advisory 项（当前仅 `missing_digit`），不返回 `hard_errors`；调用方决定如何展示。
+/// 判据与“是否合法”无关：合法名也可能缺数字（真机 41.8% 如此）。
+pub fn lint_program_name(name: &str) -> Vec<ProgramNameIssue> {
+    let mut out = Vec::new();
+    if !name.is_empty() && !name.chars().any(|c| c.is_ascii_digit()) {
+        out.push(ProgramNameIssue::MissingDigit);
+    }
+    out
 }
 
 /// 按给定策略分类程序名：硬合法性始终生效，团队约定由 `policy` 控制。
@@ -504,12 +551,22 @@ pub fn classify_program_name_with_policy(
     {
         out.hard_errors.push(ProgramNameIssue::InvalidChar(ch));
     }
-    if let Some(max) = policy.max_len {
-        let len = name.chars().count();
-        if len > max {
-            out.team_warnings
-                .push(ProgramNameIssue::TooLong { len, max });
-        }
+    // 硬长度上限（#276 新规则 len 1..=36）：超 36 一律硬错。
+    let len = name.chars().count();
+    if len > MAX_PROG_NAME_HARD_LEN {
+        out.hard_errors.push(ProgramNameIssue::TooLong {
+            len,
+            max: MAX_PROG_NAME_HARD_LEN,
+        });
+    }
+    // 团队长度约定（opt-in，如 strict() 的 12）：只在未触发硬长度上限时补一条提醒，
+    // 避免对已硬拒的超长名重复报两条 TooLong。
+    let team_max = policy
+        .max_len
+        .filter(|max| *max < MAX_PROG_NAME_HARD_LEN && len > *max);
+    if let Some(max) = team_max {
+        out.team_warnings
+            .push(ProgramNameIssue::TooLong { len, max });
     }
     if policy.require_digit && !name.chars().any(|c| c.is_ascii_digit()) {
         out.team_warnings.push(ProgramNameIssue::MissingDigit);
@@ -533,31 +590,31 @@ fn program_name_issue_to_error(name: &str, issue: &ProgramNameIssue) -> EmitErro
 /// 校验 rgx 写面程序名（`emit ls --name` / MCP `emit_ls` / GUI 导出共用口径）。
 ///
 /// 规则分两类，文案与文档不许混写（分类结果见 [`ProgramNameClassification`]）：
-/// - **真机实测依据（硬合法性）**：只收 ASCII；**中间下划线合法**（KTRANS V9.40 实测
-///   `PROGRAM my_prog` exit 0；ROBOGUIDE V9.40179 接受 `/PROG FA_CTRL`，见
-///   `docs/rg-accept-rules.md` §1.6 / issue #275/#276）；**只拒首字符非法**——
-///   `_prog` 报 `Character found is unexpected. Character: _`、`1prog` 报错。
-///   ⇒ 首字符必须是 ASCII 字母，其余字符可以是字母、数字或下划线。
-/// - **rgx 团队约定（不是 FANUC 合法性，按 [`ProgramNamePolicy`] 可配置）**：
-///   1. 长度 `1..=12`：**上限依据待实测**（无真机 ASBN 回执，真实语料 42.1% 超 12），
-///      暂保持行为，是否放宽待主人裁决；
-///   2. **必须含数字**：防同名 `COPY OVERWRITE` 不可靠的事故（实测发「零位」却跑到
-///      `J2=51.32`，见 `docs/handoff-2026-12-01.md`）。
+/// - **真机实测依据（硬合法性，始终拒绝）**：非空、只收 ASCII、**中间下划线合法**
+///   （KTRANS V9.40 `PROGRAM my_prog` exit 0；ROBOGUIDE `FA_CTRL`）；只拒首字符非法
+///   （`_prog` 报 `Character found is unexpected. Character: _`、`1prog` 报错）；
+///   其余字符只能是字母/数字/下划线；长度 `1..=36`（[`MAX_PROG_NAME_HARD_LEN`]）。
+/// - **rgx 团队约定（不是 FANUC 合法性，advisory，按 [`ProgramNamePolicy`] 可配置）**：
+///   “必须含数字”：防同名 `COPY OVERWRITE` 不可靠（实测发「零位」却跑到 `J2=51.32`）。
+///   **只提示、绝不 Err**（见 [`lint_program_name`]）。
 ///
-/// 默认入口 [`check_program_name`] 使用默认策略：**行为保持现状**，硬错与团队约定
-/// 都拒绝（不截断、不修补）。
+/// 默认入口 [`check_program_name`] 使用 [`ProgramNamePolicy::default`]（#276 已放宽：
+/// 长度至 36、不要求数字），因此真机名（`CAP_PRESSURE` 等）默认即通过；仍要旧团队
+/// 严格约定时用 [`check_program_name_with_policy`] + [`ProgramNamePolicy::strict`]。
 pub fn check_program_name(name: &str) -> Result<(), EmitError> {
     check_program_name_with_policy(name, &ProgramNamePolicy::default())
 }
 
 /// 按给定策略校验程序名：硬合法性始终拒绝；团队约定按 `policy` 决定是否拒绝。
+///
+/// **只拦硬错与团队长度（`TooLong`）**；“必须含数字”(`MissingDigit`) 降为 advisory，绝不 Err。
 pub fn check_program_name_with_policy(
     name: &str,
     policy: &ProgramNamePolicy,
 ) -> Result<(), EmitError> {
     let classification = classify_program_name_with_policy(name, policy);
-    // 保持分层前的报错优先级（非 ASCII → 超长 → 首字符 → 非法字符 → 缺数字），
-    // 让默认入口的报错文案/先后顺序也保持不变。
+    // 报错优先级（非 ASCII → 超长 → 首字符 → 非法字符）。**只拦硬错与团队长度(TooLong)**；
+    // “必须含数字”(MissingDigit) 降为 advisory，绝不 Err。
     fn issue_rank(issue: &ProgramNameIssue) -> u8 {
         match issue {
             ProgramNameIssue::Empty => 0,
@@ -569,12 +626,13 @@ pub fn check_program_name_with_policy(
             ProgramNameIssue::MissingDigit => 6,
         }
     }
-    if let Some(issue) = classification
-        .hard_errors
-        .iter()
-        .chain(classification.team_warnings.iter())
-        .min_by_key(|issue| issue_rank(issue))
-    {
+    let blocking = classification.hard_errors.iter().chain(
+        classification
+            .team_warnings
+            .iter()
+            .filter(|i| matches!(i, ProgramNameIssue::TooLong { .. })),
+    );
+    if let Some(issue) = blocking.min_by_key(|issue| issue_rank(issue)) {
         return Err(program_name_issue_to_error(name, issue));
     }
     Ok(())
@@ -807,8 +865,9 @@ fn validate_point(p: &EmitPoint) -> Result<(), EmitError> {
 
 /// 生成 `.ls`（默认策略薄包装）。
 ///
-/// 行为与历史一致：程序名按 [`ProgramNamePolicy::default`] 校验（硬合法性 + 团队约定都拒绝）。
-/// 需要显式放宽团队约定（保留硬合法性）时用 [`render_with_policy`]。
+/// 程序名按 [`ProgramNamePolicy::default`] 校验（#276 已放宽：硬合法性 + 长度≤36；
+/// “必须含数字”仅 advisory）。仍要旧团队严格约定（≤12 + 含数字）时用 [`render_with_policy`]
+/// 传 [`ProgramNamePolicy::strict`]。
 pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
     render_with_policy(req, &ProgramNamePolicy::default())
 }
@@ -820,7 +879,8 @@ pub fn render(req: &EmitRequest) -> Result<EmitOutput, EmitError> {
 /// [`crate::ls::LsFile::parse_bytes`] 读回来，核对程序名与位置块数）。
 ///
 /// `policy` 只放宽**团队约定**（`max_len` / `require_digit`）；真机证实的硬合法性
-/// （ASCII、首字符 ASCII 字母、其余字母/数字/下划线）**始终拒绝**，不会被 `policy` 放行。
+/// （非空、ASCII、首字符 ASCII 字母、其余字母/数字/下划线、长度≤36）**始终拒绝**，
+/// 不会被 `policy` 放行（`require_digit` 只影响 advisory 提醒，不入 `Err`）。
 /// 自检不是装饰：它把「写出来的自己读不回」挡在函数内，而不是留给调用方去猜。
 pub fn render_with_policy(
     req: &EmitRequest,
@@ -2076,21 +2136,17 @@ mod tests {
 
     #[test]
     fn program_name_rules() {
-        for bad in [
-            "",
-            "_prog1",
-            "1prog",
-            "R01-SWH01",
-            "RGXDEMOABCDE1",
-            "RGXDEMO",
-            "RGX DEMO1",
-        ] {
+        // 硬合法性负控（#276 默认宽规则）：空 / 首字符非法 / 非法字符。
+        for bad in ["", "_prog1", "1prog", "R01-SWH01", "RGX DEMO1", "R01 SWH01"] {
             assert!(
                 check_program_name(bad).is_err(),
-                "{bad:?} 应当被拒（空/首字符非法/非法字符/超长/无数字）"
+                "{bad:?} 应当被拒（空/首字符非法/非法字符）"
             );
         }
-        // 正控：中间下划线合法（KTRANS V9.40 / true controller `FA_CTRL`）。
+        // 超硬长度上限 36：37 字符一律硬拒。
+        let too_long_name = "A".repeat(37);
+        assert!(check_program_name(&too_long_name).is_err(), "37 字符必须拒");
+        // 正控：真机名（中间下划线、无数字、≤36）默认即通过。
         for good in [
             "RGXDEMO01",
             "A1",
@@ -2098,14 +2154,27 @@ mod tests {
             "R01_SWH_XX",
             "my_prog1",
             "A_B01",
+            "RGXDEMO",
+            "RGXDEMOABCDE1",
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "FRES_PED_TIPCHANG_GUN1",
+            "my_prog",
+            "FA_CTRL",
         ] {
-            assert!(check_program_name(good).is_ok(), "{good:?} 应当通过");
+            assert!(check_program_name(good).is_ok(), "{good:?} 默认应当通过");
         }
-        // 团队约定：长度上限与必含数字都不是「FANUC 规则」，文案要如实写。
-        let no_digit = check_program_name("RGXDEMO").unwrap_err().to_string();
-        assert!(no_digit.contains("团队防御约定"), "{no_digit}");
-        assert!(!no_digit.contains("Id expected"), "{no_digit}");
-        let too_long = check_program_name("RGXDEMOABCDE1").unwrap_err().to_string();
+        // “必须含数字”降为 advisory lint：lint 提示，check 不拦。
+        let lint = lint_program_name("RGXDEMO");
+        assert!(lint.iter().any(|i| i.code() == "missing_digit"), "{lint:?}");
+        assert!(check_program_name("RGXDEMO").is_ok(), "缺数字不应 Err");
+        // 文案不许再引用已证伪的 ktrans `Id expected`。
+        for issue in &lint {
+            assert!(!issue.message().contains("Id expected"), "{issue:?}");
+        }
+        // 超长报错文案如实标注 36 上限/待实测。
+        let too_long = check_program_name(&too_long_name).unwrap_err().to_string();
+        assert!(too_long.contains("超过 36"), "{too_long}");
         assert!(too_long.contains("待实测"), "{too_long}");
         let lead_underscore = check_program_name("_prog1").unwrap_err().to_string();
         assert!(
@@ -2138,64 +2207,90 @@ mod tests {
             );
             assert!(!c.is_legal(), "{name:?} 不是硬合法");
         }
+        // 超 36 进 hard_errors（硬长度上限），且算硬错。
+        let c = classify_program_name(&"A".repeat(37));
+        assert!(
+            c.hard_errors
+                .iter()
+                .any(|i| i.code() == "too_long" && i.is_hard()),
+            "37 字符应是硬错 too_long：{:?}",
+            c.hard_errors
+        );
+        assert!(!c.is_valid());
 
-        // 团队约定负控：hard_errors 必须为空，只命中 team_warnings。
-        for (name, want_code) in [
-            ("RGXDEMO", "missing_digit"),
-            ("RGXDEMOABCDE1", "too_long"),
-            ("CAP_PRESSURE", "missing_digit"),
-            ("TIMER_START", "missing_digit"),
-            ("MOVE_HOME", "missing_digit"),
-            ("my_prog", "missing_digit"),
-            ("FA_CTRL", "missing_digit"),
+        // 真机产线名（含中间下划线、无数字、≤36）：默认策略两层都空。
+        for name in [
+            "RGXDEMO",
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+            "FRES_PED_TIPCHANG_GUN1",
+            "A_B01",
+            "RGXDEMO01",
+            "my_prog1",
+            "R01_SWH_XX",
         ] {
             let c = classify_program_name(name);
             assert!(
-                c.hard_errors.is_empty(),
-                "{name:?} 不应有硬错：{:?}",
-                c.hard_errors
+                c.hard_errors.is_empty() && c.team_warnings.is_empty(),
+                "{name:?} 默认应满足：{c:?}"
             );
-            assert!(c.is_legal(), "{name:?} 应满足真机合法性");
-            assert!(
-                c.team_warnings.iter().any(|i| i.code() == want_code),
-                "{name:?} 应命中团队约定 {want_code}：{:?}",
-                c.team_warnings
+            assert!(c.is_legal() && c.is_valid(), "{name:?}");
+            assert!(check_program_name(name).is_ok(), "{name:?}");
+            let lint = lint_program_name(name);
+            assert_eq!(
+                lint.iter().any(|i| i.code() == "missing_digit"),
+                !name.chars().any(|ch| ch.is_ascii_digit()),
+                "{name:?} lint 应与是否含数字一致"
             );
-            assert!(
-                c.team_warnings.iter().all(ProgramNameIssue::is_team),
-                "{name:?} team_warnings 必须全是团队约定"
-            );
-            assert!(!c.is_valid(), "{name:?} 默认策略仍应拒绝（保持现状）");
         }
 
-        // 正控：两层都空（旧正控 RGXDEMO01 / my_prog / FA_CTRL 的硬合法性均为收）。
-        for good in ["RGXDEMO01", "my_prog1", "R01_SWH_XX", "A_B01"] {
-            let c = classify_program_name(good);
-            assert!(
-                c.hard_errors.is_empty() && c.team_warnings.is_empty(),
-                "{good:?}: {c:?}"
-            );
-            assert!(check_program_name(good).is_ok(), "{good:?}");
-        }
+        // strict() 策略：缺数字只进 team_warnings 不 Err；超 12 进 team_warnings 且拒绝。
+        let strict = ProgramNamePolicy::strict();
+        let c = classify_program_name_with_policy("RGXDEMO", &strict);
+        assert!(
+            c.team_warnings.iter().any(|i| i.code() == "missing_digit"),
+            "{:?}",
+            c.team_warnings
+        );
+        assert!(
+            check_program_name_with_policy("RGXDEMO", &strict).is_ok(),
+            "缺数字不 Err"
+        );
+        let c = classify_program_name_with_policy("RGXDEMOABCDE1", &strict);
+        assert!(
+            c.team_warnings.iter().any(|i| i.code() == "too_long"),
+            "{:?}",
+            c.team_warnings
+        );
+        assert!(
+            check_program_name_with_policy("RGXDEMOABCDE1", &strict).is_err(),
+            "strict 下超 12 仍拒"
+        );
     }
 
     #[test]
-    fn program_name_policy_is_configurable_but_default_stays_strict() {
-        // 默认策略保持现状：团队约定仍拒（不放宽默认）。
+    fn program_name_policy_default_is_wide_strict_is_optin() {
+        // #276 默认已宽：真机产线名默认即收（不再拒）。
         for name in [
             "CAP_PRESSURE",
             "TIMER_START",
             "MOVE_HOME",
             "my_prog",
             "FA_CTRL",
+            "FRES_PED_TIPCHANG_GUN1",
         ] {
             let c = classify_program_name(name);
             assert!(c.hard_errors.is_empty(), "{name:?}");
-            assert!(!c.team_warnings.is_empty(), "{name:?}");
-            assert!(check_program_name(name).is_err(), "{name:?} 默认仍拒");
+            assert!(c.team_warnings.is_empty(), "{name:?}: {c:?}");
+            assert!(check_program_name(name).is_ok(), "{name:?} 默认应通过");
         }
-        // 只按硬合法性策略：真实产线名可收（配置能力存在，但默认入口未改）。
-        let legal_only = ProgramNamePolicy::hard_legality_only();
+        // strict() opt-in 还原旧团队约定：缺数字只 lint 不 Err，超 12 拒。
+        let strict = ProgramNamePolicy::strict();
+        assert_eq!(strict.max_len, Some(MAX_PROG_NAME_LEN));
+        assert!(strict.require_digit);
         for name in [
             "CAP_PRESSURE",
             "TIMER_START",
@@ -2203,24 +2298,40 @@ mod tests {
             "my_prog",
             "FA_CTRL",
         ] {
-            let c = classify_program_name_with_policy(name, &legal_only);
+            let c = classify_program_name_with_policy(name, &strict);
+            assert!(c.hard_errors.is_empty(), "{name:?}");
             assert!(
-                c.hard_errors.is_empty() && c.team_warnings.is_empty(),
-                "{name:?}: {c:?}"
+                c.team_warnings.iter().any(|i| i.code() == "missing_digit"),
+                "{name:?}: {:?}",
+                c.team_warnings
             );
             assert!(
-                check_program_name_with_policy(name, &legal_only).is_ok(),
-                "{name:?}"
+                check_program_name_with_policy(name, &strict).is_ok(),
+                "{name:?} 缺数字只 lint 不 Err"
             );
         }
-        // 硬错在自定义策略下仍不可放行。
+        // 硬错在默认/严格/only 任一策略下都不可放行。
         for bad in ["_prog1", "1prog", "my-prog", "my prog", "RGX程序1"] {
-            assert!(
-                check_program_name_with_policy(bad, &legal_only).is_err(),
-                "{bad:?} 硬错不可配置放行"
-            );
+            for policy in [
+                ProgramNamePolicy::default(),
+                ProgramNamePolicy::strict(),
+                ProgramNamePolicy::hard_legality_only(),
+            ] {
+                assert!(
+                    check_program_name_with_policy(bad, &policy).is_err(),
+                    "{bad:?} 硬错不可放行"
+                );
+            }
         }
-        // 单独放宽长度/数字两个团队约定也能工作。
+        // 超 36 在 hard_legality_only 下仍硬拒（长度 36 是硬合法性一部分）。
+        assert!(
+            check_program_name_with_policy(
+                &"A".repeat(37),
+                &ProgramNamePolicy::hard_legality_only()
+            )
+            .is_err()
+        );
+        // 自定义团队长度：max_len Some(32) 对 31 字符可收。
         let long_ok = ProgramNamePolicy {
             max_len: Some(32),
             require_digit: true,
@@ -2228,11 +2339,6 @@ mod tests {
         assert!(
             check_program_name_with_policy("ABCDEFGHIJKLMNOPQRSTUVWXYZ12345", &long_ok).is_ok()
         );
-        let no_digit_ok = ProgramNamePolicy {
-            max_len: Some(12),
-            require_digit: false,
-        };
-        assert!(check_program_name_with_policy("CAP_PRESSURE", &no_digit_ok).is_ok());
     }
 
     #[test]
@@ -2396,7 +2502,7 @@ mod tests {
     #[test]
     fn name_and_file_are_validated_in_render() {
         let mut req = joint_req();
-        req.name = "BAD_NAME".to_string();
+        req.name = "_BAD_NAME".to_string();
         assert!(matches!(
             render(&req),
             Err(EmitError::BadProgramName { .. })

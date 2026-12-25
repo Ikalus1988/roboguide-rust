@@ -1060,9 +1060,9 @@ fn write_project_json_atomic_with(
 
 /// 从数据源路径推程序名，并归一成 rgx 写面可接受的名字。
 ///
-/// 与 `rgx-fmt::emit::check_program_name` 同源：硬合法性 = 首字符 ASCII 字母，其余
-/// 字母/数字/下划线（真机证实；#276 已确认中间下划线合法）；≤12 与必须含数字是
-/// 团队约定（默认仍保留，真机长度上限待实测），分类见 `ProgramNameClassification`。
+/// 与 `rgx-fmt::emit::check_program_name` 同源：硬合法性 = 非空、首字符 ASCII 字母，
+/// 其余字母/数字/下划线、长度≤36（真机证实；#276 已确认中间下划线合法）；长度≤12 与
+/// 必须含数字是 opt-in 团队约定（默认已宽，仅 advisory），分类见 `ProgramNameClassification`。
 /// 这里仍沿用历史净化策略（只留字母数字、去下划线、纯字母补 `01`）以保持既有归一结果；
 /// 净化后若首字符不是 ASCII 字母（数字开头文件，如 `2026_weld.ls`）补合法前缀 `P`，
 /// 并保证最终名字 ≤12 且含数字，避免生成的名字被同源校验拒收。
@@ -1306,7 +1306,7 @@ mod tests {
         let mut s = Studio::new();
         s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
         s.load_demo().unwrap();
-        for bad in ["BAD_NAME", "ABCDEFGHIJKLM1", "RGXDEMO"] {
+        for bad in ["_BAD_NAME", "1BADNAME", "BAD NAME1"] {
             s.points.as_mut().unwrap().program_name = bad.to_string();
             let chk = s.program_name_check().unwrap();
             assert!(!chk.valid, "{bad}");
@@ -1328,7 +1328,7 @@ mod tests {
                 "{good} 应当合规"
             );
         }
-        s.points.as_mut().unwrap().program_name = "BAD_NAME".to_string();
+        s.points.as_mut().unwrap().program_name = "_BAD_NAME".to_string();
         assert!(s.apply_program_name_suggestion());
         assert_eq!(s.points.as_ref().unwrap().program_name, "RGXDEMO01");
         assert!(s.program_name_check().unwrap().valid);
@@ -1343,21 +1343,30 @@ mod tests {
         let mut s = Studio::new();
         s.load_model(&fixtures().join("synth6-3d.def")).unwrap();
         s.load_demo().unwrap();
-        // 团队约定样本：Studio 实时检查与 rgx-fmt 分类同源，默认仍拦导出。
-        for team_only in ["CAP_PRESSURE", "TIMER_START", "MOVE_HOME"] {
+        // #276 默认宽：真机名（含中间下划线/无数字/≤36）默认通过，可导出。
+        for team_only in [
+            "CAP_PRESSURE",
+            "TIMER_START",
+            "MOVE_HOME",
+            "my_prog",
+            "FA_CTRL",
+        ] {
             s.points.as_mut().unwrap().program_name = team_only.to_string();
             let chk = s.program_name_check().unwrap();
             let fmt = rgx_fmt::emit::classify_program_name(team_only);
             assert!(chk.hard_errors.is_empty(), "{team_only}: {chk:?}");
-            assert!(!chk.team_warnings.is_empty(), "{team_only}: {chk:?}");
-            assert!(!chk.valid, "{team_only} 默认仍拒");
+            assert!(chk.team_warnings.is_empty(), "{team_only}: {chk:?}");
+            assert!(chk.valid, "{team_only} 默认应收");
             assert_eq!(chk.valid, fmt.is_valid(), "{team_only}");
             let out = std::env::temp_dir().join("rgx-t5-team-only.moves.json");
             let _ = std::fs::remove_file(&out);
-            assert!(s.export_points_moves(&out).is_err(), "{team_only}");
-            assert!(!out.exists());
+            assert!(
+                s.export_points_moves(&out).is_ok(),
+                "{team_only} 默认应可导出"
+            );
+            let _ = std::fs::remove_file(&out);
         }
-        // 硬错样本：hard_errors 非空。
+        // 硬错样本：hard_errors 非空 → 拦截。
         for hard_bad in ["_RGXDEMO1", "1prog", "my-prog", "RGX程序1"] {
             s.points.as_mut().unwrap().program_name = hard_bad.to_string();
             let chk = s.program_name_check().unwrap();
@@ -1909,7 +1918,7 @@ mod tests {
 
         // 序列化/校验失败：早于任何写盘，旧目标字节不变。
         let mut invalid = project_ready_studio();
-        invalid.points.as_mut().unwrap().program_name = "BAD_NAME".to_string();
+        invalid.points.as_mut().unwrap().program_name = "_BAD_NAME".to_string();
         assert!(invalid.export_project_json_text().is_err());
         assert!(invalid.export_project_json(&target).is_err());
         assert_eq!(std::fs::read(&target).expect("read old target"), old);

@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 const USAGE: &str = "usage: rgx emit ls <moves.json> --name <PROG> [--out <file.ls>] [--uf N] [--ut N] \
     [--comment <ascii>] [--joint-speed <100%|200mm/sec|0.5sec>] [--config '<N U T, 0, 0, 0>'] \
     [--positions-to-pr] [--pr-table-out <path>] [--require-rg-loadable] \
-    [--allow-nonstandard-name] [--json]";
+    [--strict-name] [--allow-nonstandard-name(deprecated)] [--json]";
 
 /// 三条固定 `notes[]`。**不许省**（否则使用方会以为「能跑」或「姿态是我要的」）。
 const NOTES: [&str; 3] = [
@@ -62,8 +62,11 @@ struct Opts {
     loop_forever: bool,
     pr_table_out: Option<String>,
     require_rg_loadable: bool,
-    /// `--allow-nonstandard-name`：显式放宽**团队约定**（≤1..=12、必含数字）。
-    /// 默认 `false`（保持现状）；真机证实的硬合法性始终生效，本开关不放行硬错。
+    /// `--strict-name`：显式启用**旧团队严格约定**（长度 ≤12 + 必须含数字）。
+    /// 默认 `false`（#276 起默认已宽：长度 ≤36、不要求数字）。设 true 时走 `ProgramNamePolicy::strict()`。
+    strict_name: bool,
+    /// `--allow-nonstandard-name`：**已废弃（no-op）**。#276 起默认策略已经放宽，
+    /// 本开关不再改变行为（保留只为向后兼容旧脚本）；请改用 `--strict-name` 反向 opt-in。
     allow_nonstandard_name: bool,
     json: bool,
 }
@@ -83,6 +86,7 @@ impl Default for Opts {
             loop_forever: false,
             pr_table_out: None,
             require_rg_loadable: false,
+            strict_name: false,
             allow_nonstandard_name: false,
             json: false,
         }
@@ -186,7 +190,8 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
                 );
             }
             "--require-rg-loadable" => opts.require_rg_loadable = true,
-            "--allow-nonstandard-name" => opts.allow_nonstandard_name = true,
+            "--strict-name" => opts.strict_name = true,
+            "--allow-nonstandard-name" => opts.allow_nonstandard_name = true, // 已废弃，见 execute 告警
             "--json" => opts.json = true,
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             other => {
@@ -208,8 +213,8 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
     }
     if opts.name.is_none() {
         return Err(
-            "缺 --name（rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线；\
-             团队约定默认仍要求 ≤12 且含数字，可加 --allow-nonstandard-name 显式放宽团队约定）"
+            "缺 --name（rgx 程序名：非空、首字符 ASCII 字母、其余 ASCII 字母/数字/下划线、\
+             长度 ≤36；‘必须含数字’仅提示不拦。仍要旧团队严格约定（≤12+含数字）加 --strict-name）"
                 .to_string(),
         );
     }
@@ -273,8 +278,8 @@ fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {
     };
     json!({
         "program": opts.name.clone().unwrap_or_default(),
-        // 程序名策略标识：strict=默认严格（团队约定也拒）；legal-only=--allow-nonstandard-name 放宽团队约定。
-        "name_policy": if opts.allow_nonstandard_name { "legal-only" } else { "strict" },
+        // 程序名策略标识：default=#276 默认宽（≤36、不要求数字）；strict=--strict-name 旧团队严格约定。
+        "name_policy": if opts.strict_name { "strict" } else { "default" },
         "bytes": out.ls.len(),
         "crlf": true,
         "ut": opts.ut,
@@ -309,19 +314,20 @@ fn execute(opts: &Opts, from_mcp: bool) -> Result<EmitOutput, String> {
         );
     }
     let req = build_request(Path::new(input), name, opts)?;
-    // 默认严格策略（团队约定 + 硬合法性都拒）；`--allow-nonstandard-name` 只放开团队约定，
-    // 硬合法性（ASCII、首字符 ASCII 字母、其余字母/数字/下划线）始终生效。
-    let name_policy = if opts.allow_nonstandard_name {
-        rgx_fmt::emit::ProgramNamePolicy::hard_legality_only()
+    // #276：默认策略已宽（长度 ≤36、不要求数字）；`--strict-name` 反向 opt-in 旧团队严格约定。
+    // 硬合法性（非空、ASCII、首字符字母、其余字母/数字/下划线、长度≤36）始终生效。
+    let name_policy = if opts.strict_name {
+        rgx_fmt::emit::ProgramNamePolicy::strict()
     } else {
         rgx_fmt::emit::ProgramNamePolicy::default()
     };
     let mut out =
         rgx_fmt::emit::render_with_policy(&req, &name_policy).map_err(|e| e.to_string())?;
     if opts.allow_nonstandard_name {
+        // 已废弃（no-op）：默认已宽，本开关不再改变行为，仅提示一次。
         out.warnings.push(
-            "已用 --allow-nonstandard-name 放宽 rgx 团队约定（≤12 字符、必含数字）：放宽的是团队约定，\
-             不是 FANUC 加载规则；硬合法性（ASCII、首字符字母、其余字母/数字/下划线）仍强制"
+            "--allow-nonstandard-name 已废弃（#276 起默认已宽：长度 ≤36、不要求数字），\
+             本开关不再改变行为；仍要旧团队严格约定（≤12+含数字）请改用 --strict-name"
                 .to_string(),
         );
     }
@@ -904,7 +910,7 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("missing 'path' (moves.json)")?;
     let name = args.get("name").and_then(|v| v.as_str()).ok_or(
-        "missing 'name' (rgx program name: hard legality = ASCII letter first, then ASCII alnum/underscore; <=12 and digit are team conventions, enforced by default policy)",
+        "missing 'name' (rgx program name: non-empty, ASCII letter first, then ASCII alnum/underscore, length<=36; 'must contain digit' is advisory only. Use strict_name for legacy <=12+digit)",
     )?;
     let mut opts = Opts {
         input: Some(path.to_string()),
@@ -932,7 +938,11 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         .unwrap_or(false);
     // MCP 侧也开一个，免得「CLI 能写循环、mcp 不能」这种两套口径。
     opts.loop_forever = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
-    // 与 CLI `--allow-nonstandard-name` 同源：默认 false（严格）；true 只放宽团队约定，硬合法性仍拒。
+    // #276：默认已宽；`strict_name=true` 反向 opt-in 旧团队严格约定。`allow_nonstandard_name` 已废弃（no-op）。
+    opts.strict_name = args
+        .get("strict_name")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     opts.allow_nonstandard_name = args
         .get("allow_nonstandard_name")
         .and_then(|v| v.as_bool())
@@ -956,8 +966,9 @@ pub fn mcp_tool_spec() -> Value {
                         需要控制器执行/建工位时去用 roboguide-mcp。",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "description": "moves.json 路径"},
-            "name": {"type": "string", "description": "rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线（真机证实）；≤12 与必带数字为团队约定（非 FANUC 合法性，默认仍执行）"},
-            "allow_nonstandard_name": {"type": "boolean", "default": false, "description": "显式放宽 rgx 团队约定（≤12、必含数字）；默认 false 保持严格。只放宽团队约定，不放宽 FANUC 硬合法性（首字符字母/其余字母数字下划线）——那不是 FANUC 规则"},
+            "name": {"type": "string", "description": "rgx 程序名：非空、首字符 ASCII 字母、其余 ASCII 字母/数字/下划线、长度≤36（真机证实）；‘必须含数字’仅提示不拦"},
+            "strict_name": {"type": "boolean", "default": false, "description": "启用旧团队严格约定（长度≤12 + 必须含数字）；默认 false（#276 默认已宽）"},
+            "allow_nonstandard_name": {"type": "boolean", "default": false, "description": "【已废弃·no-op】#276 起默认已宽，本参数不再改变行为；请改用 strict_name 反向 opt-in"},
             "out": {"type": "string", "description": "可选：写入 .ls 的路径；文件名（去 .ls）必须等于 name"},
             "uf": {"type": "integer", "minimum": 0, "default": 0},
             "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022（历史记录，2026-12-08 未复测）"},
@@ -1020,7 +1031,7 @@ mod tests {
             "my-prog",
             "my prog",
             "RGX程序1",
-            // 团队约定负控（硬合法性通过，默认策略仍拒）
+            // 真机产线名（#276 默认宽：硬合法性通过；缺数字仅 advisory）
             "RGXDEMO",
             "RGXDEMOABCDE1",
             "CAP_PRESSURE",

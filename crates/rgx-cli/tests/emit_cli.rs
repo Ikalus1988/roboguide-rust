@@ -926,13 +926,13 @@ fn mcp_emit_ls(arguments: serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// 默认严格策略不变：团队约定名（超长 / 缺数字）默认 rc=2，且目标文件不落盘。
+/// #276 默认已宽：真机产线名（含中间下划线 / 无数字 / 14 字符 ≤36）默认即写出 rc=0。
 #[test]
-fn allow_nonstandard_name_default_rejects_team_convention_names() {
+fn default_name_policy_accepts_real_production_names() {
     let dir = tmp_dir("nonstd_default");
     let input = fixture("moves_synth.json");
 
-    // MI01_TCP_CHECK：14 字符 > 12（团队约定 too_long，含数字）⇒ 默认拒。
+    // MI01_TCP_CHECK：14 字符（旧团队约定 >12，但 ≤36）⇒ 默认收。
     let out = dir.join("MI01_TCP_CHECK.ls");
     let (code, _stdout, stderr) = rgx(&[
         "emit",
@@ -947,14 +947,11 @@ fn allow_nonstandard_name_default_rejects_team_convention_names() {
         "--out",
         out.to_str().expect("utf8"),
     ]);
-    assert_eq!(code, 2, "默认必须拒（stderr={stderr}）");
-    assert!(
-        stderr.contains("团队约定"),
-        "默认拒收必须点明是团队约定：{stderr}"
-    );
-    assert!(!out.exists(), "默认拒绝时目标文件不得落盘");
+    assert_eq!(code, 0, "默认应收（stderr={stderr}）");
+    let text = std::fs::read_to_string(&out).expect("read .ls");
+    assert!(text.starts_with("/PROG  MI01_TCP_CHECK\r\n"), "{text}");
 
-    // CAP_PRESSURE：12 字符但缺数字（团队约定 missing_digit）⇒ 默认拒。
+    // CAP_PRESSURE：12 字符缺数字（旧团队约定 missing_digit）⇒ 默认收，仅提示缺数字。
     let out2 = dir.join("CAP_PRESSURE.ls");
     let (code, _stdout, stderr) = rgx(&[
         "emit",
@@ -969,21 +966,21 @@ fn allow_nonstandard_name_default_rejects_team_convention_names() {
         "--out",
         out2.to_str().expect("utf8"),
     ]);
-    assert_eq!(code, 2, "CAP_PRESSURE 默认必须拒（stderr={stderr}）");
-    assert!(!out2.exists(), "默认拒绝时目标文件不得落盘");
+    assert_eq!(code, 0, "CAP_PRESSURE 默认应收（stderr={stderr}）");
+    assert!(out2.exists(), "默认应收且落盘");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// opt-in：加 `--allow-nonstandard-name` 后团队约定名可写出；`--json.name_policy=="legal-only"`、
-/// 且 `warn` 明确「放宽的是团队约定、不是 FANUC 规则」；默认 `--json.name_policy=="strict"`。
+/// `--strict-name` 反向 opt-in 旧团队约定：>12 拒、缺数字仅提示不拦；`--json.name_policy` 区分 default/strict。
 #[test]
-fn allow_nonstandard_name_flag_accepts_team_convention_names() {
-    let dir = tmp_dir("nonstd_ok");
+fn strict_name_flag_rejects_over_12_and_default_is_wide() {
+    let dir = tmp_dir("strict_name");
     let input = fixture("moves_synth.json");
 
+    // MI01_TCP_CHECK 14 字符 >12 ⇒ strict 拒（too_long）。
     let out = dir.join("MI01_TCP_CHECK.ls");
-    let (code, stdout, stderr) = rgx(&[
+    let (code, _stdout, stderr) = rgx(&[
         "emit",
         "ls",
         &input,
@@ -993,52 +990,37 @@ fn allow_nonstandard_name_flag_accepts_team_convention_names() {
         "100%",
         "--config",
         "N U T, 0, 0, 0",
-        "--allow-nonstandard-name",
+        "--strict-name",
         "--out",
         out.to_str().expect("utf8"),
     ]);
-    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
-    let text = std::fs::read_to_string(&out).expect("read .ls");
+    assert_eq!(code, 2, "strict 应拒 >12（stderr={stderr}）");
     assert!(
-        text.starts_with("/PROG  MI01_TCP_CHECK\r\n"),
-        "opt-in 后应写出团队约定名：{text}"
+        stderr.contains("团队约定"),
+        "strict 拒收必须点明团队约定：{stderr}"
     );
+    assert!(!out.exists());
 
-    // --json：name_policy 字段 + 一条 warn（放宽的是团队约定，非 FANUC 规则）。
-    let (code, stdout, stderr) = rgx(&[
+    // CAP_PRESSURE 12 字符缺数字 ⇒ strict 仅 lint 不拦（#276：MissingDigit 绝不 Err）。
+    let out2 = dir.join("CAP_PRESSURE.ls");
+    let (code, _stdout, stderr) = rgx(&[
         "emit",
         "ls",
         &input,
         "--name",
-        "MI01_TCP_CHECK",
+        "CAP_PRESSURE",
         "--joint-speed",
         "100%",
         "--config",
         "N U T, 0, 0, 0",
-        "--allow-nonstandard-name",
-        "--json",
+        "--strict-name",
+        "--out",
+        out2.to_str().expect("utf8"),
     ]);
-    assert_eq!(code, 0, "stderr={stderr}");
-    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
-    assert_eq!(v["name_policy"], "legal-only", "{v}");
-    let warn = v["warn"]
-        .as_array()
-        .expect("warn")
-        .iter()
-        .filter_map(|w| w.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        warn.contains("团队约定"),
-        "warn 必须点明放宽团队约定：{warn}"
-    );
-    assert!(
-        warn.contains("不是 FANUC"),
-        "warn 必须点明放宽的不是 FANUC 规则：{warn}"
-    );
+    assert_eq!(code, 0, "strict 下缺数字只提示不拦（stderr={stderr}）");
 
-    // 默认（无 flag）的 name_policy 必须是 strict。
-    let (code, stdout, stderr) = rgx(&[
+    // --json：默认 name_policy=default；--strict-name=strict。
+    let (code, stdout, _stderr) = rgx(&[
         "emit",
         "ls",
         &input,
@@ -1050,68 +1032,96 @@ fn allow_nonstandard_name_flag_accepts_team_convention_names() {
         "N U T, 0, 0, 0",
         "--json",
     ]);
-    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(v["name_policy"], "default", "{v}");
+    let (code, stdout, _stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--strict-name",
+        "--json",
+    ]);
+    assert_eq!(code, 0);
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
     assert_eq!(v["name_policy"], "strict", "{v}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 硬合法性（首字符下划线 / 首字符非字母 / 非 ASCII）始终生效：加 flag 仍 rc=2。
+/// 硬合法性（首字符下划线 / 首字符非字母 / 非 ASCII / 超 36）始终生效：任何 flag 都 rc=2。
 #[test]
-fn allow_nonstandard_name_flag_still_rejects_hard_errors() {
+fn name_flags_still_reject_hard_errors() {
     let input = fixture("moves_synth.json");
-    for name in ["_prog1", "1PROG", "RGX程序1"] {
-        let (code, _stdout, stderr) = rgx(&[
-            "emit",
-            "ls",
-            &input,
-            "--name",
-            name,
-            "--joint-speed",
-            "100%",
-            "--config",
-            "N U T, 0, 0, 0",
-            "--allow-nonstandard-name",
-        ]);
-        assert_eq!(
-            code, 2,
-            "name={name:?} 是硬合法性错误，flag 不得放行（stderr={stderr}）"
-        );
+    let over = "A".repeat(37);
+    for name in ["_prog1", "1PROG", "RGX程序1", over.as_str()] {
+        for flag in ["--strict-name", "--allow-nonstandard-name"] {
+            let (code, _stdout, stderr) = rgx(&[
+                "emit",
+                "ls",
+                &input,
+                "--name",
+                name,
+                "--joint-speed",
+                "100%",
+                "--config",
+                "N U T, 0, 0, 0",
+                flag,
+            ]);
+            assert_eq!(
+                code, 2,
+                "name={name:?} flag={flag} 是硬错，不得放行（stderr={stderr}）"
+            );
+        }
     }
 }
 
-/// CLI 与 MCP `emit_ls` 同源：默认两边都拒团队约定名；加放宽开关两边都收且 name_policy 同为 legal-only。
+/// `--allow-nonstandard-name` 已废弃：不再改变策略（仍 default）、warn 提示改用 --strict-name。
 #[test]
-fn allow_nonstandard_name_cli_and_mcp_share_one_policy() {
+fn allow_nonstandard_name_is_deprecated_noop() {
     let input = fixture("moves_synth.json");
-
-    // 默认：CLI 拒、MCP 也拒（isError=true）。
-    let (cli_code, _o, cli_err) = rgx(&[
+    let (code, stdout, stderr) = rgx(&[
         "emit",
         "ls",
         &input,
         "--name",
-        "MI01_TCP_CHECK",
+        "RGXDEMO01",
         "--joint-speed",
         "100%",
         "--config",
         "N U T, 0, 0, 0",
+        "--allow-nonstandard-name",
+        "--json",
     ]);
-    assert_eq!(cli_code, 2, "CLI 默认应拒：{cli_err}");
-    let mcp_default = mcp_emit_ls(serde_json::json!({
-        "path": input,
-        "name": "MI01_TCP_CHECK",
-        "joint_speed": "100%",
-        "config": "N U T, 0, 0, 0",
-    }));
-    assert_eq!(
-        mcp_default["isError"],
-        serde_json::json!(true),
-        "MCP 默认也应拒：{mcp_default}"
+    assert_eq!(code, 0, "stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(v["name_policy"], "default", "{v} 已废开关不应改策略");
+    let warn = v["warn"]
+        .as_array()
+        .expect("warn")
+        .iter()
+        .filter_map(|w| w.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(warn.contains("已废弃"), "warn 应说明已废弃：{warn}");
+    assert!(
+        warn.contains("--strict-name"),
+        "warn 应引导 --strict-name：{warn}"
     );
+}
 
-    // 放宽：CLI 收、MCP 收，且 name_policy 同为 legal-only、program 一致。
+/// CLI 与 MCP `emit_ls` 同源：默认两边都收真机名；`--strict-name`/`strict_name` 两边都拒 >12。
+#[test]
+fn cli_and_mcp_default_name_policy_agree() {
+    let input = fixture("moves_synth.json");
+
+    // 默认：CLI 收、MCP 也收（isError=false），name_policy 同为 default。
     let (cli_code, cli_out, cli_err) = rgx(&[
         "emit",
         "ls",
@@ -1122,33 +1132,56 @@ fn allow_nonstandard_name_cli_and_mcp_share_one_policy() {
         "100%",
         "--config",
         "N U T, 0, 0, 0",
-        "--allow-nonstandard-name",
         "--json",
     ]);
-    assert_eq!(cli_code, 0, "CLI 放宽后应收：{cli_err}");
+    assert_eq!(cli_code, 0, "CLI 默认应收：{cli_err}");
     let cli_v: serde_json::Value = serde_json::from_str(cli_out.trim()).expect("cli json");
-
-    let mcp_relax = mcp_emit_ls(serde_json::json!({
+    let mcp_default = mcp_emit_ls(serde_json::json!({
         "path": input,
         "name": "MI01_TCP_CHECK",
         "joint_speed": "100%",
         "config": "N U T, 0, 0, 0",
-        "allow_nonstandard_name": true,
     }));
     assert_eq!(
-        mcp_relax["isError"],
+        mcp_default["isError"],
         serde_json::json!(false),
-        "MCP 放宽后应收：{mcp_relax}"
+        "MCP 默认应收：{mcp_default}"
     );
     let mcp_v: serde_json::Value =
-        serde_json::from_str(mcp_relax["text"].as_str().expect("text")).expect("mcp json");
-
-    assert_eq!(cli_v["name_policy"], "legal-only", "{cli_v}");
-    assert_eq!(mcp_v["name_policy"], "legal-only", "{mcp_v}");
+        serde_json::from_str(mcp_default["text"].as_str().expect("text")).expect("mcp json");
+    assert_eq!(cli_v["name_policy"], "default", "{cli_v}");
+    assert_eq!(mcp_v["name_policy"], "default", "{mcp_v}");
     assert_eq!(cli_v["program"], mcp_v["program"], "{cli_v} vs {mcp_v}");
+
+    // strict：CLI 拒、MCP 也拒（>12）。
+    let (cli_code, _o, _e) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "MI01_TCP_CHECK",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--strict-name",
+    ]);
+    assert_eq!(cli_code, 2, "CLI strict 应拒");
+    let mcp_strict = mcp_emit_ls(serde_json::json!({
+        "path": input,
+        "name": "MI01_TCP_CHECK",
+        "joint_speed": "100%",
+        "config": "N U T, 0, 0, 0",
+        "strict_name": true,
+    }));
+    assert_eq!(
+        mcp_strict["isError"],
+        serde_json::json!(true),
+        "MCP strict 也应拒：{mcp_strict}"
+    );
 }
 
-/// 双跑确定性：同参数加 flag 两次生成 `.ls` 字节完全一致。
+/// 双跑确定性：同参数（含已废弃的 `--allow-nonstandard-name`）两次生成 `.ls` 字节完全一致。
 #[test]
 fn allow_nonstandard_name_double_run_is_byte_identical() {
     let dir = tmp_dir("nonstd_double");

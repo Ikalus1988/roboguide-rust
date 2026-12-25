@@ -6,8 +6,8 @@
 //! 含下划线的 `/PROG` 名必须判 `loadable=true, codes=[]`，不再产生 `prog_name_underscore`。
 //! 文件名匹配规则照旧：只看 `/PROG` 名与文件名 stem（大小写不敏感），不检查文件名下划线。
 //!
-//! #276 生成期 `check_program_name` 同步改正：中间下划线接受、首字符 `_`/数字拒绝；
-//! 长度 ≤12 标待实测/团队约定，必含数字标团队防御约定（保行为、改文案）。
+//! #276 生成期 `check_program_name`：中间下划线接受、首字符 `_`/数字拒绝；长度 ≤36 为硬合法（>36 硬拒），
+//! 「必须含数字」降为 advisory lint（不 Err）；旧团队约定（≤12+含数字）由 `ProgramNamePolicy::strict()` opt-in 保留。
 
 use rgx_fmt::emit::{
     ProgramNameIssue, ProgramNamePolicy, RgCompat, check_program_name,
@@ -265,7 +265,7 @@ fn 仓内夹具_program_synth_仍可解析且下划线名不再拒收() {
 }
 
 #[test]
-fn check_program_name_接受中间下划线并拒首字符非法与无数字() {
+fn check_program_name_接受中间下划线并只拒硬错() {
     // 正控：真实产线形态（KTRANS V9.40 `PROGRAM my_prog` exit 0；ROBOGUIDE `FA_CTRL`）。
     for good in [
         "R01_SWH_XX",
@@ -273,21 +273,26 @@ fn check_program_name_接受中间下划线并拒首字符非法与无数字() {
         "my_prog1",
         "A_B01",
         "RGXDEMO01",
+        "CAP_PRESSURE",
+        "TIMER_START",
+        "FRES_PED_TIPCHANG_GUN1",
+        "my_prog",
+        "FA_CTRL",
     ] {
         assert!(
             check_program_name(good).is_ok(),
-            "{good:?} 应当通过（中间下划线不是拒收依据）"
+            "{good:?} 应当通过（中间下划线/无数字都不是拒收依据）"
         );
     }
-    // 负控：首字符 `_`、首字符数字、非法符号、空名、超 12、缺数字。
+    // 负控：首字符 `_`、首字符数字、非法符号、空名、超 36。
+    let over = "A".repeat(37);
     for bad in [
         "_prog1",
         "1prog",
         "R01-SWH01",
         "R01 SWH01",
         "",
-        "RGXDEMOABCDE1",
-        "RGXDEMO",
+        over.as_str(),
     ] {
         let err = check_program_name(bad).expect_err("应当拒绝");
         let text = err.to_string();
@@ -301,17 +306,23 @@ fn check_program_name_接受中间下划线并拒首字符非法与无数字() {
         leading.contains("Character found is unexpected. Character: _"),
         "首字符下划线要带 ktrans 原文依据：{leading}"
     );
-    let no_digit = check_program_name("RGXDEMO").unwrap_err().to_string();
-    assert!(no_digit.contains("团队防御约定"), "{no_digit}");
-    assert!(no_digit.contains("COPY OVERWRITE"), "{no_digit}");
-    let too_long = check_program_name("RGXDEMOABCDE1").unwrap_err().to_string();
+    // 缺数字不再 Err，降为 advisory lint。
+    let lint = rgx_fmt::emit::lint_program_name("RGXDEMO");
+    assert!(lint.iter().any(|i| i.code() == "missing_digit"), "{lint:?}");
+    assert!(
+        lint.iter().any(|i| i.message().contains("COPY OVERWRITE")),
+        "{lint:?}"
+    );
+    assert!(check_program_name("RGXDEMO").is_ok(), "缺数字不应 Err");
+    // 超长（37）硬拒文案标注 36 上限/待实测。
+    let too_long = check_program_name(&"A".repeat(37)).unwrap_err().to_string();
     assert!(too_long.contains("待实测"), "{too_long}");
     assert!(!too_long.contains("FANUC 规则"), "{too_long}");
 }
 
 #[test]
-fn 分类记录_硬合法性负控仍拒且旧正控在硬合法性层仍收() {
-    // 旧负控：真机证实的合法性仍硬拒（hard_errors 非空）。
+fn 分类记录_硬合法性负控仍拒且默认策略已宽() {
+    // 硬合法性负控：真机证实的硬错仍拒。
     for bad in ["_prog1", "1prog", "my-prog", "my prog", "RGX程序1", ""] {
         let c = classify_program_name(bad);
         assert!(!c.is_legal(), "{bad:?} 必须不是硬合法：{c:?}");
@@ -324,42 +335,39 @@ fn 分类记录_硬合法性负控仍拒且旧正控在硬合法性层仍收() {
         );
     }
 
-    // 旧正控：硬合法性层仍收（ASCII、首字符字母、其余字母/数字/下划线）。
-    // 注意默认策略保持现状：my_prog / FA_CTRL 缺数字，默认入口仍按团队约定拒；
-    // RGXDEMO01 两层都过。硬合法性分类与可配置策略都能收这三者。
-    for good in ["RGXDEMO01", "my_prog", "FA_CTRL"] {
+    // 默认策略已宽（#276）：真机名（含裸字母、无数字）默认即收。
+    for good in ["RGXDEMO01", "my_prog", "FA_CTRL", "CAP_PRESSURE"] {
         let c = classify_program_name(good);
-        assert!(c.hard_errors.is_empty(), "{good:?} 硬合法性应通过：{c:?}");
-        assert!(c.is_legal(), "{good:?}");
+        assert!(
+            c.hard_errors.is_empty() && c.team_warnings.is_empty(),
+            "{good:?}: {c:?}"
+        );
+        assert!(c.is_valid(), "{good:?} 默认应满足");
+        assert!(check_program_name(good).is_ok(), "{good:?} 默认应通过");
         let legal_only =
             classify_program_name_with_policy(good, &ProgramNamePolicy::hard_legality_only());
-        assert!(legal_only.is_valid(), "{good:?} 硬合法性策略应通过");
-        assert!(
-            check_program_name_with_policy(good, &ProgramNamePolicy::hard_legality_only()).is_ok(),
-            "{good:?} 硬合法性策略应通过"
-        );
+        assert!(legal_only.is_valid(), "{good:?}");
     }
-    assert!(check_program_name("RGXDEMO01").is_ok());
-    // 默认不放宽：缺数字仍拒（与 #276 后的现状一致）。
+    // 缺数字只 lint 不 Err（默认策略 require_digit=false，team_warnings 也空）。
     for no_digit in ["my_prog", "FA_CTRL"] {
         let c = classify_program_name(no_digit);
+        assert!(c.team_warnings.is_empty(), "{no_digit:?}: {c:?}");
+        assert!(c.is_valid(), "{no_digit:?}");
         assert!(
-            c.team_warnings.iter().any(|i| i.code() == "missing_digit"),
-            "{no_digit:?} 应命中团队约定缺数字：{c:?}"
+            rgx_fmt::emit::lint_program_name(no_digit)
+                .iter()
+                .any(|i| i.code() == "missing_digit"),
+            "{no_digit:?}"
         );
-        assert!(
-            check_program_name(no_digit).is_err(),
-            "{no_digit:?} 默认仍拒"
-        );
+        assert!(check_program_name(no_digit).is_ok(), "{no_digit:?}");
     }
 }
 
 #[test]
-fn 真实产线名样本分类_拒收只来自团队约定而非硬合法性() {
-    // 真实产线样本（docs/rg-accept-rules.md §1.8）：名字含下划线（真机已证实合法）
-    // 且不含数字。分类记录：hard_errors=[]，team_warnings 只有 missing_digit。
-    // 这解释了 89.5% 的旧版拒收：旧版把中间下划线当硬拒、又叠加团队约定；
-    // 按新分层，这类拒收只由「必须含数字」等团队约定造成，不是控制器合法性。
+fn 真实产线名样本分类_硬合法性通过且默认收() {
+    // 真实产线样本（docs/rg-accept-rules.md §1.8）：名字含中间下划线（真机已证实合法）
+    // 且不含数字。旧版拒 89.5% 是因为把下划线当硬拒 + 叠加「≤12」「含数字」两条团队约定；
+    // #276 起默认策略放宽到硬上限 36 且不要求数字，故这类真机名默认即收。
     let samples = [
         ("CAP_PRESSURE", 12usize),
         ("TIMER_START", 11),
@@ -372,20 +380,30 @@ fn 真实产线名样本分类_拒收只来自团队约定而非硬合法性() {
             c.hard_errors.is_empty(),
             "{name:?} 硬合法性必须通过（含中间下划线是合法的）：{c:?}"
         );
-        assert_eq!(
-            c.team_warnings
-                .iter()
-                .map(ProgramNameIssue::code)
-                .collect::<Vec<_>>(),
-            vec!["missing_digit"],
-            "{name:?} 只应命中团队约定缺数字（长度 {len} ≤12）：{c:?}"
+        assert!(
+            c.team_warnings.is_empty(),
+            "{name:?} 默认不叠加团队约定（长度 {len} ≤36、不要求数字）：{c:?}"
         );
-        assert!(!c.is_valid(), "{name:?} 默认策略仍拒（保持现状）");
-        assert!(check_program_name(name).is_err(), "{name:?}");
-        let legal_only =
-            classify_program_name_with_policy(name, &ProgramNamePolicy::hard_legality_only());
-        assert!(legal_only.is_valid(), "{name:?} 硬合法性策略应通过");
-        // 加载器面（/PROG 名 == 文件名 stem）一直收这些名字，不因数字拒收。
+        assert!(c.is_valid(), "{name:?} 默认应满足");
+        assert!(check_program_name(name).is_ok(), "{name:?} 默认应通过");
+        // 缺数字只是 advisory lint，不是拒收。
+        assert!(
+            rgx_fmt::emit::lint_program_name(name)
+                .iter()
+                .any(|i| i.code() == "missing_digit"),
+            "{name:?}"
+        );
+        // strict() 才轮回到旧团队约定（缺数字 lint 不 Err）。
+        let strict = classify_program_name_with_policy(name, &ProgramNamePolicy::strict());
+        assert!(strict.hard_errors.is_empty(), "{name:?}");
+        assert!(
+            strict
+                .team_warnings
+                .iter()
+                .any(|i| i.code() == "missing_digit"),
+            "{name:?}: {strict:?}"
+        );
+        // 加载器面（/PROG 名 == 文件名 stem）一直收这些名字。
         let ls = ok_ls(name);
         let compat = named(&ls, Some(name));
         assert!(

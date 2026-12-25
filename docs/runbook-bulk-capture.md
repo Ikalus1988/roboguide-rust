@@ -148,7 +148,7 @@ rgx kin selrate --samples D:/roboguide-rust-data/kin_calib/bulk_slot2.jsonl \
 | `rgx` 报 `INVALID ...config_convention.json` | 约定文件没按 §0.② 生成 ⇒ 重跑那条命令 |
 | 机器人**纹丝不动、无报警**、程序 `ABORTED @ Line 22`（MOVE 那行） | ①TP 客户端还连着（`MCTL-001 TP is enabled`）⇒ 关 IE 面板；②起点姿态走不通（伸展/折叠）⇒ 先回零位；③控制器是**通用镜像**（logfile 刷 `cannot find $SVOFF`）⇒ 恢复原镜像 |
 | `Program does not exist` | 用**注册名**（程序内部名）而不是 `.pc` 文件名去 Run（两者不同！） |
-| `ktrans` 报 `Character found is unexpected. Character: _`（或 `Id expected.` 等） | KTRANS 拒**首字符非法**（如 `_prog`）；**中间下划线合法**（V9.40 `PROGRAM my_prog` exit 0，#276） | 首字符用 ASCII 字母，其余字母/数字/下划线；≤12 与带序号为团队约定 |
+| `ktrans` 报 `Character found is unexpected. Character: _` | KTRANS 拒**首字符非法**（如 `_prog`）；**中间下划线合法**（V9.40 `PROGRAM my_prog` exit 0，#276）；旧记录「报 `Id expected.` / 不允许下划线」**已证伪** | 首字符用 ASCII 字母，其余字母/数字/下划线（长度 ≤36，默认宽）；旧团队约定 ≤12 与带序号为 `--strict-name` opt-in |
 | `COPY UD1:...` 报 `File not found` | UD1 缺件 ⇒ 先 `--stage-ud1` 把 `.pc` 拷进工位 `Robot_1/UD1` |
 | `File not found` / 跑的是别的程序 | 同名 `COPY OVERWRITE` 不一定替换 ⇒ **每站用唯一程序名**（生成器已发 `prog`/`kl` 字段） |
 | 旧程序没被替换 | KCL 删程序要用 **`DELETE FILE MD:<x>.pc`**（不是 `DELETE MD:<x>.pc`） |

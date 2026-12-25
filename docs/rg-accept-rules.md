@@ -152,13 +152,14 @@ SHOW PROG RGXOK01
 
 **现行口径（两类必须分开表述，代码里也分字段输出）：**
 
-| 规则 | 现行行为 | 归类 | 依据/状态 |
+| 规则 | 现行行为（#276） | 归类 | 依据/状态 |
 |---|---|---|---|
 | ASCII + 首字符 ASCII 字母 + 其余字母/数字/下划线 | 硬拒首字符 `_`/数字、拒绝非 ASCII 与空格/连字符等 | **真机证实的硬合法性**（`hard_errors`） | 上表 KTRANS 探针；#275 `FA_CTRL` 真机回执 |
-| 长度 `1..=12` | **暂保持**（不擅自放宽） | **团队约定，上限依据待实测**（`team_warnings`） | 未找到真机 ASBN 回执；采集机 2928 个真实 `/PROG` 名中 42.1% 超 12、最长 35；是否放宽待主人裁决/实测 |
-| 必须含数字（带序号） | **保留** | **rgx 团队防御约定，非 FANUC 合法性**（`team_warnings`） | 同名 `COPY OVERWRITE` 不可靠，实测发「零位」却跑到 `J2=51.32`（`docs/handoff-2026-12-01.md:215`）；真机 41.8% 程序名不含数字 |
+| 长度 `1..=36`（>36 硬拒） | 默认收 ≤36 | **真机证实的硬合法性**（`hard_errors`；超 36 进此层） | 采集机 2928 个真实 `/PROG` 名最长 35（36=35+1 留一格，边界仍待实测） |
+| 旧团队约定长度 `≤12` | **默认不叠加**；仅 `ProgramNamePolicy::strict()` / `--strict-name` opt-in 时提示/拒 | **rgx 团队约定，非 FANUC 合法性**（`team_warnings` 中 ≤12 的 `TooLong`） | 无真机 ASBN 回执；42.1% 真机名超 12，故不作默认 |
+| 必须含数字（带序号） | **默认不要求（仅 advisory lint，绝不 `Err`）** | **rgx 团队防御约定，非 FANUC 合法性**（`lint_program_name` 的 `missing_digit`） | 同名 `COPY OVERWRITE` 不可靠（`docs/handoff-2026-12-01.md:215`）；真机 41.8% 不含数字 |
 
-**代码分层（issue #276A）：** `rgx-fmt::emit` 是唯一判据来源：
+**代码分层（issue #276）：** `rgx-fmt::emit` 是唯一判据来源：
 `classify_program_name_with_policy(name, &ProgramNamePolicy)` 返回
 `ProgramNameClassification { hard_errors, team_warnings }`，每条 issue 带稳定 `code`
 （`empty` / `non_ascii` / `leading_underscore` / `first_not_ascii_letter` / `invalid_char` /
@@ -166,45 +167,49 @@ SHOW PROG RGXOK01
 `check_program_name_with_policy`（CLI `rgx emit ls`、MCP `emit_ls`）与
 `rgx-viz::studio::validate_program_name` / `validate_program_name_with_policy`（GUI 实时提示与导出拦截）
 都调用同一分类函数，不再各写一份规则。`ProgramNamePolicy` 只配置团队约定
-（默认 `max_len = Some(12)`、`require_digit = true`；`hard_legality_only()` 可关闭团队约定）。
-**默认入口保持现状**：硬错与团队约定都拒绝，本 PR 不放宽默认。
+（**默认 `max_len = Some(36)`、`require_digit = false`**；`strict()` = `Some(12)+true` 旧约定 opt-in；
+`hard_legality_only()` 不叠加团队约定）。`check_program_name*` 只拦 `hard_errors ∪ TooLong`，
+`MissingDigit` 只由 `lint_program_name()` 返回、绝不 `Err`。**#276 起默认入口已宽**（真机名默认通过）。
 
 **真实产线名样本分类记录（证明拒收来源）：**
 
-| 真实 `/PROG` 名 | 长度 | `hard_errors` | `team_warnings` | 默认入口 | 仅硬合法性策略 |
+| 真实 `/PROG` 名 | 长度 | `hard_errors` | `team_warnings`（默认） | 默认入口 | `lint` |
 |---|---:|---|---|---|---|
-| `CAP_PRESSURE` | 12 | `[]` | `[missing_digit]` | 拒（团队约定） | 收 |
-| `TIMER_START` | 11 | `[]` | `[missing_digit]` | 拒（团队约定） | 收 |
-| `MOVE_HOME` | 9 | `[]` | `[missing_digit]` | 拒（团队约定） | 收 |
+| `CAP_PRESSURE` | 12 | `[]` | `[]` | **收** | `missing_digit` |
+| `TIMER_START` | 11 | `[]` | `[]` | **收** | `missing_digit` |
+| `MOVE_HOME` | 9 | `[]` | `[]` | **收** | `missing_digit` |
 
 这三个样本含中间下划线（真机已证实合法）且不含数字，分类结果全部是 `hard_errors=[]`、
-只命中 `missing_digit`。采集机 2928 个真实 `/PROG` 名中旧版拒收 89.5%：旧版把中间下划线
-也当硬拒（已由 #275/#276 证伪），同时叠加「≤12」「必须含数字」两条团队约定（42.1% 超 12、
-41.8% 不含数字）。分层后的记录表明：这类真实产线名的拒收只能由团队约定解释，**不是**
-控制器合法性拒收；默认仍按团队约定拒收是保留现状，不代表 FANUC 规则如此。
+`team_warnings=[]`（默认不叠加团队约定），`lint_program_name` 仍提示 `missing_digit`。
+采集机 2928 个真实 `/PROG` 名中旧版拒收 89.5%：旧版把中间下划线也当硬拒（已由 #275/#276
+证伪），同时叠加「≤12」「必须含数字」两条团队约定（42.1% 超 12、41.8% 不含数字）。
+#276 起默认放宽到硬上限 36 且不要求数字，所以这类真实产线名默认即收；旧严格约定仅保留为
+`ProgramNamePolicy::strict()` / `--strict-name` 的显式 opt-in。
 
-- 错误文案不再统称「不合 FANUC 规则」：通用前缀为「程序名 … 不合规：…」，长度上限注明
-  「团队约定，真机长度上限待实测」，缺数字注明「团队防御约定：同名 COPY OVERWRITE 不可靠」。
+- 错误文案不再统称「不合 FANUC 规则」：通用前缀为「程序名 … 不合规：…」，长度超 36 注明
+  「真机最长 35，36 为 +1 边界仍待实测」；缺数字降为 advisory lint（「团队防御约定：同名 COPY OVERWRITE 不可靠」），不再进 `Err`。
 - **§1.6/§1.7 的装载器规则不受影响**：`/PROG` 名与文件名相等即可，下划线本身不产生错因码。
 - 生成器 `posegen` / 采集脚本仍沿用历史「去下划线 + 带序号」命名（团队约定，向后兼容既有名单），
   不再把它写成 FANUC 合法性依据；权威注册名以清单 `prog` 字段/控制器程序表为准。
 
-**显式逃生口（R-RUST-1，2026-12-24）：默认严格策略不变，放宽需显式开关。**
+**默认口径（#276，2026-12-26 修正 R-RUST-1）：默认已宽，严格约定改为 opt-in。**
 
-默认入口（`render(req)` / CLI `rgx emit ls` 不带开关 / MCP `emit_ls` 不带 `allow_nonstandard_name`）
-仍按 [`ProgramNamePolicy::default`] 走**严格策略**：硬合法性 + 团队约定（≤12、必含数字）都拒绝。
-要让「超长 / 缺数字」的**真实产线名**过闸，必须显式放宽：
+`ProgramNamePolicy::default()` = `{ max_len: Some(36), require_digit: false }`，默认入口
+（`render(req)` / CLI `rgx emit ls` / MCP `emit_ls` / GUI 导出）对真机名（含中间下划线、无数字、
+≤36）**默认通过**；「必须含数字」只由 `lint_program_name()` 提示，绝不 `Err`。
 
-| 入口 | 显式开关 |
+仍要旧团队严格约定（≤12 字符、带序号）的调用方**显式 opt-in**：
+
+| 入口 | 显式开关（opt-in 旧严格） |
 |---|---|
-| 库层 | `rgx_fmt::emit::render_with_policy(req, &ProgramNamePolicy::hard_legality_only())`（`render(req)` 仍是默认策略薄包装） |
-| CLI | `rgx emit ls … --allow-nonstandard-name`（默认 `false`）；`--json` 回 `name_policy:"strict"\|"legal-only"`，并在 `warn[]` 写明「放宽的是团队约定，不是 FANUC 规则」 |
-| MCP | `emit_ls` 布尔参数 `allow_nonstandard_name`（默认 `false`，schema 同步） |
+| 库层 | `rgx_fmt::emit::render_with_policy(req, &ProgramNamePolicy::strict())` |
+| CLI | `rgx emit ls … --strict-name`（`--json.name_policy=="strict"`；默认 `"default"`） |
+| MCP | `emit_ls` 布尔参数 `strict_name`（默认 `false`） |
 
-放宽的**只是团队约定**：`max_len=None`、`require_digit=false`。真机证实的硬合法性
-（ASCII、首字符 ASCII 字母、其余字母/数字/下划线）**始终拒绝**——`_prog1`（首字符下划线）、
-`1PROG`（首字符非字母）、非 ASCII 即使加了开关仍是 `rc=2`。**不改** `EmitRequest` 字段、
-`MAX_PROG_NAME_LEN` 与默认 `ProgramNamePolicy`；GUI 校验默认、`rg_compat`/装载器/MCP 工具数（仍 15）均不变。
+`--allow-nonstandard-name`（MCP `allow_nonstandard_name`）**已废弃为 no-op**：默认已宽，该开关
+不再改变行为，仅在 `warn[]` 提示改用 `--strict-name`。**不改** `EmitRequest` 字段、
+`MAX_PROG_NAME_LEN`（legacy 值仍 12）与 `rg_compat`/装载器/MCP 工具数（仍 15）。⭐ **本段与 v88
+R-RUST-1「默认严格不变」冲突处，一律以 #276 真机实测为准：默认由严格改为宽。**
 
 ## 1.9 回归基线对比：`rgx compat scan --baseline <json>`（#275，2026-12-25）
 
@@ -308,10 +313,11 @@ P[1]{
 - 圆弧被拒是**装载器层面**的事实；`.TP` 能否承载圆弧**尚未验证**（本阶段没有 `.TP` 写入路径）。
 - 上表是 **V9.40179 + R558 工位**的实测结论；换控制器版本需要重测。
 - **`UT : 0` 尚未实测**（见 §1 前注）：代码按历史记录硬拒，但真拒收回执还没拿到。
-- **生成期程序名规则（§1.8）有团队约定成分**：长度 ≤12 待实测，必含数字为防 `COPY OVERWRITE`
-  事故的团队防御约定；两者都不是 FANUC 合法性。旧版（把中间下划线也当硬拒）在 2928 个真实
-  `/PROG` 名中拒收 89.5%；分层后 `CAP_PRESSURE`/`TIMER_START`/`MOVE_HOME` 等真实产线名
-  `hard_errors=[]`、只命中 `team_warnings=[missing_digit]`，见 §1.8 分类记录与 issue #276/#276A。
+- **生成期程序名规则（§1.8）**：长度 `1..=36` 为硬合法（>36 硬拒）；旧团队约定 `≤12` 与
+  「必须含数字」（后者仅 advisory，绝不 Err）都不是 FANUC 合法性。#276 起默认放宽度至 36、不要求数字；
+  旧版（把中间下划线也当硬拒 + 叠加 ≤12/含数字）在 2928 个真实
+  `/PROG` 名中拒收 89.5%；#276 后 `CAP_PRESSURE`/`TIMER_START`/`MOVE_HOME` 等真实产线名
+  `hard_errors=[]`、`team_warnings=[]`（仅 `lint` 提示缺数字），默认即收，见 §1.8 分类记录与 issue #276。
 - **`Lines: N` 口径 = `/MN` 语句数（含 `END ;`）**：2026-12-08 第二轮实测（2 运动+`END ;` ⇒ 3）。
 - **规则 11/12 是 2026-12-12 实测**（5 份定向探针，见 §1.6）；161 份真实语料的
   离线判定在加这两条前后**逐份不变**（66 loadable / 95 not）。
