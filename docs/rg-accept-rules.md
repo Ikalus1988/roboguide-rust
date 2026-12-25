@@ -206,6 +206,30 @@ SHOW PROG RGXOK01
 `1PROG`（首字符非字母）、非 ASCII 即使加了开关仍是 `rc=2`。**不改** `EmitRequest` 字段、
 `MAX_PROG_NAME_LEN` 与默认 `ProgramNamePolicy`；GUI 校验默认、`rg_compat`/装载器/MCP 工具数（仍 15）均不变。
 
+## 1.9 回归基线对比：`rgx compat scan --baseline <json>`（#275，2026-12-25）
+
+**目的**：把「真实语料上有没有新增假拒收」做成可机器判定的回归门，而不是靠人记 99/161 份矩阵。
+`rgx compat scan` 新增 `--baseline <json>`：扫描当前目录后与登记基线逐份比对，**基线 `loadable=true`
+→ 现状 `loadable=false`（新增拒收）> 0 即 exit 1**；已有拒收（基线本来就 `false`）不判 1。
+
+- **基线 schema**：`rgx/compat-baseline/v0.1`（`scripts/gate_core.py --write-compat-baseline <out.json>`
+  生成）：`schema`、`scan_root`、`generated_at`、`loadable`、`not_loadable`、
+  `files{相对扫描根路径: {loadable, codes[]}}`。
+- **退出码（带 `--baseline`）**：`0`=无新增拒收（含已有拒收/部分缺失/新增文件）；
+  `1`=有新增拒收或**全缺失**（基线文件一个都没命中 ⇒ 判据自己失灵）；
+  `2`=用法/读文件/坏基线（schema 不符、`scan_root` 空、`files` 空、`loadable+not_loadable` 与
+  `files` 数不符）/空扫描（无结论）。**坏基线/全缺失都不许当 PASS**。
+- **机器可读输出**：`--json` 顶层追加
+  `baseline_diff{baseline, ok, all_missing, baseline_files, added, missing, new_rejects,
+  resolved_rejects, changed, summary}`；`new_rejects[]` 每项带 `path` / `program` / `codes`。
+  不传 `--baseline` 时旧 JSON 字段不变。
+- **门禁接线**：`scripts/gate_core.py` 第 11 门「compat 真机语料假拒收回归」调用
+  `rgx compat scan <dir> --baseline <baseline> --json`，只做编排/呈现；语料/基线缺 ⇒ SKIP（≠PASS），
+  `--require-corpus`（Windows 打包 `package-release.ps1 -RequireCorpus` 透传）时 SKIP 判 FAIL。
+- **正/负控**：`crates/rgx-cli/tests/compat_cli.rs` 覆盖「新增拒收必须红 → 恢复后绿」、
+  正控（基线已有拒收不算回归）、全缺失/坏基线不得假绿；`scripts/test_gate_compat.py` 覆盖门禁
+  编排层的正控/负控/红后恢复绿/SKIP 语义。
+
 ## 2. `/ATTR` 头字段清单（实测被接受的形态）
 
 ```

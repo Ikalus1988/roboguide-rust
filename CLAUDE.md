@@ -45,12 +45,12 @@ bash scripts/preflight.sh --closing    # 收尾：多查「改了 crates ⇒ 该
   见 issue #1）。改工具链 = 同时改 `rust-toolchain.toml` + `Cargo.toml` 的
   `rust-version`。
 - `cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、
-  全量测试套件绿；打包面 `release-gate.ps1` 10/10。
-- **10/10 有前提**：固定 6 门（fmt / clippy / test / release build / artifact smoke /
-  python budget）+ 4 条 corpus 门（tpcheck / tpbytes / crosscheck / golden selfcheck）
-  共 10 门；4 条 corpus 门需要 `RGX_CORPUS_DIR`（默认 `D:\roboguide-rust-data`）里有真源。
-  无真源的机器上脚本会打印 `PASSED (PARTIAL) - 6/10 gates ran, 4 SKIPPED`，**这不叫 10/10**，
-  落卷必须写清是「6 门绿 + 4 门 SKIP」；发版/签收必须在采集机上跑 `-RequireCorpus` 让 SKIP 判 FAIL。
+  全量测试套件绿；打包面 `release-gate.ps1` 11/11。
+- **11/11 有前提**：固定 6 门（fmt / clippy / test / release build / artifact smoke /
+  python budget）+ 5 条 corpus 门（tpcheck / tpbytes / crosscheck / golden selfcheck /
+  compat 假拒收回归）共 11 门；corpus 门需要 `RGX_CORPUS_DIR`（默认 `D:\roboguide-rust-data`）里有真源。
+  无真源的机器上脚本会打印 `PASSED (PARTIAL) - 6/11 gates ran, 5 SKIPPED`，**这不叫 11/11**，
+  落卷必须写清是「6 门绿 + 5 门 SKIP」；发版/签收必须在采集机上跑 `-RequireCorpus` 让 SKIP 判 FAIL。
 - **改 rgx-fmt** → 必跑 tpLs.js 对拍（G1.1 零丢失口径）。
 - **改运动学** → 必跑金标准差分（`rgx golden selfcheck` 基线在）。
 - 修 bug 先根因后改测试；不 hack 测试/夹具/mock 换绿。

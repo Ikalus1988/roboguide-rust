@@ -51,14 +51,16 @@
 
 ### compat 真机语料假拒收回归门（issue #275 P1 下半程，2026-12-24）
 
-**判据**：对 `RGX_CORPUS_DIR` 下的真机 `.ls` 跑 `rgx compat scan <dir> --json`，与登记基线**逐份比对**；
-**基线 `loadable=true` 的文件现在变成 `loadable=false`（新增拒收）> 0 即 FAIL**。这补的是 #275 的空档：
+**判据**：对 `RGX_CORPUS_DIR` 下的真机 `.ls` 跑 `rgx compat scan <dir> --baseline <baseline.json> --json`，由 Rust 侧逐份比对登记基线；
+**基线 `loadable=true` 的文件现在变成 `loadable=false`（新增拒收）> 0 即 exit 1 / 门 FAIL**。这补的是 #275 的空档：
 v0.2.1 的 `prog_name_underscore` 把 796 份真实产线 `.ls` 判成不可装载，而旧 10 门门禁全绿——因为没有任何一门碰 `rg_compat` 的 loadable 面。
 
-- **不重复实现判据**：装载判定只由 `rgx_fmt` 的 `rg_compat_bytes_named`（唯一实现）给；本门只做「基线 vs 现状」的回归记账，与 fmt 语料门一样是编排、不是第二套判据。
+- **判据唯一实现**：装载判定只由 `rgx_fmt` 的 `rg_compat_bytes_named` 给；基线对比由 Rust `rgx compat scan --baseline` 给（`crates/rgx-cli/src/compat.rs`），`gate_core.py` 只编排/呈现，不重复实现比对逻辑。
+- **CLI 契约**：`rgx compat scan <dir|file> [--baseline <json>] [--json]`。带 `--baseline` 时退出码 `0`=无新增拒收（基线已有的拒收不判 1）、`1`=有新增拒收或全缺失、`2`=用法/读文件/基线非法/空扫描（无结论）；`--json` 顶层追加 `baseline_diff{baseline,ok,all_missing,baseline_files,added,missing,new_rejects,resolved_rejects,changed,summary}`（`new_rejects` 逐项带 `path/program/codes`）。
+- **基线 schema**：`rgx/compat-baseline/v0.1`（`schema`/`scan_root`/`loadable`/`not_loadable`/`files{相对路径:{loadable,codes}}`）；schema 不符、`scan_root` 空、`files` 空、计数不符 ⇒ exit 2（不假绿）；部分缺失可容忍并记账，**全缺失判 FAIL**（判据自己失灵）。
 - **语料/基线位置**：默认 `<RGX_CORPUS_DIR>/compat_scan`（扫目录）与 `<RGX_CORPUS_DIR>/compat_scan_baseline.json`（基线）；可用 `RGX_COMPAT_SCAN_DIR` / `RGX_COMPAT_BASELINE` 覆盖。语料或基线缺 ⇒ **SKIP（≠PASS）**；`--require-corpus` 时判 FAIL。
 - **基线生成**：`python scripts/gate_core.py --write-compat-baseline <out.json>`（对同一扫描根跑一遍 `rgx compat scan` 落盘；键为相对扫描根的路径，跨机可复跑）。
-- **正/负控回归测试**：`scripts/test_gate_compat.py`（离线，假 `rgx` 二进制注入，不依赖真机/语料）。
+- **正/负控回归测试**：`scripts/test_gate_compat.py`（离线，假 `rgx` 注入，覆盖正控/负控/红后恢复绿/全缺失/坏 JSON/缺 baseline_diff/SKIP 语义）+ `crates/rgx-cli/tests/compat_cli.rs`（真二进制跑 `--baseline` 红→恢复绿、坏基线 exit 2、部分缺失/新增文件记账）。
 
 ### Python 债务预算门的零余量口径（issue #265，2026-12-24 落定）
 
@@ -69,7 +71,7 @@ ADR-005 的预算门是 **绝对行数预算**：`py_prod`（`scripts/*.py` 非 
 - 门禁判据**仍是** `py_prod > budget.lines ⇒ FAIL`；`py_prod < budget.lines` 只提示「预算偏松、建议收紧」、**不 FAIL**（沿用既有策略，不改主人未裁定的预算哲学）。
 - ⇒ **任何给 `scripts/*.py`（非 `test_*`）新增/删除行数的改动，必须在同一提交里把 `budget.lines` 精确改成新的实测值并写清来源**；加行不改预算会直接转红（`preflight.sh` ⑥ 与 release-gate 的 python budget 门都会报）。
 - **为什么有意为零余量**：用红/黄灯强制每次改动都重新登记预算、逼出归类讨论（ADR-005「预算 + 归类」意图），而不是把余量当默认。
-- **当前登记**：`py_prod = budget.lines = 14502`（2026-12-24：本文件同期新增 compat 假拒收回归门 + `--write-compat-baseline`，`gate_core.py` +210 行；14292 → 14502）。
+- **当前登记**：`py_prod = budget.lines = 14502`（2026-12-25：compat 基线比对下沉 Rust `rgx compat scan --baseline`，`gate_core.py` 删去重复的 Python 比对/基线校验 −83 行；14585 → 14502）。
 
 ## Kill / 降级判据
 

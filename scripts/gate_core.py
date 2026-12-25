@@ -23,7 +23,7 @@ Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
   8. tpbytes  —— position byte round-trip
   9. crosscheck —— .ls/.tp pairs vs tpLs oracle
  10. golden selfcheck —— G1.5 zero-claim
- 11. compat 真机语料假拒收回归 —— `rgx compat scan` vs 登记基线（新增拒收 > 0 即 FAIL；
+ 11. compat 真机语料假拒收回归 —— `rgx compat scan --baseline` vs 登记基线（新增拒收 > 0 即 FAIL；
      语料/基线缺 ⇒ SKIP。见 docs/acceptance-gates.md「compat 假拒收回归门」）
 
 ## 用法
@@ -255,7 +255,7 @@ def gate_corpus(name: str, rel: str, argv: list[str], g: Gate, require_corpus: b
 # compat 真机语料假拒收回归门（issue #275 P1 下半程）
 #
 # 为什么是门而不是文档纪律：v0.2.1 的 prog_name_underscore 把 796 份真实产线 .ls
-# 从 loadable 判成 not（#275），release-gate 10 门全绿却没拦住——因为 10 门里没有
+# 从 loadable 判成 not（#275），旧 release-gate 全绿却没拦住——因为旧门里没有
 # 任何一门碰 rg_compat 的 loadable 面。这里补的就是这一门。
 #
 # 判据不重复实现：装载判定只由 rgx_fmt 的 rg_compat_bytes_named（唯一实现）给，
@@ -294,28 +294,39 @@ def _rgx_cmd() -> list[str] | None:
     return None
 
 
+def _run_compat_scan(
+    scan_dir: Path, baseline: Path | None = None
+) -> tuple[int, str, str]:
+    """跑 `rgx compat scan`（可带 `--baseline`）并原样返回 (rc, stdout, stderr)。"""
+    cmd = _rgx_cmd()
+    if cmd is None:
+        return 2, "", "missing rgx binary / cargo — cannot run compat scan"
+    argv = [*cmd, "compat", "scan", str(scan_dir)]
+    if baseline is not None:
+        argv += ["--baseline", str(baseline)]
+    argv.append("--json")
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 def run_compat_scan(scan_dir: Path) -> dict | None:
     """`rgx compat scan <dir> --json` → 解析后的 dict；无法出结论返回 None（不假绿）。
 
     rgx compat scan 退出码：0=全可装载 / 1=有不可装载（两者都带 JSON）/ 2=用法/读错/空扫描。
     ⇒ 只有 2 视为「无结论」；0 和 1 都按 JSON 比对。
     """
-    cmd = _rgx_cmd()
-    if cmd is None:
-        print("    missing rgx binary / cargo — cannot run compat scan")
-        return None
-    proc = subprocess.run(
-        [*cmd, "compat", "scan", str(scan_dir), "--json"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode == 2:
-        print(f"    compat scan exit=2（无结论）: {proc.stderr.strip()}")
+    rc, out, err = _run_compat_scan(scan_dir)
+    if rc == 2:
+        print(f"    compat scan exit=2（无结论）: {err.strip()}")
         return None
     try:
-        return json.loads(proc.stdout)
+        return json.loads(out)
     except Exception as e:  # noqa: BLE001
         print(f"    cannot parse compat scan JSON: {e}")
         return None
@@ -333,118 +344,6 @@ def _scan_items_by_rel(current: dict, scan_dir: Path) -> dict[str, dict]:
             rel = p
         out[rel.replace("\\", "/")] = it
     return out
-
-
-def _compare_compat_detail(
-    baseline: dict, current: dict, scan_dir: Path
-) -> tuple[int, int, list[str]]:
-    """逐份比对，返回 (新增拒收数, 缺失数, 明细行)。纯函数，便于离线正/负控测试。
-
-    新增拒收 = 基线 loadable=true、现状 loadable=false 的文件（#275 的回归面）。基线有、
-    现状扫不到的文件计入「缺失」，不计入新增拒收（避免把语料漂移算成 bug —— 但「全缺失」
-    由 `evaluate_compat_baseline` 单独判 FAIL，见那里的说明）。
-    """
-    base_files = baseline.get("files") or {}
-    cur = _scan_items_by_rel(current, scan_dir)
-    new_rejects: list[str] = []
-    missing = 0
-    for rel, rec in base_files.items():
-        item = cur.get(rel)
-        if item is None:
-            missing += 1
-            continue
-        if bool(rec.get("loadable")) and not bool(item.get("loadable")):
-            codes = ",".join(item.get("codes") or [])
-            new_rejects.append(f"{rel}  (基线可装载 → 现状拒收; codes={codes})")
-    details: list[str] = []
-    if new_rejects:
-        details.append(f"新增拒收 {len(new_rejects)} 份：")
-        details.extend("      - " + x for x in new_rejects)
-    if missing:
-        details.append(f"（基线有 {missing} 份在现状扫描里找不到，未计入新增拒收）")
-    return len(new_rejects), missing, details
-
-
-def compare_compat_baseline(
-    baseline: dict, current: dict, scan_dir: Path
-) -> tuple[int, list[str]]:
-    """逐份比对，返回 (新增拒收数, 明细行)。纯函数，便于离线正/负控测试。
-
-    新增拒收 = 基线 loadable=true、现状 loadable=false 的文件（#275 的回归面）。基线有、
-    现状扫不到的文件单独报「缺失」，不计入新增拒收（避免把语料漂移算成 bug）。
-
-    注意：本函数只数「新增拒收」，**不含**全缺失 / 基线可信度判据；门的完整判定走
-    `evaluate_compat_baseline`（它会在此基础上补全缺失与 schema/scan_root 校验）。
-    """
-    n, _missing, details = _compare_compat_detail(baseline, current, scan_dir)
-    return n, details
-
-
-def _validate_compat_baseline(baseline: dict) -> list[str]:
-    """校验基线结构是否可被信任；返回问题列表（空 = 可信任）。
-
-    为什么校验：compat 门的判据完全建立在 basline 的 schema / files / scan_root 上。
-    若 schema 漂移（例如格式改成 v0.2 却仍按 v0.1 解析）、files 为空、或 scan_root 缺失，
-    比对会退化成「什么都没比」却仍 PASS —— 又是一种假绿。这里把这些「判据自己失灵」
-    的情形显式判成 FAIL，而不是静默放过。
-    """
-    problems: list[str] = []
-    schema = baseline.get("schema")
-    if schema != COMPAT_BASELINE_SCHEMA:
-        problems.append(
-            f"baseline schema 不符：期望 {COMPAT_BASELINE_SCHEMA}，实得 {schema!r}"
-        )
-    files = baseline.get("files")
-    if not isinstance(files, dict) or not files:
-        problems.append("baseline.files 缺失或为空，无从比对")
-        return problems
-    scan_root = baseline.get("scan_root")
-    if not isinstance(scan_root, str) or not scan_root.strip():
-        problems.append("baseline.scan_root 缺失或为空（无法确认基线来源）")
-    # write_compat_baseline 保证 loadable + not_loadable == files 总数；不等说明被手改/损坏。
-    try:
-        declared = int(baseline.get("loadable")) + int(baseline.get("not_loadable"))
-        if declared != len(files):
-            problems.append(
-                f"baseline loadable+not_loadable={declared} 与 files 数 {len(files)} 不符"
-            )
-    except (TypeError, ValueError):
-        problems.append("baseline loadable/not_loadable 非整数或缺失")
-    return problems
-
-
-def evaluate_compat_baseline(
-    baseline: dict, current: dict, scan_dir: Path
-) -> tuple[bool, int, list[str]]:
-    """compat 门的完整判定，返回 (ok, 新增拒收数, 明细行)。ok=False ⇒ 门应 FAIL。
-
-    FAIL 条件（任一）：
-      1. 基线不可信（`_validate_compat_baseline` 报问题）——无法确认判据在判什么；
-      2. 有新增拒收（基线可装载 → 现状拒收，#275 回归面）；
-      3. **全缺失**：基线里的文件一个都没在现状扫描命中（`missing == files 总数`）。
-         这不是「语料漂移」而是判据自己失灵 —— 相对路径全不匹配通常意味着 schema/scan_root
-         漂移或 `rgx compat scan` 返回空，此时 new_rejects 必为 0，旧逻辑会静默 PASS，
-         正是 #275 假绿的同型盲点。
-
-    保留的语义：**部分缺失可容忍**（有命中、只是有几份基线文件在现状里找不到），那是真实
-    语料漂移，不判 FAIL；只有「一个都匹配不上」才是崩坏。
-    """
-    problems = _validate_compat_baseline(baseline)
-    if problems:
-        details = ["基线不可信（无法确认判据在判什么），FAIL："]
-        details.extend("      - " + p for p in problems)
-        return False, 0, details
-    n, missing, details = _compare_compat_detail(baseline, current, scan_dir)
-    total = len(baseline.get("files") or {})
-    if total and missing == total:
-        details.append(
-            f"全缺失：基线 {total} 份在现状扫描里一个都没命中（相对路径全不匹配 ⇒ "
-            "schema/scan_root 漂移或 scan 空转），判据自己失灵，FAIL"
-        )
-        return False, n, details
-    if n:
-        return False, n, details
-    return True, n, details
 
 
 def write_compat_baseline(scan_dir: Path, out_file: Path) -> int:
@@ -478,7 +377,12 @@ def write_compat_baseline(scan_dir: Path, out_file: Path) -> int:
 
 
 def gate_compat_false_reject(g: Gate, require_corpus: bool) -> None:
-    """compat 真机语料假拒收回归门（语料/基线缺 ⇒ SKIP，≠PASS）。"""
+    """compat 真机语料假拒收回归门（语料/基线缺 ⇒ SKIP，≠PASS）。
+
+    比对判据在 Rust 侧（`rgx compat scan --baseline <json> --json`）：基线
+    loadable=true → 现状 false（新增拒收）> 0 即 exit 1，全缺失/基线不可信同样非 0。
+    本门只做编排与呈现，不重复实现比对逻辑（避免 Python/Rust 双份判据漂移）。
+    """
     scan_dir = _compat_scan_dir()
     baseline_file = _compat_baseline_file()
     if not scan_dir.is_dir():
@@ -497,20 +401,33 @@ def gate_compat_false_reject(g: Gate, require_corpus: bool) -> None:
         return
 
     def block() -> int:
-        current = run_compat_scan(scan_dir)
-        if current is None:
+        rc, out, err = _run_compat_scan(scan_dir, baseline_file)
+        if rc == 2:
+            print(f"    compat scan --baseline 无结论（exit=2）: {err.strip()}")
             return 1
         try:
-            baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+            data = json.loads(out)
         except Exception as e:  # noqa: BLE001
-            print(f"    cannot read baseline {baseline_file}: {e}")
+            print(f"    cannot parse compat scan --baseline JSON: {e}")
             return 1
-        ok, n, details = evaluate_compat_baseline(baseline, current, scan_dir)
-        for line in details:
-            print(("    " + line) if not line.startswith("      ") else line)
-        print(f"    scanned={current.get('scanned')} new_rejects={n}")
+        diff = data.get("baseline_diff")
+        if not isinstance(diff, dict):
+            print("    compat scan --baseline 未返回 baseline_diff（判据缺失，FAIL）")
+            return 1
+        summary = diff.get("summary") or {}
+        new_rejects = diff.get("new_rejects") or []
+        for r in new_rejects:
+            codes = ",".join(r.get("codes") or [])
+            print(f"      新增拒收: {r.get('path')}  codes={codes}")
+        if diff.get("all_missing"):
+            print("      全缺失：基线里的文件在现状扫描一个都没命中（判据自己失灵）")
+        print(
+            f"    scanned={data.get('scanned')} baseline_files={summary.get('baseline_files')} "
+            f"new_rejects={summary.get('new_rejects')} missing={summary.get('missing')}"
+        )
+        ok = rc == 0 and diff.get("ok") is True and not new_rejects
         if not ok:
-            print("    ⇒ compat 假拒收回归门 FAIL（issue #275 回归面 / 全缺失 / 基线不可信）")
+            print("    ⇒ compat 假拒收回归门 FAIL（新增拒收 / 全缺失 / 基线不可信）")
             return 1
         return 0
 
@@ -552,7 +469,7 @@ def main() -> int:
     g.run("python budget (py_prod ≤ budget.lines)", gate_python_budget)
 
     corpus_root = _corpus_dir()
-    # 语料 4 门：文件/目录不存在 ⇒ SKIP（--require-corpus 时判 FAIL）。
+    # 语料 5 门：文件/目录不存在 ⇒ SKIP（--require-corpus 时判 FAIL）。
     gate_corpus(
         "tpcheck: .tp vs tpLs oracle",
         "tpcheck_corpus.jsonl",
