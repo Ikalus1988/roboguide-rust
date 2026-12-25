@@ -181,9 +181,9 @@ pub fn run(spec: Option<&Path>, args: &[&str]) -> ExitCode {
         // 关节表示的点用 FK 反算位姿当目标（等价于「这个点自身可达」）；带 `--frames`
         // 时非零 UF/UT 的笛卡尔点按帧表换算到基座系（无 `--frames` 时原样返回）。
         match crate::program::ls_targets_with_prs_and_frames(path, &model, None, frames.as_ref()) {
-            Ok((v, mut n)) => {
-                points.extend(v);
-                notes.append(&mut n);
+            Ok(res) => {
+                points.extend(res.points);
+                notes.extend(res.notes);
             }
             Err(e) => {
                 eprintln!("{e}");

@@ -143,7 +143,14 @@ pub fn ls_targets_with_prs(
     model: &RobotModel,
     prs: Option<&rgx_fmt::va::PrTable>,
 ) -> Result<Vec<(String, Pose)>, String> {
-    ls_targets_with_prs_and_frames(spec, model, prs, None).map(|(points, _)| points)
+    ls_targets_with_prs_and_frames(spec, model, prs, None).map(|r| r.points)
+}
+
+/// [`ls_targets_with_prs_and_frames`] 的结果：点位 + 帧表口径说明。
+pub struct LsTargets {
+    pub points: Vec<(String, Pose)>,
+    /// 帧表应用/缺表说明（没给帧表时为空）。
+    pub notes: Vec<String>,
 }
 
 /// 同 [`ls_targets_with_prs`]，但会把带非零 `UF/UT` 的笛卡尔位置按 `--frames`
@@ -161,7 +168,7 @@ pub fn ls_targets_with_prs_and_frames(
     model: &RobotModel,
     prs: Option<&rgx_fmt::va::PrTable>,
     frames: Option<&FrameSet>,
-) -> Result<(Vec<(String, Pose)>, Vec<String>), String> {
+) -> Result<LsTargets, String> {
     let raw = std::fs::read(spec).map_err(|e| format!("cannot read {}: {e}", spec.display()))?;
     let ls = rgx_fmt::ls::LsFile::parse_bytes(&raw)
         .map_err(|e| format!("INVALID {}: {e}", spec.display()))?;
@@ -253,7 +260,7 @@ pub fn ls_targets_with_prs_and_frames(
             }
         }
     }
-    Ok((out, notes))
+    Ok(LsTargets { points: out, notes })
 }
 
 /// 运动指令里的笛卡尔目标点（moves.json 输入时用；`.ls` 输入走 [`ls_targets`]）。
