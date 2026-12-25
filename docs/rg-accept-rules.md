@@ -189,6 +189,23 @@ SHOW PROG RGXOK01
 - 生成器 `posegen` / 采集脚本仍沿用历史「去下划线 + 带序号」命名（团队约定，向后兼容既有名单），
   不再把它写成 FANUC 合法性依据；权威注册名以清单 `prog` 字段/控制器程序表为准。
 
+**显式逃生口（R-RUST-1，2026-12-24）：默认严格策略不变，放宽需显式开关。**
+
+默认入口（`render(req)` / CLI `rgx emit ls` 不带开关 / MCP `emit_ls` 不带 `allow_nonstandard_name`）
+仍按 [`ProgramNamePolicy::default`] 走**严格策略**：硬合法性 + 团队约定（≤12、必含数字）都拒绝。
+要让「超长 / 缺数字」的**真实产线名**过闸，必须显式放宽：
+
+| 入口 | 显式开关 |
+|---|---|
+| 库层 | `rgx_fmt::emit::render_with_policy(req, &ProgramNamePolicy::hard_legality_only())`（`render(req)` 仍是默认策略薄包装） |
+| CLI | `rgx emit ls … --allow-nonstandard-name`（默认 `false`）；`--json` 回 `name_policy:"strict"\|"legal-only"`，并在 `warn[]` 写明「放宽的是团队约定，不是 FANUC 规则」 |
+| MCP | `emit_ls` 布尔参数 `allow_nonstandard_name`（默认 `false`，schema 同步） |
+
+放宽的**只是团队约定**：`max_len=None`、`require_digit=false`。真机证实的硬合法性
+（ASCII、首字符 ASCII 字母、其余字母/数字/下划线）**始终拒绝**——`_prog1`（首字符下划线）、
+`1PROG`（首字符非字母）、非 ASCII 即使加了开关仍是 `rc=2`。**不改** `EmitRequest` 字段、
+`MAX_PROG_NAME_LEN` 与默认 `ProgramNamePolicy`；GUI 校验默认、`rg_compat`/装载器/MCP 工具数（仍 15）均不变。
+
 ## 2. `/ATTR` 头字段清单（实测被接受的形态）
 
 ```

@@ -40,7 +40,8 @@ rgx check <program.ls> --model <label|def> [--robot-mesh <rig.json>] [--obstacle
 ```bash
 rgx emit ls <moves.json> --name RGXDEMO01 \
     --joint-speed "100%" --config "N U T, 0, 0, 0" \
-    --out /path/to/RGXDEMO01.ls [--uf 0] [--ut 1] [--comment "ascii only"] [--json]
+    --out /path/to/RGXDEMO01.ls [--uf 0] [--ut 1] [--comment "ascii only"] \
+    [--allow-nonstandard-name] [--json]
 ```
 
 必须知道的三件事：
@@ -53,7 +54,12 @@ rgx emit ls <moves.json> --name RGXDEMO01 \
      `COPY OVERWRITE` 不可靠而跑到旧程序）。默认策略仍执行这两条（行为保持现状），可在库层用
      `ProgramNamePolicy` 配置；真实产线名如 `CAP_PRESSURE`/`TIMER_START`/`MOVE_HOME` 只命中
      团队约定 `missing_digit`（`hard_errors=[]`），默认仍拒。
-   例：`RGXDEMO01`、`R01_SWH_XX` 可以，`_prog`、`rgx-demo` 不行。
+   - **显式逃生口（默认仍严格）**：要让超长/缺数字的真实产线名过闸，必须显式加 `--allow-nonstandard-name`
+     （MCP `emit_ls` 对应布尔参数 `allow_nonstandard_name`，默认 false）。它**只**放宽团队约定
+     （≤12、必含数字），**不放宽** FANUC 硬合法性（首字符字母/其余字母数字下划线）——那才是真机规则；
+     `--json` 会回 `name_policy:"strict"\|"legal-only"`（默认 `strict`），并在 `warn[]` 里写明放宽的是团队约定。
+   例：`RGXDEMO01`、`R01_SWH_XX` 可以，`_prog`、`rgx-demo` 不行；`MI01_TCP_CHECK`/`CAP_PRESSURE` 默认拒，加
+   `--allow-nonstandard-name` 后可写出（`_prog1`/`1PROG`/非 ASCII 即使加开关仍拒）。
 3. **`--joint-speed` 不给就不猜**：moves.json 的 J 段只有「整段秒数」，从秒**推不出**百分比 ⇒
    要么显式给 `100%`（或 `200mm/sec`、`0.5sec`），要么工具会报「需要 speed」而不是替你编一个数。
 
@@ -209,7 +215,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `check_program` | 程序一页体检（可达/本体/刀尖） | `verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`sections[]`、`context` |
 | `check_batch` | 程序批量体检（目录/多文件，与 `rgx check <dir|files...> --json` 同 schema） | `schema`（`rgx/check-batch/v0.1`）、`verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`summary`、`results[]`（逐文件 `PASS/FAIL/INCOMPLETE/ERROR`）、可选 `compat`、可选 `baseline_diff` |
 | `scan` | 备份保真扫描（文件或目录，等价 `rgx scan <file|dir> --json`） | `schema`（`rgx/scan/v0.1`）、`mode`（`file`/`dir`）、`verdict`（`PASS`/`FAIL`）、`exit_code`、`issues`（**全量不截断**）、`summary`（文件解析/字节验证摘要或目录计数 + `issues_count`） |
-| `emit_ls` | 从 moves.json 生成 `.ls`（可选 `out` / `pr_table_out` 落盘；不给则只返回文本） | 生成的文本 + notes |
+| `emit_ls` | 从 moves.json 生成 `.ls`（可选 `out` / `pr_table_out` 落盘；不给则只返回文本；可选布尔 `allow_nonstandard_name` 放宽团队约定程序名，默认 false） | 生成的文本 + notes |
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
 | `diff_rg` | 与 RG 现场报告逐字段对拍（等价 `rgx diff-rg --json`） | `fields[]`（五态）、`gaps`、`fully_compared`、**`overall_verdict` / `success` / `c1_closed` / `exit_code_meaning`** |
@@ -303,7 +309,7 @@ rgx 的工具全部纯离线，它们的结论只在「这套运动学 + 这份�
 
 | 报错 | 原因 | 怎么改 |
 |---|---|---|
-| `程序名 "…" 不合规：…` | 硬合法性：首字符非 ASCII 字母 / 出现非法字符 / 非 ASCII；团队约定：超 12（上限待实测）/ 缺数字（默认仍执行，非 FANUC 合法性） | 首字符用 ASCII 字母，其余用字母/数字/下划线 + ≤12 + 含数字，如 `RGXDEMO01` / `R01_SWH_XX`；`hard_errors` 与 `team_warnings` 分类见 `rgx-fmt::emit` |
+| `程序名 "…" 不合规：…` | 硬合法性：首字符非 ASCII 字母 / 出现非法字符 / 非 ASCII；团队约定：超 12（上限待实测）/ 缺数字（默认仍执行，非 FANUC 合法性） | 首字符用 ASCII 字母，其余用字母/数字/下划线 + ≤12 + 含数字，如 `RGXDEMO01` / `R01_SWH_XX`；确需放宽团队约定（保留硬合法性）加 `--allow-nonstandard-name`（MCP `allow_nonstandard_name`）；`hard_errors` 与 `team_warnings` 分类见 `rgx-fmt::emit` |
 | `文件名 "x" 必须等于程序名 "RGXDEMO01"` | `/PROG` 名 ≠ 文件名 | 让 `--out` 的 basename 与 `--name` 一致 |
 | `UT 从 1 起，收到 0；UT:0 会触发 ASBN-022` | `UT : 0` 会 `Out of range` | 用 `--ut 1`（默认就是 1） |
 | `笛卡尔点 P[…] 缺 CONFIG` | 解支语义不能在写面代编 | 给 `--config "N U T, 0, 0, 0"`，或该点改成关节表示 |

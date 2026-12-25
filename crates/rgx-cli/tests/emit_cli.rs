@@ -893,3 +893,288 @@ fn only_out_only_stdout_and_require_rg_loadable_negative_unchanged() {
         vec!["RGXDEMO01.LS".to_string(), "RGXDEMO01.va".to_string()]
     );
 }
+
+// ---------------------------------------------------------------- R-RUST-1：程序名显式逃生口
+
+/// 通过 MCP `tools/call` 调 `emit_ls`：返回 `{"isError": bool, "text": <content[0].text>}`。
+fn mcp_emit_ls(arguments: serde_json::Value) -> serde_json::Value {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rgx"))
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn rgx mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+        let call = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"emit_ls\",\"arguments\":{}}}}}\n",
+            arguments
+        );
+        stdin.write_all(init.as_bytes()).expect("write init");
+        stdin.write_all(call.as_bytes()).expect("write call");
+    }
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout.lines().last().expect("至少一行响应");
+    let v: serde_json::Value = serde_json::from_str(last).expect("last line must be JSON");
+    let result = &v["result"];
+    serde_json::json!({
+        "isError": result["isError"].clone(),
+        "text": result["content"][0]["text"].clone(),
+    })
+}
+
+/// 默认严格策略不变：团队约定名（超长 / 缺数字）默认 rc=2，且目标文件不落盘。
+#[test]
+fn allow_nonstandard_name_default_rejects_team_convention_names() {
+    let dir = tmp_dir("nonstd_default");
+    let input = fixture("moves_synth.json");
+
+    // MI01_TCP_CHECK：14 字符 > 12（团队约定 too_long，含数字）⇒ 默认拒。
+    let out = dir.join("MI01_TCP_CHECK.ls");
+    let (code, _stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "MI01_TCP_CHECK",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "默认必须拒（stderr={stderr}）");
+    assert!(
+        stderr.contains("团队约定"),
+        "默认拒收必须点明是团队约定：{stderr}"
+    );
+    assert!(!out.exists(), "默认拒绝时目标文件不得落盘");
+
+    // CAP_PRESSURE：12 字符但缺数字（团队约定 missing_digit）⇒ 默认拒。
+    let out2 = dir.join("CAP_PRESSURE.ls");
+    let (code, _stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "CAP_PRESSURE",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--out",
+        out2.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 2, "CAP_PRESSURE 默认必须拒（stderr={stderr}）");
+    assert!(!out2.exists(), "默认拒绝时目标文件不得落盘");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// opt-in：加 `--allow-nonstandard-name` 后团队约定名可写出；`--json.name_policy=="legal-only"`、
+/// 且 `warn` 明确「放宽的是团队约定、不是 FANUC 规则」；默认 `--json.name_policy=="strict"`。
+#[test]
+fn allow_nonstandard_name_flag_accepts_team_convention_names() {
+    let dir = tmp_dir("nonstd_ok");
+    let input = fixture("moves_synth.json");
+
+    let out = dir.join("MI01_TCP_CHECK.ls");
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "MI01_TCP_CHECK",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--allow-nonstandard-name",
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let text = std::fs::read_to_string(&out).expect("read .ls");
+    assert!(
+        text.starts_with("/PROG  MI01_TCP_CHECK\r\n"),
+        "opt-in 后应写出团队约定名：{text}"
+    );
+
+    // --json：name_policy 字段 + 一条 warn（放宽的是团队约定，非 FANUC 规则）。
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "MI01_TCP_CHECK",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--allow-nonstandard-name",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(v["name_policy"], "legal-only", "{v}");
+    let warn = v["warn"]
+        .as_array()
+        .expect("warn")
+        .iter()
+        .filter_map(|w| w.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        warn.contains("团队约定"),
+        "warn 必须点明放宽团队约定：{warn}"
+    );
+    assert!(
+        warn.contains("不是 FANUC"),
+        "warn 必须点明放宽的不是 FANUC 规则：{warn}"
+    );
+
+    // 默认（无 flag）的 name_policy 必须是 strict。
+    let (code, stdout, stderr) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "RGXDEMO01",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(v["name_policy"], "strict", "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 硬合法性（首字符下划线 / 首字符非字母 / 非 ASCII）始终生效：加 flag 仍 rc=2。
+#[test]
+fn allow_nonstandard_name_flag_still_rejects_hard_errors() {
+    let input = fixture("moves_synth.json");
+    for name in ["_prog1", "1PROG", "RGX程序1"] {
+        let (code, _stdout, stderr) = rgx(&[
+            "emit",
+            "ls",
+            &input,
+            "--name",
+            name,
+            "--joint-speed",
+            "100%",
+            "--config",
+            "N U T, 0, 0, 0",
+            "--allow-nonstandard-name",
+        ]);
+        assert_eq!(
+            code, 2,
+            "name={name:?} 是硬合法性错误，flag 不得放行（stderr={stderr}）"
+        );
+    }
+}
+
+/// CLI 与 MCP `emit_ls` 同源：默认两边都拒团队约定名；加放宽开关两边都收且 name_policy 同为 legal-only。
+#[test]
+fn allow_nonstandard_name_cli_and_mcp_share_one_policy() {
+    let input = fixture("moves_synth.json");
+
+    // 默认：CLI 拒、MCP 也拒（isError=true）。
+    let (cli_code, _o, cli_err) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "MI01_TCP_CHECK",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+    ]);
+    assert_eq!(cli_code, 2, "CLI 默认应拒：{cli_err}");
+    let mcp_default = mcp_emit_ls(serde_json::json!({
+        "path": input,
+        "name": "MI01_TCP_CHECK",
+        "joint_speed": "100%",
+        "config": "N U T, 0, 0, 0",
+    }));
+    assert_eq!(
+        mcp_default["isError"],
+        serde_json::json!(true),
+        "MCP 默认也应拒：{mcp_default}"
+    );
+
+    // 放宽：CLI 收、MCP 收，且 name_policy 同为 legal-only、program 一致。
+    let (cli_code, cli_out, cli_err) = rgx(&[
+        "emit",
+        "ls",
+        &input,
+        "--name",
+        "MI01_TCP_CHECK",
+        "--joint-speed",
+        "100%",
+        "--config",
+        "N U T, 0, 0, 0",
+        "--allow-nonstandard-name",
+        "--json",
+    ]);
+    assert_eq!(cli_code, 0, "CLI 放宽后应收：{cli_err}");
+    let cli_v: serde_json::Value = serde_json::from_str(cli_out.trim()).expect("cli json");
+
+    let mcp_relax = mcp_emit_ls(serde_json::json!({
+        "path": input,
+        "name": "MI01_TCP_CHECK",
+        "joint_speed": "100%",
+        "config": "N U T, 0, 0, 0",
+        "allow_nonstandard_name": true,
+    }));
+    assert_eq!(
+        mcp_relax["isError"],
+        serde_json::json!(false),
+        "MCP 放宽后应收：{mcp_relax}"
+    );
+    let mcp_v: serde_json::Value =
+        serde_json::from_str(mcp_relax["text"].as_str().expect("text")).expect("mcp json");
+
+    assert_eq!(cli_v["name_policy"], "legal-only", "{cli_v}");
+    assert_eq!(mcp_v["name_policy"], "legal-only", "{mcp_v}");
+    assert_eq!(cli_v["program"], mcp_v["program"], "{cli_v} vs {mcp_v}");
+}
+
+/// 双跑确定性：同参数加 flag 两次生成 `.ls` 字节完全一致。
+#[test]
+fn allow_nonstandard_name_double_run_is_byte_identical() {
+    let dir = tmp_dir("nonstd_double");
+    let input = fixture("moves_synth.json");
+    let mut produced: Vec<Vec<u8>> = Vec::new();
+    for tag in ["a", "b"] {
+        let sub = dir.join(tag);
+        std::fs::create_dir_all(&sub).expect("sub dir");
+        let out = sub.join("MI01_TCP_CHECK.ls");
+        let (code, _stdout, stderr) = rgx(&[
+            "emit",
+            "ls",
+            &input,
+            "--name",
+            "MI01_TCP_CHECK",
+            "--joint-speed",
+            "100%",
+            "--config",
+            "N U T, 0, 0, 0",
+            "--allow-nonstandard-name",
+            "--out",
+            out.to_str().expect("utf8"),
+        ]);
+        assert_eq!(code, 0, "stderr={stderr}");
+        produced.push(std::fs::read(&out).expect("read .ls"));
+    }
+    assert_eq!(produced[0], produced[1], "同参数双跑 .ls 字节必须一致");
+    let _ = std::fs::remove_dir_all(&dir);
+}

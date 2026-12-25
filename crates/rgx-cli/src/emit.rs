@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "usage: rgx emit ls <moves.json> --name <PROG> [--out <file.ls>] [--uf N] [--ut N] \
     [--comment <ascii>] [--joint-speed <100%|200mm/sec|0.5sec>] [--config '<N U T, 0, 0, 0>'] \
-    [--positions-to-pr] [--pr-table-out <path>] [--require-rg-loadable] [--json]";
+    [--positions-to-pr] [--pr-table-out <path>] [--require-rg-loadable] \
+    [--allow-nonstandard-name] [--json]";
 
 /// 三条固定 `notes[]`。**不许省**（否则使用方会以为「能跑」或「姿态是我要的」）。
 const NOTES: [&str; 3] = [
@@ -61,6 +62,9 @@ struct Opts {
     loop_forever: bool,
     pr_table_out: Option<String>,
     require_rg_loadable: bool,
+    /// `--allow-nonstandard-name`：显式放宽**团队约定**（≤1..=12、必含数字）。
+    /// 默认 `false`（保持现状）；真机证实的硬合法性始终生效，本开关不放行硬错。
+    allow_nonstandard_name: bool,
     json: bool,
 }
 
@@ -79,6 +83,7 @@ impl Default for Opts {
             loop_forever: false,
             pr_table_out: None,
             require_rg_loadable: false,
+            allow_nonstandard_name: false,
             json: false,
         }
     }
@@ -181,6 +186,7 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
                 );
             }
             "--require-rg-loadable" => opts.require_rg_loadable = true,
+            "--allow-nonstandard-name" => opts.allow_nonstandard_name = true,
             "--json" => opts.json = true,
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             other => {
@@ -203,7 +209,7 @@ fn parse_args(args: &[&str]) -> Result<Opts, String> {
     if opts.name.is_none() {
         return Err(
             "缺 --name（rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线；\
-             团队约定默认仍要求 ≤12 且含数字，可用 ProgramNamePolicy 配置）"
+             团队约定默认仍要求 ≤12 且含数字，可加 --allow-nonstandard-name 显式放宽团队约定）"
                 .to_string(),
         );
     }
@@ -267,6 +273,8 @@ fn summary_json(out: &EmitOutput, opts: &Opts) -> Value {
     };
     json!({
         "program": opts.name.clone().unwrap_or_default(),
+        // 程序名策略标识：strict=默认严格（团队约定也拒）；legal-only=--allow-nonstandard-name 放宽团队约定。
+        "name_policy": if opts.allow_nonstandard_name { "legal-only" } else { "strict" },
         "bytes": out.ls.len(),
         "crlf": true,
         "ut": opts.ut,
@@ -301,7 +309,22 @@ fn execute(opts: &Opts, from_mcp: bool) -> Result<EmitOutput, String> {
         );
     }
     let req = build_request(Path::new(input), name, opts)?;
-    let mut out = rgx_fmt::emit::render(&req).map_err(|e| e.to_string())?;
+    // 默认严格策略（团队约定 + 硬合法性都拒）；`--allow-nonstandard-name` 只放开团队约定，
+    // 硬合法性（ASCII、首字符 ASCII 字母、其余字母/数字/下划线）始终生效。
+    let name_policy = if opts.allow_nonstandard_name {
+        rgx_fmt::emit::ProgramNamePolicy::hard_legality_only()
+    } else {
+        rgx_fmt::emit::ProgramNamePolicy::default()
+    };
+    let mut out =
+        rgx_fmt::emit::render_with_policy(&req, &name_policy).map_err(|e| e.to_string())?;
+    if opts.allow_nonstandard_name {
+        out.warnings.push(
+            "已用 --allow-nonstandard-name 放宽 rgx 团队约定（≤12 字符、必含数字）：放宽的是团队约定，\
+             不是 FANUC 加载规则；硬合法性（ASCII、首字符字母、其余字母/数字/下划线）仍强制"
+                .to_string(),
+        );
+    }
     // RG 装载器兼容判定（唯一判据来源在 rgx-fmt::emit::rg_compat_bytes）：
     // **落盘前**判，不合格且开了严格开关 ⇒ 拒绝出文件。
     // 兼容判定带文件名：`/PROG` 名必须等于写盘的文件名（去扩展名）；没落盘就用程序名
@@ -909,6 +932,11 @@ pub fn tool_emit_ls(args: &Value) -> Result<Value, String> {
         .unwrap_or(false);
     // MCP 侧也开一个，免得「CLI 能写循环、mcp 不能」这种两套口径。
     opts.loop_forever = args.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
+    // 与 CLI `--allow-nonstandard-name` 同源：默认 false（严格）；true 只放宽团队约定，硬合法性仍拒。
+    opts.allow_nonstandard_name = args
+        .get("allow_nonstandard_name")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     opts.pr_table_out = args
         .get("pr_table_out")
         .and_then(|v| v.as_str())
@@ -928,7 +956,8 @@ pub fn mcp_tool_spec() -> Value {
                         需要控制器执行/建工位时去用 roboguide-mcp。",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "description": "moves.json 路径"},
-            "name": {"type": "string", "description": "rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线（真机证实）；≤12 与必带数字为团队约定（非 FANUC 合法性，默认仍执行，可经 ProgramNamePolicy 配置）"},
+            "name": {"type": "string", "description": "rgx 程序名：硬合法性=首字符 ASCII 字母、其余 ASCII 字母/数字/下划线（真机证实）；≤12 与必带数字为团队约定（非 FANUC 合法性，默认仍执行）"},
+            "allow_nonstandard_name": {"type": "boolean", "default": false, "description": "显式放宽 rgx 团队约定（≤12、必含数字）；默认 false 保持严格。只放宽团队约定，不放宽 FANUC 硬合法性（首字符字母/其余字母数字下划线）——那不是 FANUC 规则"},
             "out": {"type": "string", "description": "可选：写入 .ls 的路径；文件名（去 .ls）必须等于 name"},
             "uf": {"type": "integer", "minimum": 0, "default": 0},
             "ut": {"type": "integer", "minimum": 1, "default": 1, "description": "从 1 起；UT:0 会触发 ASBN-022（历史记录，2026-12-08 未复测）"},
