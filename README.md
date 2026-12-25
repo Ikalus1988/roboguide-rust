@@ -8,6 +8,8 @@ FANUC 专用现代 OLP 内核 —— **绞杀式替代 ROBOGUIDE（路线 B3）*
 
 - 启动：2026-11-17（P0）
 - 版本状态：`v0.2.1` 为最近已发布包（`rgx-v0.2.1-win-x64.zip`，`Cargo.toml = 0.2.1`）；相对 v0.2.0 的新增见「Windows 桌面版」与 `docs/release-notes/v0.2.1.md`。
+
+> ⚠ **已知回归提示（v0.2.1 Latest）**：`v0.2.1` Latest 二进制（tag `v0.2.1`）的 `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`）；修复 `a6fa6c7`（#277）已在 `main`，尚未进入 tag。需要 `rgx compat` 的用户请从 `main` 构建或等待 v0.2.2（发布由 owner 决定）。详见 [docs/release-notes/v0.2.1.md](docs/release-notes/v0.2.1.md)。
 - 计划与验收：[docs/plan.md](docs/plan.md) · [docs/acceptance-gates.md](docs/acceptance-gates.md)
 - 需求真源与变更历史（要什么）：[docs/requirements.md](docs/requirements.md)
 - 仓库边界协议（真源唯一）：[docs/repo-boundaries.md](docs/repo-boundaries.md)
@@ -76,7 +78,14 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 
 ## Windows 桌面版
 
-### 已发布 v0.2.0（`rgx-v0.2.0-win-x64.zip`）
+> ⚠ **已知回归提示（v0.2.1 Latest）**：`v0.2.1` Latest 二进制（tag `v0.2.1`）的 `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`）；修复 `a6fa6c7`（#277）已在 `main`，尚未进入 tag。需要 `rgx compat` 的用户请从 `main` 构建或等待 v0.2.2（发布由 owner 决定）。
+
+### 已发布 v0.2.1（`rgx-v0.2.1-win-x64.zip`）
+
+下载资产与校验：
+- `rgx-v0.2.1-win-x64.zip` — 28,244,333 B — sha256 `09791931d18dea90edc925d7daa85704d97e923667324228ee6a2c733149d9c9`
+- `SHA256SUMS` — 同时列出包内 `rgx.exe` / `rgx-gui.exe` / `ktrans.exe` 的 sha256
+- 版本说明：[docs/release-notes/v0.2.1.md](docs/release-notes/v0.2.1.md)
 
 解压后双击 **`rgx-gui.exe`**（与 `rgx.exe` 同目录即可）：
 
@@ -86,9 +95,7 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 - 一键体检（调 `rgx check` 同源，红/黄/绿 = FAIL/INCOMPLETE/PASS）；
 - `rgx-gui.exe --version` / `--help` 可用于无头冒烟。
 
-> v0.2.0 已发包范围冻结：占位线框（不做真模型着色渲染）；C2 残留 6 点 / C1 / C3 / C6 /
-> Rerun 嵌入 / Mac 发版均后置。内网包随包带 `ktrans.exe`（许可提醒见包内 `BUNDLED.txt`）。
-> 发包流程与检查单：[docs/release-process.md](docs/release-process.md) · [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md) · [docs/release-notes/v0.2.1.md](docs/release-notes/v0.2.1.md)
+> 发包流程与检查单：[docs/release-process.md](docs/release-process.md) · 版本说明：[docs/release-notes/v0.2.1.md](docs/release-notes/v0.2.1.md)
 
 ### v0.2.1 新增（相对 v0.2.0）
 
@@ -102,6 +109,12 @@ bash scripts/gate.sh --require-corpus # 采集机签收：语料门 SKIP 判 FAI
 - **无头冒烟**：`cargo run -p rgx-viz --bin rgx-studio-selftest` 扩为 13 步（不需要显示器和 Bevy）。
 
 > v0.2.1 边界：仍是**占位线框**（不做真模型着色渲染/厂商 CAD）；无头 selftest 与 Release 性能门为本地证据，真显示器窗口手感仍需实机复核。旧条目中 C2 残留 / C1 / C3 / C6 / Rerun 嵌入 / Mac 发版仍后置。
+
+### 历史版本 v0.2.0（`rgx-v0.2.0-win-x64.zip`）
+
+> v0.2.0 已发包范围冻结：占位线框（不做真模型着色渲染）；C2 残留 6 点 / C1 / C3 / C6 /
+> Rerun 嵌入 / Mac 发版均后置。内网包随包带 `ktrans.exe`（许可提醒见包内 `BUNDLED.txt`）。
+> 历史发布说明：[docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md)
 
 ⚠ 本机无真源语料时脚本会打 `RELEASE GATE PASSED (PARTIAL) - N/10 gates ran, M SKIPPED`
 ——**SKIP ≠ PASS**，落卷只能写「N 门绿 + M 门 SKIP」。
