@@ -7,6 +7,35 @@
 
 ### Fixed
 
+- **`rgx-kin` `posegen` 程序名在序号 ≥10000 时不再超 12 字符（`rgx gen poses --count` 加显式上限）**
+  - 修前：程序名生成用 `stem` 前 8 字符 + `format!("{head}{i:04}")`；`i ≥ 10000` 时序号变 5 位、总长
+    13 > 团队约定 ≤12，`--count` 还会静默产出这批非法名。
+  - 修后：按序号位数反推 head（`digits = i.to_string().len().max(4)`，`head = stem.take(12 - digits)`），
+    任何序号下程序名都 ≤12 字符；`rgx gen poses --count` 在解析处显式限制 `≤ 100_000`，超限报 usage 错误、
+    不生成非法名。
+  - 测试：`posegen` 新增 `program_names_stay_within_12_chars_past_10000_poses`（`count=12000` 全量断言
+    ≤12 字符、唯一、首字符 ASCII 字母并跨过 4 位序号边界）；`genpose_cli` 增加 `--count 100001` 拒绝用例；
+    `cargo test -p rgx-kin` / `-p rgx-cli` 全绿。
+- **`rgx-kin` `traj` 三点圆弧退化判定改相对容差（mm 级近共线不再算出 ~1e12 半径）**
+  - 修前：`Arc::build` 的共线/退化判据是绝对阈值 `1e-9`，对 mm 级坐标过松：near-collinear 三点（如
+    `from=(0,0,0) via=(1000,0,0) to=(2000,1e-6,0)`）会被接受并算出荒谬的大半径。
+  - 修后：`norm(n) <= 1e-9 * norm(a) * norm(b)`（sin 夹角）、`norm(b_perp) <= 1e-6 * norm(b)`、
+    `y2.abs() <= 1e-6 * norm(b)`；`norm(a)`/`norm(b)` 为 0 直接 `DegenerateArc`（零向量保守拒绝）。
+  - 测试：`traj` 新增 `nearly_collinear_arc_with_mm_scale_coordinates_is_rejected`；既有
+    `circular_move_passes_through_via_at_half_way` / `degenerate_arc_is_rejected` 仍过。
+- **`rgx-kin` `config_fit` 机构量合并写入 + 缺量不再被静默当成负支（`rule_value`→`Option`）**
+  - 修前：`attach_geometry` 每次新建 `BTreeMap` 整体覆盖 `s.geo`，第二个量会抹掉第一个；`rule_value` 缺
+    机构量返回 `f64::NAN`，而 holdout / 逐字母一致率 / `branch_ok` 没守卫 ⇒ NaN 比较恒 false，缺量样本
+    会被静默算成「负支」（与负标签比较时甚至记成答对）。
+  - 修后：`attach_geometry` 改 `s.geo.get_or_insert_with(BTreeMap::new).insert(...)` 合并写入；`rule_value`
+    返回 `Option<f64>`（缺量/非有限 → `None`），三处消费点把 `None` 记「不可评估」（不计入 agree、不当作
+    负支），新增 `FitReport.unevaluable` 计数并在报告文本/`needs` 里点名；`fit_letter` 机构量拟合路径同步
+    改为 `None` 早退。
+  - 测试：`config_fit` 新增 `attach_geometry_merges_multiple_quantities_instead_of_overwriting`、
+    `rule_value_reports_missing_geometry_as_none_not_nan`、
+    `missing_geometry_sample_is_not_counted_as_negative_branch_in_holdout`（缺 geo 样本不再被算作负支）；
+    `cargo test -p rgx-kin` 全绿。
+
 - **`rgx-kin`：`slerp_pose` 在相对旋转 ≈180° 时不再静默退化为「不转」（精确 180° 单轴翻腕现在真的转一半）**
   - 修前：`pose.rs` 的 `rotate_about_axis` 在 `sin_ang.abs() < 1e-12`（相对转角 ≈180°）直接
     `return IDENTITY`（注释「轴不唯一，按不转处理，调用方需避免」），但 **无任何调用方保证** ⇒

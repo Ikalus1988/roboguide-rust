@@ -44,6 +44,10 @@ const USAGE: &str = "usage: rgx gen poses --out <dir> [--count N] [--seed N] [--
     [--boundary-count N] [--fit-set <jsonl>] [--limits <json>] [--model <equiv.json>] \
     [--groups a,b] [--dry-run]";
 
+/// `--count` 上限：posegen 程序名要遵守团队约定 ≤12 字符（head + 序号）。
+/// 超限静默生成会让程序名越过控制器/团队契约；在解析处直接拒绝而不是产出非法名。
+const MAX_COUNT: usize = 100_000;
+
 pub fn run(args: &[&str]) -> ExitCode {
     let mut out: Option<String> = None;
     let mut fit_set: Option<String> = None;
@@ -67,7 +71,12 @@ pub fn run(args: &[&str]) -> ExitCode {
                 // ⚠ 必须是**正**整数：`0` 会让 bulk 组空、pair 组退化成默认值，
                 //   与「用户想要 1000 个点」的意图不符 ⇒ 直接拒（issue #167）。
                 match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(v) if v > 0 => opts.count = v,
+                    Some(v) if v > 0 && v <= MAX_COUNT => opts.count = v,
+                    Some(v) if v > MAX_COUNT => {
+                        return usage(&format!(
+                            "--count {v} exceeds the maximum {MAX_COUNT}（程序名 ≤12 字符，序号位数随 count 增长）"
+                        ));
+                    }
                     _ => return usage("--count needs a positive integer"),
                 }
             }

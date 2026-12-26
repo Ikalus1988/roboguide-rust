@@ -492,8 +492,10 @@ pub fn generate(opts: &Options, fit_set: &[[f64; 6]]) -> GenResult {
     // **程序名生成**（沿用历史去下划线 + 带序号命名，见模块文档的约束 2）
     for (i, p) in poses.iter_mut().enumerate() {
         let stem: String = p.id.to_uppercase().chars().filter(|c| *c != '_').collect();
-        // 程序名 ≤12 字符：前 8 字符 + 4 位序号
-        let head: String = stem.chars().take(8).collect();
+        // 程序名 ≤12 字符：head 长度按序号位数反推（i≥10000 时序号 5 位，
+        // head 必须让到 7 字符以内，否则 `{head}{i:04}` 会变 13 字符越界）。
+        let digits = i.to_string().len().max(4);
+        let head: String = stem.chars().take(12 - digits).collect();
         p.prog = format!("{head}{i:04}");
         p.kl = format!("{}_{i:04}", p.id);
     }
@@ -894,6 +896,40 @@ mod tests {
             );
             assert!(seen.insert(p.prog.clone()), "程序名必须唯一：{}", p.prog);
         }
+    }
+
+    #[test]
+    fn program_names_stay_within_12_chars_past_10000_poses() {
+        // i≥10000 时 `{i:04}` 变成 5 位；head 若固定取 8 字符会变 13 字符越界。
+        let o = Options {
+            count: 12000,
+            groups: vec!["bulk".into()],
+            ..Default::default()
+        };
+        let r = generate(&o, &[]);
+        assert_eq!(r.poses.len(), 12000);
+        let mut seen = HashSet::new();
+        for p in &r.poses {
+            let first = p.prog.chars().next().expect("程序名非空");
+            assert!(
+                first.is_ascii_alphabetic(),
+                "首字符必须是 ASCII 字母：{}",
+                p.prog
+            );
+            assert!(
+                p.prog.chars().count() <= 12,
+                "程序名必须 ≤12 字符：{}（{} 字符）",
+                p.prog,
+                p.prog.chars().count()
+            );
+            assert!(seen.insert(p.prog.clone()), "程序名必须唯一：{}", p.prog);
+        }
+        // 确认真的跨过了 4 位序号边界
+        assert!(
+            r.poses[10000].prog.ends_with("10000"),
+            "第 10000 个程序名应带 5 位序号：{}",
+            r.poses[10000].prog
+        );
     }
 
     #[test]

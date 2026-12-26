@@ -460,6 +460,7 @@ fn count_and_boundary_arguments_must_be_positive_and_finite() {
         vec!["--count", "0"],
         vec!["--count", "-1"],
         vec!["--count", "abc"],
+        vec!["--count", "100001"],
         vec!["--boundary-count", "0"],
         vec!["--boundary-count", "-3"],
         vec!["--boundary-band", "nan"],

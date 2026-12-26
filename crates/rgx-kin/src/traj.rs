@@ -451,25 +451,35 @@ impl Arc {
         let p2 = [to.x, to.y, to.z];
         let a = ensure_vec3_finite("arc input difference", sub(p1, p0))?;
         let b = ensure_vec3_finite("arc input difference", sub(p2, p0))?;
+        let na = ensure_finite("arc basis a norm", norm(a))?;
+        let nb = ensure_finite("arc basis b norm", norm(b))?;
+        // 零向量边界保守拒绝（相对容差的分母不能为 0）。
+        if na == 0.0 || nb == 0.0 {
+            return Err(TrajError::DegenerateArc {
+                reason: "from/via/to are coincident or zero-length",
+            });
+        }
         let n = ensure_vec3_finite("arc normal", cross(a, b))?;
-        if ensure_finite("arc normal norm", norm(n))? < 1e-9 {
+        // 相对容差（sin 夹角）：绝对阈值 1e-9 对 mm 级坐标太松，
+        // 近乎共线的三点会被接受并算出 ~1e12 的荒谬半径。
+        if ensure_finite("arc normal norm", norm(n))? <= 1e-9 * na * nb {
             return Err(TrajError::DegenerateArc {
                 reason: "from/via/to are collinear or coincident",
             });
         }
         let u = ensure_vec3_finite("arc basis u", normalize(a))?;
         let b_perp = ensure_vec3_finite("arc basis w", sub(b, scale(u, dot(b, u))))?;
-        if ensure_finite("arc basis w norm", norm(b_perp))? < 1e-9 {
+        if ensure_finite("arc basis w norm", norm(b_perp))? <= 1e-6 * nb {
             return Err(TrajError::DegenerateArc {
                 reason: "to lies on the from-via line",
             });
         }
         let w = ensure_vec3_finite("arc basis w", normalize(b_perp))?;
         // 二维坐标：p0=(0,0)，p1=(d,0)，p2=(x2,y2)
-        let d = ensure_finite("arc chord length", norm(a))?;
+        let d = na;
         let x2 = ensure_finite("arc plane x2", dot(b, u))?;
         let y2 = ensure_finite("arc plane y2", dot(b, w))?;
-        if y2.abs() < 1e-9 {
+        if y2.abs() <= 1e-6 * nb {
             return Err(TrajError::DegenerateArc {
                 reason: "to is collinear with from/via in the arc plane",
             });
@@ -865,6 +875,23 @@ mod tests {
             close(last.x, -1.0, 1e-9) && close(last.y, 0.0, 1e-9),
             "{last:?}"
         );
+    }
+
+    #[test]
+    fn nearly_collinear_arc_with_mm_scale_coordinates_is_rejected() {
+        // 绝对阈值 1e-9 会放过这组点（之前算出 ~1e12 mm 半径）。
+        let from = Pose::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let via = Pose::new(1000.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let to = Pose::new(2000.0, 1e-6, 0.0, 0.0, 0.0, 0.0);
+        let mv = Move {
+            segment: Segment::Circular { from, via, to },
+            speed: Speed::Seconds(1.0),
+            termination: Termination::Fine,
+        };
+        assert!(matches!(
+            mv.sample(None, 0.1),
+            Err(TrajError::DegenerateArc { .. })
+        ));
     }
 
     #[test]

@@ -158,6 +158,9 @@ pub struct FitReport {
     pub per_letter: Vec<Option<(usize, usize)>>,
     /// 三个已拟合字母**同时**对的条数。
     pub branch_ok: usize,
+    /// 「不可评估」次数：规则依赖的机构量缺失（`geo` 里没有该 quantity）而跳过的
+    /// 比较（不计入 agree，也不当作负支）。
+    pub unevaluable: usize,
     /// turn 三位全对的条数。
     pub turn_ok: usize,
     /// 是否「已校准」（全部字母辨识 + 100% + strong + turn 有支撑 + 留出全过）。
@@ -350,26 +353,26 @@ pub fn attach_geometry(
 ) {
     for s in samples.iter_mut() {
         if let Some(v) = f(&s.j) {
-            let mut m = BTreeMap::new();
-            m.insert(quantity.to_string(), v);
-            s.geo = Some(m);
+            // 合并写入：不能新建 BTreeMap 整体覆盖 `s.geo`，否则第二个量会抹掉第一个。
+            s.geo
+                .get_or_insert_with(BTreeMap::new)
+                .insert(quantity.to_string(), v);
         }
     }
 }
 
-fn rule_value(rule: &LetterRule, s: &Sample) -> f64 {
+fn rule_value(rule: &LetterRule, s: &Sample) -> Option<f64> {
     if let Some(q) = rule.quantity {
         let name = q.as_str();
-        match &s.geo {
-            Some(m) => *m.get(name).unwrap_or(&f64::NAN),
-            None => f64::NAN,
-        }
+        let v = *s.geo.as_ref()?.get(name)?;
+        // 缺失（None）与非有限值都算不可评估，不能混进阈值比较（NaN 比较恒 false）。
+        v.is_finite().then_some(v)
     } else {
         let mut v = rule.gain * s.j[rule.axis];
         if let Some(a2) = rule.axis2 {
             v += rule.gain2 * s.j[a2];
         }
-        v
+        Some(v)
     }
 }
 
@@ -407,11 +410,10 @@ fn fit_letter(samples: &[Sample], idx: usize, try_geometry: bool) -> LetterFit {
         let mut usable = true;
         let mut agree = 0usize;
         for s in samples {
-            let v = rule_value(&rule, s);
-            if v.is_nan() {
+            let Some(v) = rule_value(&rule, s) else {
                 usable = false;
                 break;
-            }
+            };
             if (v > rule.threshold) == s.letters[idx] {
                 agree += 1;
             }
@@ -782,6 +784,7 @@ pub fn fit(samples: &[Sample], holdout: f64) -> FitReport {
 
     // 留出验证
     let mut holdout_res = Vec::new();
+    let mut unevaluable = 0usize;
     if holdout > 0.0 {
         let (train_idx, test_idx) = split_holdout(samples, holdout.min(0.5));
         if !test_idx.is_empty() {
@@ -797,10 +800,18 @@ pub fn fit(samples: &[Sample], holdout: f64) -> FitReport {
                     f = comp;
                 }
                 let Some(rule) = f.rule else { continue };
-                let agree = test
-                    .iter()
-                    .filter(|s| (rule_value(&rule, s) > rule.threshold) == s.letters[idx])
-                    .count();
+                let mut agree = 0usize;
+                for s in &test {
+                    match rule_value(&rule, s) {
+                        Some(v) => {
+                            if (v > rule.threshold) == s.letters[idx] {
+                                agree += 1;
+                            }
+                        }
+                        // 缺机构量 ⇒ 不可评估：不计入 agree，也不当作负支
+                        None => unevaluable += 1,
+                    }
+                }
                 holdout_res.push((idx, agree, test.len()));
             }
         }
@@ -828,23 +839,48 @@ pub fn fit(samples: &[Sample], holdout: f64) -> FitReport {
         match rule {
             None => per_letter.push(None),
             Some(r) => {
-                let agree = samples
-                    .iter()
-                    .filter(|s| (rule_value(r, s) > r.threshold) == s.letters[idx])
-                    .count();
+                let mut agree = 0usize;
+                for s in samples {
+                    match rule_value(r, s) {
+                        Some(v) => {
+                            if (v > r.threshold) == s.letters[idx] {
+                                agree += 1;
+                            }
+                        }
+                        // 缺机构量 ⇒ 不可评估：不计入 agree，也不当作负支
+                        None => unevaluable += 1,
+                    }
+                }
                 per_letter.push(Some((agree, total)));
             }
         }
     }
-    let branch_ok = samples
-        .iter()
-        .filter(|s| {
-            (0..3).all(|idx| match &eval[idx] {
-                None => true,
-                Some(r) => (rule_value(r, s) > r.threshold) == s.letters[idx],
-            })
-        })
-        .count();
+    let mut branch_ok = 0usize;
+    for s in samples {
+        let mut ok = true;
+        for (idx, maybe_rule) in eval.iter().enumerate() {
+            match maybe_rule {
+                None => {}
+                Some(r) => match rule_value(r, s) {
+                    Some(v) => {
+                        if (v > r.threshold) != s.letters[idx] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    // 不可评估：既不确认这一支，也不当作负支
+                    None => {
+                        unevaluable += 1;
+                        ok = false;
+                        break;
+                    }
+                },
+            }
+        }
+        if ok {
+            branch_ok += 1;
+        }
+    }
     let turn_ok = samples
         .iter()
         .filter(|s| {
@@ -885,6 +921,11 @@ pub fn fit(samples: &[Sample], holdout: f64) -> FitReport {
             undetermined.join("、")
         ));
     }
+    if unevaluable > 0 {
+        needs.push(format!(
+            "有样本缺少规则依赖的机构量（geo）⇒ {unevaluable} 次比较不可评估（不计入一致率、不当作负支）"
+        ));
+    }
 
     let holdout_ok = {
         // 留出没过 ⇒ 该规则不泛化
@@ -914,6 +955,7 @@ pub fn fit(samples: &[Sample], holdout: f64) -> FitReport {
         holdout: holdout_res,
         per_letter,
         branch_ok,
+        unevaluable,
         turn_ok,
         calibrated,
         needs,
@@ -1110,6 +1152,12 @@ impl FitReport {
             "branch(全部已拟合字母) = {}/{}\n",
             self.branch_ok, self.total
         ));
+        if self.unevaluable > 0 {
+            s.push_str(&format!(
+                "⚠ 不可评估：{} 次比较因缺机构量（geo）被跳过（不计入一致率，也不当作负支）\n",
+                self.unevaluable
+            ));
+        }
         s.push_str(&format!(
             "turn (J1/J4/J6) = {}/{}\n",
             self.turn_ok, self.total
@@ -1380,5 +1428,72 @@ mod tests {
         let r = rep.letters[1].rule.expect("up rule");
         assert_eq!(r.quantity, Some(Quantity::ElbowAngleDeg));
         assert_eq!(r.threshold, 0.0, "机构量规则的阈值必须是结构零");
+    }
+
+    #[test]
+    fn attach_geometry_merges_multiple_quantities_instead_of_overwriting() {
+        let mut samples = synth(&[([0.0; 6], "N U T, 0, 0, 0")]);
+        attach_geometry(&mut samples, "elbow_angle_deg", |_| Some(12.5));
+        attach_geometry(&mut samples, "reach_mm", |_| Some(345.0));
+        let geo = samples[0].geo.as_ref().expect("geo attached");
+        assert_eq!(geo.get("elbow_angle_deg"), Some(&12.5));
+        assert_eq!(geo.get("reach_mm"), Some(&345.0));
+    }
+
+    #[test]
+    fn rule_value_reports_missing_geometry_as_none_not_nan() {
+        let mut samples = synth(&[([0.0; 6], "N U T, 0, 0, 0")]);
+        let rule = LetterRule {
+            axis: 0,
+            gain: 1.0,
+            axis2: None,
+            gain2: 1.0,
+            threshold: 0.0,
+            quantity: Some(Quantity::ElbowAngleDeg),
+            deadband_deg: 0.0,
+        };
+        assert_eq!(rule_value(&rule, &samples[0]), None);
+        attach_geometry(&mut samples, "elbow_angle_deg", |_| Some(5.0));
+        assert_eq!(rule_value(&rule, &samples[0]), Some(5.0));
+    }
+
+    #[test]
+    fn missing_geometry_sample_is_not_counted_as_negative_branch_in_holdout() {
+        // 前 3 条是 D，后 9 条是 U；index0（D）缺机构量。
+        // holdout=0.1 的少数类分层会把 index0 留到 test，而 train 全有 geo
+        // ⇒ train 拟出机构量规则（quantity=ElbowAngleDeg），test 里的 index0 不可评估。
+        let mut rows: Vec<([f64; 6], &str)> = Vec::new();
+        for _ in 0..3 {
+            rows.push(([0.0; 6], "N D T, 0, 0, 0"));
+        }
+        for _ in 0..9 {
+            rows.push(([0.0; 6], "N U T, 0, 0, 0"));
+        }
+        let mut samples = synth(&rows);
+        for (i, s) in samples.iter_mut().enumerate() {
+            let elbow = match i {
+                0 => None,
+                1 | 2 => Some(-40.0),
+                _ => Some(40.0),
+            };
+            if let Some(v) = elbow {
+                attach_geometry(std::slice::from_mut(s), "elbow_angle_deg", |_| Some(v));
+            }
+        }
+        let rep = fit(&samples, 0.1);
+        let up = rep
+            .holdout
+            .iter()
+            .find(|(idx, _, _)| *idx == 1)
+            .expect("up holdout");
+        // index0 缺 geo ⇒ 不可评估：既不算 agree（旧 NaN 会因 false==false 被算成答对），
+        // 也不算负支；只有 index1 可评估且答对。
+        assert_eq!(*up, (1, 1, 2), "缺 geo 样本不得被计入 agree/负支");
+        assert!(rep.unevaluable >= 1, "不可评估必须被计数");
+        assert!(
+            rep.report_text("t").contains("不可评估"),
+            "报告必须点名不可评估：\n{}",
+            rep.report_text("t")
+        );
     }
 }
