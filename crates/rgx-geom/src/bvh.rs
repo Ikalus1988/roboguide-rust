@@ -56,7 +56,10 @@ impl Bvh {
         let prims: Vec<Prim> = (0..mesh.triangle_count())
             .map(|i| {
                 let tri = mesh.triangle_vertices(i);
-                let aabb = Aabb::from_points(&tri).expect("non-degenerate triangle has points");
+                // `TriMesh::new` 已拒绝所有非有限顶点坐标 ⇒ 三角形 3 点必有限；`from_points`
+                // 只在「点集为空」或「含非有限坐标」时返回 None，两者在本处均不可达，故 expect 安全。
+                let aabb = Aabb::from_points(&tri)
+                    .expect("TriMesh 保证顶点有限且三角形非空，from_points 不应为 None");
                 let centroid = [
                     (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
                     (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,

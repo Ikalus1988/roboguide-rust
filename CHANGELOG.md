@@ -7,6 +7,19 @@
 
 ### Fixed
 
+- **`rgx-geom` `Aabb::from_points` 拒收非有限坐标（防包围盒静默漏点 / 非保守）**
+  - 修前：`Aabb::from_points`/`extend_point` 用 `f64::min/max`，而 Rust `f64::min/max` **遇 NaN 返回
+    另一操作数**（即忽略 NaN）⇒ 点集里含 NaN/±Inf 的点会被静默丢弃、包围盒漏点；点全为 NaN 时
+    `from_points` 仍可能返回某个退化 `Some`。宽相/碰撞依赖 AABB 保守性，漏点 = 潜在漏报。
+  - 修后：`from_points` 保留原签名，但内部先整体做 `is_finite` 校验，任一坐标为 NaN/±Inf 即返回
+    `None`（保守：调用方据此拒绝/降级，不再拿到漏点的盒）；`extend_point` 加 `debug_assert!`（非
+    有限坐标即调试期捕获）+ 文档说明 NaN 会被 `min/max` 忽略；`bvh.rs` 唯一外部调用点补注释
+    （`TriMesh::new` 已拒绝非有限顶点，`expect` 仅防御、不会新增 panic）。
+  - 测试：`aabb` 新增 `from_points_rejects_non_finite`（NaN/+Inf/−Inf/全 NaN/空集均返回 `None`）、
+    `from_points_valid_result_unchanged`（合法点集逐轴 min/max 精确相等且盒包含所有点）；
+    `cargo test -p rgx-geom` 全绿。
+  - 边界：合法点集数值结果逐字节不变；仅对非有限输入由「静默漏点」改为「返回 `None`」。
+
 - **`rgx-geom` 实时碰撞校验 BVH 与网格指纹，拒绝用错配索引（防越界 panic / 静默错判）**
   - 修前：`Bvh` 不记录任何网格指纹，`PlacedMesh.mesh`/`bvh` 均为 `pub`；`colliding_pairs_realtime`
     直接把 `bvh::candidate_pairs` 返回的三角形序号拿去 `a.mesh.triangle_vertices(i)`（无边界检查）。
