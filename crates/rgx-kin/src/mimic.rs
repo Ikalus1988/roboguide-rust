@@ -926,13 +926,21 @@ fn pose_json(p: Pose) -> [f64; 6] {
 }
 
 fn fixed_edges(lo: f64, hi: f64, bins: usize) -> Vec<f64> {
+    // bins==0 时 `i as f64 / bins as f64` 是 0/0=NaN，会造出 `[NaN]`；明确返回空（无桶即无边）。
+    if bins == 0 {
+        return Vec::new();
+    }
     (0..=bins)
         .map(|i| lo + (hi - lo) * (i as f64 / bins as f64))
         .collect()
 }
 
 fn bin_counts(values: &[f64], edges: &[f64]) -> Vec<usize> {
-    let bins = edges.len() - 1;
+    // 边少于 2 条（空 / 单元素）没有可用桶：直接返回空，避免 `len()-1` 下溢与 `edges[0]/edges[bins]` 越界。
+    if edges.len() < 2 {
+        return Vec::new();
+    }
+    let bins = (edges.len() - 1).max(1);
     let mut out = vec![0usize; bins];
     let lo = edges[0];
     let hi = edges[bins];
@@ -1282,5 +1290,32 @@ mod tests {
         assert_eq!(r.accepted(), 0);
         assert_eq!(r.rejected_by(Criterion::SelfCollision), 2);
         assert!(r.rejections.iter().all(|x| x.detail.contains("link 1 ↔ 5")));
+    }
+
+    #[test]
+    fn bin_counts_handles_empty_and_single_edge_without_panic() {
+        // 空边：无桶，返回空（曾因 `edges.len()-1` 下溢 panic）。
+        assert!(bin_counts(&[1.0, 2.0], &[]).is_empty());
+        // 单元素边：无可分桶，返回空（曾因 `edges[0]`/`bins-1` 越界/下溢 panic）。
+        assert!(bin_counts(&[1.0, 2.0], &[0.0]).is_empty());
+        // 空输入值 + 正常边：返回与桶数等长的全零计数（不 panic）。
+        let edges = fixed_edges(0.0, 1.0, 4);
+        let counts = bin_counts(&[], &edges);
+        assert_eq!(counts.len(), 4);
+        assert!(counts.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn fixed_edges_zero_bins_is_empty_and_never_nan() {
+        // count==0 明确返回空，不造出 `[NaN]`。
+        let e = fixed_edges(-180.0, 180.0, 0);
+        assert!(e.is_empty(), "{e:?}");
+        // 既有常量调用（12/10）行为不变：边数 = bins+1，且均有限、升序。
+        for bins in [12usize, 10] {
+            let e = fixed_edges(-180.0, 180.0, bins);
+            assert_eq!(e.len(), bins + 1);
+            assert!(e.iter().all(|v| v.is_finite()), "{e:?}");
+            assert!(e.windows(2).all(|w| w[0] <= w[1]), "{e:?}");
+        }
     }
 }
