@@ -352,22 +352,63 @@ fn wrapped_deg(d: f64) -> f64 {
     if m > 180.0 { m - 360.0 } else { m }
 }
 
+/// 归一化三维向量（就地）；零向量时保持原样（后续有 `nrm>0` 判据即不动）。
+fn normalize3(a: &mut [f64; 3]) {
+    let nrm = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if nrm > 0.0 {
+        a[0] /= nrm;
+        a[1] /= nrm;
+        a[2] /= nrm;
+    }
+}
+
 /// 把旋转阵的转角缩放到 `s` 倍（轴不变）。
 fn rotate_about_axis(m: &Mat4, s: f64) -> Mat4 {
     let tr = (m[0][0] + m[1][1] + m[2][2]).clamp(-1.0, 3.0);
-    let ang = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    let mut ang = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
     if ang < 1e-12 {
         return IDENTITY;
     }
     let sin_ang = ang.sin();
-    if sin_ang.abs() < 1e-12 {
-        return IDENTITY; // 180° 退化：轴不唯一，按不转处理（调用方需避免）
+    let ax: [f64; 3];
+    // 退化判据不能只看 `sinθ<1e-12`：精确/近似 180° 时构造出的矩阵 `sinθ≈1.2e-16`，
+    // 但 `tr≈-1` 反算 `ang=acos((tr-1)/2)≈π-1e-8`、`sinθ≈1e-8` —— 落在 1e-12 之上，会误入
+    // else 分支用 `skew/(2·sinθ)`（`skew` 只有 ~1e-16 的舍入噪声）得到**噪声轴**，中点差 0.44°。
+    // 故用更宽的阈值 `sinθ<1e-6`，并用 `ang>π/2` 排除「近 0°」（那边 `skew/(2·sinθ)` 数值良态、不受影响）。
+    if sin_ang.abs() < 1e-6 && ang > std::f64::consts::FRAC_PI_2 {
+        // ≈180° 退化：`sinθ≈0`，skew 部几乎全 0，无法再靠 `skew/(2·sinθ)` 取轴
+        // （旧实现直接 `return IDENTITY`「按不转处理」，但**无调用方保证** ⇒
+        // `slerp_pose` 对 0<s<1 恒等于 from、只在 s==1 跳到 to，翻腕/翻法兰的
+        // L/C 轨迹中间采样静默失真）。改用**对称部** S=(m+mᵀ)/2：θ=π 时
+        // S = 2aaᵀ − I ⇒ `|aᵢ| = sqrt(((Sᵢᵢ+1)/2).max(0))`；
+        // 符号取对应 skew 元素符号（θ∈[0,π] 时 `skew_i = 2·sinθ·aᵢ`，符号随 aᵢ；
+        // 恰为 0 时任取 +，因 aaᵀ 对该分量的符号不敏感——但混号轴由 skew 保住）。
+        let sym = |i: usize, j: usize| 0.5 * (m[i][j] + m[j][i]);
+        let mut a = [
+            ((sym(0, 0) + 1.0) * 0.5).max(0.0).sqrt(),
+            ((sym(1, 1) + 1.0) * 0.5).max(0.0).sqrt(),
+            ((sym(2, 2) + 1.0) * 0.5).max(0.0).sqrt(),
+        ];
+        let skew = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]];
+        for i in 0..3 {
+            if skew[i] < 0.0 {
+                a[i] = -a[i];
+            }
+        }
+        normalize3(&mut a);
+        ang = std::f64::consts::PI; // 精确 π：th = π·s，翻转一半对称
+        ax = a;
+    } else {
+        // 非退化：轴 = skew/(2·sinθ)。sinθ 很小时该式数值放大，**必须归一化**，
+        // 否则未归一化的轴喂给 Rodrigues 会得到非正交阵 ⇒ `Pose::from_mat4` 出垃圾 WPR。
+        let mut a = [
+            (m[2][1] - m[1][2]) / (2.0 * sin_ang),
+            (m[0][2] - m[2][0]) / (2.0 * sin_ang),
+            (m[1][0] - m[0][1]) / (2.0 * sin_ang),
+        ];
+        normalize3(&mut a);
+        ax = a;
     }
-    let ax = [
-        (m[2][1] - m[1][2]) / (2.0 * sin_ang),
-        (m[0][2] - m[2][0]) / (2.0 * sin_ang),
-        (m[1][0] - m[0][1]) / (2.0 * sin_ang),
-    ];
     let th = ang * s;
     let (st, ct) = th.sin_cos();
     let (x, y, z) = (ax[0], ax[1], ax[2]);
@@ -757,5 +798,119 @@ mod tests {
             classify_alias_kind(&predicted, &measured),
             AliasKind::Unclassified
         );
+    }
+
+    /// 回归：`slerp_pose` 在相对转角 0°/90°/179.9°/180° 时，
+    /// - `s=0.5` 中间姿态矩阵必须**正交**（`R·Rᵀ≈I`，误差 `<1e-9`）；
+    /// - `s=0` / `s=1` 端点精确等于 `from` / `to`；
+    /// - 180° 中点必须是「真正转了一半」（相对 `from`/`to` 各 90°、且等于绕同一轴的半转），
+    ///   而**不是** `from` 本身（旧实现退化分支 `return IDENTITY` 会返回 from）。
+    ///
+    /// 180° 用混号轴 `(0.6, −0.8, 0)`：只有「对称部取轴 + skew 定符号」两步都对，
+    /// 中点才会落在**正确的轴**上（符号错会绕另一条轴转 90°，与期望中点差角明显）。
+    #[test]
+    fn slerp_pose_handles_a_half_turn_relative_rotation() {
+        // 轴角 → 旋转阵（Rodrigues，轴自适应归一化），用作构造出的**相对旋转**。
+        fn axis_angle(axis: [f64; 3], deg: f64) -> Mat4 {
+            let nrm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+            let (x, y, z) = (axis[0] / nrm, axis[1] / nrm, axis[2] / nrm);
+            let (st, ct) = deg.to_radians().sin_cos();
+            [
+                [
+                    ct + x * x * (1.0 - ct),
+                    x * y * (1.0 - ct) - z * st,
+                    x * z * (1.0 - ct) + y * st,
+                    0.0,
+                ],
+                [
+                    y * x * (1.0 - ct) + z * st,
+                    ct + y * y * (1.0 - ct),
+                    y * z * (1.0 - ct) - x * st,
+                    0.0,
+                ],
+                [
+                    z * x * (1.0 - ct) - y * st,
+                    z * y * (1.0 - ct) + x * st,
+                    ct + z * z * (1.0 - ct),
+                    0.0,
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        }
+        // max |R·Rᵀ − I|（3×3）。
+        fn ortho_err(m: &Mat4) -> f64 {
+            let mut e = 0.0f64;
+            for i in 0..3 {
+                for j in 0..3 {
+                    let dot: f64 = (0..3).map(|k| m[k][i] * m[k][j]).sum();
+                    let expect = if i == j { 1.0 } else { 0.0 };
+                    e = e.max((dot - expect).abs());
+                }
+            }
+            e
+        }
+
+        // P=25° 避开万向锁，使相对旋转的构造/回读都是良态的。
+        let from = Pose::new(120.0, -250.0, 800.0, 15.0, 25.0, -40.0);
+        let cases = [
+            ([1.0, 0.0, 0.0], 0.0),
+            ([0.0, 1.0, 0.0], 90.0),
+            ([0.6, -0.8, 0.0], 179.9),
+            ([0.6, -0.8, 0.0], 180.0),
+        ];
+        for (axis, deg) in cases {
+            let rel = axis_angle(axis, deg);
+            // to = from ∘ rel ⇒ 身体系相对旋转恰为 rel。
+            let to = Pose::from_mat4(&mat4_mul(from.to_mat4(), rel));
+
+            // 端点精确等于 from / to（逐位）。
+            let p0 = slerp_pose(&from, &to, 0.0);
+            assert_eq!(
+                (p0.x, p0.y, p0.z, p0.w, p0.p, p0.r),
+                (from.x, from.y, from.z, from.w, from.p, from.r),
+                "s=0 必须精确等于 from（{axis:?} {deg}°）"
+            );
+            let p1 = slerp_pose(&from, &to, 1.0);
+            assert_eq!(
+                (p1.x, p1.y, p1.z, p1.w, p1.p, p1.r),
+                (to.x, to.y, to.z, to.w, to.p, to.r),
+                "s=1 必须精确等于 to（{axis:?} {deg}°）"
+            );
+
+            let mid = slerp_pose(&from, &to, 0.5);
+            let e = ortho_err(&mid.to_mat4());
+            assert!(
+                e < 1e-9,
+                "中点姿态阵必须正交 err={e:.3e}（{axis:?} {deg}°）"
+            );
+
+            // 中点应是绕同一轴的真半转：与期望半转阵一致，且相对两端各约半程。
+            let expect_mid =
+                Pose::from_mat4(&mat4_mul(from.to_mat4(), axis_angle(axis, deg * 0.5)));
+            assert!(
+                close(rotation_angle_deg(&mid, &expect_mid), 0.0, 1e-6),
+                "中点应等于绕同轴的半转，实测差 {:.6}°（{axis:?} {deg}°）",
+                rotation_angle_deg(&mid, &expect_mid)
+            );
+            let total = rotation_angle_deg(&from, &to);
+            let half_from = rotation_angle_deg(&from, &mid);
+            let half_to = rotation_angle_deg(&mid, &to);
+            assert!(
+                close(half_from, total * 0.5, 1e-6),
+                "中点相对 from 应为 {:.4}°，实测 {half_from:.4}°（{axis:?} {deg}°）",
+                total * 0.5
+            );
+            assert!(
+                close(half_to, total * 0.5, 1e-6),
+                "中点相对 to 应为 {:.4}°，实测 {half_to:.4}°（{axis:?} {deg}°）",
+                total * 0.5
+            );
+            if (deg - 180.0).abs() < 1e-9 {
+                assert!(
+                    half_from > 89.0,
+                    "180° 中点必须是真正的半转（≈90°），不是 from；实测 {half_from:.4}°"
+                );
+            }
+        }
     }
 }
