@@ -72,6 +72,7 @@ pub fn colliding_pairs_realtime(
     gap: f64,
 ) -> Result<Vec<(u32, u32)>, GeomError> {
     validate_gap(gap)?;
+    validate_mesh_bvh_consistency(a, b)?;
     let b_to_a = a.transform.inverse().compose(&b.transform);
     let candidates = bvh::candidate_pairs(a.bvh, b.bvh, &b_to_a, gap);
     let mut out = Vec::new();
@@ -108,6 +109,26 @@ fn validate_gap(gap: f64) -> Result<(), GeomError> {
     }
     if gap < 0.0 {
         return Err(GeomError::NegativeGap(gap));
+    }
+    Ok(())
+}
+
+/// 宽相入口前置校验：每侧 BVH 必须构建于对应网格（三角形数相等）。
+///
+/// 否则 `candidate_pairs` 返回的三角形序号会拿去 `mesh.triangle_vertices` 索引，
+/// 越界即 panic、不越界也会静默取错三角形得出错误碰撞结论。
+fn validate_mesh_bvh_consistency(a: &PlacedMesh<'_>, b: &PlacedMesh<'_>) -> Result<(), GeomError> {
+    let a_bvh = a.bvh.triangle_count();
+    let a_mesh = a.mesh.triangle_count();
+    let b_bvh = b.bvh.triangle_count();
+    let b_mesh = b.mesh.triangle_count();
+    if a_bvh != a_mesh || b_bvh != b_mesh {
+        return Err(GeomError::BvhMeshMismatch {
+            a_bvh,
+            a_mesh,
+            b_bvh,
+            b_mesh,
+        });
     }
     Ok(())
 }
@@ -364,6 +385,55 @@ mod tests {
         assert_eq!(
             colliding_pairs_realtime(&a, &a, f64::NAN),
             Err(GeomError::NonFiniteGap)
+        );
+    }
+
+    #[test]
+    fn realtime_still_works_when_bvh_matches_mesh() {
+        // 正常构造（mesh 与其 bvh 三角形数一致）仍照常工作——校验不误伤合法路径。
+        let m = single_tri_mesh();
+        let bv = Bvh::build(&m);
+        let a = PlacedMesh::new(&m, &bv, Transform::identity());
+        let t = Transform::from_translation([0.0, 0.0, 0.5]).unwrap();
+        let b = PlacedMesh::new(&m, &bv, t);
+        assert!(colliding_pairs_realtime(&a, &b, 0.0).unwrap().is_empty());
+        assert_eq!(colliding_pairs_realtime(&a, &b, 1.0).unwrap(), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn realtime_rejects_bvh_mesh_triangle_count_mismatch() {
+        // mesh 与 bvh 三角形数不同 ⇒ 明报 BvhMeshMismatch，不 panic、不继续用错配索引。
+        let one = single_tri_mesh(); // 1 三角形
+        let boxm = box_mesh(0.0, 1.0); // 12 三角形
+        let one_bvh = Bvh::build(&one);
+        let box_bvh = Bvh::build(&boxm);
+        assert_eq!(one_bvh.triangle_count(), 1);
+        assert_eq!(box_bvh.triangle_count(), 12);
+
+        // a 侧错配：mesh 是 box(12) 但 bvh 是 one(1) —— 旧实现会越界 panic。
+        let a_bad = PlacedMesh::new(&boxm, &one_bvh, Transform::identity());
+        let b_ok = PlacedMesh::new(&one, &one_bvh, Transform::identity());
+        assert_eq!(
+            colliding_pairs_realtime(&a_bad, &b_ok, 0.0),
+            Err(GeomError::BvhMeshMismatch {
+                a_bvh: 1,
+                a_mesh: 12,
+                b_bvh: 1,
+                b_mesh: 1,
+            })
+        );
+
+        // b 侧错配：mesh 是 one(1) 但 bvh 是 box(12) —— 旧实现会用错三角形序号静默错判。
+        let a_ok = PlacedMesh::new(&one, &one_bvh, Transform::identity());
+        let b_bad = PlacedMesh::new(&one, &box_bvh, Transform::identity());
+        assert_eq!(
+            colliding_pairs_realtime(&a_ok, &b_bad, 0.0),
+            Err(GeomError::BvhMeshMismatch {
+                a_bvh: 1,
+                a_mesh: 1,
+                b_bvh: 12,
+                b_mesh: 1,
+            })
         );
     }
 }

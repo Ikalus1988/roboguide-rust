@@ -38,6 +38,9 @@ pub struct Bvh {
     prim_indices: Vec<u32>,
     /// 根节点在 `nodes` 中的下标（内部节点后序入表，根不一定为 0）。
     root: u32,
+    /// 构建该 BVH 时的网格三角形数量（指纹）。用于在宽相入口校验 BVH
+    /// 与传入网格是否一致——三角形数不符即拒绝，避免用错配索引越界或静默错判。
+    triangle_count: u32,
 }
 
 /// 构建用中间项。
@@ -70,6 +73,7 @@ impl Bvh {
             nodes: Vec::new(),
             prim_indices: Vec::new(),
             root: 0,
+            triangle_count: mesh.triangle_count() as u32,
         };
         let mut order: Vec<usize> = (0..prims.len()).collect();
         bvh.root = bvh.build_recursive(&prims, &mut order);
@@ -137,6 +141,15 @@ impl Bvh {
     /// 根节点包围盒（网格本地系）。
     pub fn root_aabb(&self) -> Aabb {
         *self.nodes[self.root as usize].aabb()
+    }
+
+    /// 构建该 BVH 时的网格三角形数量（指纹）。
+    ///
+    /// 调用方拿它和 [`crate::mesh::TriMesh::triangle_count`] 比对，可在宽相
+    /// 入口拦截「BVH 与网格不匹配」的误用（否则用错配三角形序号会越界 panic
+    /// 或静默得出错误碰撞结论）。
+    pub fn triangle_count(&self) -> usize {
+        self.triangle_count as usize
     }
 }
 
@@ -227,6 +240,7 @@ mod tests {
         let m = grid_mesh();
         let bvh = Bvh::build(&m);
         assert_eq!(bvh.prim_indices.len(), 8);
+        assert_eq!(bvh.triangle_count(), 8, "BVH 应记录构建时网格三角形数指纹");
         let mut sorted = bvh.prim_indices.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..8).collect::<Vec<u32>>());
