@@ -198,8 +198,10 @@ pub struct PlanSample {
 
 /// 解析 `rgx plan --out` 的 JSONL（一行一个采样）。
 ///
-/// 返回 `(samples, skipped)`：`joints` 缺行的（L 段没给模型时是 `null`）**跳过并计数**，
-/// 不静默丢也不整份失败；JSON 坏了 / `joints` 不是 6 个数 ⇒ 报错（宁可红，不猜）。
+/// 返回 `(samples, skipped)`：`joints` 缺/null 的行（L 段没给模型时是 `null`）**跳过并计数**，
+/// 不静默丢也不整份失败；JSON 坏了 / `joints` 存在但不是 6 个有限数字的数组 / `t_s` 缺失、
+/// 非数值（含字符串 `"0"`）或为负 ⇒ 报错（宁可红，不猜）。
+/// 口径与 [`crate::studio::traj::Traj::from_jsonl_str`] 一致（见 `tests/studio_traj_contract.rs`）。
 pub fn parse_plan_jsonl(text: &str) -> Result<(Vec<PlanSample>, usize), String> {
     let mut samples = Vec::new();
     let mut skipped = 0usize;
@@ -210,18 +212,44 @@ pub fn parse_plan_jsonl(text: &str) -> Result<(Vec<PlanSample>, usize), String> 
         }
         let v: serde_json::Value =
             serde_json::from_str(line).map_err(|e| format!("line {}: not JSON: {e}", n + 1))?;
-        let Some(joints) = v.get("joints").and_then(|j| j.as_array()) else {
+        // `t_s` 先于 joints 校验：缺字段 / 非数值 / 负值一律 Err（时间轴塌成 0 是静默失败）。
+        let t_val = v
+            .get("t_s")
+            .ok_or_else(|| format!("line {}: missing required field t_s", n + 1))?;
+        let t_s = t_val
+            .as_f64()
+            .ok_or_else(|| format!("line {}: t_s must be a number, got {t_val}", n + 1))?;
+        if !t_s.is_finite() || t_s < 0.0 {
+            return Err(format!(
+                "line {}: t_s={t_s} must be a finite non-negative number",
+                n + 1
+            ));
+        }
+
+        // `joints` 缺键或 `null` ⇒ 保留 missing 语义（跳过并计数）；
+        // 存在但不是「6 个有限数字的数组」⇒ Err（修前非数组类型被静默并入 skipped）。
+        let Some(joints_val) = v.get("joints").filter(|j| !j.is_null()) else {
             skipped += 1;
             continue;
         };
+        let joints = joints_val.as_array().ok_or_else(|| {
+            format!(
+                "line {}: joints must be an array of 6 numbers, got {joints_val}",
+                n + 1
+            )
+        })?;
         if joints.len() != 6 {
             return Err(format!("line {}: joints needs 6 numbers", n + 1));
         }
         let mut j = [0.0f64; 6];
         for (k, slot) in j.iter_mut().enumerate() {
-            *slot = joints[k]
+            let x = joints[k]
                 .as_f64()
                 .ok_or_else(|| format!("line {}: joints[{k}] is not a number", n + 1))?;
+            if !x.is_finite() {
+                return Err(format!("line {}: joints[{k}] is not finite: {x}", n + 1));
+            }
+            *slot = x;
         }
         let tcp = v.get("tcp").and_then(|t| {
             let g = |k: &str| t.get(k).and_then(|x| x.as_f64());
@@ -231,7 +259,7 @@ pub fn parse_plan_jsonl(text: &str) -> Result<(Vec<PlanSample>, usize), String> 
             }
         });
         samples.push(PlanSample {
-            t_s: v.get("t_s").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            t_s,
             joints: j,
             tcp,
         });
@@ -462,6 +490,47 @@ mod tests {
         // 坏 JSON 与坏 joints 都要报错（不猜）。
         assert!(parse_plan_jsonl("{not json").is_err());
         assert!(parse_plan_jsonl(r#"{"joints":[1,2,3]}"#).is_err());
+    }
+
+    /// 严格口径（对齐 `studio::traj::Traj::from_jsonl_str`）：非数组 `joints` 不得再被
+    /// 静默并入 skipped；`t_s` 缺失/非数值/负值一律 Err（修前静默成 0.0 ⇒ 时间轴塌）。
+    #[test]
+    fn parse_plan_jsonl_rejects_non_array_joints_and_bad_t_s() {
+        // 非数组 joints（修前全部落进 skipped）。
+        for row in [
+            r#"{"t_s":0.0,"joints":"1,2,3,4,5,6"}"#,
+            r#"{"t_s":0.0,"joints":123}"#,
+            r#"{"t_s":0.0,"joints":{"j1":0}}"#,
+            r#"{"t_s":0.0,"joints":true}"#,
+        ] {
+            let err = parse_plan_jsonl(row)
+                .err()
+                .unwrap_or_else(|| panic!("非数组 joints 必须 Err：{row}"));
+            assert!(err.contains("joints"), "错误需指出 joints：{err}");
+            assert!(err.contains("line 1"), "错误需带行号：{err}");
+        }
+
+        // 缺 t_s / t_s 非数值 / 负值。
+        for row in [
+            r#"{"joints":[0,0,0,0,0,0]}"#,
+            r#"{"t_s":null,"joints":[0,0,0,0,0,0]}"#,
+            r#"{"t_s":"0","joints":[0,0,0,0,0,0]}"#,
+            r#"{"t_s":-0.001,"joints":[0,0,0,0,0,0]}"#,
+            // joints:null 行同样不能躲过 t_s 校验。
+            r#"{"joints":null}"#,
+        ] {
+            let err = parse_plan_jsonl(row)
+                .err()
+                .unwrap_or_else(|| panic!("坏 t_s 必须 Err：{row}"));
+            assert!(err.contains("t_s"), "错误需指出 t_s：{err}");
+            assert!(err.contains("line 1"), "错误需带行号：{err}");
+        }
+
+        // joints:null 仍保留 missing/跳过语义（不整份失败）。
+        let (samples, skipped) =
+            parse_plan_jsonl(r#"{"t_s":0.0,"joints":null}"#).expect("joints:null 合法");
+        assert!(samples.is_empty());
+        assert_eq!(skipped, 1);
     }
 
     #[test]
