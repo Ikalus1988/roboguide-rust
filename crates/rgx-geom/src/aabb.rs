@@ -22,21 +22,39 @@ impl Aabb {
     }
 
     /// 由一组点构造最小包围盒。点集为空返回 `None`。
+    ///
+    /// **任一坐标非有限（NaN/±Inf）时整体返回 `None`**，绝不静默丢弃该点。
+    /// 原因：`f64::min/max` 遇到 NaN 会**返回另一个操作数**（即忽略 NaN），
+    /// 若不校验，含 NaN/±Inf 的点会被悄悄漏掉 ⇒ 包围盒漏点、非保守，破坏
+    /// 宽相/碰撞对 AABB 保守性的依赖（潜在漏报）。调用方据此拒绝或降级，
+    /// 而不是拿到一个错误的退化盒。
     pub fn from_points(pts: &[[f64; 3]]) -> Option<Aabb> {
-        let mut it = pts.iter();
-        let first = *it.next()?;
+        let first = *pts.first()?;
+        // 先整体做有限性校验：任一点任一轴非有限即保守拒绝（绝不构造漏点的盒）。
+        if pts.iter().flatten().any(|c| !c.is_finite()) {
+            return None;
+        }
         let mut b = Aabb {
             min: first,
             max: first,
         };
-        for p in it {
-            b.extend_point(*p);
+        for &p in &pts[1..] {
+            b.extend_point(p);
         }
         Some(b)
     }
 
     /// 扩容以包含该点。
+    ///
+    /// ⚠ 注意：`f64::min/max` **忽略 NaN**（返回另一操作数），因此 NaN 坐标会被
+    /// 静默丢弃、导致漏点。本方法假设 `p` 各坐标有限；调试构建下用
+    /// `debug_assert!` 捕获非法输入。需要从任意点集构造盒时用 [`Aabb::from_points`]，
+    /// 它对非有限坐标返回 `None` 而非静默漏点。
     pub fn extend_point(&mut self, p: [f64; 3]) {
+        debug_assert!(
+            p.iter().all(|c| c.is_finite()),
+            "extend_point called with non-finite coordinate: {p:?}"
+        );
         for ((mn, mx), v) in self.min.iter_mut().zip(self.max.iter_mut()).zip(p) {
             *mn = mn.min(v);
             *mx = mx.max(v);
@@ -114,6 +132,40 @@ impl Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_points_rejects_non_finite() {
+        // NaN / +Inf / -Inf 任一坐标即整体返回 None，绝不静默漏点。
+        assert_eq!(
+            Aabb::from_points(&[[f64::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+            None
+        );
+        assert_eq!(
+            Aabb::from_points(&[[0.0, 0.0, 0.0], [1.0, f64::INFINITY, 1.0]]),
+            None
+        );
+        assert_eq!(Aabb::from_points(&[[0.0, f64::NEG_INFINITY, 0.0]]), None);
+        // 首个点即为 NaN 时也不能返回某个退化盒。
+        assert_eq!(Aabb::from_points(&[[f64::NAN, f64::NAN, f64::NAN]]), None);
+        // 空点集仍返回 None。
+        assert_eq!(Aabb::from_points(&[]), None);
+    }
+
+    #[test]
+    fn from_points_valid_result_unchanged() {
+        // 合法点集的包围盒数值结果不变：逐轴 min/max 精确相等。
+        let pts = [
+            [1.0, -2.0, 3.0],
+            [-5.0, 4.0, 0.5],
+            [2.5, 2.0, -7.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let b = Aabb::from_points(&pts).expect("finite point set yields a box");
+        assert_eq!(b.min, [-5.0, -2.0, -7.0]);
+        assert_eq!(b.max, [2.5, 4.0, 3.0]);
+        // 且盒确实包含所有输入点（保守）。
+        assert!(pts.iter().all(|&p| b.contains(p)));
+    }
 
     #[test]
     fn contains_boundary_points() {
