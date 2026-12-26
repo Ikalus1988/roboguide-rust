@@ -7,6 +7,20 @@
 
 ### Fixed
 
+- **rgx-kin 解析期校验：有关节节但缺 J1 轴（`JointAxisIndex="0"`）的 def 现在报错**
+  - `model::build_chain_from_unit` 在既有 `NoJointLinks` 检查之后加一条：串联链里必须存在
+    `joint_axis_index == 0` 的关节节，否则返回新变体 `ModelError::NoJ1Joint`（含 `Display`）。
+    修前这类畸形 def（历史上真出过丢 `Axis1` 的解析 bug）能一路解析成功，`fk` 找不到 J1 时
+    `.unwrap_or([0.0; 3])` 把基座偏置静默归零 ⇒ 算出一份**看似正常但整体平移错**的位姿。
+  - **不动 FK 层**：`fk.rs` 的 `unwrap_or([0.0; 3])` 与 `PreparedModel::new` 签名均未改
+    （解析期是唯一新增防线；直接手搓 `RobotModel` 的调用方行为不变）。
+  - 正常 def 行为逐字不变：仓库全部合成夹具与本机真库 156/156 `-3d.def` 解析率不变
+    （`whole_library_parse_rate_is_reported`：parsed=156 failures=0）。
+  - **对外 semver 提示**：给 public `ModelError` 加变体属 breaking change
+    （下游 exhaustive `match` 需补 arm；内部可控）。工具面/写闸/真机均未触碰。
+  - 测试：`model.rs` 单测 `rejects_chain_without_a_j1_axis`（缺 J1 的合成 def 必须
+    `Err(NoJ1Joint)`；正常夹具仍解析且 J1 在链里）。
+
 - **rgx-kin 边界校验：blend 负时长 / envelope 轴下标 panic**
   - `blend::blended_transit_seconds` 当 `straight_leg_mm < geo.tangent_mm` 时不再返回 `Ok(负秒)`，
     改为 `Err(BlendError::LegShorterThanTangent { leg_mm, tangent_mm })`（新增变体 + `Display`）；
