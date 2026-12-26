@@ -121,6 +121,17 @@ pub enum GeomError {
     NonFiniteTransform,
     /// 轴角参数化退化（旋转轴为零向量）。
     DegenerateAxis,
+    /// BVH 与网格三角形数不一致（宽相入口拒绝用错配索引）。
+    ///
+    /// `a_bvh`/`a_mesh` 为 a 侧 BVH 与网格的三角形数，`b_bvh`/`b_mesh` 为 b 侧。
+    /// 三角形数不符意味着 BVH 不是在该网格上构建的，直接用它给出的三角形
+    /// 序号去索引网格会越界 panic 或静默取错三角形得出错误碰撞结论。
+    BvhMeshMismatch {
+        a_bvh: usize,
+        a_mesh: usize,
+        b_bvh: usize,
+        b_mesh: usize,
+    },
 }
 
 impl std::fmt::Display for GeomError {
@@ -143,6 +154,15 @@ impl std::fmt::Display for GeomError {
             GeomError::NonFiniteGap => write!(f, "gap is not finite"),
             GeomError::NonFiniteTransform => write!(f, "transform contains non-finite components"),
             GeomError::DegenerateAxis => write!(f, "rotation axis is a zero vector"),
+            GeomError::BvhMeshMismatch {
+                a_bvh,
+                a_mesh,
+                b_bvh,
+                b_mesh,
+            } => write!(
+                f,
+                "BVH 与网格三角形数不一致（a: bvh={a_bvh} mesh={a_mesh}，b: bvh={b_bvh} mesh={b_mesh}），拒绝用错配索引"
+            ),
         }
     }
 }

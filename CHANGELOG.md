@@ -7,6 +7,22 @@
 
 ### Fixed
 
+- **`rgx-geom` 实时碰撞校验 BVH 与网格指纹，拒绝用错配索引（防越界 panic / 静默错判）**
+  - 修前：`Bvh` 不记录任何网格指纹，`PlacedMesh.mesh`/`bvh` 均为 `pub`；`colliding_pairs_realtime`
+    直接把 `bvh::candidate_pairs` 返回的三角形序号拿去 `a.mesh.triangle_vertices(i)`（无边界检查）。
+    多 mesh 并存时传入**不匹配的 bvh**（例如 meshA + bvhB）会越界 panic，或在不越界时静默取错
+    三角形、得出错误碰撞结论。
+  - 修后（additive，不改数值路径）：`Bvh` 增 `triangle_count: u32` 指纹字段，`build` 时存
+    `mesh.triangle_count()`，新增 `pub fn triangle_count(&self) -> usize`；`GeomError` 加变体
+    `BvhMeshMismatch { a_bvh, a_mesh, b_bvh, b_mesh }` + `Display`；`colliding_pairs_realtime` 在
+    `validate_gap` 后校验每侧 `bvh.triangle_count()==mesh.triangle_count()`，不等返回
+    `Err(GeomError::BvhMeshMismatch{..})` 而非 panic/继续（`colliding_pairs_exhaustive` 不用 bvh，未改）。
+  - 测试：`collide` 新增 `realtime_still_works_when_bvh_matches_mesh`（合法路径不误伤）、
+    `realtime_rejects_bvh_mesh_triangle_count_mismatch`（a/b 两侧错配均返回 `BvhMeshMismatch`，
+    覆盖「越界 panic」与「静默错判」两种旧故障）；`bvh` 的 `build_partitions_all_prims` 增
+    `triangle_count()` 断言；`cargo test -p rgx-geom` 全绿。
+  - 边界：仅新增校验 + 只读 `triangle_count` getter，合法输入的碰撞结果集逐字节不变。
+
 - **`rgx-kin` `posegen` 程序名在序号 ≥10000 时不再超 12 字符（`rgx gen poses --count` 加显式上限）**
   - 修前：程序名生成用 `stem` 前 8 字符 + `format!("{head}{i:04}")`；`i ≥ 10000` 时序号变 5 位、总长
     13 > 团队约定 ≤12，`--count` 还会静默产出这批非法名。
