@@ -7,6 +7,20 @@
 
 ### Fixed
 
+- **rgx-viz `replay::parse_plan_jsonl` 不再静默吞坏行（对齐 `studio::traj::Traj::from_jsonl_str` 契约）**
+  - 修前 `joints` 用 `as_array()` 取值：字符串/数字/对象等**非数组类型**会被静默并入 `skipped`
+    （docstring 却承诺「不是 6 个数 ⇒ 报错」）；`t_s` 缺失或非数值则 `unwrap_or(0.0)` 静默成 0，
+    时间轴整体塌成同一时刻。现在：`joints` 缺键/`null` 仍保留 missing 语义（跳过并计数），
+    **存在但非数组 / 长度≠6 / 含非数值或非有限值 ⇒ `Err`**；`t_s` 缺失 / `null` / 非数值（含字符串
+    `"0"`）/ 负值 / 非有限 ⇒ `Err`。口径直接照 `studio/traj.rs`，不自造第二套。
+  - 调用方未变：`bin/rgx-plan-rrd.rs` 只透传 `Err`（`FAIL …` + exit 2）。
+    生产端 `rgx plan --out` 每行必写 `t_s` 且 `joints` 为数组或 `null`，不受收紧影响。
+  - 测试：`replay.rs` 新增 `parse_plan_jsonl_rejects_non_array_joints_and_bad_t_s`
+    （非数组 joints / 缺 t_s / t_s 非数值与负值 三类负例 + `joints:null` 正例），
+    原 `parse_plan_jsonl_keeps_good_rows_and_counts_skips` 保留。
+  - 验证：`cargo test -p rgx-viz`（174 + 各集成测试全绿）、`cargo build --workspace`、
+    `cargo clippy -p rgx-viz --all-targets`、`cargo fmt --check` 均通过。
+
 - **rgx-kin 解析期校验：有关节节但缺 J1 轴（`JointAxisIndex="0"`）的 def 现在报错**
   - `model::build_chain_from_unit` 在既有 `NoJointLinks` 检查之后加一条：串联链里必须存在
     `joint_axis_index == 0` 的关节节，否则返回新变体 `ModelError::NoJ1Joint`（含 `Display`）。
