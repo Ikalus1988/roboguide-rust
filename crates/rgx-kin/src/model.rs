@@ -334,6 +334,12 @@ pub enum ModelError {
     NoLinks,
     /// 有 `<UnitLink>`，但**一个关节节都没有**（全是固定节）⇒ 不是机器人链。
     NoJointLinks,
+    /// 有关节节，但**串联链里没有 J1 轴**（`joint_axis_index == 0`）。
+    ///
+    /// 少了它，FK 的「基座偏置」（J1 轴在 def 系里的位置）无从取值，历史上只能
+    /// `.unwrap_or([0.0; 3])` 静默归零 ⇒ 算出一份**看似正常但整体平移错**的位姿。
+    /// 畸形 def（历史上真出过丢 `Axis1` 的解析 bug）必须在**解析期**报错，不许往下传。
+    NoJ1Joint,
     /// **多变体 def 里一个候选都建不出关节链**（如 `P-700iA-15P` 只导出 DH 标记）。
     ///
     /// `candidates` 逐条列出候选与各自的缺失原因（`#1 <Name>: no <UnitLink> …`）。
@@ -369,6 +375,11 @@ impl fmt::Display for ModelError {
             ModelError::NoJointLinks => write!(
                 f,
                 "<UnitLink> exists but none of them is a joint link — not a robot chain"
+            ),
+            ModelError::NoJ1Joint => write!(
+                f,
+                "joint links exist but none of them is J1 (JointAxisIndex=\"0\") — \
+                 refusing to guess the base offset"
             ),
             ModelError::NoUsableVariant { candidates } => {
                 write!(
@@ -638,6 +649,12 @@ fn build_chain_from_unit(
     // 「带几何」（否则会选中一个 joint_count=0 的壳，把另一台真机当成 0 轴机器人）。
     if !links.iter().any(|l| l.is_joint()) {
         return Err(ModelError::NoJointLinks);
+    }
+    // 有关节节**不等于**有 J1：串联链里必须存在 `joint_axis_index == 0` 的那一节。
+    // 缺它 ⇒ FK 的基座偏置无从取值（`fk.rs` 只能 `.unwrap_or([0.0; 3])` 静默归零）⇒
+    // 位姿整体平移错却看不出异常。这里在**解析期**拦下，畸形 def 不再往下传。
+    if !links.iter().any(|l| l.joint_axis_index == 0) {
+        return Err(ModelError::NoJ1Joint);
     }
     // 四杆的曲柄向量（`WorkEnvelope/JointFrame[@Name="LowerArmOffset"]`）。
     let parallel_crank = parse_joint_frame_offset(unit, "LowerArmOffset")?;
@@ -974,6 +991,36 @@ mod tests {
             moved > 100.0,
             "J1 转 30° 必须改变位姿，实测只动了 {moved:.3} mm"
         );
+    }
+
+    /// 有关节节、但**串联链里没有 J1 轴**（`JointAxisIndex="0"`）的畸形 def。
+    ///
+    /// 修前：解析照过 ⇒ `fk` 找不到 J1 ⇒ `.unwrap_or([0.0; 3])` 把基座偏置静默归零
+    /// ⇒ 算出一份**看似正常但整体平移错**的位姿（`NoJointLinks` 只管「一个关节节都没有」）。
+    const NO_J1: &str = r#"<RobotCadFolder>
+  <RobotCadFile CadFileName="NJ-3d.csb" Name="NO J1 SYNTH">
+    <RobotUnit>
+      <UnitLink Name="LinkBase" PxyzRxyzIndex="-1" JointAxisIndex="-1" />
+      <UnitLink Name="Axis2" PxyzRxyzIndex="5" JointAxisIndex="1" NegDirection="True">
+        <PxyzRxyzToZeroMul><PxyzRxyzDegree Px="150" Pz="450" /></PxyzRxyzToZeroMul>
+      </UnitLink>
+      <UnitLink Name="FacePlate" PxyzRxyzIndex="-1" JointAxisIndex="-1">
+        <PxyzRxyzByPostMul><PxyzRxyzDegree Px="890" Pz="1250" /></PxyzRxyzByPostMul>
+      </UnitLink>
+    </RobotUnit>
+  </RobotCadFile>
+</RobotCadFolder>"#;
+
+    #[test]
+    fn rejects_chain_without_a_j1_axis() {
+        // 负例：有关节节但缺 J1 ⇒ 解析期就报错，不许产出一份「正常」位姿。
+        assert_eq!(parse_robot_def(NO_J1), Err(ModelError::NoJ1Joint));
+        let msg = ModelError::NoJ1Joint.to_string();
+        assert!(msg.contains("J1"), "报错文案必须点明 J1：{msg}");
+
+        // 正例不变：正常 def 仍解析成功，且 J1 真的在串联链里。
+        let model = parse_robot_def(SYNTHETIC).expect("synthetic fixture must parse");
+        assert!(model.links.iter().any(|l| l.joint_axis_index == 0));
     }
 
     #[test]
