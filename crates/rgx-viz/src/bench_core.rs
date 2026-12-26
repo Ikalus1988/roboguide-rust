@@ -298,7 +298,7 @@ pub fn summarize_spike(
         return SpikeProbe::default();
     }
     let mut sorted = raw_ms.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let sum: f64 = sorted.iter().sum();
     let elapsed_s = sum / 1000.0;
     let raw_max = sorted[n - 1];
@@ -365,7 +365,7 @@ pub struct BenchStats {
 pub fn compute_stats(frame_ms: &[f64]) -> BenchStats {
     assert!(!frame_ms.is_empty(), "compute_stats on empty sample");
     let mut sorted = frame_ms.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let sum: f64 = sorted.iter().sum();
     let elapsed_s = sum / 1000.0;
     BenchStats {
@@ -499,8 +499,25 @@ where
             other => return Err(format!("FAIL unknown arg {other}")),
         }
     }
-    if cfg.tris == 0 || cfg.measure_s <= 0.0 || cfg.warmup_s < 0.0 {
-        return Err("FAIL --tris/--seconds must be positive, --warmup non-negative".to_string());
+    if cfg.tris == 0 {
+        return Err("FAIL --tris must be positive".to_string());
+    }
+    // NaN/Inf 会让后续 `measure_s * 1000.0` 变 NaN ⇒ 测量循环 `measured_ms >= NaN`
+    // 恒 false 永不结束；`<= / <` 对 NaN 恒 false 也会静默放行。故必须显式要求有限。
+    if !cfg.measure_s.is_finite() || cfg.measure_s <= 0.0 {
+        return Err(format!(
+            "FAIL --seconds must be finite and positive (got {})",
+            cfg.measure_s
+        ));
+    }
+    if !cfg.warmup_s.is_finite() || cfg.warmup_s < 0.0 {
+        return Err(format!(
+            "FAIL --warmup must be finite and non-negative (got {})",
+            cfg.warmup_s
+        ));
+    }
+    if !cfg.gate_fps.is_finite() {
+        return Err(format!("FAIL --gate must be finite (got {})", cfg.gate_fps));
     }
     if cfg.scene == SceneKind::GltfArm {
         match &cfg.gltf {
@@ -978,5 +995,35 @@ mod tests {
         }
         let help = parse_cli_args(["--help".to_string()]).expect_err("--help exits 2");
         assert!(help.starts_with("usage: rgx-bench"), "{help}");
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_non_finite_seconds_and_warmup() {
+        // NaN 使 `<= / <` 均 false 而静默通过；Inf 让 measure_s*1000.0 非有限 ⇒
+        // 测量循环永不结束。二者都必须映射到 usage error（含 flag 名）。
+        let cases: [(&[&str], &str); 4] = [
+            (&["--seconds", "NaN"], "--seconds"),
+            (&["--seconds", "inf"], "--seconds"),
+            (&["--seconds", "-inf"], "--seconds"),
+            (&["--warmup", "nan"], "--warmup"),
+        ];
+        for (args, flag) in cases {
+            let err = parse_cli_args(args.iter().copied().map(String::from))
+                .expect_err("non-finite value must be rejected");
+            assert!(err.contains(flag), "Err 需含 flag 名 {flag}: {err}");
+        }
+        // 非有限 gate 同样拒绝。
+        let err = parse_cli_args(["--gate", "NaN"].map(String::from))
+            .expect_err("--gate NaN must be rejected");
+        assert!(err.contains("--gate"), "{err}");
+    }
+
+    #[test]
+    fn compute_stats_and_summarize_spike_tolerate_nan_without_panic() {
+        // 含 NaN 的输入不得 panic（total_cmp 确定性排序）；正常有限路径数值不变。
+        let s = compute_stats(&[1.0, f64::NAN, 2.0]);
+        assert_eq!(s.frames, 3);
+        let sp = summarize_spike(&[1.0, f64::NAN, 2.0], &[false; 3], &[false; 3], true);
+        assert!(sp.window_state_known);
     }
 }

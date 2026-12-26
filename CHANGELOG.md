@@ -7,6 +7,21 @@
 
 ### Fixed
 
+- **`rgx-viz` `rgx-bench` 非有限参数导致测量循环永不结束 / `compute_stats`·`summarize_spike` 排序 panic**
+  - 修前：`bench_core.rs` `parse_cli_args` 末尾只判 `cfg.measure_s <= 0.0 || cfg.warmup_s < 0.0`；`NaN` 使
+    `<=`/`<` 均 false 而静默通过 ⇒ `cfg.measure_s * 1000.0` 为 NaN ⇒ bench 测量循环
+    `measured_ms >= NaN` 恒 false **永不结束**；`--seconds inf` 同理。另 `compute_stats`（~:368）与
+    `summarize_spike`（~:301）用 `sort_by(|a,b| a.partial_cmp(b).unwrap())`，输入含 NaN/非有限时 **panic**。
+  - 修后（**只收紧非法输入，有限路径数值结果逐字节不变**）：`parse_cli_args` 校验改为
+    `cfg.measure_s.is_finite() && cfg.measure_s > 0.0`、`cfg.warmup_s.is_finite() && cfg.warmup_s >= 0.0`、
+    `cfg.gate_fps.is_finite()`，NaN/±Inf 返回含 flag 名的明确 `Err`（映射到 `EXIT_USAGE`）；两处
+    `sort_by(|a,b| a.partial_cmp(b).unwrap())` 改为 `sort_by(|a,b| a.total_cmp(b))`（NaN 确定性排序，不 panic）。
+  - 测试（`bench_core.rs` `#[cfg(test)]`）：`parse_cli_args_rejects_non_finite_seconds_and_warmup`
+    （`--seconds NaN/inf/-inf`、`--warmup nan`、`--gate NaN` 均 `Err` 且含 flag 名）、
+    `compute_stats_and_summarize_spike_tolerate_nan_without_panic`（`compute_stats(&[1.0, f64::NAN, 2.0])`
+    与含 NaN 的 `summarize_spike` 均不 panic）。`cargo test -p rgx-viz` 全过。
+  - 边界：仅加固非法/非有限输入；`--seconds 0`/负值仍按原口径 `Err`（0 不合法），有限参数下 stats/报告字段不变。
+
 - **`rgx-fmt` `.sv` `parse_instance` 失败回滚精确化（只丢本次新增叶子，防误删同前缀兄弟叶子）**
   - 修前：失败回滚按 `prefix` 前缀匹配（`out.keys().filter(|k| k.starts_with(prefix))`）删除所有以当前
     实例前缀开头的键。若 `out` 里已有**别的**以此前缀开头的键（如已解析好的兄弟 `$REC_X`，或前缀恰是
