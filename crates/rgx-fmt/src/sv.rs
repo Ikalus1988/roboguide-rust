@@ -5,7 +5,7 @@
 //! schema 段（`0xFB` 类型记录 + 字段定义）+ 数据段（`0xFC` 记录，b 码表）。
 //! 对拍 oracle = kconvars 文本输出（本模块附解析器做逐叶 crosscheck）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::ParseError;
 use crate::tp::decompress_lzss;
@@ -213,6 +213,9 @@ fn parse_instance(
     out: &mut BTreeMap<String, SvValue>,
 ) -> Option<usize> {
     let start_len = out.len();
+    // 精确回滚快照：记录进入本调用时 out 已有的键，失败时只删除本次新增的叶子。
+    // 仅凭 start_len 不足——按 prefix 前缀匹配删除会误删已解析好的同前缀兄弟叶子。
+    let start_keys: HashSet<String> = out.keys().cloned().collect();
     if p > buf.len() {
         return None;
     }
@@ -339,13 +342,15 @@ fn parse_instance(
         Some(p)
     })();
     if result.is_none() {
-        // 失败回滚：丢弃半截叶子
-        let keys: Vec<String> = out
+        // 失败回滚：只丢弃本次调用新增的叶子，恢复到进入时状态。
+        // 不能按 prefix 前缀匹配删除——那会误删已解析好的同前缀兄弟叶子（如已存在的
+        // `$REC_X`；release 下 debug_assert 不触发 ⇒ 静默少叶）。
+        let added: Vec<String> = out
             .keys()
-            .filter(|k| k.starts_with(prefix))
+            .filter(|k| !start_keys.contains(*k))
             .cloned()
             .collect();
-        for k in keys {
+        for k in added {
             out.remove(&k);
         }
         debug_assert!(out.len() == start_len);
@@ -1207,5 +1212,73 @@ mod tests {
         let sv = SvFile::parse_body(&b).unwrap();
         assert_eq!(sv.leaves["$T2.$S"], SvValue::Short(-3));
         assert_eq!(sv.leaves["$T2.$B"], SvValue::Byte(7));
+    }
+
+    // ---- parse_instance 失败回滚精确化回归 ----
+
+    /// 构造一个「先成功解析一叶、随后越界失败」的类型：两个 INT 标量字段，
+    /// 但只给够第一个字段的字节，第二个字段必然触发 out-of-bounds ⇒ None。
+    fn failing_rec_type() -> SvType {
+        SvType {
+            name: "REC_T".to_string(),
+            id: 1,
+            fields: vec![
+                SvField {
+                    name: "$A".to_string(),
+                    kind: 0x00,
+                    elem: 0x10, // INT 4B
+                    count: None,
+                },
+                SvField {
+                    name: "$B".to_string(),
+                    kind: 0x00,
+                    elem: 0x10, // INT 4B
+                    count: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn parse_instance_rollback_removes_only_added_keys() {
+        let t = failing_rec_type();
+        let types_by_id: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+        let types: Vec<SvType> = Vec::new();
+        // 仅 4B：够 $A（INT），$B 越界 ⇒ parse_instance 返回 None
+        let buf = [0u8, 0, 0, 1];
+
+        let mut out: BTreeMap<String, SvValue> = BTreeMap::new();
+        out.insert("$KEEP".to_string(), SvValue::Int(9));
+        let start_len = out.len();
+
+        let r = parse_instance(&buf, 0, &t, &types_by_id, &types, "$REC", &mut out);
+        assert!(r.is_none(), "越界应导致解析失败");
+        assert_eq!(out.len(), start_len, "回滚后应恢复到进入前键数");
+        assert_eq!(out.get("$KEEP"), Some(&SvValue::Int(9)), "既有键必须保留");
+        assert!(!out.contains_key("$REC.$A"), "本实例新增的半截叶子应被删除");
+        assert!(!out.contains_key("$REC.$B"));
+    }
+
+    #[test]
+    fn parse_instance_rollback_keeps_prefix_sibling() {
+        let t = failing_rec_type();
+        let types_by_id: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+        let types: Vec<SvType> = Vec::new();
+        let buf = [0u8, 0, 0, 1];
+
+        let mut out: BTreeMap<String, SvValue> = BTreeMap::new();
+        // 同前缀、但不属于本实例的已解析兄弟叶子：旧实现按 starts_with(prefix) 会误删
+        out.insert("$REC_OTHER".to_string(), SvValue::Int(7));
+        let start_len = out.len();
+
+        let r = parse_instance(&buf, 0, &t, &types_by_id, &types, "$REC", &mut out);
+        assert!(r.is_none(), "越界应导致解析失败");
+        assert_eq!(
+            out.get("$REC_OTHER"),
+            Some(&SvValue::Int(7)),
+            "同前缀兄弟叶子不能被失败回滚误删"
+        );
+        assert!(!out.contains_key("$REC.$A"), "本实例新增键应被删除");
+        assert_eq!(out.len(), start_len, "回滚后应恢复到进入前键数");
     }
 }

@@ -7,6 +7,20 @@
 
 ### Fixed
 
+- **`rgx-fmt` `.sv` `parse_instance` 失败回滚精确化（只丢本次新增叶子，防误删同前缀兄弟叶子）**
+  - 修前：失败回滚按 `prefix` 前缀匹配（`out.keys().filter(|k| k.starts_with(prefix))`）删除所有以当前
+    实例前缀开头的键。若 `out` 里已有**别的**以此前缀开头的键（如已解析好的兄弟 `$REC_X`，或前缀恰是
+    另一键前缀），失败回滚会把**先前已解析好的兄弟叶子一并删掉**；release 下 `debug_assert!` 不触发 ⇒
+    **静默少叶**。
+  - 修后（**只改失败回滚的删除范围，成功路径逐字节不变**）：函数入口捕获 `out` 已有键快照
+    `start_keys: HashSet<String>`；失败时只删除「不在 `start_keys` 里的键」（即本次调用新增的叶子），
+    恢复到进入时状态。递归子实例各自持有自己的快照，回滚只删各自新增，组合正确。
+  - 测试（`sv.rs` `#[cfg(test)]`）：`parse_instance_rollback_removes_only_added_keys`（新增半截叶子被删、
+    既有非前缀键保留、`out.len()` 恢复到进入前）、`parse_instance_rollback_keeps_prefix_sibling`（预置
+    同前缀兄弟 `$REC_OTHER`，失败后仍在，旧实现因 `debug_assert` 会在此失败）；`cargo test -p rgx-fmt` 全过
+    （lib 121 passed）。
+  - 边界：仅改失败回滚删除范围；成功路径键/值/布局逐字节不变，既有断言语义未改。
+
 - **`rgx-geom` 三角形窄相 `triangles_intersect` 对非有限输入 fail-closed（`triangles_intersect_checked`，防 NaN 静默漏报）**
   - 修前：公开窄相 `triangles_intersect(a,b)->bool` / `triangle_distance` 直接吃 `Triangle`；输入含
     NaN/±Inf 时 `strictly_one_side` 的 `d>0` 对 NaN 恒 false（不拒绝），`crossing_interval` 可能得空
