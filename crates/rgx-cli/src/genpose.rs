@@ -40,8 +40,9 @@ use std::process::ExitCode;
 
 use rgx_kin::posegen::{self, Options};
 
-const USAGE: &str = "usage: rgx gen poses --out <dir> [--count N] [--seed N] [--fit-set <jsonl>] \
-    [--limits <json>] [--model <equiv.json>] [--groups a,b] [--dry-run]";
+const USAGE: &str = "usage: rgx gen poses --out <dir> [--count N] [--seed N] [--boundary-band <deg>] \
+    [--boundary-count N] [--fit-set <jsonl>] [--limits <json>] [--model <equiv.json>] \
+    [--groups a,b] [--dry-run]";
 
 pub fn run(args: &[&str]) -> ExitCode {
     let mut out: Option<String> = None;

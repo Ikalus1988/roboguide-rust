@@ -1469,7 +1469,7 @@ fn parse_jobs(raw: &str) -> Result<Jobs, String> {
 }
 
 /// `--gap`：非负有限毫米数（默认 0 合法；NaN/Inf/负数显式拒绝）。
-fn validate_gap(value: f64) -> Result<f64, String> {
+pub(crate) fn validate_gap(value: f64) -> Result<f64, String> {
     if !value.is_finite() || value < 0.0 {
         return Err(format!(
             "--gap must be a non-negative finite number of millimeters (got {value})"
@@ -1479,7 +1479,7 @@ fn validate_gap(value: f64) -> Result<f64, String> {
 }
 
 /// `--tcp-radius`：正有限毫米数（默认 20 合法；NaN/Inf/0/负数显式拒绝）。
-fn validate_tcp_radius(value: f64) -> Result<f64, String> {
+pub(crate) fn validate_tcp_radius(value: f64) -> Result<f64, String> {
     if !value.is_finite() || value <= 0.0 {
         return Err(format!(
             "--tcp-radius must be a positive finite number of millimeters (got {value})"

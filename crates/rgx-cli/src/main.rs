@@ -175,7 +175,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
   rgx g24 interop --ours <frames.json> --rg <frames.json> [--json <out.jsonl>]
   rgx g24 merge --layout <frames.json> --controller <mnuframe.json> --out <merged.json>
   rgx scene frames --scene <scene.gltf> [--out <frames.json>] [--json]
-  rgx gen poses --out <dir> [--count N] [--seed N] [--model <equiv.json>]"#,
+  rgx gen poses --out <dir> [--count N] [--seed N] [--boundary-band <deg>] [--boundary-count N] [--model <equiv.json>]"#,
     ),
     (
         "studio",
@@ -187,7 +187,7 @@ const HELP_GROUPS: &[(&str, &str, &str)] = &[
     (
         "meta",
         "服务/元信息",
-        r#"  rgx mcp        启动只读 MCP stdio 服务（15 个离线工具）
+        r#"  rgx mcp        启动 MCP stdio 服务（15 个离线工具；14 只读，emit_ls 可选落盘会覆写目标）
   rgx gates      打印本地门禁/验收命令清单（只打印，不执行）
   rgx --version  打印版本
   rgx --help | rgx -h | rgx help [topic]  显示总帮助或分组帮助"#,
@@ -202,7 +202,8 @@ const HELP_FOOTER: &str = "\
   rgx studio apply --ops ops.json --out-project out.json
 
 退出码: 0 成功或通过；1 检查发现问题或执行失败；2 用法/参数错误。
-提示: 子命令参数也可用 `rgx <command> --help` 查看；完整口径见 docs/ 与 scripts/gate_core.py。";
+提示: 部分子命令支持 `<cmd> --help`（kin cfit / kin efit / kin augment / gen poses / fmt syntax-coverage），
+      其余用 `rgx help <topic>`；完整口径见 docs/ 与 scripts/gate_core.py。";
 
 fn print_help() {
     println!("rgx — roboguide-rust 离线命令行工具");
@@ -3772,6 +3773,10 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                     eprintln!("--dt needs milliseconds");
                     return ExitCode::from(2);
                 };
+                if !v.is_finite() || v <= 0.0 {
+                    eprintln!("--dt must be a positive finite number of milliseconds (got {v})");
+                    return ExitCode::from(2);
+                }
                 dt_ms = v;
             }
             "--model" | "-m" => {
@@ -3804,7 +3809,13 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                     eprintln!("--tcp-radius needs mm");
                     return ExitCode::from(2);
                 };
-                tcp_radius = v;
+                tcp_radius = match check::validate_tcp_radius(v) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                };
             }
             "--gap" => {
                 i += 1;
@@ -3812,7 +3823,13 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                     eprintln!("--gap needs mm");
                     return ExitCode::from(2);
                 };
-                gap = v;
+                gap = match check::validate_gap(v) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                };
             }
             "--assume-seconds" => {
                 i += 1;
@@ -3820,6 +3837,12 @@ fn kin_plan(spec: &Path, args: &[&str]) -> ExitCode {
                     eprintln!("--assume-seconds needs a number");
                     return ExitCode::from(2);
                 };
+                if !v.is_finite() || v <= 0.0 {
+                    eprintln!(
+                        "--assume-seconds must be a positive finite number of seconds (got {v})"
+                    );
+                    return ExitCode::from(2);
+                }
                 assume_seconds = Some(v);
             }
             "--cnt" => {
