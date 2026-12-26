@@ -7,6 +7,26 @@
 
 ### Fixed
 
+- **`rgx-geom` 三角形窄相 `triangles_intersect` 对非有限输入 fail-closed（`triangles_intersect_checked`，防 NaN 静默漏报）**
+  - 修前：公开窄相 `triangles_intersect(a,b)->bool` / `triangle_distance` 直接吃 `Triangle`；输入含
+    NaN/±Inf 时 `strictly_one_side` 的 `d>0` 对 NaN 恒 false（不拒绝），`crossing_interval` 可能得空
+    `pts`（`lo=+INF`/`hi=−INF`）⇒ 区间比较恒 false ⇒ **静默返回「不相交」**。间隙/碰撞以「不相交 =
+    不碰撞」依赖，构造含 NaN 的 `Triangle` 直接调用会**静默漏报**。（注意：`TriMesh::new` 已拒非有限
+    顶点，正常网格路径不受影响；问题在公开 API 直传构造三角形。）
+  - 修后（**纯 additive，不改有限输入结果**）：新增
+    `pub fn triangles_intersect_checked(a,b)->Result<bool,GeomError>`——先校验 `a`、`b` 全部 6 顶点
+    `is_finite()`，任一非有限返回既有 `GeomError::NonFiniteCoordinate`，否则走原求交逻辑返回 `Ok(bool)`；
+    `triangles_intersect` 改为 `triangles_intersect_checked(a,b).unwrap_or(false)`（签名/语义不变，文档补
+    「非有限按不相交返回 false，需 fail-closed 用 checked 版」）；新增
+    `pub fn triangle_distance_checked(a,b)->Result<f64,GeomError>` 同理，`triangle_distance` 保持原样并补
+    文档。求交核心抽成内部 `triangles_intersect_impl` 复用，**不新增 enum 变体**（复用 `NonFiniteCoordinate`）。
+  - 测试：`tri_tri` 新增 `checked_rejects_nonfinite`（NaN/+Inf/−Inf 注入 a/b/双面均 `Err(NonFiniteCoordinate)`，
+    含 `triangle_distance_checked`）、`checked_matches_bool_on_finite`（有限 4 对 `checked==Ok(bool)`、
+    `distance_checked==distance`）、`bool_api_nonfinite_returns_false`（旧 bool API 非有限仍 false、不 panic）；
+    `cargo test -p rgx-geom` 全过。
+  - 边界：有限输入结果逐字节不变；仅新增 checked 入口 + 旧 bool API 对非有限由「随 NaN 抖动」统一收敛为
+    `false`（与历史静默漏报结果一致，不改变既有断言语义）。
+
 - **`rgx-geom` `Aabb::from_points` 拒收非有限坐标（防包围盒静默漏点 / 非保守）**
   - 修前：`Aabb::from_points`/`extend_point` 用 `f64::min/max`，而 Rust `f64::min/max` **遇 NaN 返回
     另一操作数**（即忽略 NaN）⇒ 点集里含 NaN/±Inf 的点会被静默丢弃、包围盒漏点；点全为 NaN 时
