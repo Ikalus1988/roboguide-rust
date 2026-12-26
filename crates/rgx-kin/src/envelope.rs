@@ -33,6 +33,11 @@ pub enum EnvelopeError {
         /// 越界的百分比。
         percent: f64,
     },
+    /// 轴下标越界（合法范围 `0..6`，即 `J1..J6`）。
+    AxisOutOfRange {
+        /// 越界的轴下标。
+        axis: usize,
+    },
     /// 输入/中间结果非有限（NaN / ±Inf / 溢出为 Inf）。
     NonFinite {
         /// 出问题的量。
@@ -52,6 +57,9 @@ impl fmt::Display for EnvelopeError {
             ),
             EnvelopeError::PercentOutOfRange { percent } => {
                 write!(f, "speed percent must be in (0, 100], got {percent}")
+            }
+            EnvelopeError::AxisOutOfRange { axis } => {
+                write!(f, "axis index must be in 0..6, got {axis}")
             }
             EnvelopeError::NonFinite { what, value } => {
                 write!(f, "non-finite speed-envelope input: {what} = {value}")
@@ -87,8 +95,12 @@ impl SpeedEnvelope {
         Ok(pct / 100.0)
     }
 
-    /// `pct`% 下某轴的等效速度（deg/s）。`axis` 取值 `0..6`（`J1..J6`）。
+    /// `pct`% 下某轴的等效速度（deg/s）。`axis` 取值 `0..6`（`J1..J6`）；
+    /// 越界报 [`EnvelopeError::AxisOutOfRange`]。
     pub fn axis_speed_deg_s(&self, pct: f64, axis: usize) -> Result<f64, EnvelopeError> {
+        if axis >= self.max_deg_s.len() {
+            return Err(EnvelopeError::AxisOutOfRange { axis });
+        }
         let scale = Self::percent_scale(pct)?;
         Ok(scale * self.max_deg_s[axis])
     }
