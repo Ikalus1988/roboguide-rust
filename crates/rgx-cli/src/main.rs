@@ -1300,21 +1300,41 @@ fn fmt_tpbytes(jsonl: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (mut files, mut positions, mut bad_pos, mut shown, mut blank) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut total, mut files, mut positions, mut bad_pos, mut bad_lines, mut shown, mut blank) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
+        total += 1;
         let v: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                bad_lines += 1;
+                if shown < 20 {
+                    println!("FAIL line {total}: bad json ({e})");
+                    shown += 1;
+                }
+                continue;
+            }
         };
         let tp_path = match v["tp_path"].as_str() {
             Some(p) => p,
-            None => continue,
+            None => {
+                bad_lines += 1;
+                if shown < 20 {
+                    println!("FAIL line {total}: missing tp_path");
+                    shown += 1;
+                }
+                continue;
+            }
         };
-        if v.get("error").is_some() {
+        if let Some(err) = v.get("error") {
+            bad_lines += 1;
+            if shown < 20 {
+                println!("FAIL line {total} {tp_path}: error record ({err})");
+                shown += 1;
+            }
             continue;
         }
         let bytes = match std::fs::read(tp_path) {
@@ -1353,8 +1373,10 @@ fn fmt_tpbytes(jsonl: &Path) -> ExitCode {
             }
         }
     }
-    println!("tp-files={files} positions={positions} bad={bad_pos} blank={blank}");
-    if files == 0 || bad_pos > 0 {
+    println!(
+        "tp-files={files} positions={positions} bad={bad_pos} blank={blank} bad_lines={bad_lines}"
+    );
+    if files == 0 || bad_pos > 0 || bad_lines > 0 {
         ExitCode::FAILURE
     } else {
         println!("TPBYTES OK");
