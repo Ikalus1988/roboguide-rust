@@ -7,6 +7,17 @@
 
 ### Fixed
 
+- **`rgx fmt tpbytes` 不再静默跳过坏行（坏 JSON / 缺 `tp_path` / `error` 记录计入 `bad_lines=` 并判失败）**
+  - 修前：`fmt_tpbytes` 对解析失败、无 `tp_path`、带 `error` 字段（`crosscheck_tp.mjs` 真实会产出
+    `{tp_path,error}`）的记录直接 `continue`，不计数；混合好行 + 坏行时 `files>0` 且 `bad=0` ⇒
+    误报 `TPBYTES OK` + exit 0。现照 `fmt_tpcheck` 先 `total+=1`，三类跳过计入 `bad_lines`
+    （与 `bad_pos` 分开），摘要行追加 `bad_lines=`，判定改为
+    `files==0 || bad_pos>0 || bad_lines>0` ⇒ 失败。
+  - 语料核查：本机无 `D:\roboguide-rust-data\tpcheck_corpus.jsonl`（语料门 SKIP）；仓内落卷记录
+    `tpcheck` 527/527 `mismatch=0`（`total==ok` ⇒ 语料无 error/坏行）与 `tpbytes` bad=0，故不会把既有语料门由绿变红。
+  - 测试：新增 `crates/rgx-cli/tests/tpbytes_bad_lines_cli.rs`（好行通过 / 混合坏 JSON 行失败 /
+    混合 `error` 记录失败 / 缺 `tp_path` 计 `bad_lines`）。
+
 - **rgx-viz `replay::parse_plan_jsonl` 不再静默吞坏行（对齐 `studio::traj::Traj::from_jsonl_str` 契约）**
   - 修前 `joints` 用 `as_array()` 取值：字符串/数字/对象等**非数组类型**会被静默并入 `skipped`
     （docstring 却承诺「不是 6 个数 ⇒ 报错」）；`t_s` 缺失或非数值则 `unwrap_or(0.0)` 静默成 0，
