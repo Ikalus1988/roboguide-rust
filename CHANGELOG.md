@@ -5,6 +5,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **rgx-kin 边界校验：blend 负时长 / envelope 轴下标 panic**
+  - `blend::blended_transit_seconds` 当 `straight_leg_mm < geo.tangent_mm` 时不再返回 `Ok(负秒)`，
+    改为 `Err(BlendError::LegShorterThanTangent { leg_mm, tangent_mm })`（新增变体 + `Display`）；
+    `leg == tangent` 与 `leg > tangent` 结果不变。
+  - `envelope::SpeedEnvelope::axis_speed_deg_s` 入口校验 `axis < 6`，越界不再下标 panic，
+    返回 `Err(EnvelopeError::AxisOutOfRange { axis })`（新增变体 + `Display`）。
+  - **对外 semver 提示**：给 public `BlendError` / `EnvelopeError` 加变体属 breaking change
+    （下游 exhaustive `match` 需补 arm；内部可控）。CLI/MCP/GUI 工具面与默认口径均未改。
+  - 测试：`tests/blend_geometry.rs` 加 `leg < tangent` 负例与 `leg >= tangent` 正例；
+    `tests/envelope_bounds.rs` 加 `axis = 6` / `usize::MAX` 负例。
+
 ### Changed
 
 - **程序名校验默认放宽到真机名（#276，API/CLI/MCP/GUI 同源）**

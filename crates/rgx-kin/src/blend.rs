@@ -67,6 +67,13 @@ pub enum BlendError {
         /// 给出的腿长（mm）。
         leg_mm: f64,
     },
+    /// 直线腿短于切线长：圆弧放不进直线段（混合路径长为负）。
+    LegShorterThanTangent {
+        /// 给出的腿长（mm）。
+        leg_mm: f64,
+        /// 该转角所需的切线长（mm）。
+        tangent_mm: f64,
+    },
     /// 半径必须为正。
     BadRadius {
         /// 给出的半径（mm）。
@@ -90,6 +97,10 @@ impl fmt::Display for BlendError {
             BlendError::ZeroLengthLeg { leg_mm } => {
                 write!(f, "straight leg length must be > 0, got {leg_mm}")
             }
+            BlendError::LegShorterThanTangent { leg_mm, tangent_mm } => write!(
+                f,
+                "straight leg {leg_mm} is shorter than corner tangent {tangent_mm}"
+            ),
             BlendError::BadRadius { radius_mm } => {
                 write!(f, "blend radius must be > 0, got {radius_mm}")
             }
@@ -210,6 +221,13 @@ pub fn blended_transit_seconds(
                 value: v,
             });
         }
+    }
+
+    if straight_leg_mm < geo.tangent_mm {
+        return Err(BlendError::LegShorterThanTangent {
+            leg_mm: straight_leg_mm,
+            tangent_mm: geo.tangent_mm,
+        });
     }
 
     let blended_len_mm = 2.0 * (straight_leg_mm - geo.tangent_mm) + geo.arc_len_mm;

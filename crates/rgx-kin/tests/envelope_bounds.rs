@@ -120,3 +120,19 @@ fn joint_move_seconds_rejects_non_finite_angles() {
         Err(EnvelopeError::NonFinite { .. })
     ));
 }
+
+#[test]
+fn axis_speed_rejects_out_of_range_axis() {
+    let env = SpeedEnvelope::from_uniform(V).unwrap();
+    assert_eq!(
+        env.axis_speed_deg_s(50.0, 6),
+        Err(EnvelopeError::AxisOutOfRange { axis: 6 })
+    );
+    assert_eq!(
+        env.axis_speed_deg_s(50.0, usize::MAX),
+        Err(EnvelopeError::AxisOutOfRange { axis: usize::MAX })
+    );
+    // 合法边界 0..=5 仍正常。
+    assert!(env.axis_speed_deg_s(50.0, 5).is_ok());
+    assert!(env.axis_speed_deg_s(50.0, 0).is_ok());
+}

@@ -132,6 +132,29 @@ fn blended_transit_rejects_bad_inputs() {
 }
 
 #[test]
+fn blended_transit_rejects_leg_shorter_than_tangent() {
+    // 直角 r=5 ⇒ tangent=5；腿长 < 5 时混合路径长为负，必须报错而不是 Ok(负秒)。
+    let geo = corner_geometry([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 5.0).unwrap();
+    assert!(geo.tangent_mm > 0.0);
+    let err = blended_transit_seconds(100.0, &geo, geo.tangent_mm - 0.5).unwrap_err();
+    assert_eq!(
+        err,
+        BlendError::LegShorterThanTangent {
+            leg_mm: geo.tangent_mm - 0.5,
+            tangent_mm: geo.tangent_mm,
+        }
+    );
+    // 腿长恰等于 tangent 时路径长 = arc > 0，合法。
+    let ok = blended_transit_seconds(100.0, &geo, geo.tangent_mm).expect("leg == tangent ok");
+    assert!(approx(ok, geo.arc_len_mm / 100.0), "ok={ok}");
+    // 腿长 > tangent 仍合法且与闭式一致。
+    let leg = geo.tangent_mm + 2.0;
+    let ok = blended_transit_seconds(100.0, &geo, leg).expect("leg > tangent ok");
+    let expected = (2.0 * (leg - geo.tangent_mm) + geo.arc_len_mm) / 100.0;
+    assert!(approx(ok, expected), "ok={ok} expected={expected}");
+}
+
+#[test]
 fn linear_cnt_blend_is_uncalibrated_placeholder() {
     let model = LinearCntBlend::uncalibrated(20.0);
     assert!(!model.is_calibrated(), "v0 占位模型不得声称已校准");
