@@ -10,12 +10,36 @@
 //! **接触语义**：点/边/面相触（距离恰好 0）判为**相交**（闭区间）。
 //! 间隙（gap）判定在上层 [`crate::collide`]：碰撞 ⇔ 相交或最小距离 < gap。
 
-use crate::Triangle;
+use crate::{GeomError, Triangle};
 
 /// 三角形-三角形求交（含相触）。
 ///
 /// 输入假定非退化（面积非零）——由 [`crate::mesh::TriMesh::new`] 保证。
+///
+/// 非有限输入（NaN/±Inf）按「不相交」返回 `false`（与历史行为兼容）；
+/// **需要 fail-closed（拒绝非有限输入而非静默漏报）请用
+/// [`triangles_intersect_checked`]**。
 pub fn triangles_intersect(a: &Triangle, b: &Triangle) -> bool {
+    triangles_intersect_checked(a, b).unwrap_or(false)
+}
+
+/// 同 [`triangles_intersect`]，但对含 NaN/±Inf 顶点的输入返回
+/// [`GeomError::NonFiniteCoordinate`]（fail-closed）：避免非有限坐标经窄相
+/// 静默得出「不相交」而漏报碰撞。
+pub fn triangles_intersect_checked(a: &Triangle, b: &Triangle) -> Result<bool, GeomError> {
+    if !tri_is_finite(a) || !tri_is_finite(b) {
+        return Err(GeomError::NonFiniteCoordinate);
+    }
+    Ok(triangles_intersect_impl(a, b))
+}
+
+/// 单个三角形 3 顶点坐标是否全部有限。
+fn tri_is_finite(t: &Triangle) -> bool {
+    t.iter().all(|v| v.iter().all(|c| c.is_finite()))
+}
+
+/// 求交核心实现（不做有限性校验，由调用方负责）。
+fn triangles_intersect_impl(a: &Triangle, b: &Triangle) -> bool {
     let n_b = plane_normal(b);
     let d_b = signed_dists(a, n_b, b[0]);
     if strictly_one_side(&d_b) {
@@ -44,6 +68,9 @@ pub fn triangles_intersect(a: &Triangle, b: &Triangle) -> bool {
 
 /// 两三角形最小距离：相交（含相触）为 0.0，否则为
 /// 6 组点-面 + 9 组边-边 距离的最小值。
+///
+/// 输入假定有限；若输入可能含 NaN/±Inf，请先用
+/// [`triangle_distance_checked`] 校验（非有限输入下本函数结果无意义）。
 pub fn triangle_distance(a: &Triangle, b: &Triangle) -> f64 {
     if triangles_intersect(a, b) {
         return 0.0;
@@ -61,6 +88,15 @@ pub fn triangle_distance(a: &Triangle, b: &Triangle) -> f64 {
         }
     }
     m
+}
+
+/// 同 [`triangle_distance`]，但对含 NaN/±Inf 顶点的输入返回
+/// [`GeomError::NonFiniteCoordinate`]（fail-closed）。
+pub fn triangle_distance_checked(a: &Triangle, b: &Triangle) -> Result<f64, GeomError> {
+    if !tri_is_finite(a) || !tri_is_finite(b) {
+        return Err(GeomError::NonFiniteCoordinate);
+    }
+    Ok(triangle_distance(a, b))
 }
 
 /// 点到三角形的最小距离。
@@ -364,5 +400,88 @@ mod tests {
             [1.0, 3.0, 4.0],
         );
         assert_eq!(d, 5.0);
+    }
+
+    /// 非有限输入：`triangles_intersect_checked` 在 a 或 b 任一顶点为
+    /// NaN/±Inf 时返回 `Err(NonFiniteCoordinate)`（fail-closed）。
+    #[test]
+    fn checked_rejects_nonfinite() {
+        let a = flat();
+        let finite_b: Triangle = [[2.0, 2.0, -5.0], [2.0, 2.0, 5.0], [6.0, 2.0, 0.0]];
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // 将坏值注入 a 的某个顶点坐标
+            let mut a_bad = a;
+            a_bad[1][0] = bad;
+            assert_eq!(
+                triangles_intersect_checked(&a_bad, &finite_b),
+                Err(GeomError::NonFiniteCoordinate),
+                "a 含 {bad} 应报错"
+            );
+            // 将坏值注入 b 的某个顶点坐标
+            let mut b_bad = finite_b;
+            b_bad[2][1] = bad;
+            assert_eq!(
+                triangles_intersect_checked(&a, &b_bad),
+                Err(GeomError::NonFiniteCoordinate),
+                "b 含 {bad} 应报错"
+            );
+            // 两面都非有限也报错
+            assert_eq!(
+                triangles_intersect_checked(&a_bad, &b_bad),
+                Err(GeomError::NonFiniteCoordinate),
+                "a、b 均含 {bad} 应报错"
+            );
+            // triangle_distance_checked 同样 fail-closed
+            assert_eq!(
+                triangle_distance_checked(&a_bad, &finite_b),
+                Err(GeomError::NonFiniteCoordinate),
+                "triangle_distance_checked a 含 {bad} 应报错"
+            );
+        }
+    }
+
+    /// 有限输入：`triangles_intersect_checked` 与旧 `triangles_intersect` 一致，
+    /// 且 `triangle_distance_checked` 等于 `triangle_distance`。
+    #[test]
+    fn checked_matches_bool_on_finite() {
+        let a = flat();
+        let crossing: Triangle = [[2.0, 2.0, -5.0], [2.0, 2.0, 5.0], [6.0, 2.0, 0.0]];
+        let parallel = offset(&a, 1.0);
+        let coplanar_hit: Triangle = [[2.0, 2.0, 0.0], [12.0, 2.0, 0.0], [2.0, 12.0, 0.0]];
+        let far: Triangle = [[20.0, 20.0, 0.0], [30.0, 20.0, 0.0], [20.0, 30.0, 0.0]];
+
+        let pairs = [
+            (a, crossing, true),
+            (a, parallel, false),
+            (a, coplanar_hit, true),
+            (a, far, false),
+        ];
+        for (x, y, expected) in pairs {
+            let want = triangles_intersect(&x, &y);
+            assert_eq!(want, expected, "既有 bool API 结果应不变");
+            assert_eq!(
+                triangles_intersect_checked(&x, &y),
+                Ok(want),
+                "checked 应与 bool API 一致"
+            );
+            assert_eq!(
+                triangle_distance_checked(&x, &y),
+                Ok(triangle_distance(&x, &y)),
+                "triangle_distance_checked 应与未校验版一致"
+            );
+        }
+    }
+
+    /// 向后兼容：非有限输入下旧 `triangles_intersect` 仍返回 false（不 panic）。
+    #[test]
+    fn bool_api_nonfinite_returns_false() {
+        let a = flat();
+        let mut b = offset(&a, 1.0);
+        b[0][2] = f64::NAN;
+        assert!(!triangles_intersect(&a, &b));
+        let mut c = offset(&a, 1.0);
+        c[1][1] = f64::INFINITY;
+        assert!(!triangles_intersect(&a, &c));
     }
 }
