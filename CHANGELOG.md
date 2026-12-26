@@ -7,6 +7,21 @@
 
 ### Fixed
 
+- **`rgx-kin`：`slerp_pose` 在相对旋转 ≈180° 时不再静默退化为「不转」（精确 180° 单轴翻腕现在真的转一半）**
+  - 修前：`pose.rs` 的 `rotate_about_axis` 在 `sin_ang.abs() < 1e-12`（相对转角 ≈180°）直接
+    `return IDENTITY`（注释「轴不唯一，按不转处理，调用方需避免」），但 **无任何调用方保证** ⇒
+    `slerp_pose` 对 `0<s<1` 恒等于 `from`、仅 `s==1` 跳到 `to`，180° 翻腕/翻法兰的 L/C 轨迹中间采样
+    **静默失真**。另 `sin_ang` 在 `1e-12~1e-8` 时轴 = `skew/极小值` 且**未归一化**，Rodrigues 出非正交阵
+    ⇒ `Pose::from_mat4` 出垃圾 WPR。
+  - 修后（不改 `pub` 签名）：退化判据由 `sinθ<1e-12` 放宽到 `sinθ<1e-6 且 ang>π/2`（精确 180° 反算
+    `sinθ≈1e-8`，旧的 1e-12 漏判会误入 `skew/(2sinθ)` 拿噪声轴）；退化分支改用**对称部** `S=(m+mᵀ)/2`
+    （θ=π 时 `S=2aaᵀ−I`）取轴 `|aᵢ|=sqrt(((Sᵢᵢ+1)/2).max(0))`、符号取 skew 元素、**归一化**后走同一
+    Rodrigues（`ang=π`，`th=π·s`）；非退化分支也先对轴 `(ax,ay,az)` **归一化**再用。⇒ 精确 180° 单轴翻腕
+    现在真的转一半，中间姿态阵正交。
+  - 测试：`pose.rs` 新增 `slerp_pose_handles_a_half_turn_relative_rotation`（相对 0/90/179.9/180°，
+    中点矩阵正交 `<1e-9`、端点精确、180° 中点=绕同轴真半转而非 from；180° 用混号轴钉符号）；
+    `cargo test -p rgx-kin` 全绿。
+
 - **`rgx plan` 的 `--dt/--tcp-radius/--gap/--assume-seconds` 前置校验（对齐 `rgx check` 口径）**
   - 修前：`plan` 只做 `str::parse::<f64>()`，`NaN`/`Inf`/负数/0 会被填进参数后一直跑到完整
     批次采样才以 `move N: …` / `collision check failed` 报错；与 `check` 的 `validate_gap`（非负有限）
