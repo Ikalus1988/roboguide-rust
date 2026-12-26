@@ -21,6 +21,16 @@
   - 测试：`pose.rs` 新增 `slerp_pose_handles_a_half_turn_relative_rotation`（相对 0/90/179.9/180°，
     中点矩阵正交 `<1e-9`、端点精确、180° 中点=绕同轴真半转而非 from；180° 用混号轴钉符号）；
     `cargo test -p rgx-kin` 全绿。
+- **`rgx-kin` mimic 覆盖直方图 `bin_counts`/`fixed_edges` 空/单边边界不再 panic 或产 NaN（小防御修）**
+  - 修前：`bin_counts` 无条件 `edges.len() - 1`，以及 `idx = bins - 1` / `edges[bins]`；`edges` 为空
+    （`len()-1` 下溢 panic）或单元素（`bins==0` 时 `bins-1` 下溢 / `edges[0]=edges[1]` 越界）会 panic。
+    `fixed_edges(lo, hi, 0)` 因 `0 as f64 / 0 as f64 = NaN` 会造出 `[NaN]`。
+  - 修后：`bin_counts` 入口 `if edges.len() < 2 { return Vec::new() }`，`bins = (edges.len()-1).max(1)`；
+    `fixed_edges` 对 `bins == 0` 明确返回空 `Vec`（不造 NaN）。既有常量调用（关节/姿态 12 桶、
+    TCP 位置自适应 10 桶）行为不变。
+  - 测试：`crates/rgx-kin/src/mimic.rs` 新增 `bin_counts_handles_empty_and_single_edge_without_panic`
+    （`edges=[]`/`[x]` 返回空不 panic、空输入值给全零计数）与 `fixed_edges_zero_bins_is_empty_and_never_nan`
+    （`fixed_edges(...,0)` 为空无 NaN、12/10 桶边数与有限升序不变）；`cargo test -p rgx-kin` 全绿。
 
 - **`rgx plan` 的 `--dt/--tcp-radius/--gap/--assume-seconds` 前置校验（对齐 `rgx check` 口径）**
   - 修前：`plan` 只做 `str::parse::<f64>()`，`NaN`/`Inf`/负数/0 会被填进参数后一直跑到完整
