@@ -7,6 +7,26 @@
 
 ### Fixed
 
+- **`rgx plan` 的 `--dt/--tcp-radius/--gap/--assume-seconds` 前置校验（对齐 `rgx check` 口径）**
+  - 修前：`plan` 只做 `str::parse::<f64>()`，`NaN`/`Inf`/负数/0 会被填进参数后一直跑到完整
+    批次采样才以 `move N: …` / `collision check failed` 报错；与 `check` 的 `validate_gap`（非负有限）
+    / `validate_tcp_radius`（正有限）口径不一致。
+  - 修后：解析处即前置拒绝（rc=2、stderr 带 flag 名、stdout 无报告、不 panic）：`--dt>0` 有限、
+    `--assume-seconds>0` 有限、`--gap` 复用 `validate_gap`、`--tcp-radius` 复用 `validate_tcp_radius`；
+    `validate_gap`/`validate_tcp_radius` 提为 `pub(crate)` 单一事实源。
+  - 测试：`crates/rgx-cli/tests/plan_numeric_bounds.rs`（nan/inf/负/0 前置拒绝、gap 0 合法）；
+    `cargo test -p rgx-cli` 全绿。
+
+### Changed
+
+- **CLI 帮助文案与实际行为对齐（`rgx --help` / `rgx gen poses` / `rgx mcp`）**
+  - `rgx --help` 结尾原称「子命令参数也可用 `rgx <command> --help` 查看」，但实际只有
+    `kin cfit`/`kin efit`/`kin augment`/`gen poses`/`fmt syntax-coverage` 实现了 `--help`，其余落到
+    unknown flag rc2；改为准确表述（列出支持的子命令，其余指向 `rgx help <topic>`）。
+  - `rgx gen poses` 的 `--boundary-band` / `--boundary-count` 已实装但 USAGE 与总帮助均未列，补齐。
+  - `rgx mcp` 帮助原称「只读 MCP stdio 服务」，但 `emit_ls` 的 `out`/`pr_table_out` 会落盘且可覆写；
+    改为「14 只读，emit_ls 可选落盘会覆写目标」。
+
 - **`rgx kin selrate` 文本 note 的 `model_gate_pass` 与退出码统一为「双门」口径（含姿态门）**
   - 修前：`calibrated()` 分支打印的 `note: 等效模型已与 S4 采样对拍（model_gate_pass={}）`
     只算 `model_known>0 && model_ok==model_known`（位置门），漏了姿态门 `model_ori_ok`；
