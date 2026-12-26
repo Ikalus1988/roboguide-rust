@@ -7,6 +7,15 @@
 
 ### Fixed
 
+- **`rgx kin selrate` 文本 note 的 `model_gate_pass` 与退出码统一为「双门」口径（含姿态门）**
+  - 修前：`calibrated()` 分支打印的 `note: 等效模型已与 S4 采样对拍（model_gate_pass={}）`
+    只算 `model_known>0 && model_ok==model_known`（位置门），漏了姿态门 `model_ori_ok`；
+    而 `--model-only` 退出码门（同函数）与 JSON 字段用的是**三条件**（位置 + 姿态）。
+    后果：位置全过、姿态未过时会敲出 `model_gate_pass=true`，但退出码却 FAIL ⇒ 文本与退出码打架。
+  - 修后：该行改用同函数已有的 `model_gate_pass`（三条件，与退出码门同口径），不自算单门。
+    只改这一处**人类可读文本**；`--json` 的 `model_gate_pass` 字段与退出码语义均未改动。
+  - 测试：`cargo test -p rgx-cli` 全绿（无断言依赖该 note 文本，JSON 字段断言不受影响）；`cargo build` OK。
+
 - **`rgx fmt tpbytes` 不再静默跳过坏行（坏 JSON / 缺 `tp_path` / `error` 记录计入 `bad_lines=` 并判失败）**
   - 修前：`fmt_tpbytes` 对解析失败、无 `tp_path`、带 `error` 字段（`crosscheck_tp.mjs` 真实会产出
     `{tp_path,error}`）的记录直接 `continue`，不计数；混合好行 + 坏行时 `files>0` 且 `bad=0` ⇒

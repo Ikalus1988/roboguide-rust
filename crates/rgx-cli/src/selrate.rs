@@ -1098,7 +1098,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         if model.calibrated() {
             println!(
                 "note: 等效模型已与 S4 采样对拍（model_gate_pass={}）",
-                model_known > 0 && model_ok == model_known
+                model_gate_pass
             );
         } else {
             println!("note: FK 未与 ROBOGUIDE 校准（issue #2 S4）⇒ 偏差只在这套运动学下成立");
