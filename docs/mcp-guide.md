@@ -214,7 +214,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 | `diff_golden` | 金标准差分（`rgx-golden/v0.1`） | `clean`、`violations` |
 | `check_program` | 程序一页体检（可达/本体/刀尖） | `verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`sections[]`、`context` |
 | `check_batch` | 程序批量体检（目录/多文件，与 `rgx check <dir|files...> --json` 同 schema） | `schema`（`rgx/check-batch/v0.1`）、`verdict`（`PASS`/`FAIL`/`INCOMPLETE`）、`summary`、`results[]`（逐文件 `PASS/FAIL/INCOMPLETE/ERROR`）、可选 `compat`、可选 `baseline_diff` |
-| `scan` | 备份保真扫描（文件或目录，等价 `rgx scan <file|dir> --json`） | `schema`（`rgx/scan/v0.1`）、`mode`（`file`/`dir`）、`verdict`（`PASS`/`FAIL`）、`exit_code`、`issues`（**全量不截断**）、目录模式 `notes`（环/重复目录跳过说明）、`summary`（文件解析/字节验证摘要或目录计数 + `issues_count`） |
+| `scan` | 备份保真扫描（文件或目录，等价 `rgx scan <file|dir> --json`） | `schema`（`rgx/scan/v0.1`）、`mode`（`file`/`dir`）、`verdict`（`PASS`/`FAIL`）、`exit_code`、`issues`（**全量不截断**；目录零可解析 `.ls` 程序时含 `目录中无可解析 .ls 程序（共 N 个非程序 .ls 被跳过）`）、目录模式 `notes`（环/重复目录跳过说明 + 每个被跳过的非程序 `.ls` 路径 `skipped non-program .ls: <path>`）、`summary`（文件解析/字节验证摘要或目录计数 + `issues_count`） |
 | `emit_ls` | 从 moves.json 生成 `.ls`（可选 `out` / `pr_table_out` 落盘；不给则只返回文本；可选布尔 `strict_name` 启用旧严格约定（≤12+含数字，默认 false；`allow_nonstandard_name` 已废弃 no-op）） | 生成的文本 + notes |
 | `validate_chunk` | 动作块/VLA lookahead 安全裁判 | `verdict`（缺输入一律 `INCOMPLETE`） |
 | `compat_ls` | 判**现成的** `.ls` 能不能被 RG 的 ASCII 装载器接受（等价 `rgx compat ls --json`） | `loadable`、`codes[]`、`reasons[]`、`rules[]`（点名到 `docs/rg-accept-rules.md` 规则号）、`exit_code` + `exit_code_meaning` |
@@ -236,7 +236,7 @@ rgx check /tmp/RGXDEMO01.ls --model <label|def> --assume-seconds 1.0 --json
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_batch","arguments":{"paths":["/path/to/programs"],"model":"/path/to/model.def","baseline_json":{"schema":"rgx/check-batch/v0.1","results":[{"program":"/path/to/programs/a.ls","verdict":"PASS"}]}}}}
 ```
 
-`scan` 是备份保真扫描的只读 MCP 入口：`path` 为单个 `.ls/.tp/.sv` 文件或目录，返回与 CLI `rgx scan <path> --json` **同 schema 逐字段一致**的 `rgx/scan/v0.1` 报告（全量 `issues` 不截断，`verdict`/`exit_code`/`ok` 同源；目录模式另带 `notes`（symlink 环/重复目录跳过说明，不吞错）；目录含坏项仍返回 `Ok` 载荷且 `verdict="FAIL"`，不是工具错误）；路径不存在、既非文件也非目录、不支持扩展名或文件读取失败一律 `isError=true` 且不产生半份报告。扫描复用 CLI 同一套解析/字节验证口径，只读、不写盘、不联网、不碰控制器。
+`scan` 是备份保真扫描的只读 MCP 入口：`path` 为单个 `.ls/.tp/.sv` 文件或目录，返回与 CLI `rgx scan <path> --json` **同 schema 逐字段一致**的 `rgx/scan/v0.1` 报告（全量 `issues` 不截断，`verdict`/`exit_code`/`ok` 同源；目录模式另带 `notes`（symlink 环/重复目录跳过说明 + 每个被跳过的非程序 `.ls` 路径 `skipped non-program .ls: <path>`，不吞错）；目录中没有任何可解析 `.ls` 程序、只有非程序 `.ls` 被跳过时按 FAIL/`exit_code=1` 报告，`issues` 说明 `目录中无可解析 .ls 程序（共 N 个非程序 .ls 被跳过）`；目录含坏项仍返回 `Ok` 载荷且 `verdict="FAIL"`，不是工具错误）；路径不存在、既非文件也非目录、不支持扩展名或文件读取失败一律 `isError=true` 且不产生半份报告。扫描复用 CLI 同一套解析/字节验证口径，只读、不写盘、不联网、不碰控制器。
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan","arguments":{"path":"/path/to/programs"}}}

@@ -7,6 +7,28 @@
 
 ### Fixed
 
+- **`rgx-cli` 目录扫描 / `fmt roundtrip` 把不可解析 `.ls` 静默计为非程序跳过（0 可解析程序目录假 PASS）**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `scan_dir_data`（~:813）遇到 `Err(_)` 只 `ls_skip += 1`，不写
+    `notes`/`issues`；`scan_dir` 文本 / `scan_dir_json_value` / MCP `scan` 只按 `issues.is_empty()` 判 PASS，
+    目录只有报警日志/垃圾 `.ls`（`ls_programs=0, ls_skipped_non_program=1`）时返回 `PASS`/rc0、MCP
+    `isError:false` 载荷也是 `PASS`；混合目录（good.ls + 垃圾 bad.ls）`notes:[]` 无任何说明，
+    `fmt roundtrip`（~:1312）只 `skipped += 1` 也不列路径。
+  - 修后：被跳过的每个 `.ls` 显式写入 `notes`（`skipped non-program .ls: <path>`，CLI 文本 `note:` / JSON 顶层
+    `notes` / MCP 同源可见）；`DirReport::is_pass()`（~:747-756）为目录唯一判定入口（CLI 文本 / `--json` / MCP `scan` 共用），
+    `ls_programs == 0 && ls_skipped_non_program > 0` 判 FAIL 并在 `issues` 写明
+    `目录中无可解析 .ls 程序（共 N 个非程序 .ls 被跳过）`（与单文件坏 `.ls` 同口径；MCP 仍为
+    `isError:false` + `verdict:"FAIL"` 报告）；混合目录仍 PASS 但 `notes` 点名全部 skipped 路径；
+    `fmt roundtrip` 同样收集 skipped 路径 note，全 skipped 零程序时 rc≠0 并输出
+    `FAIL … 无可解析 .ls 程序（共 N 个非程序 .ls 被跳过）`，混合目录保持 rc0 但打印 `note:`。
+  - 测试：新增 `crates/rgx-cli/tests/scan_dir_nonprogram_ls.rs` 4 条：仅垃圾 `.ls`（含嵌套）目录
+    `scan --json`/文本/MCP 均 FAIL 且 notes 点名全部路径、issues 说明原因；混合目录 PASS+notes 点名、
+    `fmt roundtrip` rc0+note；全 skipped `fmt roundtrip`（目录与单文件）rc1+原因+note；坏 `.tp`/`.sv` 目录仍
+    FAIL、干净目录（程序+blank `.tp`）PASS 正控 summary/notes 不变。反假绿负控：基线
+    `/mnt/e/cargo-target/debug/rgx` 对仅垃圾 `.ls` 目录 `scan --json` 仍 `PASS` rc0、MCP `isError:false` PASS，
+    混合目录 `notes:[]` 且 `fmt roundtrip` 无 skipped note（旧码下新测试必红）。
+  - 边界：保留报警日志类非程序 `.ls` 跳过兼容意图；不改 `.ls` 解析器 `/PROG` 判据、不改 `check` 批量体检口径；
+    纯离线 crate 改动。
+
 - **`rgx kin fk --equiv` / `kin ik --equiv` 对非有限关节角/seed fail-closed**
   - 修前：`crates/rgx-cli/src/main.rs` 的 `parse_joint_list` 只做 `part.parse::<f64>()`，接受
     `NaN`/`inf`/`1e999`（溢出为 ±Inf）；`kin fk --equiv --j NaN,0,... --json` 返回 rc=0、

@@ -695,7 +695,7 @@ fn scan_json_entry(path: &Path) -> ExitCode {
 pub(crate) fn scan_tool_spec() -> serde_json::Value {
     serde_json::json!({
         "name": "scan",
-        "description": "备份保真扫描（等价 `rgx scan <file|dir> --json`，schema `rgx/scan/v0.1`）：扫描 `.ls/.tp/.sv` 解析保真与字节验证、同名对计数，返回全量 issues（不截断）与 PASS/FAIL verdict；输入错误（不存在/不支持扩展名/读取失败）返回 isError=true 且不产生半份报告。只读、不写盘、不联网、不碰控制器。",
+        "description": "备份保真扫描（等价 `rgx scan <file|dir> --json`，schema `rgx/scan/v0.1`）：扫描 `.ls/.tp/.sv` 解析保真与字节验证、同名对计数，返回全量 issues（不截断）与 PASS/FAIL verdict；目录模式 notes 点名跳过的非程序 `.ls` 路径，零可解析 `.ls` 程序的目录判 FAIL；输入错误（不存在/不支持扩展名/读取失败）返回 isError=true 且不产生半份报告。只读、不写盘、不联网、不碰控制器。",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "description": "文件（.ls/.tp/.sv）或目录路径"}
         }, "required": ["path"]}
@@ -742,6 +742,17 @@ struct DirReport {
     tp_positions_bad: usize,
     sv_files: usize,
     ls_tp_pairs: usize,
+}
+
+impl DirReport {
+    /// 目录扫描的唯一判定入口：CLI 文本、`--json`、MCP `scan` 共用。
+    ///
+    /// 既有坏项（`issues` 非空）→ FAIL；另外目录中没有任何成功解析的 `.ls` 程序、
+    /// 只有被跳过的非程序 `.ls`（`ls_programs == 0 && ls_skipped_non_program > 0`）
+    /// 同样 FAIL，与单文件坏 `.ls` 同口径，不允许 0 程序目录假 PASS。
+    fn is_pass(&self) -> bool {
+        self.issues.is_empty() && !(self.ls_programs == 0 && self.ls_skipped_non_program > 0)
+    }
 }
 
 /// 递归收集目录下所有非目录路径（跟随 symlink，用 canonical 目录集合防环/防重复）。
@@ -834,7 +845,11 @@ fn scan_dir_data(root: &Path) -> DirReport {
                     }
                 };
                 match rgx_fmt::ls::LsFile::parse_bytes(&raw) {
-                    Err(_) => ls_skip += 1, // 报警日志等非程序 .ls
+                    Err(_) => {
+                        // 报警日志等非程序 .ls：保留跳过兼容意图，但路径必须显式可见。
+                        ls_skip += 1;
+                        notes.push(format!("skipped non-program .ls: {}", f.display()));
+                    }
                     Ok(ls) => {
                         ls_prog += 1;
                         motions += ls
@@ -909,6 +924,11 @@ fn scan_dir_data(root: &Path) -> DirReport {
             s.ends_with(".ls") && stems.contains(&(d.clone(), s.replace(".ls", ".tp")))
         })
         .count();
+    if ls_prog == 0 && ls_skip > 0 {
+        issues.push(format!(
+            "目录中无可解析 .ls 程序（共 {ls_skip} 个非程序 .ls 被跳过）"
+        ));
+    }
     DirReport {
         issues,
         notes,
@@ -954,7 +974,7 @@ fn scan_dir(root: &Path) -> ExitCode {
     if report.issues.len() > 20 {
         println!("  ……（其余 {} 处省略）", report.issues.len() - 20);
     }
-    if report.issues.is_empty() {
+    if report.is_pass() {
         println!("结果：✓ 全部通过");
         ExitCode::SUCCESS
     } else {
@@ -966,7 +986,7 @@ fn scan_dir(root: &Path) -> ExitCode {
 /// 目录 `rgx/scan/v0.1` JSON 构造函数（全量 issues 不截断，CLI --json 与 MCP scan 共用）。
 fn scan_dir_json_value(root: &Path) -> Result<(serde_json::Value, i32), String> {
     let report = scan_dir_data(root);
-    let ok = report.issues.is_empty();
+    let ok = report.is_pass();
     let exit_code = if ok { 0 } else { 1 };
     let issues_count = report.issues.len();
     let value = serde_json::json!({
@@ -1321,7 +1341,11 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
                     failures.push(format!("{}: byte round-trip mismatch", f.display()));
                 }
             }
-            Err(_) => skipped += 1, // 报警日志等非程序 .ls
+            Err(_) => {
+                // 报警日志等非程序 .ls：保留跳过兼容意图，但路径必须显式可见。
+                skipped += 1;
+                notes.push(format!("skipped non-program .ls: {}", f.display()));
+            }
         }
     }
     println!(
@@ -1337,6 +1361,13 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
     }
     for f in &failures {
         println!("FAIL {f}");
+    }
+    if programs == 0 && skipped > 0 {
+        if path.is_dir() {
+            println!("FAIL 目录中无可解析 .ls 程序（共 {skipped} 个非程序 .ls 被跳过）");
+        } else {
+            println!("FAIL 无可解析 .ls 程序（共 {skipped} 个非程序 .ls 被跳过）");
+        }
     }
     if programs == 0 || !failures.is_empty() {
         ExitCode::FAILURE
