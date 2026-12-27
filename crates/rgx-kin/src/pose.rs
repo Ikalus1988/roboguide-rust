@@ -221,7 +221,9 @@ pub fn slerp_pose(a: &Pose, b: &Pose, s: f64) -> Pose {
 
 /// 两个位姿之间的**姿态**夹角（度），位置不参与。
 ///
-/// 口径：`acos((tr(Ra^T Rb) - 1)/2)`，与金标准差分的姿态测地角一致。
+/// 口径：`R = Raᵀ·Rb` 的轴角（`atan2(‖skew(R)/2‖, (tr(R)-1)/2)`，与
+/// `acos((tr(R)-1)/2)` 数学等价），与金标准差分的姿态测地角一致；
+/// 具体实现见 [`rotation_angle_deg_mat`]（用 `atan2` 避免近 0° 的 `acos` 精度放大）。
 pub fn rotation_angle_deg(a: &Pose, b: &Pose) -> f64 {
     rotation_angle_deg_mat(&a.to_mat4(), &b.to_mat4())
 }
@@ -234,12 +236,22 @@ pub fn rotation_angle_deg(a: &Pose, b: &Pose) -> f64 {
 /// 位置残差 1e-4mm 的行，姿态残差却报 29°~91°）。
 /// ⇒ 姿态比较必须走**原始阵**（`KinematicModel::tcp_mat`）。
 pub fn rotation_angle_deg_mat(a: &Mat4, b: &Mat4) -> f64 {
-    // tr(Aᵀ·B) = Σ_i Σ_k a[k][i]·b[k][i]（⚠ 别写成 a[i][j]·b[j][i] ⇒ 那是 tr(A·Bᵀ) ⇒
-    // 同一阵也会算出 180°）
+    // R = Aᵀ·B：R[i][j] = Σ_k a[k][i]·b[k][j]。
+    // tr(R) = Σ_i Σ_k a[k][i]·b[k][i]（⚠ 别写成 a[i][j]·b[j][i] ⇒ 那是 tr(A·Bᵀ) ⇒
+    // 同一阵也会算出 180°）。
     let tr = (0..3)
         .map(|i| (0..3).map(|k| a[k][i] * b[k][i]).sum::<f64>())
         .sum::<f64>();
-    ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
+    let cos_ang = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0);
+    // ⚠ 不能用 `acos(cos_ang)`：cos 在 1 附近的 1 ulp 舍入（~1e-16）会被 acos 放大成
+    // sqrt(eps)≈1.5e-8 rad ≈ 8.5e-7° ⇒ 两个**实际零差**（或 1e-16 级差）的旋转会被报成
+    // ~1e-6°（2026-12-27 `slerp_pose` 90° 中点回归的假红根因）。
+    // 用 R 的反对称部：`skew(R)/2 = sinθ·axis` ⇒ `‖skew(R)/2‖ = |sinθ|`（θ∈[0,π]）；
+    // `atan2(sinθ, cosθ)` 与 acos 数学等价，但在 0°/180° 两端都不放大舍入误差。
+    let r = |i: usize, j: usize| -> f64 { (0..3).map(|k| a[k][i] * b[k][j]).sum() };
+    let skew = [r(2, 1) - r(1, 2), r(0, 2) - r(2, 0), r(1, 0) - r(0, 1)];
+    let sin_ang = 0.5 * (skew[0] * skew[0] + skew[1] * skew[1] + skew[2] * skew[2]).sqrt();
+    sin_ang.atan2(cos_ang).to_degrees()
 }
 
 /// 姿态的**规范表示**：`P ∈ [-90°, 90°]`；万向锁（`P = ±90°`）时 `R = 0`、偏航全记到 `W`。
@@ -365,46 +377,72 @@ fn normalize3(a: &mut [f64; 3]) {
 /// 把旋转阵的转角缩放到 `s` 倍（轴不变）。
 fn rotate_about_axis(m: &Mat4, s: f64) -> Mat4 {
     let tr = (m[0][0] + m[1][1] + m[2][2]).clamp(-1.0, 3.0);
-    let mut ang = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    let cos_ang = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let skew = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]];
+    // 与 `rotation_angle_deg_mat` 同口径用 `atan2(‖skew/2‖, cosθ)` 取角：
+    // 不用 `acos((tr-1)/2)`，避免 trace 舍入在 0°/180° 两端被放大成 ~1e-8 rad 噪声。
+    let sin_ang = 0.5 * (skew[0] * skew[0] + skew[1] * skew[1] + skew[2] * skew[2]).sqrt();
+    let mut ang = sin_ang.atan2(cos_ang);
     if ang < 1e-12 {
         return IDENTITY;
     }
-    let sin_ang = ang.sin();
     let ax: [f64; 3];
-    // 退化判据不能只看 `sinθ<1e-12`：精确/近似 180° 时构造出的矩阵 `sinθ≈1.2e-16`，
-    // 但 `tr≈-1` 反算 `ang=acos((tr-1)/2)≈π-1e-8`、`sinθ≈1e-8` —— 落在 1e-12 之上，会误入
-    // else 分支用 `skew/(2·sinθ)`（`skew` 只有 ~1e-16 的舍入噪声）得到**噪声轴**，中点差 0.44°。
+    // 退化判据不能只看 `sinθ<1e-12`：精确/近似 180° 时 `skew` 只有 ~1e-16 的舍入噪声，
+    // 会误入 else 分支用 `skew/(2·sinθ)` 得到**噪声轴**，中点差 0.44°。
     // 故用更宽的阈值 `sinθ<1e-6`，并用 `ang>π/2` 排除「近 0°」（那边 `skew/(2·sinθ)` 数值良态、不受影响）。
-    if sin_ang.abs() < 1e-6 && ang > std::f64::consts::FRAC_PI_2 {
+    if sin_ang < 1e-6 && ang > std::f64::consts::FRAC_PI_2 {
         // ≈180° 退化：`sinθ≈0`，skew 部几乎全 0，无法再靠 `skew/(2·sinθ)` 取轴
         // （旧实现直接 `return IDENTITY`「按不转处理」，但**无调用方保证** ⇒
         // `slerp_pose` 对 0<s<1 恒等于 from、只在 s==1 跳到 to，翻腕/翻法兰的
         // L/C 轨迹中间采样静默失真）。改用**对称部** S=(m+mᵀ)/2：θ=π 时
         // S = 2aaᵀ − I ⇒ `|aᵢ| = sqrt(((Sᵢᵢ+1)/2).max(0))`；
-        // 符号取对应 skew 元素符号（θ∈[0,π] 时 `skew_i = 2·sinθ·aᵢ`，符号随 aᵢ；
-        // 恰为 0 时任取 +，因 aaᵀ 对该分量的符号不敏感——但混号轴由 skew 保住）。
+        // 轴分量大小取对称部对角 `|aᵢ| = sqrt(((Sᵢᵢ+1)/2).max(0))`，**相对符号**取
+        // 对角最大分量 p 所在的非对角项：S = 2aaᵀ − I ⇒ `aⱼ = S_pj/(2aₚ)`（θ=π 时
+        // `skew` 只剩 ~1e-16 舍入噪声，逐分量取 skew 符号在 [1,1,0] 这类等价对角轴上
+        // 会翻号，实测 s=0.25 差 90°）。
         let sym = |i: usize, j: usize| 0.5 * (m[i][j] + m[j][i]);
-        let mut a = [
-            ((sym(0, 0) + 1.0) * 0.5).max(0.0).sqrt(),
-            ((sym(1, 1) + 1.0) * 0.5).max(0.0).sqrt(),
-            ((sym(2, 2) + 1.0) * 0.5).max(0.0).sqrt(),
-        ];
-        let skew = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]];
-        for i in 0..3 {
-            if skew[i] < 0.0 {
-                a[i] = -a[i];
+        let mut p = 0;
+        let mut best = sym(0, 0) + 1.0;
+        for i in 1..3 {
+            let v = sym(i, i) + 1.0;
+            if v > best {
+                best = v;
+                p = i;
+            }
+        }
+        let mut a = [0.0f64; 3];
+        a[p] = (best * 0.5).max(0.0).sqrt();
+        if a[p] > 0.0 {
+            for j in 0..3 {
+                if j != p {
+                    a[j] = sym(p, j) / (2.0 * a[p]);
+                }
             }
         }
         normalize3(&mut a);
+        // 全局符号：θ=π 时矩阵对 ±a 完全相同，按「首个非零分量取正」定规范。
+        // 若 sinθ 尚可辨（近 180° 而非恰 180°）则改用 `skew = 2·sinθ·a` 的符号定向。
+        let first = (0..3).find(|&i| a[i].abs() > 1e-12).unwrap_or(0);
+        if a[first] < 0.0 {
+            for v in &mut a {
+                *v = -*v;
+            }
+        }
+        let skew_dot = skew[0] * a[0] + skew[1] * a[1] + skew[2] * a[2];
+        if 2.0 * sin_ang > 1e-12 && skew_dot < 0.0 {
+            for v in &mut a {
+                *v = -*v;
+            }
+        }
         ang = std::f64::consts::PI; // 精确 π：th = π·s，翻转一半对称
         ax = a;
     } else {
         // 非退化：轴 = skew/(2·sinθ)。sinθ 很小时该式数值放大，**必须归一化**，
         // 否则未归一化的轴喂给 Rodrigues 会得到非正交阵 ⇒ `Pose::from_mat4` 出垃圾 WPR。
         let mut a = [
-            (m[2][1] - m[1][2]) / (2.0 * sin_ang),
-            (m[0][2] - m[2][0]) / (2.0 * sin_ang),
-            (m[1][0] - m[0][1]) / (2.0 * sin_ang),
+            skew[0] / (2.0 * sin_ang),
+            skew[1] / (2.0 * sin_ang),
+            skew[2] / (2.0 * sin_ang),
         ];
         normalize3(&mut a);
         ax = a;
@@ -853,10 +891,20 @@ mod tests {
         // P=25° 避开万向锁，使相对旋转的构造/回读都是良态的。
         let from = Pose::new(120.0, -250.0, 800.0, 15.0, 25.0, -40.0);
         let cases = [
+            // 同向（0°）
             ([1.0, 0.0, 0.0], 0.0),
+            // 三根轴各 90°（含轴交换：绕 X/Y/Z 90° 分别把 Y→Z、Z→X、X→Y）
+            ([1.0, 0.0, 0.0], 90.0),
             ([0.0, 1.0, 0.0], 90.0),
+            ([0.0, 0.0, 1.0], 90.0),
+            // 单轴半转
+            ([1.0, 0.0, 0.0], 180.0),
+            ([0.0, 0.0, 1.0], 180.0),
+            // 近对跖 + 混号轴半转（相对符号取对称部非对角项，全局符号按规范/skew）
             ([0.6, -0.8, 0.0], 179.9),
             ([0.6, -0.8, 0.0], 180.0),
+            // 轴交换：绕 (1,1,1) 120° 循环置换 X→Y→Z→X
+            ([1.0, 1.0, 1.0], 120.0),
         ];
         for (axis, deg) in cases {
             let rel = axis_angle(axis, deg);
@@ -910,6 +958,114 @@ mod tests {
                     half_from > 89.0,
                     "180° 中点必须是真正的半转（≈90°），不是 from；实测 {half_from:.4}°"
                 );
+            }
+        }
+    }
+
+    /// 回归：`rotation_angle_deg` / `rotation_angle_deg_mat` 在 0°/180° 两端必须**数值稳定**。
+    ///
+    /// 旧实现 `acos((tr-1)/2)` 在 cos≈1 处把 1 ulp 舍入放大成 sqrt(eps)≈8.5e-7°：
+    /// `rot_x(1e-9)` 的 trace 舍入成 3 ⇒ 旧实现报 0°（真值 5.73e-8°）；两个实际同矩阵的
+    /// `Pose` 往返阵也会被报成 ~1.2e-6°（正是 slerp 90° 中点回归假红的来源）。
+    /// 新实现用 `atan2(‖skew/2‖, cosθ)`：小角和近 180° 都能保持 1e-12° 以内的误差。
+    #[test]
+    fn rotation_angle_deg_is_stable_near_zero_and_half_turn() {
+        let eps = 1e-9;
+        let small = rot_x(eps);
+        let small_deg = rotation_angle_deg_mat(&IDENTITY, &small);
+        assert!(
+            close(small_deg, eps.to_degrees(), 1e-12),
+            "1e-9 rad 小角应报 {:.12}°，实测 {:.12}°",
+            eps.to_degrees(),
+            small_deg
+        );
+        let near_pi = rot_x(std::f64::consts::PI - eps);
+        let near_pi_deg = rotation_angle_deg_mat(&IDENTITY, &near_pi);
+        assert!(
+            close(
+                near_pi_deg,
+                (std::f64::consts::PI - eps).to_degrees(),
+                1e-10
+            ),
+            "近 180° 应报 {:.12}°，实测 {:.12}°",
+            (std::f64::consts::PI - eps).to_degrees(),
+            near_pi_deg
+        );
+        // 精确 90° / 180° 与同阵自比
+        assert!(close(
+            rotation_angle_deg_mat(&IDENTITY, &rot_y(std::f64::consts::FRAC_PI_2)),
+            90.0,
+            1e-12
+        ));
+        assert!(close(
+            rotation_angle_deg_mat(&IDENTITY, &rot_z(std::f64::consts::PI)),
+            180.0,
+            1e-12
+        ));
+        assert_eq!(rotation_angle_deg_mat(&IDENTITY, &IDENTITY), 0.0);
+        // 阵差只有 1 ulp 级（slerp 90° 中点与期望半转的真实情况）不应被报成 ~1e-6°
+        let mut almost = rot_y(std::f64::consts::FRAC_PI_2);
+        almost[1][1] = 1.0 - 2.0 * f64::EPSILON; // trace 偏 4e-16（正对应旧 acos 报 1.2e-6°）
+        let near_zero = rotation_angle_deg_mat(&almost, &rot_y(std::f64::consts::FRAC_PI_2));
+        assert!(
+            near_zero < 1e-12,
+            "1 ulp 级阵差不应被放大：{near_zero:.3e}°"
+        );
+    }
+
+    /// 沿测地线插值的分数步进：180° 半转在 s=0.25/0.75 应分别绕同轴转 45°/135°，
+    /// 位置严格线性；同时验证 120° 轴交换（绕 (1,1,1)）各分数步的几何一致性。
+    #[test]
+    fn slerp_pose_geodesic_fractions_match_axis_angle() {
+        fn axis_angle(axis: [f64; 3], deg: f64) -> Mat4 {
+            let nrm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+            let (x, y, z) = (axis[0] / nrm, axis[1] / nrm, axis[2] / nrm);
+            let (st, ct) = deg.to_radians().sin_cos();
+            [
+                [
+                    ct + x * x * (1.0 - ct),
+                    x * y * (1.0 - ct) - z * st,
+                    x * z * (1.0 - ct) + y * st,
+                    0.0,
+                ],
+                [
+                    y * x * (1.0 - ct) + z * st,
+                    ct + y * y * (1.0 - ct),
+                    y * z * (1.0 - ct) - x * st,
+                    0.0,
+                ],
+                [
+                    z * x * (1.0 - ct) - y * st,
+                    z * y * (1.0 - ct) + x * st,
+                    ct + z * z * (1.0 - ct),
+                    0.0,
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        }
+        let from = Pose::new(-100.0, 50.0, 300.0, 10.0, -20.0, 35.0);
+        for (axis, deg) in [([1.0, 1.0, 0.0], 180.0), ([1.0, 1.0, 1.0], 120.0)] {
+            let rel = axis_angle(axis, deg);
+            let to = Pose::from_mat4(&mat4_mul(from.to_mat4(), rel));
+            let from_mat = from.to_mat4();
+            for s in [0.25, 0.5, 0.75] {
+                let got = slerp_pose(&from, &to, s);
+                let expect = Pose::from_mat4(&mat4_mul(from_mat, axis_angle(axis, deg * s)));
+                let err = rotation_angle_deg(&got, &expect);
+                assert!(
+                    err < 1e-6,
+                    "s={s} 应等于绕同轴转 {:.1}°，实测差 {err:.3e}°（{axis:?} {deg}°）",
+                    deg * s
+                );
+                assert!(
+                    close(rotation_angle_deg(&from, &got), deg * s, 1e-6),
+                    "s={s} 相对 from 应为 {:.4}°，实测 {:.4}°",
+                    deg * s,
+                    rotation_angle_deg(&from, &got)
+                );
+                assert!(close(got.x, from.x + (to.x - from.x) * s, 1e-9));
+                assert!(close(got.y, from.y + (to.y - from.y) * s, 1e-9));
+                assert!(close(got.z, from.z + (to.z - from.z) * s, 1e-9));
             }
         }
     }

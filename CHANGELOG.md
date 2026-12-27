@@ -7,6 +7,23 @@
 
 ### Fixed
 
+- **`rgx-kin` 姿态夹角 `acos(trace)` 近 0° 放大舍入（`slerp_pose` 半转回归假红）+ 180° 分支轴符号/取轴不稳**
+  - 修前：`crates/rgx-kin/src/pose.rs` 的 `rotation_angle_deg_mat`（~:238）用 `acos((tr(RaᵀRb)-1)/2)`；
+    cos 在 1 附近的 1 ulp 舍入（~1e-16）被 acos 放大成 sqrt(eps)≈1.5e-8 rad ≈ 8.5e-7°，
+    使基线既有测试 `pose::tests::slerp_pose_handles_a_half_turn_relative_rotation` 在 `[0,1,0] 90°` 中点
+    （矩阵真实差 ~1e-16）报差 `0.000001°` 假红；`rotate_about_axis`（~:378）同样用 acos 取角，且 180° 退化
+    分支仅按 `skew` 逐分量定号，`skew` 只剩 ~1e-16 噪声时 `[1,1,0]` 半转在 `s=0.25` 轴翻号差 90°。
+  - 修后：两处改用数学等价的 `atan2(‖skew(R)/2‖, (tr(R)-1)/2)`（`‖skew/2‖=|sinθ|`、
+    `cosθ=(tr-1)/2`），0°/180° 两端不再放大舍入；180° 退化分支用对称部最大对角分量与非对角项恢复轴分量
+    **相对符号**，全局符号按首个非零分量取正（近 180° 且 sinθ 可辨时用 skew 定向），再归一化；
+    `rotation_angle_deg(_mat)` 数学口径与既有调用方行为不变。
+  - 测试：原半转回归阈值保持 1e-6°/1e-12 不变，cases 扩到 9 组（0° 同向、X/Y/Z 各 90° 轴交换、X/Z 单轴 180°、
+    `[0.6,-0.8]` 179.9° 近对跖与 180° 混号轴半转、`(1,1,1)` 120° 循环轴交换）；新增
+    `rotation_angle_deg_is_stable_near_zero_and_half_turn`（1e-9 rad 小角、近 180°、1 ulp 阵差；旧 `acos`
+    实现下小角会被报成 0°、1 ulp 差会被报成 ~1.2e-6° 必红）与 `slerp_pose_geodesic_fractions_match_axis_angle`
+    （`[1,1,0]` 180° 与 `(1,1,1)` 120° 在 s=0.25/0.5/0.75 的轴角与线性位置）。
+  - 反假绿：基线 278f00b 旧码该回归实测红（差 0.000001°）；修复后全绿、阈值未放宽。纯离线 `rgx-kin` crate 改动。
+
 - **`rgx-cli` 目录扫描/`fmt roundtrip` symlink 环重复展开 + 不可读目录静默假绿**
   - 修前：`crates/rgx-cli/src/main.rs` 的 `scan_dir_data`（~:802，现经 `walk_dir_collect`）与 `collect_ls_files`
     （~:1236）用 `p.is_dir()` 跟随 symlink 且无 visited 集合，环会被反复展开直到路径解析上限/资源耗尽
