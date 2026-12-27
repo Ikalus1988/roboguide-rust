@@ -133,6 +133,7 @@ fn expect_report(resp: &Value, ctx: &str) -> Value {
             "notes",
             "sections",
             "skipped_sections",
+            "total_failures",
             "verdict",
         ],
         "{ctx}: report fields must stay unchanged: {report}"
@@ -183,6 +184,7 @@ fn optional_string_fields_accept_absent_null_and_valid_paths() {
     assert_eq!(absent["exit_code"], json!(3), "{absent}");
     assert_eq!(absent["first_failure"], Value::Null, "{absent}");
     assert_eq!(absent["failures"], json!([]), "{absent}");
+    assert_eq!(absent["total_failures"], json!(0), "{absent}");
     assert_eq!(
         absent["skipped_sections"],
         json!(["limits", "self_collision", "tool_collision", "smoothness"]),

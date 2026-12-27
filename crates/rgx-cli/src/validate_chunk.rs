@@ -63,6 +63,8 @@ pub struct ChunkReport {
     pub first_failure: Option<FrameIssue>,
     /// 失败明细（按帧号升序，最多 [`MAX_ISSUES`] 条）。
     pub failures: Vec<FrameIssue>,
+    /// 失败总数（截断前计数，`failures` 只保留前 [`MAX_ISSUES`] 条）。
+    pub total_failures: usize,
     pub notes: Vec<String>,
 }
 
@@ -355,7 +357,7 @@ pub fn validate(
     let total = issues.len();
     if total > MAX_ISSUES {
         notes.push(format!(
-            "失败明细只保留前 {MAX_ISSUES} 条（共 {total} 条）；用 --json 可拿全量结构"
+            "失败明细只保留前 {MAX_ISSUES} 条（共 {total} 条）；--json 也只保留前 {MAX_ISSUES} 条，total_failures 给总数"
         ));
     }
     issues.truncate(MAX_ISSUES);
@@ -392,6 +394,7 @@ pub fn validate(
         smoothness,
         first_failure,
         failures: issues,
+        total_failures: total,
         notes,
     })
 }
@@ -424,6 +427,7 @@ pub fn report_json(r: &ChunkReport) -> Value {
         "exit_code": r.exit_code,
         "first_failure": r.first_failure.as_ref().map(issue),
         "failures": r.failures.iter().map(issue).collect::<Vec<_>>(),
+        "total_failures": r.total_failures,
         "sections": {
             "limits": sec(&r.limits),
             "self_collision": sec(&r.self_collision),

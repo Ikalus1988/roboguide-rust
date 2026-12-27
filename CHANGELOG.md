@@ -7,6 +7,20 @@
 
 ### Fixed
 
+- **`rgx-cli` `validate-chunk` `--json` 假承诺「可拿全量结构」修复（新增 `total_failures`）**
+  - 修前：`crates/rgx-cli/src/validate_chunk.rs` 先 `notes.push("…用 --json 可拿全量结构")`，随后
+    `issues.truncate(MAX_ISSUES=64)`；`report_json` 只输出截断后的 `failures` 且无总数 ⇒ 用户既拿不到全量
+    也拿不到总数，note 承诺为假。
+  - 修后（**保守、向后兼容**）：`ChunkReport` 新增 `total_failures: usize`（截断前失败总数），
+    `report_json` 新增顶层 `"total_failures"` 字段；旧字段（`failures`/`first_failure`/`notes` 等）全部保留且
+    默认 CLI 文本截断语义不变（仍只展示前 `MAX_ISSUES` 条）。note 文案改为诚实说明
+    「`--json` 也只保留前 64 条，`total_failures` 给总数」。
+  - 测试：`crates/rgx-cli/tests/validate_chunk_cli.rs` 新增
+    `truncated_failures_json_reports_total_and_honest_note`（70 帧交替跳变 → 69 条违规：断言 JSON
+    `failures.len()==64`、`total_failures==69`、note 含 `total_failures`/总数且不再出现「可拿全量」、文本模式
+    同样诚实）；`validate_chunk_bounds.rs` 报告字段清单同步 `total_failures` 并断言空报告为 0。
+  - 边界：仅新增字段与诚实文案；既有 JSON 字段语义不变，纯离线 crate 改动。
+
 - **`rgx-viz` `rgx-bench` 非有限参数导致测量循环永不结束 / `compute_stats`·`summarize_spike` 排序 panic**
   - 修前：`bench_core.rs` `parse_cli_args` 末尾只判 `cfg.measure_s <= 0.0 || cfg.warmup_s < 0.0`；`NaN` 使
     `<=`/`<` 均 false 而静默通过 ⇒ `cfg.measure_s * 1000.0` 为 NaN ⇒ bench 测量循环
