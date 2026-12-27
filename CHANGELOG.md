@@ -7,6 +7,26 @@
 
 ### Fixed
 
+- **`rgx-cli` `check --frames` 可达性目标点绕过帧表 + PR 笛卡尔点丢 `UF/UT`**
+  - 修前：`crates/rgx-cli/src/check.rs` 的 `run_check_with_resources` 虽已加载 `FrameSet` 并传给轨迹/碰撞，
+    但可达性目标点仍调 `program::ls_targets_with_prs`（内部固定 `frames=None`）⇒ 非零 UF/UT 的 `.ls` 在
+    `check --frames` 下轨迹/碰撞按基座系、可达性却用原始用户系位姿（漏报帧换算）。同时
+    `program::ls_targets_with_prs_and_frames` 的 PR 笛卡尔分支（`e.xyzwpr`）直接 `Pose::new(...)`，
+    不按 `e.uf/e.ut` 调 `fs.to_base`、也不出缺表/未应用 note ⇒ PR 点目标位置错误且可能静默按基座系通过。
+  - 修后（**只改目标点口径，轨迹/碰撞既有路径不动**）：`run_check_with_resources` 的可达性入口改调
+    `program::ls_targets_with_prs_and_frames(spec, model, prs, frames)`，并把 `LsTargets.notes` 合入体检报告
+    `notes`（精确去重）；PR `xyzwpr` 分支按 `FrameRefs{uf:e.uf, ut:e.ut}` 调 `fs.to_base`、累积
+    已应用/缺帧 note；未给 `--frames` 时对 PR 非零 `UF/UT` 明确写 note 说明「未应用用户/工具帧」（不静默按基座系）。
+    缺帧表条目仍保留原始位姿并点名缺哪张表哪一号（不当零帧）。
+  - 测试：新增 `crates/rgx-cli/tests/check_frames_cli.rs`（3 条）：① UF:1 程序配大平移帧 → `check --json`
+    可达性由 PASS/ok=1 变 FAIL/fail=1 且报告 notes 含「已按 --frames 表换算」，缺帧表条目必出
+    `$MNUFRAME[1]`/「不当零帧」note；② 未被运动引用但带非零 UF 的 `/POS` 位置缺帧 note 通过 `LsTargets.notes`
+    合入报告；③ PR 表 `UF:1` 与 `UT:1` 两分支在大平移/缺表/无帧表下分别验证可达性变化、缺表 note、
+    无帧表「未应用」note。`cargo test -p rgx-cli` 全过（含新 3 条）；`cargo fmt --check`、
+    `cargo clippy -p rgx-cli --all-targets -- -D warnings` 全过。
+  - 边界：仅修正可达性目标点帧口径与 PR 点帧应用/提示；轨迹与碰撞原路径不变，无 `--frames` 的 `/POS`
+    旧行为保持不变（PR 非零 UF/UT 新增诚实 note），纯离线 crate 改动。
+
 - **`rgx-cli` `validate-chunk` `--json` 假承诺「可拿全量结构」修复（新增 `total_failures`）**
   - 修前：`crates/rgx-cli/src/validate_chunk.rs` 先 `notes.push("…用 --json 可拿全量结构")`，随后
     `issues.truncate(MAX_ISSUES=64)`；`report_json` 只输出截断后的 `failures` 且无总数 ⇒ 用户既拿不到全量

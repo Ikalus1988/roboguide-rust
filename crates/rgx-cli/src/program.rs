@@ -149,7 +149,7 @@ pub fn ls_targets_with_prs(
 /// [`ls_targets_with_prs_and_frames`] 的结果：点位 + 帧表口径说明。
 pub struct LsTargets {
     pub points: Vec<(String, Pose)>,
-    /// 帧表应用/缺表说明（没给帧表时为空）。
+    /// 帧表应用/缺表/未提供帧表说明。
     pub notes: Vec<String>,
 }
 
@@ -158,11 +158,11 @@ pub struct LsTargets {
 ///
 /// 口径与 `rgx check` 的运动解析（`moves_from_ls_with_prepared`）一致：
 /// - 关节表示的位置本来就是基座系关节角，用 FK 反算位姿，不做帧变换；
-/// - 笛卡尔表示且 `UF/UT` 非零：用户系 ⇒ 基座系 `p_base = UF ∘ p_user`，
-///   工具点 ⇒ 法兰 `p_flange = p_tcp ∘ T⁻¹`（依次作用）；
-/// - 缺表条目不按零帧顶替：位姿保持原样，并在 `notes` 里点名缺哪张表哪一号。
-///
-/// 没给 `frames` 时不产生 notes，行为与旧接口完全一致。
+/// - 笛卡尔表示（`/POS` 与 PR 表）且 `UF/UT` 非零：用户系 ⇒ 基座系
+///   `p_base = UF ∘ p_user`，工具点 ⇒ 法兰 `p_flange = p_tcp ∘ T⁻¹`（依次作用）；
+/// - 缺表条目不按零帧顶替：位姿保持原样，并在 `notes` 里点名缺哪张表哪一号；
+/// - 没给 `frames` 时 PR 表的非零 `UF/UT` 笛卡尔点仍按原始 XYZWPR 采样，
+///   但会在 `notes` 里明确标注未应用（不静默按基座系）。
 pub fn ls_targets_with_prs_and_frames(
     spec: &Path,
     model: &RobotModel,
@@ -176,6 +176,7 @@ pub fn ls_targets_with_prs_and_frames(
     let mut notes = Vec::new();
     let mut frames_applied = 0usize;
     let mut frames_missing: Vec<(&'static str, u32)> = Vec::new();
+    let mut pr_without_frames: Vec<String> = Vec::new();
     // 程序里引用到的 PR 号（按出现顺序去重）——只有这些才该进分母。
     let used_prs: Vec<u32> = {
         let mut seen: Vec<u32> = Vec::new();
@@ -225,6 +226,48 @@ pub fn ls_targets_with_prs_and_frames(
             out.push((format!("P[{}]", rec.index), pose));
         }
     }
+    // PR 点：与 `P[n]` 同口径（关节表示用 FK 反算，笛卡尔表示按 `UF/UT` 换算）。
+    if let Some(table) = prs {
+        for idx in &used_prs {
+            let Some(e) = table.get(*idx).filter(|e| e.is_usable()) else {
+                continue; // 没值/没这条 ⇒ 留给调用方的 unresolved，不在这里编造
+            };
+            let label = match &e.comment {
+                Some(c) => format!("PR[{idx}:{c}]"),
+                None => format!("PR[{idx}]"),
+            };
+            if let Some(j) = e.joints {
+                let chain = rgx_kin::fk::forward(model, &j)
+                    .map_err(|err| format!("PR[{idx}]: FK 失败（{err}）——机型轴口径可能未校准"))?;
+                out.push((label, chain.tcp_pose()));
+            } else if let Some(p) = e.xyzwpr {
+                let mut pose = Pose::new(p[0], p[1], p[2], p[3], p[4], p[5]);
+                let refs = FrameRefs { uf: e.uf, ut: e.ut };
+                if let Some(fs) = frames {
+                    if refs.any_nonzero() {
+                        match fs.to_base(pose, refs) {
+                            FrameOutcome::Applied(q) => {
+                                pose = q;
+                                frames_applied += 1;
+                            }
+                            FrameOutcome::Unchanged => {}
+                            FrameOutcome::MissingFrame { which, index } => {
+                                if !frames_missing
+                                    .iter()
+                                    .any(|(w, i)| *w == which && *i == index)
+                                {
+                                    frames_missing.push((which, index));
+                                }
+                            }
+                        }
+                    }
+                } else if refs.any_nonzero() {
+                    pr_without_frames.push(label.clone());
+                }
+                out.push((label, pose));
+            }
+        }
+    }
     if frames_applied > 0 {
         notes.push(format!(
             "{frames_applied} 个位置记录了非零 UF/UT：已按 --frames 表换算到基座系（用户系 ⇒ 基座系 `p_base = UF ∘ p_user`；工具点 ⇒ 法兰 `p_tcp ∘ T⁻¹`）"
@@ -241,24 +284,11 @@ pub fn ls_targets_with_prs_and_frames(
             list.join("、")
         ));
     }
-    // PR 点：与 `P[n]` 同口径（关节表示用 FK 反算，笛卡尔表示直接用）。
-    if let Some(table) = prs {
-        for idx in &used_prs {
-            let Some(e) = table.get(*idx).filter(|e| e.is_usable()) else {
-                continue; // 没值/没这条 ⇒ 留给调用方的 unresolved，不在这里编造
-            };
-            let label = match &e.comment {
-                Some(c) => format!("PR[{idx}:{c}]"),
-                None => format!("PR[{idx}]"),
-            };
-            if let Some(j) = e.joints {
-                let chain = rgx_kin::fk::forward(model, &j)
-                    .map_err(|err| format!("PR[{idx}]: FK 失败（{err}）——机型轴口径可能未校准"))?;
-                out.push((label, chain.tcp_pose()));
-            } else if let Some(p) = e.xyzwpr {
-                out.push((label, Pose::new(p[0], p[1], p[2], p[3], p[4], p[5])));
-            }
-        }
+    if !pr_without_frames.is_empty() {
+        notes.push(format!(
+            "PR 笛卡尔位置 {} 记录了非零 UF/UT，但未提供 --frames 表：仍按原始 XYZWPR 采样，未应用用户/工具帧（需要 --frames 表：`$MNUFRAME`/`$MNUTOOL` 回读）",
+            pr_without_frames.join("、")
+        ));
     }
     Ok(LsTargets { points: out, notes })
 }

@@ -496,7 +496,7 @@ fn run_check_with_resources(
     let frames = resources.frames.as_ref();
     let pr_table_fp = resources.pr_table_fp.clone();
     let frames_fp = resources.frames_fp.clone();
-    let (moves, notes, unresolved) = crate::load_moves_full_with_prepared(
+    let (moves, mut notes, unresolved) = crate::load_moves_full_with_prepared(
         spec,
         opts.assume_seconds,
         Some(model),
@@ -518,11 +518,18 @@ fn run_check_with_resources(
     let targets = if is_ls(spec) {
         // 有 PR 表就让它也进分母：否则「12/13」的分母是 /POS 记录数，
         // 与运动语句数不对应（`J PR[n]` 没有 /POS 记录）。
-        crate::program::ls_targets_with_prs(spec, model, prs)
+        // 可达性目标点必须与轨迹/碰撞同用已加载的帧表（否则非零 UF/UT 程序
+        // 的轨迹按基座系、可达性却拿原始用户系位姿 ⇒ 漏报帧换算）。
+        let res = crate::program::ls_targets_with_prs_and_frames(spec, model, prs, frames)?;
+        for note in res.notes {
+            if !notes.iter().any(|existing| existing == &note) {
+                notes.push(note);
+            }
+        }
+        res.points
     } else {
-        Ok(crate::program::move_targets(&moves, model))
+        crate::program::move_targets(&moves, model)
     };
-    let targets = targets?;
     let reach = if targets.is_empty() {
         ReachSection {
             status: Status::Skipped,
