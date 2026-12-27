@@ -28,8 +28,8 @@
 """
 import sys as _sys
 if hasattr(_sys.stdout, "reconfigure"):
-    _sys.stdout.reconfigure(errors="replace")
-    _sys.stderr.reconfigure(errors="replace")
+    _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 import math

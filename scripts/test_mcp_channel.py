@@ -32,6 +32,10 @@ import sys
 import unittest
 from pathlib import Path
 
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # 运动租约：本文件不测租约本身（另有 test_channel_lease.py）⇒ 关掉闸门，
 # 免得单元测试去动本机真实租约文件（`D:\roboguide-rust-data\controller_lease.json`）。

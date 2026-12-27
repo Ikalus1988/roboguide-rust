@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import sys as _sys
 if hasattr(_sys.stdout, "reconfigure"):
-    _sys.stdout.reconfigure(errors="replace")
-    _sys.stderr.reconfigure(errors="replace")
+    _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 r"""answer3 判题区「窗口相对定位」的回归测试（issue-6026，2026-12-01）。
 

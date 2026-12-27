@@ -10,6 +10,13 @@ Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
 
 ## 门禁清单（11 门 = 固定 6 门 + 语料 5 门；与 release-gate.ps1 对齐）
 
+> 原 11 门的名称/判据/计数不变。另在固定 6 门后追加「离线脚本测试组」
+> （`OFFLINE_SCRIPTS`：纯离线、无控制器/真机依赖的 `scripts/test_*.py`，
+> 发版必跑；逐脚本打印输出与 PASS/FAIL/SKIP；任一 FAIL ⇒ 门禁 FAIL，
+> 但不计入原 11 门计数）。需真实语料+运动租约的 `test_extraction_parity.py`
+> 不在本组（无租约时明确 SKIP）；Windows 屏幕 API 的 `test_answer3_anchor.py` 属开发自测。
+> 清单/口径见 docs/agent-sop.md §4.1。
+
 固定 6 门（缺一即 FAIL，不 SKIP；调试参数 --skip-release 只适用于本地调试，发版/签收不得使用）：
   1. cargo fmt --check
   2. cargo clippy -- -D warnings
@@ -31,6 +38,7 @@ Windows 侧 `pwsh scripts/release-gate.ps1` 与 macOS 侧 `bash scripts/gate.sh`
     python3 scripts/gate_core.py                 # 6 固定 + 5 语料（无语料则 SKIP）
     python3 scripts/gate_core.py --require-corpus  # SKIP 判 FAIL（发版/签收机）
     python3 scripts/gate_core.py --skip-release  # 跳过 build --release（调试用）
+    python3 scripts/gate_core.py --offline-tests-only  # 只跑离线脚本测试组（本地调试，不替代发版 11 门）
     python3 scripts/gate_core.py --write-compat-baseline <out.json>  # 生成 compat 假拒收回归基线
 
 compat 假拒收回归门的语料位置（默认在 RGX_CORPUS_DIR 下，可用环境变量覆盖）：
@@ -43,6 +51,9 @@ compat 假拒收回归门的语料位置（默认在 RGX_CORPUS_DIR 下，可用
 from __future__ import annotations
 
 import sys as _sys
+for _s in (_sys.stdout, _sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
 from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 from rgx_paths import corpus, corpus_dir  # noqa: E402
@@ -59,6 +70,28 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 os.chdir(REPO)
 
+# 发版必跑的离线脚本（scripts/test_*.py；文档口径 docs/agent-sop.md §4.1）。
+# 不含需真实语料+运动租约的 test_extraction_parity.py 与 Windows 屏幕 API 的 test_answer3_anchor.py。
+OFFLINE_SCRIPTS = (
+    "test_gate_compat.py",
+    "test_package_release.py",
+    "test_package_release_ps.py",
+    "test_sweep_same_disease.py",
+    "test_path_portability.py",
+    "test_channel_iface.py",
+    "test_channel_lease.py",
+    "test_com_conn_reuse.py",
+    "test_lease.py",
+    "test_mcp_channel.py",
+    "test_rgx_com_identity.py",
+    "test_wpr_convention.py",
+    "test_c2_cross_seed_verify.py",
+    "test_c2_probe_any_config.py",
+    "test_c2_rg_from_probe.py",
+    "test_preflight_degradation.py",
+    "test_preflight_false_green.py",
+)
+
 
 def _which_cargo() -> str | None:
     return shutil.which("cargo")
@@ -67,6 +100,7 @@ def _which_cargo() -> str | None:
 class Gate:
     def __init__(self) -> None:
         self.results: list[dict] = []
+        self.offline: list[dict] = []
 
     def run(self, name: str, block, *, kind: str = "gate") -> None:
         print(f"---- {name}")
@@ -80,6 +114,54 @@ class Gate:
             ok = False
         sec = round(time.time() - t0, 1)
         self.results.append({"name": name, "ok": ok, "sec": sec, "kind": kind})
+
+    def run_offline(self, script: str) -> None:
+        """跑一个离线脚本并保留逐脚本执行记录（输出/rc/状态，防假绿）。"""
+        path = REPO / "scripts" / script
+        print(f"---- offline script: scripts/{script}")
+        t0 = time.time()
+        if not path.is_file():
+            print(f"    ERROR: missing {path}")
+            self.offline.append({"name": script, "ok": False, "skip": False, "rc": 127, "sec": 0.0})
+            return
+        proc = subprocess.run(
+            [sys.executable, str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        out = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+        for ln in out.splitlines():
+            print(f"    {ln}")
+        sec = round(time.time() - t0, 1)
+        rc = proc.returncode
+        skip = rc == 0 and any(
+            ln.strip().startswith(("SKIP:", "SKIP：")) for ln in out.splitlines()
+        )
+        tag = "SKIP" if skip else ("PASS" if rc == 0 else "FAIL")
+        print(f"    => {tag}  scripts/{script}  rc={rc}  {sec}s")
+        self.offline.append({
+            "name": script, "ok": rc == 0, "skip": skip, "rc": rc, "sec": sec,
+        })
+
+    def _report_offline(self) -> int:
+        print()
+        print("=" * 52)
+        print("离线脚本测试组（发版必跑；不计入原 11 门计数）")
+        for r in self.offline:
+            tag = "SKIP" if r["skip"] else ("PASS" if r["ok"] else "FAIL")
+            print(f"{tag}  scripts/{r['name']}  rc={r['rc']}  {r['sec']}s")
+        passed = [r for r in self.offline if r["ok"] and not r["skip"]]
+        skipped = [r for r in self.offline if r["ok"] and r["skip"]]
+        failed = [r for r in self.offline if not r["ok"]]
+        print(f"OFFLINE SCRIPT TESTS: {len(passed)} passed, {len(skipped)} skipped, {len(failed)} failed")
+        for r in skipped:
+            print(f"  SKIP reason: scripts/{r['name']} (rc=0)")
+        if failed:
+            print("OFFLINE SCRIPT TESTS FAILED - DO NOT SHIP")
+            return 1
+        return 0
 
     def skip(self, name: str, why: str, *, require_corpus: bool) -> None:
         print(f"---- {name} [SKIP: {why}]")
@@ -107,8 +189,9 @@ class Gate:
         skipped = [r for r in self.results if r["kind"] == "skip"]
         passed = [r for r in self.results if r["kind"] == "gate" and r["ok"]]
         total = len(self.results)
+        off_failed = self._report_offline()
         print()
-        if failed:
+        if failed or off_failed:
             print(
                 f"RELEASE GATE FAILED - DO NOT SHIP "
                 f"({len(passed)}/{total} passed, {len(skipped)} skipped)"
@@ -184,7 +267,9 @@ def gate_artifact_smoke() -> int:
     if not bin_path.is_file():
         print(f"    missing {bin_path}")
         return 1
-    out = subprocess.check_output([str(bin_path), "--version"], text=True)
+    out = subprocess.check_output(
+        [str(bin_path), "--version"], text=True, encoding="utf-8", errors="replace"
+    )
     print(f"    {out.strip()}")
     raw = (REPO / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'version = "([^"]+)"', raw)
@@ -447,6 +532,11 @@ def main() -> int:
         help="skip cargo build --release (debug only)",
     )
     ap.add_argument(
+        "--offline-tests-only",
+        action="store_true",
+        help="仅跑离线脚本测试组（本地调试，不替代发版 11 门）",
+    )
+    ap.add_argument(
         "--write-compat-baseline",
         metavar="PATH",
         default=None,
@@ -458,6 +548,10 @@ def main() -> int:
     require_corpus = args.require_corpus
 
     g = Gate()
+    if args.offline_tests_only:
+        for script in OFFLINE_SCRIPTS:
+            g.run_offline(script)
+        return g._report_offline()
     g.run("cargo fmt --check", gate_fmt)
     g.run("cargo clippy -D warnings", gate_clippy)
     g.run("cargo test --workspace", gate_test)
@@ -467,6 +561,8 @@ def main() -> int:
         g.run("cargo build --release -p rgx-cli --bin rgx", gate_build_release)
     g.run("artifact smoke: rgx --version", gate_artifact_smoke)
     g.run("python budget (py_prod ≤ budget.lines)", gate_python_budget)
+    for script in OFFLINE_SCRIPTS:
+        g.run_offline(script)
 
     corpus_root = _corpus_dir()
     # 语料 5 门：文件/目录不存在 ⇒ SKIP（--require-corpus 时判 FAIL）。

@@ -27,12 +27,13 @@ from __future__ import annotations
 
 import sys as _sys
 if hasattr(_sys.stdout, "reconfigure"):
-    _sys.stdout.reconfigure(errors="replace")
-    _sys.stderr.reconfigure(errors="replace")
+    _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 import datetime
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,23 @@ PREFLIGHT = REPO / "scripts" / "preflight.sh"
 TODAY = datetime.date.today().isoformat()
 FAILED: list[str] = []
 CHECKS = 0
+
+
+def find_bash() -> str:
+    """Windows 上优先 Git Bash：系统 PATH 里的 bash 可能是 WSL 启动器，解析不了 C:\\ 路径。"""
+    if os.name == "nt":
+        for cand in (
+            os.environ.get("RGX_BASH"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if cand and Path(cand).is_file():
+                return cand
+    return shutil.which("bash") or "bash"
+
+
+BASH = find_bash()
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -93,12 +111,20 @@ def build(root: Path, *, budget=MISSING, crates: bool = True,
     if budget is not MISSING and budget is not None:
         (docs / "python-debt-budget.json").write_text(
             json.dumps(budget, ensure_ascii=False, indent=2), encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=str(root), capture_output=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(root), capture_output=True, env=_clean_git_env())
+
+
+def _clean_git_env() -> dict[str, str]:
+    """迷你仓里的 git 必须用它自己的 .git：清掉外部 GIT_DIR/GIT_WORK_TREE。"""
+    env = dict(__import__("os").environ)
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        env.pop(k, None)
+    return env
 
 
 def run(root: Path) -> tuple[int, str]:
-    r = subprocess.run(["bash", "scripts/preflight.sh"], cwd=str(root),
-                       capture_output=True)
+    r = subprocess.run([BASH, "scripts/preflight.sh"], cwd=str(root),
+                       capture_output=True, env=_clean_git_env())
     return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -108,7 +134,7 @@ def ok_lines(out: str) -> list[str]:
 
 def main() -> int:
     print("== 0 前提：本仓的 preflight 语法 OK（迷你仓直接复制它）")
-    r = subprocess.run(["bash", "-n", str(PREFLIGHT)], capture_output=True)
+    r = subprocess.run([BASH, "-n", str(PREFLIGHT)], capture_output=True)
     check("bash -n preflight.sh 通过", r.returncode == 0,
           r.stderr.decode("utf-8", "replace")[:200])
     if r.returncode != 0:
@@ -214,8 +240,18 @@ def main() -> int:
         bad_git.write_text("#!/bin/sh\necho 'fatal: not a git repository' >&2\nexit 128\n",
                            encoding="utf-8")
         bad_git.chmod(0o755)
-        r = subprocess.run(["bash", "scripts/preflight.sh"], cwd=str(root), capture_output=True,
-                           env={"PATH": f"{bad_git.parent}:{__import__('os').environ.get('PATH','')}"})
+        # Windows 的 Git Bash 会把自带 /ucrt64/bin 放到 PATH 前，PATH 垫片可能被真
+        # git.exe 抢先 ⇒ 用 BASH_ENV 定义 git 函数（跨平台确定性制造「git 不可用」）。
+        bash_env = bad_git.parent / "fake_git_env.sh"
+        bash_env.write_text(
+            "git() { echo 'fatal: not a git repository' >&2; return 128; }\n",
+            encoding="utf-8", newline="\n",
+        )
+        env = _clean_git_env()
+        env["PATH"] = f"{bad_git.parent}:{env.get('PATH', '')}"
+        env["BASH_ENV"] = bash_env.as_posix()
+        r = subprocess.run([BASH, "scripts/preflight.sh"], cwd=str(root), capture_output=True,
+                           env=env)
         out = (r.stdout + r.stderr).decode("utf-8", "replace")
         check("git 不可用 ⇒ ③ 报「无法判定 工作区…」",
               any("无法判定" in ln and "工作区" in ln for ln in out.splitlines()),

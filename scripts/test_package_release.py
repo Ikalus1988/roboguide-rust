@@ -24,6 +24,10 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = Path(os.environ.get("PACKAGE_RELEASE_SH", REPO / "scripts" / "package-release.sh"))
 VER = "0.2.1"
@@ -31,14 +35,31 @@ FAILED: list[str] = []
 CHECKS = 0
 
 
+def find_bash() -> str:
+    """Windows 上优先 Git Bash：系统 PATH 里的 bash 可能是 WSL 启动器，解析不了 C:\\ 路径。"""
+    if os.name == "nt":
+        for cand in (
+            os.environ.get("RGX_BASH"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if cand and Path(cand).is_file():
+                return cand
+    return shutil.which("bash") or "bash"
+
+
+BASH = find_bash()
+
+
 def check(name: str, cond: bool, detail: str = "") -> None:
     global CHECKS
     CHECKS += 1
     if cond:
-        print(f"  ✓ {name}")
+        print(f"  [OK] {name}")
     else:
         FAILED.append(name)
-        print(f"  ✗ {name}" + (f"  —— {detail}" if detail else ""))
+        print(f"  [FAIL] {name}" + (f"  —— {detail}" if detail else ""))
 
 
 def write_exec(path: Path, body: str) -> None:
@@ -118,7 +139,7 @@ def build_repo() -> tuple[Path, dict[str, str]]:
 
 def run(root: Path, env: dict[str, str], *args: str) -> tuple[int, str, str]:
     r = subprocess.run(
-        ["bash", "scripts/package-release.sh", "--skip-gate", *args],
+        [BASH, "scripts/package-release.sh", "--skip-gate", *args],
         cwd=str(root),
         env=env,
         capture_output=True,
@@ -145,7 +166,7 @@ def tar_members(path: Path) -> dict[str, bytes]:
 
 def main() -> int:
     print("== 0 前提：package-release.sh 语法 OK")
-    r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = subprocess.run([BASH, "-n", str(SCRIPT)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     check("bash -n package-release.sh 通过", r.returncode == 0, r.stderr[:200])
     if r.returncode != 0:
         return 1
@@ -165,7 +186,7 @@ def main() -> int:
         sums = root / "dist" / "SHA256SUMS"
         check("SHA256SUMS 存在", sums.is_file())
         v = subprocess.run(
-            ["bash", "-c", "sha256sum -c SHA256SUMS"],
+            [BASH, "-c", "sha256sum -c SHA256SUMS"],
             cwd=str(root / "dist"),
             capture_output=True,
             text=True,
@@ -184,7 +205,7 @@ def main() -> int:
         payload = b"fake-ktrans-payload-19B"
         (comp_dir / "ktrans.exe").write_bytes(payload)
         expected_sha = hashlib.sha256(payload).hexdigest()
-        rc, out, err = run(root, env, "--with-compiler", str(comp_dir))
+        rc, out, err = run(root, env, "--with-compiler", comp_dir.as_posix())
         check("目录输入打包退出码 0", rc == 0, f"rc={rc}\nSTDERR:\n{err}\nSTDOUT:\n{out[-800:]}")
         check("stderr 无 omitting directory", "omitting directory" not in err, err)
         tar = dist_tar(root)
@@ -200,7 +221,7 @@ def main() -> int:
             check("BUNDLED.txt 记录 sha256", expected_sha in bundled, bundled)
             check(
                 "BUNDLED.txt 记录来源实际文件路径",
-                str(comp_dir / "ktrans.exe") in bundled,
+                (comp_dir / "ktrans.exe").as_posix() in bundled,
                 bundled,
             )
     finally:
@@ -211,7 +232,7 @@ def main() -> int:
     try:
         comp = root / "ktrans.exe"
         comp.write_bytes(b"standalone-ktrans")
-        rc, out, err = run(root, env, "--with-compiler", str(comp))
+        rc, out, err = run(root, env, "--with-compiler", comp.as_posix())
         check("文件输入打包退出码 0", rc == 0, f"rc={rc}\n{err}")
         if dist_tar(root).is_file():
             check("tar 含 tools/ktrans.exe", "tools/ktrans.exe" in tar_members(dist_tar(root)))
@@ -221,22 +242,25 @@ def main() -> int:
     print("== 4 缺失/非可执行 ⇒ 非零失败")
     root, env = build_repo()
     try:
-        rc, out, err = run(root, env, "--with-compiler", str(root / "no-such-ktrans.exe"))
+        rc, out, err = run(root, env, "--with-compiler", (root / "no-such-ktrans.exe").as_posix())
         check("组件路径不存在 ⇒ 非零失败", rc != 0, f"rc={rc}\n{out}\n{err}")
         empty = root / "empty-compiler-dir"
         empty.mkdir()
-        rc, out, err = run(root, env, "--with-compiler", str(empty))
+        rc, out, err = run(root, env, "--with-compiler", empty.as_posix())
         check("组件目录内无 ktrans(.exe) ⇒ 非零失败", rc != 0, f"rc={rc}\n{out}\n{err}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
-    root, env = build_repo()
-    try:
-        os.chmod(env["FAKE_RGX_BIN"], 0o644)
-        rc, out, err = run(root, env)
-        check("release 二进制非可执行 ⇒ 非零失败", rc != 0, f"rc={rc}\n{out}\n{err}")
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    if os.name == "nt":
+        print("  [SKIP] release 二进制非可执行 ⇒ 非零失败（Windows 不保留 POSIX x 位；WSL/Linux 覆盖）")
+    else:
+        root, env = build_repo()
+        try:
+            os.chmod(env["FAKE_RGX_BIN"], 0o644)
+            rc, out, err = run(root, env)
+            check("release 二进制非可执行 ⇒ 非零失败", rc != 0, f"rc={rc}\n{out}\n{err}")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     root, env = build_repo()
     try:

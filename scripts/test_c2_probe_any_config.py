@@ -17,7 +17,7 @@ import c2_probe_any_config as G  # noqa: E402
 
 for _s in (sys.stdout, sys.stderr):
     if hasattr(_s, "reconfigure"):
-        _s.reconfigure(errors="replace")
+        _s.reconfigure(encoding="utf-8", errors="replace")
 
 
 def dataset(n=2):

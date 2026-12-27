@@ -48,6 +48,11 @@
 发版/签收门禁 = **固定 6 门 + 语料 5 门 = 11 门**（`SKIP ≠ PASS`；跑 `--require-corpus` 时 SKIP 判 FAIL）。
 固定 6 门：fmt / clippy / test / release build / artifact smoke / python budget。
 语料 5 门：tpcheck / tpbytes / crosscheck / golden selfcheck / **compat 假拒收回归**。
+另在固定 6 门后追加**离线脚本测试组**（`gate_core.py::OFFLINE_SCRIPTS`，17 个纯离线
+`scripts/test_*.py`；逐脚本打印输出与 PASS/FAIL/SKIP，任一 FAIL ⇒ 门禁 FAIL；
+**不计入原 11 门计数**，原 6+5 口径/判据不变）。需语料+运动租约的
+`test_extraction_parity.py` 不在本组（无租约明确 SKIP，不自动申请/释放租约）；
+完整清单与「发版必跑/开发自测/需控制器 SKIP」分类见 [agent-sop.md](agent-sop.md) §4.1。
 
 ### compat 真机语料假拒收回归门（issue #275 P1 下半程，2026-12-24）
 
@@ -71,7 +76,7 @@ ADR-005 的预算门是 **绝对行数预算**：`py_prod`（`scripts/*.py` 非 
 - 门禁判据**仍是** `py_prod > budget.lines ⇒ FAIL`；`py_prod < budget.lines` 只提示「预算偏松、建议收紧」、**不 FAIL**（沿用既有策略，不改主人未裁定的预算哲学）。
 - ⇒ **任何给 `scripts/*.py`（非 `test_*`）新增/删除行数的改动，必须在同一提交里把 `budget.lines` 精确改成新的实测值并写清来源**；加行不改预算会直接转红（`preflight.sh` ⑥ 与 release-gate 的 python budget 门都会报）。
 - **为什么有意为零余量**：用红/黄灯强制每次改动都重新登记预算、逼出归类讨论（ADR-005「预算 + 归类」意图），而不是把余量当默认。
-- **当前登记**：`py_prod = budget.lines = 14502`（2026-12-25：compat 基线比对下沉 Rust `rgx compat scan --baseline`，`gate_core.py` 删去重复的 Python 比对/基线校验 −83 行；14585 → 14502）。
+- **当前登记**：`py_prod = budget.lines = 14598`（2026-12-28：`gate_core.py` 新增离线脚本测试组（`OFFLINE_SCRIPTS` 17 个逐脚本留痕，任一 FAIL 阻塞发版；原 11 门计数不变）+ `--offline-tests-only` 调试入口 + UTF-8/encoding 修正，+96 行；14502 → 14598）。
 
 ## Kill / 降级判据
 
