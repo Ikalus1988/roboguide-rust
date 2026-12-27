@@ -731,6 +731,7 @@ fn verdict(issues: usize) -> ExitCode {
 /// 目录扫描的结构化结果（文本与 --json 共用）。
 struct DirReport {
     issues: Vec<String>,
+    notes: Vec<String>,
     ls_files: usize,
     ls_programs: usize,
     ls_skipped_non_program: usize,
@@ -743,24 +744,67 @@ struct DirReport {
     ls_tp_pairs: usize,
 }
 
-/// 目录整扫：.ls 读写保真 / .tp 解析+位置字节验证 / .sv 解析，同名对计数。
-fn scan_dir_data(root: &Path) -> DirReport {
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
+/// 递归收集目录下所有非目录路径（跟随 symlink，用 canonical 目录集合防环/防重复）。
+///
+/// 与 `check::walk_program_dir` 同口径：环/重复目录写入 `notes` 并跳过；
+/// 解析或读取目录失败写入 `issues`（调用方据此判 FAIL，不静默假绿）。
+fn walk_dir_collect(
+    root: &Path,
+    files: &mut Vec<std::path::PathBuf>,
+    notes: &mut Vec<String>,
+    issues: &mut Vec<String>,
+) {
+    let mut visited: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else {
-                    files.push(p);
-                }
+        let canon = match std::fs::canonicalize(&d) {
+            Ok(c) => c,
+            Err(e) => {
+                issues.push(format!("{}: cannot resolve dir: {e}", d.display()));
+                continue;
+            }
+        };
+        if !visited.insert(canon) {
+            notes.push(format!(
+                "skipped cyclic or duplicate directory: {}",
+                d.display()
+            ));
+            continue;
+        }
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) => {
+                issues.push(format!("{}: cannot read dir: {e}", d.display()));
+                continue;
+            }
+        };
+        let mut children: Vec<std::path::PathBuf> = Vec::new();
+        for entry in rd {
+            match entry {
+                Ok(e) => children.push(e.path()),
+                Err(e) => issues.push(format!("{}: cannot read dir entry: {e}", d.display())),
+            }
+        }
+        children.sort();
+        // LIFO 栈：逆序压入以保持确定性的字典序展开。
+        for p in children.into_iter().rev() {
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                files.push(p);
             }
         }
     }
-    files.sort();
+}
+
+/// 目录整扫：.ls 读写保真 / .tp 解析+位置字节验证 / .sv 解析，同名对计数。
+fn scan_dir_data(root: &Path) -> DirReport {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     let mut issues: Vec<String> = Vec::new();
+    walk_dir_collect(root, &mut files, &mut notes, &mut issues);
+    files.sort();
     let (mut ls_n, mut ls_prog, mut ls_skip, mut tp_n, mut tp_blank, mut sv_n) =
         (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut motions, mut positions, mut byte_bad) = (0usize, 0usize, 0usize);
@@ -867,6 +911,7 @@ fn scan_dir_data(root: &Path) -> DirReport {
         .count();
     DirReport {
         issues,
+        notes,
         ls_files: ls_n,
         ls_programs: ls_prog,
         ls_skipped_non_program: ls_skip,
@@ -900,6 +945,9 @@ fn scan_dir(root: &Path) -> ExitCode {
         "  同名 .ls/.tp 对 {}（字段级对拍需 oracle 环境，本模式只做解析保真）",
         report.ls_tp_pairs
     );
+    for n in &report.notes {
+        println!("  note: {n}");
+    }
     for i in report.issues.iter().take(20) {
         println!("  ✗ {i}");
     }
@@ -929,6 +977,7 @@ fn scan_dir_json_value(root: &Path) -> Result<(serde_json::Value, i32), String> 
         "exit_code": exit_code,
         "ok": ok,
         "issues": report.issues,
+        "notes": report.notes,
         "summary": {
             "ls_files": report.ls_files,
             "ls_programs": report.ls_programs,
@@ -1184,33 +1233,35 @@ fn golden_selfcheck(args: &[&str]) -> ExitCode {
     }
 }
 
-fn collect_ls_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                collect_ls_files(&p, out);
-            } else if p
-                .extension()
-                .map(|x| x.eq_ignore_ascii_case("ls"))
-                .unwrap_or(false)
-            {
-                out.push(p);
-            }
+fn collect_ls_files(
+    dir: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+    notes: &mut Vec<String>,
+    failures: &mut Vec<String>,
+) {
+    let mut all = Vec::new();
+    walk_dir_collect(dir, &mut all, notes, failures);
+    for p in all {
+        if p.extension()
+            .map(|x| x.eq_ignore_ascii_case("ls"))
+            .unwrap_or(false)
+        {
+            out.push(p);
         }
     }
 }
 
 fn fmt_roundtrip(path: &Path) -> ExitCode {
     let mut files = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
     if path.is_dir() {
-        collect_ls_files(path, &mut files);
+        collect_ls_files(path, &mut files, &mut notes, &mut failures);
         files.sort();
     } else {
         files.push(path.to_path_buf());
     }
     let (mut programs, mut skipped, mut motions, mut positions) = (0usize, 0usize, 0usize, 0usize);
-    let mut failures: Vec<String> = Vec::new();
     for f in &files {
         let text = match std::fs::read(f) {
             Ok(t) => t,
@@ -1243,6 +1294,9 @@ fn fmt_roundtrip(path: &Path) -> ExitCode {
         motions,
         positions
     );
+    for n in &notes {
+        println!("note: {n}");
+    }
     for f in &failures {
         println!("FAIL {f}");
     }
@@ -3468,21 +3522,43 @@ fn load_pr_table(path: &Path) -> Result<rgx_fmt::va::PrTable, String> {
     let doc: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("INVALID {}: 不是合法 JSON：{e}", path.display()))?;
     let mut table = rgx_fmt::va::PrTable::new();
-    let items: Vec<(Option<u32>, &serde_json::Value)> = match &doc {
-        serde_json::Value::Array(a) => a.iter().map(|v| (json_key_index(v), v)).collect(),
+    let items: Vec<(Result<Option<u32>, u64>, &serde_json::Value)> = match &doc {
+        serde_json::Value::Array(a) => a.iter().map(|v| (json_key_index_checked(v), v)).collect(),
         serde_json::Value::Object(o) => match o.get("prs").and_then(|v| v.as_array()) {
-            Some(arr) => arr.iter().map(|v| (json_key_index(v), v)).collect(),
-            None => o.iter().map(|(k, v)| (k.parse::<u32>().ok(), v)).collect(),
+            Some(arr) => arr.iter().map(|v| (json_key_index_checked(v), v)).collect(),
+            None => o
+                .iter()
+                .map(|(k, v)| {
+                    let checked = match k.parse::<u32>() {
+                        Ok(n) => Ok(Some(n)),
+                        Err(_) => match k.parse::<u64>() {
+                            Ok(raw) => Err(raw),
+                            Err(_) => json_key_index_checked(v),
+                        },
+                    };
+                    (checked, v)
+                })
+                .collect(),
         },
         _ => return Err(format!("INVALID {}: 顶层必须是对象或数组", path.display())),
     };
     for (key, v) in items {
-        let index = key
-            .or_else(|| json_key_index(v))
-            .ok_or_else(|| format!("INVALID {}: 缺 index：{v}", path.display()))?;
+        let index = match key {
+            Ok(Some(idx)) => idx,
+            Ok(None) => {
+                return Err(format!("INVALID {}: 缺 index：{v}", path.display()));
+            }
+            Err(raw) => {
+                return Err(format!(
+                    "INVALID {}: PR[{raw}] index 超出 u32 范围（最大值 {}）",
+                    path.display(),
+                    u32::MAX
+                ));
+            }
+        };
         let mut e = rgx_fmt::va::PrEntry {
             index,
-            group: v.get("group").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
+            group: pr_json_u32_field(v, "group", 1, path, index)?,
             comment: v
                 .get("comment")
                 .and_then(|x| x.as_str())
@@ -3493,8 +3569,8 @@ fn load_pr_table(path: &Path) -> Result<rgx_fmt::va::PrTable, String> {
                 .map(|s| s.to_string()),
             xyzwpr: json_six(v.get("xyzwpr")),
             joints: json_six(v.get("joints")),
-            uf: v.get("uf").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-            ut: v.get("ut").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            uf: pr_json_u32_field(v, "uf", 0, path, index)?,
+            ut: pr_json_u32_field(v, "ut", 0, path, index)?,
             uninitialized: v
                 .get("uninitialized")
                 .and_then(|x| x.as_bool())
@@ -3515,11 +3591,34 @@ fn load_pr_table(path: &Path) -> Result<rgx_fmt::va::PrTable, String> {
     Ok(table)
 }
 
-fn json_key_index(v: &serde_json::Value) -> Option<u32> {
-    v.get("index")
+fn json_key_index_checked(v: &serde_json::Value) -> Result<Option<u32>, u64> {
+    match v
+        .get("index")
         .or_else(|| v.get("pr"))
         .and_then(|x| x.as_u64())
-        .map(|x| x as u32)
+    {
+        Some(raw) => u32::try_from(raw).map(Some).map_err(|_| raw),
+        None => Ok(None),
+    }
+}
+
+fn pr_json_u32_field(
+    v: &serde_json::Value,
+    field: &str,
+    default: u32,
+    path: &Path,
+    index: u32,
+) -> Result<u32, String> {
+    match v.get(field).and_then(|x| x.as_u64()) {
+        Some(raw) => u32::try_from(raw).map_err(|_| {
+            format!(
+                "INVALID {}: PR[{index}] {field}={raw} 超出 u32 范围（最大值 {}）",
+                path.display(),
+                u32::MAX
+            )
+        }),
+        None => Ok(default),
+    }
 }
 
 fn json_six(v: Option<&serde_json::Value>) -> Option<[f64; 6]> {
@@ -4861,6 +4960,69 @@ mod tests {
             .expect("PR with a table must work");
         assert_eq!(conv.moves.len(), 2, "两条都要算进来");
         assert_eq!(conv.unresolved.len(), 0, "有值就不该再记 unresolved");
+    }
+
+    /// PR 表 JSON 的 index/group/uf/ut 不得 `as u32` 静默截断（2^32 会回绕成 0
+    /// 并覆盖已有 PR[0]）；超界必须显式 INVALID/PR[...] 拒绝，不落表。
+    #[test]
+    fn pr_table_json_rejects_u32_overflow_without_wrapping_or_overwriting() {
+        let dir = std::env::temp_dir().join(format!(
+            "rgx_pr_table_u32_overflow_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("prs.json");
+
+        // 2^32 边界：index/group/uf/ut 各自越界都必须拒绝（index 越界旧实现会回绕成 0，
+        // 把前面合法的 PR[0] 覆盖掉）。
+        let cases: [(&str, &str); 6] = [
+            (
+                r#"{"prs":[{"index":0,"xyzwpr":[1,2,3,4,5,6]},{"index":4294967296,"xyzwpr":[9,9,9,9,9,9]}]}"#,
+                "PR[4294967296]",
+            ),
+            (
+                r#"[{"index":4294967296,"xyzwpr":[1,2,3,4,5,6]}]"#,
+                "PR[4294967296]",
+            ),
+            (
+                r#"{"4294967296":{"xyzwpr":[1,2,3,4,5,6]}}"#,
+                "PR[4294967296]",
+            ),
+            (
+                r#"{"prs":[{"index":1,"group":4294967296,"xyzwpr":[1,2,3,4,5,6]}]}"#,
+                "PR[1]",
+            ),
+            (
+                r#"{"prs":[{"index":1,"uf":4294967296,"xyzwpr":[1,2,3,4,5,6]}]}"#,
+                "PR[1]",
+            ),
+            (
+                r#"{"prs":[{"index":1,"ut":4294967296,"xyzwpr":[1,2,3,4,5,6]}]}"#,
+                "PR[1]",
+            ),
+        ];
+        for (text, anchor) in cases {
+            std::fs::write(&path, text).expect("write");
+            let err = load_pr_table(&path).expect_err("2^32 超界字段必须拒绝，不得截断回绕");
+            assert!(err.contains("INVALID"), "{text}: 应含 INVALID：{err}");
+            assert!(err.contains(anchor), "{text}: 错误应点名 {anchor}：{err}");
+            assert!(err.contains("u32"), "{text}: 应说明 u32 超界：{err}");
+        }
+
+        // 正控：u32::MAX 合法且四个字段逐位保留；合法输入仍可读。
+        std::fs::write(
+            &path,
+            r#"{"prs":[{"index":4294967295,"group":4294967295,"uf":4294967295,"ut":4294967295,"xyzwpr":[1,2,3,4,5,6]}]}"#,
+        )
+        .expect("write");
+        let table = load_pr_table(&path).expect("u32::MAX must be accepted");
+        let e = table.get(u32::MAX).expect("PR[u32::MAX]");
+        assert_eq!(e.group, u32::MAX);
+        assert_eq!(e.uf, u32::MAX);
+        assert_eq!(e.ut, u32::MAX);
+        assert_eq!(e.xyzwpr, Some([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 表里「有这条但没值」与「表里没这条」必须说成两件事，且**都不当零位姿**。

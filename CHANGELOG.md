@@ -7,6 +7,34 @@
 
 ### Fixed
 
+- **`rgx-cli` 目录扫描/`fmt roundtrip` symlink 环重复展开 + 不可读目录静默假绿**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `scan_dir_data`（~:802，现经 `walk_dir_collect`）与 `collect_ls_files`
+    （~:1236）用 `p.is_dir()` 跟随 symlink 且无 visited 集合，环会被反复展开直到路径解析上限/资源耗尽
+    （实测同一 `.ls` 被重复计 41 份却仍 PASS）；`read_dir` 失败被 `if let Ok(rd)` 静默吞掉，
+    子目录不可读时 `rgx scan` / `fmt roundtrip` 仍可能 rc0「假绿」。
+  - 修后：抽出共用 `walk_dir_collect`，按 `canonicalize` 后的目录集合防环/防重复，环/重复目录显式写
+    `notes`（「skipped cyclic or duplicate directory: …」，`scan --json` 新增顶层 `notes` 数组、文本模式打印
+    `note:`）；`canonicalize` / `read_dir` / 目录项读取失败一律写入 `issues`（`fmt roundtrip` 记为 `FAIL`）
+    并返回非 0，不再静默跳过；合法目录计数/输出语义不变。
+  - 测试：新增 `crates/rgx-cli/tests/fs_walk_robustness.rs` 4 条（unix，权限用例在可绕过 0o000 的环境自动 skip）：
+    `scan` 与 `fmt roundtrip` 的 symlink 环各 1 条（断言只计 1 份、PASS/ROUNDTRIP OK 且带环 note、不 panic/不死循环）、
+    不可读子目录各 1 条（断言 rc1/FAIL 且 issues 点名 `cannot read dir` + 目录名）。反假绿负控：旧实现对两条
+    不可读用例均 rc0 假绿（scan PASS / `ROUNDTRIP OK`），环用例重复计 41 份且无 note（测试红）；修复后 4 条全绿。
+  - 边界：仅补环/重复与读取失败处理；无环、可读（含合法子目录）输入的文件集合/计数/顺序不变；纯离线 crate 改动。
+
+- **`rgx-cli` PR 表 JSON 的 `index`/`group`/`uf`/`ut` 用 `as u32` 静默截断（大数回绕覆盖已有条目）**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `load_pr_table`（~:3512）与 `json_key_index` 用 `as u32` 把
+    JSON 整数截断；`index=2^32` 回绕成 0 并 `table.insert` 覆盖已有 PR[0]，`group/uf/ut` 大数同样静默变形。
+  - 修后：`json_key_index_checked` 与 `pr_json_u32_field` 全部改 `u32::try_from` 严格校验：`index` 越界报
+    `INVALID <path>: PR[<raw>] index 超出 u32 范围（最大值 4294967295）`；`group/uf/ut` 越界报
+    `INVALID <path>: PR[<index>] <field>=<raw> 超出 u32 范围（…）`，拒绝发生在 `table.insert` 之前，不覆盖已有条目；
+    缺失/非法类型沿用旧默认值，`u32::MAX` 合法输入逐位不变。
+  - 测试：`main.rs` 新增单元测试 `pr_table_json_rejects_u32_overflow_without_wrapping_or_overwriting`：
+    覆盖数组/`prs`/对象键形态的 `index=2^32`（含先有 PR[0] 的覆盖场景）与 `group/uf/ut=2^32` 共 6 负例（断言
+    `INVALID` + 点名字段/`PR[...]` + `u32`），另加正控 `index=group=uf=ut=u32::MAX` 完整读回。反假绿负控：
+    旧代码不拒绝该 JSON（`rgx check --pr-table` 仍继续出结果，实测 rc3 而非新代码的 rc2/INVALID），单测在旧实现上必红。
+  - 边界：仅收紧超出 u32 范围的值；合法 `u32` 范围输入及缺失字段默认口径不变；纯离线 crate 改动。
+
 - **`rgx-cli` 圆弧经由点 `P[via]` 的 `UF/UT` 帧漏换算（轨迹/碰撞几何错 + 缺帧漏报）**
   - 修前：`crates/rgx-cli/src/main.rs` 的 `moves_from_ls_with_prepared` 只对终点 `to_rec` 应用 `--frames` 帧表，
     圆弧 `C/ARC` 的经由点 `via_rec` 直接 `record_of(via_ref)` 后取原始 `xyzwpr` ⇒ 经由点带非零 `UF/UT` 时
