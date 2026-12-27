@@ -7,6 +7,32 @@
 
 ### Fixed
 
+- **`rgx-cli` 圆弧经由点 `P[via]` 的 `UF/UT` 帧漏换算（轨迹/碰撞几何错 + 缺帧漏报）**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `moves_from_ls_with_prepared` 只对终点 `to_rec` 应用 `--frames` 帧表，
+    圆弧 `C/ARC` 的经由点 `via_rec` 直接 `record_of(via_ref)` 后取原始 `xyzwpr` ⇒ 经由点带非零 `UF/UT` 时
+    仍留在用户系，圆弧几何与刀尖碰撞算错；`framed_positions`/`frames_applied`/`frames_missing` 也不计经由点，
+    缺帧不进轨迹侧 `frames_missing`/note。
+  - 修后：抽出 `apply_pos_frames` 公共 helper（`UF=0 && UT=0` 零帧直接 return 不变；关节表示原样保留；
+    缺表位姿不动并去重记 `frames_missing`），目标 `to_rec` 与圆弧 `via_rec` 统一调用；既有目标语义不变。
+  - 测试：`main.rs` 新增单元测试 `a_circle_via_point_uses_the_same_frame_table_conversion_as_the_target`
+    （`UF:1` 平移 X+100 把 via x 200→300、零帧 to 不变；缺 `$MNUFRAME[1]` 时 via 保持 200 且 note 点名
+    并含「不当零帧」）、`zero_frames_are_identity_for_circle_via_and_target`；新增合成夹具
+    `tests/fixtures/program_circle_via_uf1.ls` 与 `check_frames_cli.rs::check_circle_via_uf1_applies_frame_and_reports_missing_frame`
+    （`rgx check --frames --obstacle --json`：无帧表基线 35 采样/10 碰撞；`$MNUFRAME[1] Y+100` 后 87/11 且
+    notes 留「已按 --frames 表换算」；缺 UF1 时几何保持基线并有两处 `$MNUFRAME[1]` 缺帧 note）。
+  - 边界：仅修正圆弧经由点帧应用与缺帧记账；零帧/非圆弧/既有目标语义不变；纯离线 crate 改动，合成夹具不含厂商数据。
+
+- **`rgx-cli` `kin traj` 的 `--dt` / `--assume-seconds` 缺有限正数前置校验**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `kin_traj` 只做 `str::parse::<f64>()`；`nan`/`inf`/`0`/`-1` 被接受后
+    进入采样（`--dt` 可能是 NaN/0/负步长），与 `plan`/`check` 的 `is_finite() && > 0` 口径不一致。
+  - 修后：两个 flag 解析后统一加 `!v.is_finite() || v <= 0.0` 前置拒绝，exit 2（usage）、stderr 带 flag 名与
+    positive finite 说明、stdout 无报告；`--dt` 为毫秒正有限数、`--assume-seconds` 为秒正有限数，合法值行为不变。
+  - 测试：新增 `crates/rgx-cli/tests/kin_traj_bounds.rs`（3 条）：`--dt`/`--assume-seconds` 对
+    `nan/NaN/inf/+inf/-inf/-1/0/1e999` 全部 rc=2、stdout 空、stderr 带 flag 名+`finite`、不 panic；
+    合法 `--dt 50`、`--assume-seconds 1.5`（moves.json）与 `--dt 50 --assume-seconds 1.0`（.ls+model）
+    均 rc=0 且原采样/摘要输出不变。
+  - 边界：仅加强非法输入前置拒绝；合法值及既有采样输出不变；纯离线 crate 改动。
+
 - **`rgx-cli` `check --frames` 可达性目标点绕过帧表 + PR 笛卡尔点丢 `UF/UT`**
   - 修前：`crates/rgx-cli/src/check.rs` 的 `run_check_with_resources` 虽已加载 `FrameSet` 并传给轨迹/碰撞，
     但可达性目标点仍调 `program::ls_targets_with_prs`（内部固定 `frames=None`）⇒ 非零 UF/UT 的 `.ls` 在

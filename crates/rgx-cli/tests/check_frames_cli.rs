@@ -207,6 +207,105 @@ P[2]{
     std::fs::remove_dir_all(&dir).ok();
 }
 
+fn tool_section(v: &serde_json::Value) -> &serde_json::Value {
+    v["sections"]
+        .as_array()
+        .expect("sections array")
+        .iter()
+        .find(|s| s["key"] == "tool_collision")
+        .expect("tool_collision section")
+}
+
+/// 圆弧经由点 `P[2] UF:1` 的帧换算：在 CLI `check --frames` 下轨迹/碰撞必须用换算后的
+/// 经由点（旧实现只换算终点/起点，经由点留在用户系），缺表也必须进 note。
+#[test]
+fn check_circle_via_uf1_applies_frame_and_reports_missing_frame() {
+    let ls = fixture("program_circle_via_uf1.ls");
+    let obstacle = fx("obstacle_box_synth.json");
+    let dir = temp_case("circle_via");
+
+    // ① 无帧表：经由点仍是原始用户系 (515,50,115)，作为对照基线。
+    let (_, v0, _) = check_json(&ls, &["--obstacle", &obstacle]);
+    let tool0 = tool_section(&v0)["detail"].clone();
+    let base_samples = tool0["samples"].as_u64().expect("baseline samples");
+    let base_violations = tool0["violation_count"]
+        .as_u64()
+        .expect("baseline violation_count");
+    assert_eq!(base_samples, 35, "无帧表基线采样数：{v0}");
+    assert_eq!(base_violations, 10, "无帧表基线碰撞数：{v0}");
+
+    // ② 帧表 $MNUFRAME[1] Y+100：经由点 (515,50) → (515,150)，圆弧几何随之变化。
+    // 若经由点不换算（旧缺陷），采样/碰撞会与基线完全相同 ⇒ 下面断言必红。
+    let frames_shift = dir.join("frames_y100.txt");
+    std::fs::write(
+        &frames_shift,
+        "$MNUFRAME[1]  X: 0.000  Y: 100.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n",
+    )
+    .expect("write frames_shift");
+    let (code, v, stderr) = check_json(
+        &ls,
+        &["--obstacle", &obstacle, "--frames", &path_s(&frames_shift)],
+    );
+    assert_eq!(code, 1, "刀尖碰撞 FAIL 时整体 FAIL：{v}\n{stderr}");
+    let ns = notes(&v);
+    assert!(
+        ns.iter().any(|n| n.contains("已按 --frames 表换算")),
+        "经由点换算必须进报告 notes：{ns:?}"
+    );
+    let tool = &tool_section(&v)["detail"];
+    let samples = tool["samples"].as_u64().expect("samples");
+    let violations = tool["violation_count"].as_u64().expect("violation_count");
+    assert_eq!(samples, 87, "经由点换算后圆弧采样数应变化：{v}");
+    assert_eq!(violations, 11, "经由点换算后碰撞计数应变化：{v}");
+    assert_ne!(
+        (samples, violations),
+        (base_samples, base_violations),
+        "经由点换算必须改变圆弧几何（不能与未应用同一结果）"
+    );
+
+    // ③ 帧表里没有 UF1（只有 UF2）：经由点保持原始位姿（不当零帧），并明确报缺帧。
+    // 两条 note：一条来自轨迹 moves_from_ls 的 frames_missing，一条来自可达性目标点扫描；
+    // 旧实现轨迹侧不记缺帧，这里只会剩 1 条 ⇒ 本断言能抓出回归。
+    let frames_missing = dir.join("frames_missing.txt");
+    std::fs::write(
+        &frames_missing,
+        "$MNUFRAME[2]  X: 0.000  Y: 0.000  Z: 0.000  W: 0.000  P: 0.000  R: 0.000\n",
+    )
+    .expect("write frames_missing");
+    let (_, vm, stderr) = check_json(
+        &ls,
+        &[
+            "--obstacle",
+            &obstacle,
+            "--frames",
+            &path_s(&frames_missing),
+        ],
+    );
+    let ns = notes(&vm);
+    let missing_notes: Vec<&String> = ns
+        .iter()
+        .filter(|n| n.contains("$MNUFRAME[1]") && n.contains("不当零帧"))
+        .collect();
+    assert_eq!(
+        missing_notes.len(),
+        2,
+        "轨迹侧与目标点侧都应报经由点缺帧：{ns:?}\n{stderr}"
+    );
+    let tool_m = &tool_section(&vm)["detail"];
+    assert_eq!(
+        tool_m["samples"].as_u64(),
+        Some(base_samples),
+        "缺表时不得按零帧篡改经由点几何：{vm}"
+    );
+    assert_eq!(
+        tool_m["violation_count"].as_u64(),
+        Some(base_violations),
+        "缺表时碰撞结果应与原始位姿一致：{vm}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 fn pr_ls() -> &'static str {
     "/PROG PRFRAME
 /ATTR

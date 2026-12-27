@@ -2264,6 +2264,10 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
                     eprintln!("--dt needs milliseconds, e.g. --dt 16");
                     return ExitCode::from(2);
                 };
+                if !v.is_finite() || v <= 0.0 {
+                    eprintln!("--dt must be a positive finite number of milliseconds (got {v})");
+                    return ExitCode::from(2);
+                }
                 dt_ms = v;
             }
             "--model" | "-m" => {
@@ -2288,6 +2292,12 @@ fn kin_traj(spec: &Path, args: &[&str]) -> ExitCode {
                     eprintln!("--assume-seconds needs a number (seconds per move)");
                     return ExitCode::from(2);
                 };
+                if !v.is_finite() || v <= 0.0 {
+                    eprintln!(
+                        "--assume-seconds must be a positive finite number of seconds (got {v})"
+                    );
+                    return ExitCode::from(2);
+                }
                 assume_seconds = Some(v);
             }
             "--cnt" => {
@@ -2806,38 +2816,13 @@ fn moves_from_ls_with_prepared(
             })
         };
         let mut to_rec = record_of(to_ref)?;
-        if to_rec.uf != 0 || to_rec.ut != 0 {
-            framed_positions += 1;
-            // 帧表：`.ls` 记的是**按该帧表达**的位姿，rgx 全链路要的是基座系。
-            // 语义来自 2026-12-01 的控制器 A/B 实测（见 `frames` 模块文档）：
-            //   用户系 ⇒ 基座系：`p_base = UF ∘ p_user`
-            //   工具点 ⇒ 法兰：  `p_flange = p_tcp ∘ T⁻¹`（沿用 selrate 已验语义）
-            // 缺表时**不许当零帧**：那等于把「不知道」当成「没影响」。
-            if let Some(fs) = frames {
-                let refs = frames::FrameRefs {
-                    uf: to_rec.uf,
-                    ut: to_rec.ut,
-                };
-                match fs.to_base(pose_of_rec(&to_rec), refs) {
-                    frames::FrameOutcome::Applied(p) => {
-                        // 关节表示原样保留：帧变换只改笛卡尔目标，关节本来就是基座系口径。
-                        if to_rec.joints.is_none() {
-                            to_rec.xyzwpr = Some([p.x, p.y, p.z, p.w, p.p, p.r]);
-                        }
-                        frames_applied += 1;
-                    }
-                    frames::FrameOutcome::Unchanged => {}
-                    frames::FrameOutcome::MissingFrame { which, index } => {
-                        if !frames_missing
-                            .iter()
-                            .any(|(w, i)| *w == which && *i == index)
-                        {
-                            frames_missing.push((which, index));
-                        }
-                    }
-                }
-            }
-        }
+        apply_pos_frames(
+            &mut to_rec,
+            frames,
+            &mut framed_positions,
+            &mut frames_applied,
+            &mut frames_missing,
+        );
         let to_rec = &to_rec;
 
         // 跨形态 IK 失败（位姿不可达/超限）**不中止整条链**：这恰恰是 `check`
@@ -2941,7 +2926,14 @@ fn moves_from_ls_with_prepared(
             MotionType::Circle | MotionType::Arc => {
                 let via_ref =
                     via_ref.ok_or_else(|| format!("圆弧缺少经由点引用：{}", st.raw.trim()))?;
-                let via_rec = record_of(via_ref)?;
+                let mut via_rec = record_of(via_ref)?;
+                apply_pos_frames(
+                    &mut via_rec,
+                    frames,
+                    &mut framed_positions,
+                    &mut frames_applied,
+                    &mut frames_missing,
+                );
                 let via_rec = &via_rec;
                 // 经由点/终点都可能是关节表示 → 用 FK 转（圆弧本身不需要 IK）。
                 let via = match (via_rec.xyzwpr, via_rec.joints) {
@@ -3563,6 +3555,55 @@ fn pr_to_record(e: &rgx_fmt::va::PrEntry) -> rgx_fmt::ls::PosRecord {
         xyzwpr: e.xyzwpr,
         joints: e.joints,
         e1: None,
+    }
+}
+
+/// 对一条位置记录应用 `--frames` 帧表，并统一记账（已应用 / 缺表）。
+///
+/// 语义来自 2026-12-01 的控制器 A/B 实测（见 `frames` 模块文档）：
+///   用户系 ⇒ 基座系：`p_base = UF ∘ p_user`
+///   工具点 ⇒ 法兰：  `p_flange = p_tcp ∘ T⁻¹`（沿用 selrate 已验语义）
+///
+/// 口径：
+/// - `UF=0 && UT=0`：零帧是恒等变换，不计入 `framed_positions`、不改位姿；
+/// - 关节表示原样保留：帧变换只改笛卡尔目标，关节本来就是基座系口径；
+/// - 缺表时**不许当零帧**：位姿保持原样，缺失的帧去重进 `frames_missing`。
+///
+/// 终点与圆弧经由点共用本函数，防「只换算端点、漏掉经由点」。
+fn apply_pos_frames(
+    rec: &mut rgx_fmt::ls::PosRecord,
+    frames: Option<&frames::FrameSet>,
+    framed_positions: &mut usize,
+    frames_applied: &mut usize,
+    frames_missing: &mut Vec<(&'static str, u32)>,
+) {
+    if rec.uf == 0 && rec.ut == 0 {
+        return;
+    }
+    *framed_positions += 1;
+    let Some(fs) = frames else {
+        return;
+    };
+    let refs = frames::FrameRefs {
+        uf: rec.uf,
+        ut: rec.ut,
+    };
+    match fs.to_base(pose_of_rec(rec), refs) {
+        frames::FrameOutcome::Applied(p) => {
+            if rec.joints.is_none() {
+                rec.xyzwpr = Some([p.x, p.y, p.z, p.w, p.p, p.r]);
+            }
+            *frames_applied += 1;
+        }
+        frames::FrameOutcome::Unchanged => {}
+        frames::FrameOutcome::MissingFrame { which, index } => {
+            if !frames_missing
+                .iter()
+                .any(|(w, i)| *w == which && *i == index)
+            {
+                frames_missing.push((which, index));
+            }
+        }
     }
 }
 
@@ -4950,6 +4991,121 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 圆弧经由点带非零 UF/UT：与终点走同一 helper，必须被换算；缺表也必须进
+    /// frames_missing/note（旧实现只换算终点/起点，经由点留在用户系）。
+    #[test]
+    fn a_circle_via_point_uses_the_same_frame_table_conversion_as_the_target() {
+        let src = synth_ls(
+            "P[1]{
+   GP1:
+   UF : 1, UT : 0,
+   X = 200.000, Y = 0.000, Z = 100.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+P[2]{
+   GP1:
+   UF : 0, UT : 0,
+   X = 300.000, Y = 0.000, Z = 100.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+",
+            "   1:  C P[1] P[2] 100mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+
+        // 有表（用户 1 = X+100）⇒ 经由点也必须从 200 换算到 300；终点是零帧不变。
+        let mut fs = frames::FrameSet::new();
+        fs.user
+            .insert(1, rgx_kin::pose::Pose::new(100.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let conv =
+            moves_from_ls(&ls, None, None, None, Some(&fs)).expect("via frames must not fail");
+        match &conv.moves[0].segment {
+            rgx_kin::traj::Segment::Circular { via, to, .. } => {
+                assert!(
+                    (via.x - 300.0).abs() < 1e-9,
+                    "经由点必须按 UF1 换算：{via:?}"
+                );
+                assert!(
+                    (via.y).abs() < 1e-9 && (via.z - 100.0).abs() < 1e-9,
+                    "{via:?}"
+                );
+                assert!((to.x - 300.0).abs() < 1e-9, "终点零帧保持原样：{to:?}");
+            }
+            other => panic!("expected circular, got {other:?}"),
+        }
+        assert!(
+            conv.notes
+                .iter()
+                .any(|n| n.contains("已按 --frames 表换算")),
+            "经由点换算必须留下已应用 note：{:?}",
+            conv.notes
+        );
+
+        // 缺帧表（只给 user 2）⇒ 缺的是经由点的 UF1，必须点名且位姿不动。
+        let mut missing = frames::FrameSet::new();
+        missing.user.insert(2, rgx_kin::pose::Pose::ZERO);
+        let conv_missing = moves_from_ls(&ls, None, None, None, Some(&missing))
+            .expect("missing via frame is not fatal");
+        assert!(
+            conv_missing
+                .notes
+                .iter()
+                .any(|n| n.contains("$MNUFRAME[1]") && n.contains("不当零帧")),
+            "经由点缺帧必须进缺表 note：{:?}",
+            conv_missing.notes
+        );
+        match &conv_missing.moves[0].segment {
+            rgx_kin::traj::Segment::Circular { via, .. } => {
+                assert!(
+                    (via.x - 200.0).abs() < 1e-9,
+                    "缺表时经由点不许被篡改：{via:?}"
+                );
+            }
+            other => panic!("expected circular, got {other:?}"),
+        }
+    }
+
+    /// 零帧（UF0/UT0）在给/不给帧表时都不换算、不计入 framed_positions。
+    #[test]
+    fn zero_frames_are_identity_for_circle_via_and_target() {
+        let src = synth_ls(
+            "P[1]{
+   GP1:
+   UF : 0, UT : 0,
+   X = 200.000, Y = 0.000, Z = 100.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+P[2]{
+   GP1:
+   UF : 0, UT : 0,
+   X = 300.000, Y = 0.000, Z = 100.000,
+   W = 180.000, P = -90.000, R = 0.000
+};
+",
+            "   1:  C P[1] P[2] 100mm/sec FINE    ;
+",
+        );
+        let ls = rgx_fmt::ls::LsFile::parse(&src).expect("parse");
+        let mut fs = frames::FrameSet::new();
+        fs.user
+            .insert(1, rgx_kin::pose::Pose::new(5000.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let conv =
+            moves_from_ls(&ls, None, None, None, Some(&fs)).expect("zero frames must be no-op");
+        match &conv.moves[0].segment {
+            rgx_kin::traj::Segment::Circular { via, to, .. } => {
+                assert!((via.x - 200.0).abs() < 1e-9, "零帧 via 不变：{via:?}");
+                assert!((to.x - 300.0).abs() < 1e-9, "零帧 to 不变：{to:?}");
+            }
+            other => panic!("expected circular, got {other:?}"),
+        }
+        assert!(
+            !conv.notes.iter().any(|n| n.contains("UF/UT")),
+            "零帧不该有任何帧说明：{:?}",
+            conv.notes
+        );
     }
 
     /// 帧表的文本解析：`$MNUFRAME[n]` 与 `$MNUTOOL[n]` 分开进两张表，
