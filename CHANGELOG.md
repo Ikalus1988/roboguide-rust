@@ -7,6 +7,26 @@
 
 ### Fixed
 
+- **`rgx kin fk --equiv` / `kin ik --equiv` 对非有限关节角/seed fail-closed**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `parse_joint_list` 只做 `part.parse::<f64>()`，接受
+    `NaN`/`inf`/`1e999`（溢出为 ±Inf）；`kin fk --equiv --j NaN,0,... --json` 返回 rc=0、
+    `j_deg:[null,...]`、`tcp` 多数字段 `null` 且仍 `"calibrated":true`（文本模式也输出 `tcp: X=NaN ...`）；
+    `kin ik --equiv --seed inf,0,...` 把坏值送进求解，rc=1 但误报
+    `residual NaNmm / NaNdeg (no singular face — ill-conditioned model)`。
+  - 修后：`parse_finite_number_list`（`main.rs` ~:2126-2162）在解析后逐值检查 `is_finite()`，非有限
+    `--j`（`--equiv`）/ `--seed` / `--pose` 统一 exit 2、stdout 为空、stderr 点名参数与 `non-finite`（坏 token
+    回显）；def 链保留既有 `FkError::NonFiniteJoint` 口径（`FK FAILED <model>: joint J1 is not finite`, rc=1）。
+    库层 `EquivModel::forward`（`crates/rgx-kin/src/equiv.rs` ~:692）在长度检查后逐轴拒绝非有限角并返回
+    `FkError::NonFiniteJoint { axis }`；`arm_frame_joints`（~:549）对非有限返回 `None`，`geometry_map`/`geometry`
+    不再产出 `Some(NaN)`。
+  - 测试：新增 `crates/rgx-cli/tests/kin_equiv_nonfinite_cli.rs` 6 条（8 种非有限 token × 文本/JSON × 轮换轴、
+    全 6 轴 NaN、seed 拒绝且不出现 `ill-conditioned`/`residual`、pose 拒绝、def rc=1 与长度非 6 rc=1 保持、
+    合法边界与合法 seed/无 seed 正控 JSON 数值有限）；`rgx-kin` 单测新增
+    `forward_rejects_non_finite_joints_before_computing` 并扩展 `joint_count_mismatch_is_an_error`（覆盖长度
+    0/1/5/7 与含 NaN 的 7 元）；`main.rs` 单测补非有限 token 拒绝断言。
+  - 边界：不改等效能模型几何/标定公式与 `calibrated` 含义、不改合法边界（`-0.0`/小数/科学计数/空格/负角）
+    行为、不放松既有测试；纯离线 crate 改动。
+
 - **`rgx golden diff` / MCP `diff_golden` 绕过结构校验假绿 + 未排序时间栅格 panic + 容差参数静默回落**
   - 修前：`crates/rgx-cli/src/main.rs` 的 `golden_diff`（~:1036）与 `crates/rgx-cli/src/mcp.rs` 的 `tool_diff_golden`
     （~:1126）只 `load_report`+`parse`、未调用 `GoldenReport::validate()`：坏 `schema_version`、负

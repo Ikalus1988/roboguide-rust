@@ -547,7 +547,7 @@ impl EquivModel {
 
     /// 臂坐标系里的 J3 轴点与 J5 轴点（J1 = 0 的那张平面，未加 J1 回转）。
     fn arm_frame_joints(&self, joints: &[f64]) -> Option<([f64; 3], [f64; 3])> {
-        if joints.len() != 6 {
+        if joints.len() != 6 || joints.iter().any(|q| !q.is_finite()) {
             return None;
         }
         let crank = self.j2.crank;
@@ -695,6 +695,13 @@ impl EquivModel {
                 need: 6,
                 got: joints.len(),
             });
+        }
+        // 输入守卫：非有限关节角（NaN/±Inf）必须在任何计算前拒绝，避免 NaN/Inf
+        // 传播进 Chain（tcp/frames/geometry）或被上层当正常结果序列化。
+        for (i, q) in joints.iter().enumerate() {
+            if !q.is_finite() {
+                return Err(FkError::NonFiniteJoint { axis: i + 1 });
+            }
         }
         // ── 臂坐标系（J1 = 0）里的机构 ──────────────────────────────
         // J2：平行四边形 ⇒ 平台平移（姿态不变）。
@@ -1142,10 +1149,49 @@ mod tests {
     #[test]
     fn joint_count_mismatch_is_an_error() {
         let m = model();
-        assert!(matches!(
-            m.forward(&[0.0; 5]),
-            Err(FkError::JointCountMismatch { need: 6, got: 5 })
-        ));
+        for (bad, got) in [
+            (vec![], 0usize),
+            (vec![0.0], 1),
+            (vec![0.0; 5], 5),
+            (vec![0.0; 7], 7),
+            (vec![f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 7),
+        ] {
+            assert_eq!(
+                m.forward(&bad).map(|_| ()),
+                Err(FkError::JointCountMismatch { need: 6, got }),
+                "len={got}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_rejects_non_finite_joints_before_computing() {
+        use crate::fk::KinematicModel;
+        let m = model();
+        let overflow: f64 = "1e999".parse().expect("overflow parses to inf");
+        let bad_values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, overflow];
+        for axis in 0..6 {
+            for value in bad_values {
+                let mut q = [0.0; 6];
+                q[axis] = value;
+                let expected = Err(FkError::NonFiniteJoint { axis: axis + 1 });
+                assert_eq!(m.forward(&q).map(|_| ()), expected, "forward J{}", axis + 1);
+                assert_eq!(
+                    KinematicModel::tcp_pose(&m, &q).map(|_| ()),
+                    expected,
+                    "tcp_pose J{}",
+                    axis + 1
+                );
+                // geometry 不能把非有限输入变成 Some(NaN)。
+                assert_eq!(
+                    m.geometry("elbow_angle_deg", &q),
+                    None,
+                    "geometry J{}",
+                    axis + 1
+                );
+                assert!(m.geometry_map(&q).is_empty(), "geometry_map J{}", axis + 1);
+            }
+        }
     }
 
     #[test]

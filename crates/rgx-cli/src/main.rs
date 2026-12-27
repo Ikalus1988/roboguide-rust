@@ -2029,7 +2029,7 @@ fn kin_fk(args: &[&str]) -> ExitCode {
     };
 
     let joints = match joints_spec {
-        Some(spec) => match parse_joint_list(spec) {
+        Some(spec) => match parse_joint_list_allow_nonfinite(spec) {
             Ok(j) => j,
             Err(e) => {
                 eprintln!("{e}");
@@ -2039,6 +2039,8 @@ fn kin_fk(args: &[&str]) -> ExitCode {
         None => vec![0.0; model.joint_count()],
     };
 
+    // def 链保留既有 FkError::NonFiniteJoint 口径（`FK FAILED ... joint JN is not finite`, rc=1）：
+    // 解析层只拒非数字，非有限交给 `rgx_kin::fk::forward` 的输入守卫统一拒绝。
     let chain = match rgx_kin::fk::forward(&model, &joints) {
         Ok(c) => c,
         Err(e) => {
@@ -2117,23 +2119,50 @@ fn kin_fk(args: &[&str]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 解析 `--j` 的逗号分隔关节角（度）。
-fn parse_joint_list(spec: &str) -> Result<Vec<f64>, String> {
+/// 解析逗号分隔的有限数值列表（`--j` / `--pose` / `--seed` 共用）。
+///
+/// `str::parse::<f64>` 接受 `NaN`/`inf`/`1e999`（溢出成 ±Inf），必须在进入模型/求解前
+/// 按 `is_finite()` 拒绝，并与 def 链 `FkError::NonFiniteJoint` 的 fail-closed 口径一致。
+fn parse_finite_number_list(spec: &str, flag: &str) -> Result<Vec<f64>, String> {
+    parse_number_list_inner(spec, flag, true)
+}
+
+fn parse_number_list_inner(
+    spec: &str,
+    flag: &str,
+    reject_non_finite: bool,
+) -> Result<Vec<f64>, String> {
     let mut out = Vec::new();
     for part in spec.split(',') {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
-        out.push(
-            part.parse::<f64>()
-                .map_err(|_| format!("bad joint angle '{part}' in --j {spec}"))?,
-        );
+        let value = part
+            .parse::<f64>()
+            .map_err(|_| format!("bad joint angle '{part}' in {flag} {spec}"))?;
+        if reject_non_finite && !value.is_finite() {
+            return Err(format!(
+                "non-finite number '{part}' in {flag} {spec} (NaN or ±Inf rejected)"
+            ));
+        }
+        out.push(value);
     }
     if out.is_empty() {
-        return Err(format!("--j {spec} has no numbers"));
+        return Err(format!("{flag} {spec} has no numbers"));
     }
     Ok(out)
+}
+
+/// 解析 `--j` 的逗号分隔关节角（度），拒绝非有限值。
+fn parse_joint_list(spec: &str) -> Result<Vec<f64>, String> {
+    parse_finite_number_list(spec, "--j")
+}
+
+/// 同 [`parse_joint_list`]，但允许非有限 token 流入模型层（由 `FkError::NonFiniteJoint` 拒绝）。
+/// 仅用于 def 链：保留既有 `FK FAILED ... joint JN is not finite` + rc=1 口径。
+fn parse_joint_list_allow_nonfinite(spec: &str) -> Result<Vec<f64>, String> {
+    parse_number_list_inner(spec, "--j", false)
 }
 
 // ---------- kin trace：金标准关节角 → TCP 序列（S4 对拍的前半段） ----------
@@ -4338,7 +4367,7 @@ fn kin_ik(args: &[&str]) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    let nums = match parse_joint_list(pose_spec) {
+    let nums = match parse_finite_number_list(pose_spec, "--pose") {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -4537,7 +4566,7 @@ fn kin_ik(args: &[&str]) -> ExitCode {
         };
     }
     if let Some(spec) = seed_arg {
-        match parse_joint_list(spec) {
+        match parse_finite_number_list(spec, "--seed") {
             Ok(v) if v.len() == 6 => {
                 // 显式种子优先：只跑这一颗（便于复现与单点调试）
                 let seed = [v[0], v[1], v[2], v[3], v[4], v[5]];
@@ -5975,6 +6004,15 @@ P[10]{{
         );
         assert!(parse_joint_list("  ").is_err());
         assert!(parse_joint_list("0,eighty,0").is_err());
+        for bad in ["NaN", "nan", "inf", "+inf", "-inf", "1e999", "-1e999"] {
+            let spec = format!("0,{bad},0,0,0,0");
+            let err = parse_joint_list(&spec).expect_err("non-finite must be rejected");
+            assert!(err.contains("non-finite"), "{bad}: {err}");
+            assert!(err.contains(bad), "{bad}: {err}");
+        }
+        // def 链的专用解析器允许非有限流入模型层（由 FkError::NonFiniteJoint 拒绝）。
+        let raw = parse_joint_list_allow_nonfinite("NaN,0,0,0,0,0").expect("raw parse");
+        assert!(raw[0].is_nan());
     }
 
     #[test]
