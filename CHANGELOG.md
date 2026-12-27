@@ -7,6 +7,39 @@
 
 ### Fixed
 
+- **发版门禁未执行离线 `test_*.py` + 测试脚本在 Windows GBK 控制台/管道崩溃（C4）**
+  - 修前：`scripts/gate_core.py` 固定 6 门只跑 cargo fmt/clippy/test/release build/artifact smoke/python budget，
+    仓库 19 个 `scripts/test_*.py` 一个都不跑（含直接覆盖 compat 假拒收回归门行为的 `test_gate_compat.py`）；
+    `scripts/test_package_release.py` 的 `check()` 直接打印 Unicode `✓/✗`，Windows 中文 GBK 控制台实测
+    `UnicodeEncodeError: 'gbk' codec can't encode character '\u2713'` rc=1（在首个 check 就崩，不是断言失败）；
+    `scripts/test_package_release_ps.py:75` 的 `subprocess.run(..., text=True)` 未显式 encoding，
+    WSL/非 UTF-8 locale 解 `pwsh` 输出抛 `UnicodeDecodeError`；`package-release.sh` 的 `sha256_of` 用
+    `cut -d' ' -f1`，Git Bash 对含反斜杠路径输出前加 `\\` 转义 ⇒ `dist/rgx sha mismatch` 假失败；
+    `test_preflight_false_green.py` 的 `git add -N` 临时探针清理不彻底会留下空 index 项污染后续 `git ls-files`；
+    `test_extraction_parity.py` 走 `ComChannel.run()` 隐式申请真实控制器运动租约，外部占租约时抛 `LeaseDenied` 假红。
+  - 修后：`gate_core.py` 新增**离线脚本测试组** `OFFLINE_SCRIPTS`（17 个纯离线 `scripts/test_*.py`：
+    `test_gate_compat/test_package_release/test_package_release_ps/test_sweep_same_disease/test_path_portability/
+    test_channel_iface/test_channel_lease/test_com_conn_reuse/test_lease/test_mcp_channel/test_rgx_com_identity/
+    test_wpr_convention/test_c2_cross_seed_verify/test_c2_probe_any_config/test_c2_rg_from_probe/
+    test_preflight_degradation/test_preflight_false_green`），默认发版门禁在固定 6 门后逐个执行并打印
+    完整输出 + `PASS/FAIL/SKIP scripts/<name> rc=<n>` 与末段汇总（任一 FAIL ⇒ 门禁 FAIL；**原固定 6 门 +
+    语料 5 门 = 11 门计数与判据不变**）；新增 `--offline-tests-only` 调试入口；无原生 `pwsh` 时
+    `test_package_release_ps.py` 明确 `SKIP:` 并在门禁记 SKIP（不假绿）。
+  - 编码/可移植：全部 19 个 `test_*.py` 统一 `stdout/stderr.reconfigure(encoding="utf-8", errors="replace")`，
+    `test_package_release.py` check 标记改 ASCII `[OK]/[FAIL]`、跨平台路径 `.as_posix()`、Windows 无 POSIX x 位时
+    该子项显式 `[SKIP]`；`test_package_release_ps.py` subprocess 显式 UTF-8 且 WSL 下不误用 `pwsh.exe`；
+    `test_preflight_degradation.py` 子进程清 `GIT_DIR/GIT_WORK_TREE` 防迷你仓被外部 git 环境劫持；
+    `package-release.sh` `sha256_of` 兼容 Git Bash 反斜杠转义；`test_preflight_false_green.py` 清理
+    `git update-index --force-remove` 临时探针。
+  - `test_extraction_parity.py`：无租约/外部租约占时只读查租约状态（不 take/release、不写真实租约文件），
+    只跑 readback/字段/注册名对拍并明确 `SKIP:` 运动段、rc=0；缺语料同样明确 `SKIP:`（rc=0，不假红/不假绿）；
+    仅显式设 `RGX_LEASE=off` 才用离线假机器人验证 KCL 序列。不在离线固定门清单（见 `docs/agent-sop.md` §4.1）。
+  - 测试/证据：Windows `gate_core.py --offline-tests-only` 17 passed / 0 skipped / 0 failed；WSL 同命令
+    16 passed / 1 skipped（test_package_release_ps 无原生 pwsh 明确 SKIP）0 failed；
+    `test_package_release.py` 在 `PYTHONIOENCODING=gbk` 管道下 rc=0；`test_sweep_same_disease.py` must-fix=0；
+    负控注入 `test_gate_compat.py` 失败时离线门禁 FAIL。
+  - 边界：不改原 11 门判据/计数、不申请/释放真实控制器租约、不碰真机/凭据/部署/语料；纯离线脚本/文档改动。
+
 - **`rgx-cli` 目录扫描 / `fmt roundtrip` 把不可解析 `.ls` 静默计为非程序跳过（0 可解析程序目录假 PASS）**
   - 修前：`crates/rgx-cli/src/main.rs` 的 `scan_dir_data`（~:813）遇到 `Err(_)` 只 `ls_skip += 1`，不写
     `notes`/`issues`；`scan_dir` 文本 / `scan_dir_json_value` / MCP `scan` 只按 `issues.is_empty()` 判 PASS，

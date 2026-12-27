@@ -60,6 +60,10 @@ def find_pwsh() -> str | None:
     for c in ("pwsh", "pwsh.exe"):
         p = shutil.which(c)
         if p:
+            # WSL 里可能通过 Windows PATH 看到 pwsh.exe；它无法访问 /tmp 的 POSIX 路径，
+            # 且本测试是 package-release.ps1 的 Windows 侧判据 ⇒ 非 Windows 上只认原生 pwsh。
+            if os.name != "nt" and p.lower().endswith(".exe"):
+                return None
             return p
     # Windows 上 which 有时找不到 WindowsApps 里的 pwsh；再探 Get-Command 不划算，直接 None
     return None
@@ -72,7 +76,13 @@ def parse_ok(pwsh: str) -> tuple[bool, str]:
         "[ref]$t,[ref]$e);"
         "if($e.Count -gt 0){$e|ForEach-Object{$_.Message};exit 1}else{exit 0}"
     )
-    r = subprocess.run([pwsh, "-NoProfile", "-Command", cmd], capture_output=True, text=True)
+    r = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 

@@ -72,7 +72,11 @@ die() {
     printf 'package: %s\n' "$*" >&2
     exit 1
 }
-sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
+sha256_of() {
+    # Git Bash 的 coreutils 对含反斜杠的路径会在输出前加 `\` 转义，
+    # 直接 `cut -f1` 会得到 `\<64hex>` 与后续相对路径比对不一致（Windows 实测）。
+    sha256sum "$1" | sed -E 's/^\\?([0-9a-fA-F]{64}).*/\1/'
+}
 copy_or_die() {
     local from="$1" to="$2"
     cp "$from" "$to" || die "copy failed: $from -> $to"

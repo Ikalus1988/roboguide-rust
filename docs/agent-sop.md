@@ -130,6 +130,21 @@ python scripts/rg_lease.py release --owner cindy
   ⚠ 教训的形状是「本地 Windows 全过、POSIX 才红」：**改完的脚本要在 POSIX 环境亲跑**
   （本仓 = WSL `python3`），别只在本机验。（GitHub Actions CI 已移除（#95），不再依赖 ubuntu runner 代跑。）
 
+### 4.1 离线脚本测试清单（发版必跑 / 开发自测 / 需控制器 SKIP）
+
+`scripts/gate_core.py` 在固定 6 门后追加**离线脚本测试组**（`OFFLINE_SCRIPTS`，
+发版必跑；逐脚本打印完整输出 + `PASS/FAIL/SKIP scripts/<name> rc=<n>` 与末段汇总，
+任一 FAIL ⇒ 门禁 FAIL；**不计入原 11 门计数**，原固定 6 门/语料 5 门的判据不变）。
+本地调试可单独跑 `python3 scripts/gate_core.py --offline-tests-only`（不得替代发版 11 门）。
+脚本统一把 stdout/stderr 设为 `UTF-8/errors=replace`，`subprocess` 显式
+`encoding="utf-8", errors="replace"`（防 Windows GBK 控制台/管道 `UnicodeEncodeError`/`UnicodeDecodeError`）。
+
+| 分类 | 脚本 | 说明 |
+|---|---|---|
+| **发版必跑（17）** | `test_gate_compat.py`、`test_package_release.py`、`test_package_release_ps.py`、`test_sweep_same_disease.py`、`test_path_portability.py`、`test_channel_iface.py`、`test_channel_lease.py`、`test_com_conn_reuse.py`、`test_lease.py`、`test_mcp_channel.py`、`test_rgx_com_identity.py`、`test_wpr_convention.py`、`test_c2_cross_seed_verify.py`、`test_c2_probe_any_config.py`、`test_c2_rg_from_probe.py`、`test_preflight_degradation.py`、`test_preflight_false_green.py` | 纯离线、无控制器/真机/网络依赖；由 `gate_core.py` 默认执行并逐脚本留痕。`test_package_release_ps.py` 需要原生 `pwsh`：Windows 有 `pwsh` 必跑，非 Windows/无原生 pwsh 时脚本明确打印 `SKIP:`（rc=0，门禁记 SKIP 并列出原因；不是 PASS）。 |
+| **开发自测（1）** | `test_answer3_anchor.py` | 纯离线但依赖 Windows 屏幕 API（`ctypes.windll`），不进跨平台发版固定组；Windows 上可手动跑，WSL/Linux 不可用（缺 `windll`）。 |
+| **需控制器/语料/租约 SKIP（1）** | `test_extraction_parity.py` | 需要 `kin_calib/bulk280l_all_clean.jsonl`（真源不入库）与运动租约；**不进离线固定组**。无租约或外部租约占时只跑只读对拍（readback/字段/注册名）并明确 `SKIP:` 运动段、rc=0；**不自动申请/释放真实控制器租约**。确需离线假机器人 KCL 对拍时显式 `RGX_LEASE=off python3 scripts/test_extraction_parity.py --before-ref <抽层前提交>`（`RGX_LEASE=off` 不读写真实租约）。 |
+
 ## 5. 版本与打包
 
 - 版本单源（`release-process.md` 真源）；打 dev-snapshot 用

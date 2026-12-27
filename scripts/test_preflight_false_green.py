@@ -43,8 +43,8 @@ from __future__ import annotations
 
 import sys as _sys
 if hasattr(_sys.stdout, "reconfigure"):
-    _sys.stdout.reconfigure(errors="replace")
-    _sys.stderr.reconfigure(errors="replace")
+    _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import os
 import shutil
@@ -62,6 +62,23 @@ SCRIPTS = REPO / "scripts"
 
 FAILED: list[str] = []
 CHECKS = 0
+
+
+def find_bash() -> str:
+    """Windows 上优先 Git Bash：系统 PATH 里的 bash 可能是 WSL 启动器，解析不了 C:\\ 路径。"""
+    if os.name == "nt":
+        for cand in (
+            os.environ.get("RGX_BASH"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if cand and Path(cand).is_file():
+                return cand
+    return shutil.which("bash") or "bash"
+
+
+BASH = find_bash()
 
 
 def check(name: str, cond: bool, detail: str = ""):
@@ -89,7 +106,7 @@ def run_preflight(extra_env: dict | None = None) -> str:
     if extra_env:
         env.update(extra_env)
     r = subprocess.run(
-        ["bash", "scripts/preflight.sh", "--closing"],
+        [BASH, "scripts/preflight.sh", "--closing"],
         cwd=str(REPO), capture_output=True, env=env,
     )
     return r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
@@ -101,7 +118,7 @@ def git_dir() -> Path:
 
 def main() -> int:
     print("== 0 前提：bash 能跑这个脚本（CRLF 会让 bash 直接语法错）")
-    r = subprocess.run(["bash", "-n", "scripts/preflight.sh"], cwd=str(REPO), capture_output=True)
+    r = subprocess.run([BASH, "-n", "scripts/preflight.sh"], cwd=str(REPO), capture_output=True)
     check(
         "bash -n scripts/preflight.sh 通过",
         r.returncode == 0,
@@ -133,7 +150,8 @@ def main() -> int:
     state = git_dir() / "rgx-preflight-base"
     had_state = state.exists()
     saved_state = state.read_bytes() if had_state else None
-    tmp_py = SCRIPTS / "_tmp_dup_dispatch_probe.py"
+    # 文件名 test_ 前缀：不计入 preflight ⑥ py_prod；带 PID 防并发会话互删
+    tmp_py = SCRIPTS / f"test__tmp_dup_dispatch_probe_{os.getpid()}.py"
     try:
         print("\n== 2 ⑥ 必须数「调用点」，不是数「文件」")
         # 先确认基线是 1 处
@@ -148,14 +166,16 @@ def main() -> int:
         # ⚠ 不要在本文件里写死那个字面量：⑥ 是按 `grep -o` 数**出现次数**，
         # 本测试文件自己也带一份的话，基线就从 1 变 2、判据立刻失效（本轮实测踩到）。
         lit = "Dispatch(" + '"FRRobot' + '.FRCRobot")'
-        tmp_py.write_text(lit + "\n", encoding="utf-8")
-        out1 = run_preflight()
+        try:
+            tmp_py.write_text(lit + "\n", encoding="utf-8")
+            out1 = run_preflight()
+        finally:
+            tmp_py.unlink(missing_ok=True)
         check(
             "同仓再加一处 Dispatch ⇒ 必须报 >1（按文件数会漏）",
             "COM 调用点 = 2 处" in out1,
             next((l for l in out1.splitlines() if "COM 调用点" in l), ""),
         )
-        tmp_py.unlink()
 
         print("\n== 3 ⑨ 基准 ref 不存在时，不许说「都带了 Refs」")
         # 制造「本轮改了 crates」：**临时新建一个 crates 下的文件**（未提交即算改动）。
@@ -173,6 +193,9 @@ def main() -> int:
             out2 = run_preflight({"BASE": "HEAD", "BASE_HINT": "deadbeefdeadbeef"})
         finally:
             git("reset", "-q", "--", rel_probe, check_ok=False)
+            # `git reset` 在 intent-to-add 上可能留下空 index 项 ⇒ 用 --force-remove 清干净，
+            # 否则后续 `git ls-files` 会把已删临时路径当源文件（同病横扫 FileNotFoundError）。
+            git("update-index", "--force-remove", "--", rel_probe, check_ok=False)
             probe_crate.unlink(missing_ok=True)
         check(
             "BASE_HINT 不存在 ⇒ 报「无法判定」",
@@ -248,7 +271,7 @@ def main() -> int:
                 "selrate_local330l_ik.sh",
             ):
                 r = subprocess.run(
-                    ["bash", f"scripts/{name}"],
+                    [BASH, f"scripts/{name}"],
                     cwd=str(REPO), capture_output=True, env=env_fake,
                 )
                 check(
@@ -269,15 +292,26 @@ def main() -> int:
         # 注：用「PATH 上放一个只会失败的 git」制造退化，比真去造一个 Windows
         # worktree 便宜且平台无关；它测的正是「git 不可用」这个分支本身。
         shim = Path(tempfile.mkdtemp(prefix="rgx_fakegit_"))
+        # Git Bash 启动时会把自带 /ucrt64/bin 放到 PATH 前面，只靠 PATH 放一个
+        # 无扩展名的假 `git` 在 Windows 上可能被真 git.exe 抢先（Windows 实测）。
+        # ⇒ 用 BASH_ENV 在脚本启动前定义 git 函数，PATH 垫片同时保留（POSIX 兼容）。
         fake_git = shim / "git"
         fake_git.write_text(
             "#!/bin/sh\necho 'fatal: not a git repository' >&2\nexit 128\n", encoding="utf-8"
         )
         fake_git.chmod(0o755)
+        bash_env = shim / "fake_git_env.sh"
+        bash_env.write_text(
+            "git() { echo 'fatal: not a git repository' >&2; return 128; }\n",
+            encoding="utf-8", newline="\n",
+        )
         env_nogit = dict(os.environ)
         env_nogit["PATH"] = f"{shim}{os.pathsep}{env_nogit.get('PATH', '')}"
         try:
-            out5 = run_preflight({"PATH": env_nogit["PATH"]})
+            out5 = run_preflight({
+                "PATH": env_nogit["PATH"],
+                "BASH_ENV": bash_env.as_posix(),
+            })
         finally:
             shutil.rmtree(shim, ignore_errors=True)
         ok5 = [l for l in out5.splitlines() if "✓" in l]
