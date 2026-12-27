@@ -240,11 +240,31 @@ pub fn diff(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffRepo
     r
 }
 
+/// 时间栅格首个非严格递增问题（无则 None）：`t_ms` 必须严格递增，
+/// 否则任何依赖二分/相邻跨度减法的比较都无定义。
+fn time_grid_violation(report: &GoldenReport, side: &str) -> Option<String> {
+    for (i, w) in report.samples.windows(2).enumerate() {
+        if w[1].t_ms <= w[0].t_ms {
+            return Some(format!(
+                "{side}.samples[{}/{}]: t_ms not strictly increasing ({} then {})",
+                i,
+                i + 1,
+                w[0].t_ms,
+                w[1].t_ms
+            ));
+        }
+    }
+    None
+}
+
 /// 插值对齐差分：在 `a` 的时间栅格上对 `b` 线性插值后逐点对拍（**默认口径**）。
 ///
 /// 轮询采样的时间栅格天然不重合，G0.3 幂等判据用本口径：同一程序采两次，
 /// 轨迹在容差内一致即 CLEAN。`b` 覆盖不了 `a` 的时间范围、或查询点落在
 /// `> max_gap_ms` 的采样空洞里，记 violation（不静默外推）。
+///
+/// 防御：双方 `samples` 的 `t_ms` 必须严格递增；坏栅格直接记明确 violation
+/// 并返回非 clean 结果（不进二分/跨度减法，绝不 panic）。
 pub fn diff_aligned(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> DiffReport {
     let mut r = DiffReport::default();
     if !validate_tolerance(tol, &mut r) {
@@ -252,6 +272,17 @@ pub fn diff_aligned(a: &GoldenReport, b: &GoldenReport, tol: DiffTolerances) -> 
     }
     if a.samples.is_empty() || b.samples.is_empty() {
         r.violations.push("empty samples on one side".to_string());
+        return r;
+    }
+    let mut grid_bad = false;
+    for (side, report) in [("a", a), ("b", b)] {
+        if let Some(v) = time_grid_violation(report, side) {
+            r.violations.push(v);
+            grid_bad = true;
+        }
+    }
+    if grid_bad {
+        truncate_violations(&mut r);
         return r;
     }
     r.samples_compared = a.samples.len();
@@ -402,9 +433,15 @@ fn truncate_violations(r: &mut DiffReport) {
 ///
 /// 轮询采集的 t0 锚点是 RUN 派发时刻，两次运行的启动延迟不同（100–500ms 抖动），
 /// 直接对比会把相位差算成轨迹偏差。幂等判据先做运动起始对齐再差分。
+///
+/// 防御：输入 `t_ms` 非严格递增时不做重基（原样返回），避免 `t_ms - onset_t`
+/// 的 u64 下溢 panic；后续 `validate`/`diff_aligned` 会报明确的 `t_ms` 错误。
 pub fn rebase_to_onset(report: &GoldenReport, eps_deg: f64) -> GoldenReport {
     let mut out = report.clone();
     if report.samples.is_empty() {
+        return out;
+    }
+    if time_grid_violation(report, "report").is_some() {
         return out;
     }
     let j0 = report.samples[0].j_deg;
@@ -421,7 +458,7 @@ pub fn rebase_to_onset(report: &GoldenReport, eps_deg: f64) -> GoldenReport {
     out.samples = report.samples[onset_idx.unwrap_or(0)..]
         .iter()
         .map(|s| GoldenSample {
-            t_ms: s.t_ms - onset_t,
+            t_ms: s.t_ms.saturating_sub(onset_t),
             j_deg: s.j_deg,
         })
         .collect();
@@ -836,5 +873,81 @@ mod tests {
         ] {
             assert!(!r.is_clean(), "{:?}", r.violations);
         }
+    }
+
+    #[test]
+    fn diff_aligned_rejects_non_strict_time_grid_without_false_green() {
+        let a = report_with(
+            vec![sample(0, 0.0), sample(500, 0.5), sample(1000, 1.0)],
+            7.0,
+        );
+        // 重复 t_ms 且关节值相同：旧实现 binary_search 恰好命中同值点 ⇒ 假绿 CLEAN。
+        let dup = report_with(
+            vec![
+                sample(0, 0.0),
+                sample(500, 0.5),
+                sample(500, 0.5),
+                sample(1000, 1.0),
+            ],
+            7.0,
+        );
+        let r = diff_aligned(&a, &dup, DiffTolerances::default());
+        assert!(
+            !r.is_clean(),
+            "duplicate t_ms must not be clean: {:?}",
+            r.violations
+        );
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.contains("t_ms not strictly increasing")),
+            "{:?}",
+            r.violations
+        );
+
+        // 交换后时间倒退：任一侧坏栅格都必须明确 non-clean，不得进二分/减法。
+        let bad = report_with(
+            vec![sample(0, 0.0), sample(1000, 1.0), sample(500, 0.5)],
+            7.0,
+        );
+        for r in [
+            diff_aligned(&bad, &a, DiffTolerances::default()),
+            diff_aligned(&a, &bad, DiffTolerances::default()),
+            diff_aligned(&bad, &bad, DiffTolerances::default()),
+        ] {
+            assert!(
+                !r.is_clean(),
+                "unsorted grid must not be clean: {:?}",
+                r.violations
+            );
+            assert!(
+                r.violations
+                    .iter()
+                    .any(|v| v.contains("t_ms not strictly increasing")),
+                "{:?}",
+                r.violations
+            );
+        }
+    }
+
+    #[test]
+    fn rebase_to_onset_on_unsorted_samples_does_not_panic_or_underflow() {
+        // 旧实现按 onset_idx=1 取 onset_t=1000，随后对 t_ms=500 做 500-1000 ⇒ panic。
+        let bad = report_with(
+            vec![sample(0, 0.0), sample(1000, 5.0), sample(500, 10.0)],
+            7.0,
+        );
+        let r = rebase_to_onset(&bad, 0.5);
+        let times: Vec<u64> = r.samples.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, vec![0, 1000, 500], "坏栅格应原样返回，不下溢不重基");
+        let d = diff_aligned(&r, &r, DiffTolerances::default());
+        assert!(!d.is_clean(), "{:?}", d.violations);
+        assert!(
+            d.violations
+                .iter()
+                .any(|v| v.contains("t_ms not strictly increasing")),
+            "{:?}",
+            d.violations
+        );
     }
 }

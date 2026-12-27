@@ -1145,6 +1145,18 @@ fn tool_diff_golden(args: &Value) -> Result<Value, String> {
     tol.cycle_pct = cycle_tol;
     let ra = crate::load_report(std::path::Path::new(&a))?;
     let rb = crate::load_report(std::path::Path::new(&b))?;
+    // 与 CLI `golden diff` 同口径：进入比较前对两份报告统一做结构校验，
+    // 失败直接 Err ⇒ isError=true，不产生 clean:true 的半份结论。
+    let mut invalid = Vec::new();
+    if let Err(errs) = ra.validate() {
+        invalid.push(format!("INVALID {a}: {}", errs.join("; ")));
+    }
+    if let Err(errs) = rb.validate() {
+        invalid.push(format!("INVALID {b}: {}", errs.join("; ")));
+    }
+    if !invalid.is_empty() {
+        return Err(invalid.join("\n"));
+    }
     let rep = rgx_drive::golden::diff_aligned(&ra, &rb, tol);
     // 可选 TCP 级对比（--model 等价物）：关节序列过同一 FK 比位置/姿态。
     let tcp = match args.get("model").and_then(|v| v.as_str()) {

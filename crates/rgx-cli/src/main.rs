@@ -1019,19 +1019,21 @@ fn golden_validate(path: &Path) -> ExitCode {
     }
 }
 
+/// 位置容差参数：必须是有限且非负的浮点数；非法 token/NaN/inf/负数都是参数错误（exit 2）。
+fn parse_tol_arg(name: &str, raw: &str) -> Result<f64, String> {
+    let v = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {name} '{raw}': must be a finite number >= 0"))?;
+    if !v.is_finite() {
+        return Err(format!("invalid {name} '{raw}': must be a finite number"));
+    }
+    if v < 0.0 {
+        return Err(format!("invalid {name} '{raw}': must be >= 0"));
+    }
+    Ok(v)
+}
+
 fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
-    let (a, b) = match (load_report(a_path), load_report(b_path)) {
-        (Ok(a), Ok(b)) => (a, b),
-        (ra, rb) => {
-            if let Err(e) = ra {
-                eprintln!("INVALID {}: {e}", a_path.display());
-            }
-            if let Err(e) = rb {
-                eprintln!("INVALID {}: {e}", b_path.display());
-            }
-            return ExitCode::FAILURE;
-        }
-    };
     // 默认容差 = P0 轮询采集口径（4Hz 弦插值误差 ~0.5°，墙钟节拍 ±0.3s 噪声）。
     // P3 引擎对拍口径（0.1°/7%）用显式参数传入。
     let mut tol = DiffTolerances {
@@ -1062,11 +1064,47 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
         }
         i += 1;
     }
-    if let Some(v) = positional.first().and_then(|s| s.parse::<f64>().ok()) {
-        tol.joint_deg = v;
+    if let Some(raw) = positional.first() {
+        match parse_tol_arg("joint_tol_deg", raw) {
+            Ok(v) => tol.joint_deg = v,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
     }
-    if let Some(v) = positional.get(1).and_then(|s| s.parse::<f64>().ok()) {
-        tol.cycle_pct = v;
+    if let Some(raw) = positional.get(1) {
+        match parse_tol_arg("cycle_tol_pct", raw) {
+            Ok(v) => tol.cycle_pct = v,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (a, b) = match (load_report(a_path), load_report(b_path)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (ra, rb) => {
+            if let Err(e) = ra {
+                eprintln!("INVALID {}: {e}", a_path.display());
+            }
+            if let Err(e) = rb {
+                eprintln!("INVALID {}: {e}", b_path.display());
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    // 进入比较前统一做结构校验：坏 schema/空样本/非严格递增 t_ms/负 profiler 等
+    // 一律走现有 INVALID 错误路径，不产生半份结论，绝不输出 DIFF CLEAN。
+    let mut invalid = false;
+    for (path, report) in [(a_path, &a), (b_path, &b)] {
+        if let Err(errs) = report.validate() {
+            eprintln!("INVALID {}: {}", path.display(), errs.join("; "));
+            invalid = true;
+        }
+    }
+    if invalid {
+        return ExitCode::FAILURE;
     }
     // 运动起始对齐：消除 RUN 派发延迟的相位差（幂等判据的前提）。
     let a = golden::rebase_to_onset(&a, 0.5);

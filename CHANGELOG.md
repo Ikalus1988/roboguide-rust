@@ -7,6 +7,25 @@
 
 ### Fixed
 
+- **`rgx golden diff` / MCP `diff_golden` 绕过结构校验假绿 + 未排序时间栅格 panic + 容差参数静默回落**
+  - 修前：`crates/rgx-cli/src/main.rs` 的 `golden_diff`（~:1036）与 `crates/rgx-cli/src/mcp.rs` 的 `tool_diff_golden`
+    （~:1126）只 `load_report`+`parse`、未调用 `GoldenReport::validate()`：坏 `schema_version`、负
+    `profiler.io_wait_s` 仍 `DIFF CLEAN` rc=0 / MCP `clean:true`；交换 `golden_synth.json` 的 `samples[1]/[2]`
+    （`t_ms: 0,1000,500`）会让 `rebase_to_onset` 的 `s.t_ms - onset_t` 在 u64 下溢 panic（rc=101）；
+    `golden diff a b abc` 用 `parse().ok()` 静默回落默认容差（仍 `DIFF CLEAN`）。
+  - 修后：CLI/MCP 进入比较前统一对两份 report 调 `validate()`，失败走既有 `INVALID <path>: ...`（CLI 非 0 且不输出
+    `DIFF CLEAN`；MCP 返回 `Err` ⇒ `isError:true`、不产生 `clean:true`）；`rgx-drive/src/golden.rs` 新增
+    `time_grid_violation`（~:245），`diff_aligned`（~:268）遇任一侧非严格递增 `t_ms` 记明确 violation 并返回
+    非 clean，`rebase_to_onset`（~:439）遇坏栅格原样返回并用 `saturating_sub` 杜绝下溢；CLI 位置容差改
+    `parse_tol_arg`（~:1023），`abc`/`NaN`/`inf`/`-1` 等统一 exit 2 + stderr 点名 `joint_tol_deg`/`cycle_tol_pct`、
+    stdout 无 `DIFF CLEAN`。
+  - 测试：新增 `crates/rgx-cli/tests/golden_diff_validation.rs` 4 条（正控自差分输出逐字节不变；未排序/
+    坏 schema/负 profiler/空样本 CLI+MCP 双向非 clean；容差非法 token/非有限/负数 exit 2），`golden.rs` 新增
+    `diff_aligned_rejects_non_strict_time_grid_without_false_green`（重复 `t_ms` 同值旧实现假绿）与
+    `rebase_to_onset_on_unsorted_samples_does_not_panic_or_underflow`（旧实现下溢 panic）2 条单测。
+  - 边界：不改 `validate()` 判据/字段口径、diff 算法/默认容差/`golden` schema；合法夹具自差分与既有
+    golden/rebase 用例不变；纯离线 crate 改动。
+
 - **`rgx-kin` 姿态夹角 `acos(trace)` 近 0° 放大舍入（`slerp_pose` 半转回归假红）+ 180° 分支轴符号/取轴不稳**
   - 修前：`crates/rgx-kin/src/pose.rs` 的 `rotation_angle_deg_mat`（~:238）用 `acos((tr(RaᵀRb)-1)/2)`；
     cos 在 1 附近的 1 ulp 舍入（~1e-16）被 acos 放大成 sqrt(eps)≈1.5e-8 rad ≈ 8.5e-7°，
