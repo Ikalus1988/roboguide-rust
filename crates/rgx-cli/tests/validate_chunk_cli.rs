@@ -76,6 +76,8 @@ fn clean_chunk_passes_with_all_inputs() {
         assert_eq!(v["sections"][sec]["status"], "PASS", "{sec}: {v}");
     }
     assert_eq!(v["first_failure"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["failures"], serde_json::json!([]), "{v}");
+    assert_eq!(v["total_failures"], 0, "{v}");
 }
 
 #[test]
@@ -309,4 +311,75 @@ fn invalid_numeric_opts_rejected_with_exit_2_even_without_mesh_or_obstacle() {
             "{flag} {value} 不应输出 INCOMPLETE 报告：{stdout}"
         );
     }
+}
+
+#[test]
+fn truncated_failures_json_reports_total_and_honest_note() {
+    // 70 帧（J1 在 0/100° 间交替）+ max-jump-deg=1 ⇒ 69 处跳变超阈 > MAX_ISSUES(64)。
+    let mut frames = Vec::with_capacity(70);
+    for i in 0..70 {
+        if i % 2 == 0 {
+            frames.push("0,0,0,0,0,0");
+        } else {
+            frames.push("100,0,0,0,0,0");
+        }
+    }
+    let joint_spec = frames.join(";");
+    let (code, stdout, stderr) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        &joint_spec,
+        "--max-jump-deg",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    let v = json_of(&stdout);
+    assert_eq!(v["verdict"], "FAIL", "{v}");
+    assert_eq!(v["sections"]["smoothness"]["status"], "FAIL", "{v}");
+    assert_eq!(
+        v["failures"].as_array().expect("failures").len(),
+        64,
+        "JSON failures 仍按 MAX_ISSUES 截断：{v}"
+    );
+    assert_eq!(v["total_failures"], 69, "{v}");
+    // 旧字段仍在。
+    assert_eq!(v["frames"], 70, "{v}");
+    assert_eq!(v["first_failure"]["frame"], 1, "{v}");
+    assert!(v["notes"].is_array(), "{v}");
+    let notes = v["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("total_failures") && n.contains("69")),
+        "note 应诚实说明 JSON 也截断并给出 total_failures：{notes:?}"
+    );
+    assert!(
+        notes.iter().all(|n| !n.contains("可拿全量")),
+        "不得再承诺 --json 可拿全量：{notes:?}"
+    );
+
+    // 文本模式同样诚实：不承诺全量。
+    let (code_t, stdout_t, stderr_t) = rgx(&[
+        "validate-chunk",
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--joints",
+        &joint_spec,
+        "--max-jump-deg",
+        "1",
+    ]);
+    assert_eq!(code_t, 1, "stdout={stdout_t}\nstderr={stderr_t}");
+    assert!(!stdout_t.contains("可拿全量"), "{stdout_t}");
+    assert!(
+        stdout_t.contains("total_failures") && stdout_t.contains("69"),
+        "{stdout_t}"
+    );
 }
