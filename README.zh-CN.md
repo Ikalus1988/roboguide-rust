@@ -6,6 +6,8 @@
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](Cargo.toml) [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](rust-toolchain.toml) [![Latest release](https://img.shields.io/github/v/release/Ikalus1988/roboguide-rust)](https://github.com/Ikalus1988/roboguide-rust/releases)
 
+[![观看 40 秒 rgx 概览](docs/assets/rgx-overview-poster.png)](docs/assets/rgx-overview.mp4)
+
 > **范围说明：** `rgx` 是离线内核，不是完整的 ROBOGUIDE 替代品。在线控制器操作与实时工作站控制归 `roboguide-mcp`；节拍输出一律标明为估算值与误差带，不宣称 FANUC 权威口径。
 
 ## 当前能力
@@ -89,6 +91,7 @@ cargo run -p rgx-viz --bin rgx-studio-selftest
 - [误差带与已知偏差](docs/error-bands.md)
 - [CLI / MCP / 工作台指南](docs/mcp-guide.md)
 - [v0.2.1 发布说明](docs/release-notes/v0.2.1.md)
+- [概览视频（40 秒，MP4）](docs/assets/rgx-overview.mp4)
 - [变更日志](CHANGELOG.md)
 - [English README](README.md)
 

@@ -6,6 +6,8 @@
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](Cargo.toml) [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](rust-toolchain.toml) [![Latest release](https://img.shields.io/github/v/release/Ikalus1988/roboguide-rust)](https://github.com/Ikalus1988/roboguide-rust/releases)
 
+[![Watch the 40-second rgx overview](docs/assets/rgx-overview-poster.png)](docs/assets/rgx-overview.mp4)
+
 > **Scope:** `rgx` is the offline kernel, not a full ROBOGUIDE replacement. Online controller actions and live cell control belong to `roboguide-mcp`. Cycle-time output is explicitly an estimate with error bands, never a claim of FANUC authority.
 
 ## What works today
@@ -89,6 +91,7 @@ Design principles: one pure Rust core shared by CLI, MCP, and GUI; evidence befo
 - [Error bands and known deviations](docs/error-bands.md)
 - [CLI / MCP / workbench guide](docs/mcp-guide.md)
 - [v0.2.1 release notes](docs/release-notes/v0.2.1.md)
+- [Overview video (40s, MP4)](docs/assets/rgx-overview.mp4)
 - [Changelog](CHANGELOG.md)
 - [中文说明](README.zh-CN.md)
 
