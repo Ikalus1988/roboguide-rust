@@ -6,7 +6,9 @@
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](Cargo.toml) [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](rust-toolchain.toml) [![Latest release](https://img.shields.io/github/v/release/Ikalus1988/roboguide-rust)](https://github.com/Ikalus1988/roboguide-rust/releases)
 
-[![观看 40 秒 rgx 概览](docs/assets/rgx-overview-poster.png)](docs/assets/rgx-overview.mp4)
+[![40 秒 rgx 概览（动态预览）](docs/assets/rgx-overview.gif)](docs/assets/rgx-overview.mp4)
+
+▶ [观看完整 40 秒 MP4](docs/assets/rgx-overview.mp4)
 
 > **范围说明：** `rgx` 是离线内核，不是完整的 ROBOGUIDE 替代品。在线控制器操作与实时工作站控制归 `roboguide-mcp`；节拍输出一律标明为估算值与误差带，不宣称 FANUC 权威口径。
 
