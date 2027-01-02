@@ -30,6 +30,7 @@
 *.docx  binary
 *.pptx  binary
 *.pdf   binary
+*.mp4   binary
 Cargo.lock linguist-generated=true
 
 # ----- 装载器实测探针：字节要原样保存 -----

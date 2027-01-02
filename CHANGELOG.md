@@ -7,6 +7,23 @@
 
 ### Fixed
 
+- **python budget 门改固定余量口径（#265）**
+  - 修前：`docs/python-debt-budget.json` 按「零余量」登记 `budget.lines = 实测 py_prod`
+    （14598 = 14598），任何给 `scripts/*.py`（非 `test_*`）加一行非空行都会直接转红（issue #265）。
+  - 修后：按 Lead 裁定改为固定余量 `budget.lines = ceil(实测 py_prod × 1.03)`（+3% 向上取整）；
+    `budget.lines = 15037`（py_prod=14599，余量 438 行），`metric.fixed_margin_policy` 与 `budget.note`
+    写明公式/日期/口径；门禁判据不变（`py_prod > budget ⇒ FAIL`，`≤ budget ⇒ PASS`）。
+    `gate_core.py` / `preflight.sh` 同步固定余量文案（不再提示「预算偏松/同步收紧」）；
+    `docs/acceptance-gates.md` / `docs/agent-sop.md` / `docs/architecture-decisions.md` 同步口径。
+  - 自检：新增 `scripts/test_gate_python_budget.py`（进 `OFFLINE_SCRIPTS`，离线组 17→18）：
+    正控 py_prod<budget 与 ==budget PASS、负控 py_prod>budget FAIL、`test_*.py` 不计入、
+    预算表缺失/坏 JSON/缺 budget.lines FAIL、真仓按 +3% 公式登记且有余量（14/14 通过）。
+    验证：`python scripts/test_gate_python_budget.py` rc=0；
+    `python scripts/test_preflight_degradation.py` 全过；`python scripts/gate_core.py --offline-tests-only` 全绿。
+  - 附带：`.gitattributes` 补 `*.mp4 binary`（基线 `e1676e3` 新增 `docs/assets/rgx-overview.mp4` 的
+    原始字节含 CRLF，未标 binary 时 `test_sweep_same_disease.py` 的 same-disease 门报 must-fix，
+    阻塞离线脚本组；纯属字节属性声明，不改视频文件/代码）。
+
 - **发版门禁未执行离线 `test_*.py` + 测试脚本在 Windows GBK 控制台/管道崩溃（C4）**
   - 修前：`scripts/gate_core.py` 固定 6 门只跑 cargo fmt/clippy/test/release build/artifact smoke/python budget，
     仓库 19 个 `scripts/test_*.py` 一个都不跑（含直接覆盖 compat 假拒收回归门行为的 `test_gate_compat.py`）；

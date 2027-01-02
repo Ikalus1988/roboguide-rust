@@ -247,7 +247,7 @@ for it in d.get("items") or []:
         elif [ "$py_prod" -gt "$budget" ]; then
             bad "py_prod=$py_prod > 预算 $budget（超 $((py_prod - budget)) 行）⇒ 净增必须在同一提交里改 $budget_file 并写理由+偿还条件"
         elif [ "$py_prod" -lt "$budget" ]; then
-            note "py_prod=$py_prod < 预算 $budget（少 $((budget - py_prod)) 行）⇒ 预算偏松，建议同一提交里把它收紧（否则预算只涨不落）"
+            ok "py_prod=$py_prod < 预算 $budget（余量 $((budget - py_prod)) 行；固定余量口径 #265 = ceil(py_prod*1.03)）"
         else
             ok "py_prod=$py_prod = 预算（ADR-005 预算口径）"
         fi

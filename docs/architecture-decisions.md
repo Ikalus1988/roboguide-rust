@@ -325,6 +325,12 @@ ADR-004 写的是「该借什么 / 不该借什么」。**写完之后有一条�
 2. **归类登记**：`scripts/` 下每个 product `.py` 必须在预算表里登记（新文件不登记 ⇒ 红）；
    登记为 `duplicate`（重复实现 Rust 已有能力）的必须写 `repaid_by`，且文件必须存在（不许悬空）。
 
+> **2027-01-02 预算口径补充（issue #265）**：预算登记由 2026-12-24 的「零余量（budget=实测）」改为
+> **固定余量 `budget.lines = ceil(实测 py_prod × 1.03)`**（+3% 向上取整）。判据不变：
+> `py_prod > budget.lines ⇒ FAIL`；`py_prod ≤ budget.lines` 通过。每次增删 product `.py` 行数须按
+> 同公式重算并在 `docs/python-debt-budget.json` 的 `note` 写明实测值与公式，不得“同步至实测”吃掉余量。
+> 详见 `docs/acceptance-gates.md`「Python 债务预算门的固定余量口径」。
+
 **为什么不是「继续让 22.1% 报红」**：那个比例同时被三件**不同类**的事拨动 ——
 ① 迁移前置的结构投资（`calib_channel` 分层）；② 另一条线的战役型运维工具；③ **测试**。
 ADR-005 真正针对的是「Python 里重复实现 Rust 能力」，①②③ 都不属于它。

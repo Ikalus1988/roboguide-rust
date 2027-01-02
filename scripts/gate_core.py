@@ -74,6 +74,7 @@ os.chdir(REPO)
 # 不含需真实语料+运动租约的 test_extraction_parity.py 与 Windows 屏幕 API 的 test_answer3_anchor.py。
 OFFLINE_SCRIPTS = (
     "test_gate_compat.py",
+    "test_gate_python_budget.py",
     "test_package_release.py",
     "test_package_release_ps.py",
     "test_sweep_same_disease.py",
@@ -284,9 +285,9 @@ def gate_python_budget() -> int:
     """scripts/*.py（非 test_*）行数 ≤ docs/python-debt-budget.json 的 budget.lines。
 
     判据口径与 preflight.sh ⑥ 一致（ADR-005：绝对行数预算，比例只记录）。
-    **零余量口径（#265）**：budget.lines 应始终等于实测 py_prod（不留余量）。判据仍是
-    py_prod > budget ⇒ FAIL；py_prod < budget 只提示偏松、不 FAIL（沿用既有策略，
-    不改主人未裁定的预算哲学）。读不出预算表 ⇒ FAIL（不能说「在预算内」）。
+    **固定余量口径（#265，2027-01-02 落定）**：budget.lines = ceil(实测 py_prod * 1.03)
+    （+3% 向上取整）。判据仍是 py_prod > budget ⇒ FAIL；py_prod ≤ budget ⇒ PASS
+    （预算内余量属正常，不再提示收紧）。增删行后按同公式重算预算。读不出预算表 ⇒ FAIL。
     """
     budget_file = REPO / "docs" / "python-debt-budget.json"
     if not budget_file.is_file():
@@ -307,13 +308,13 @@ def gate_python_budget() -> int:
     if py_prod > budget:
         print(
             f"    OVER BUDGET by {py_prod - budget} lines"
-            "（零余量口径：请同一提交改 budget.lines 并写理由）"
+            "（固定余量口径：请按 ceil(py_prod*1.03) 重算 budget.lines 并写理由）"
         )
         return 1
     if py_prod < budget:
         print(
-            f"    note: py_prod < budget（少 {budget - py_prod} 行）"
-            "——零余量口径建议同步收紧 budget.lines"
+            f"    headroom={budget - py_prod} lines"
+            "（固定余量口径 #265：ceil(py_prod*1.03)，预算内余量属正常）"
         )
     return 0
 
