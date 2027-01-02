@@ -1,4 +1,5 @@
-//! G2.1 构造用例（20 组）—— 穷举模式 20/20 + 实时模式无漏报。
+//! G2.1 构造用例（20 组表面用例 + 第 21 组显式整体包含用例）
+//! —— 穷举模式 20/20 + 实时模式无漏报 + 包含判定口径。
 //!
 //! **SYNTHETIC 合成夹具**：全部几何由本文件字面量构造（毫米单位），
 //! 不含任何产线/供应商/ROBOGUIDE 数据（数据政策：CLAUDE.md 红线；
@@ -8,14 +9,19 @@
 //! 恰好等于 gap 视为满足净空、不算碰撞。1mm 边界三连用例（1/2/3）钉死该语义：
 //! 0.999mm → 碰撞；恰好 1.0mm → 不碰撞；1.001mm → 不碰撞。
 //!
-//! 每个用例同时断言：
+//! 每个表面用例同时断言：
 //! 1. 穷举模式结果符合预期（G2.1「20/20」）；
 //! 2. 实时模式 ⊇ 穷举模式（G2.1「实时模式无漏报」），且结果集相等
 //!    （同一窄相函数 + 保守宽相，理论应恒等；相等断言用于抓实现回归）。
+//!
+//! 第 21 组（`g21_containment_case_21`）是 **显式整体包含** 语义：嵌套盒 →
+//! `interference=Containment`、错位盒 → `Surface`、远离 → `None`；并钉住旧
+//! `colliding_pairs_*` 的**表面口径不变**（嵌套盒仍返回 0 对，不误把包含当表面相交）。
+//! 1mm 边界仍由用例 1/2/3 按既有裁定钉死：0.999 撞 / 1.000 不撞 / 1.001 不撞。
 
 use rgx_geom::{
-    Bvh, PlacedMesh, Transform, TriMesh, colliding_pairs_exhaustive, colliding_pairs_realtime,
-    tri_tri,
+    Bvh, Interference, PlacedMesh, Transform, TriMesh, colliding_pairs_exhaustive,
+    colliding_pairs_realtime, interference, tri_tri,
 };
 
 // ---- 夹具构造助手（合成） ----
@@ -50,6 +56,27 @@ fn unit_box_mesh() -> TriMesh {
         [0, 4, 7], [0, 7, 3], // x=0
     ];
     TriMesh::new(v, t).expect("synthetic box must be non-degenerate")
+}
+
+/// 任意轴对齐盒子网格（12 三角形，合成；用于 21 组整体包含用例）。
+fn box_mesh_bounds(lo: [f64; 3], hi: [f64; 3]) -> TriMesh {
+    let (x0, y0, z0) = (lo[0], lo[1], lo[2]);
+    let (x1, y1, z1) = (hi[0], hi[1], hi[2]);
+    #[rustfmt::skip]
+    let v = vec![
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ];
+    #[rustfmt::skip]
+    let t = vec![
+        [0, 2, 1], [0, 3, 2],
+        [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4],
+        [2, 3, 7], [2, 7, 6],
+        [1, 2, 6], [1, 6, 5],
+        [0, 4, 7], [0, 7, 3],
+    ];
+    TriMesh::new(v, t).expect("synthetic box bounds must be non-degenerate")
 }
 
 fn translate(t: [f64; 3]) -> Transform {
@@ -138,7 +165,7 @@ fn sweep_translation_rotation() {
     assert!(contact_steps > 0, "rotation sweep 未覆盖接触步");
 }
 
-// ---- 20 组构造用例 ----
+// ---- 20 组表面构造用例 + 第 21 组整体包含用例 ----
 
 type CaseFn = fn();
 
@@ -438,9 +465,76 @@ fn case_20() {
     sweep_translation_rotation();
 }
 
+/// 用例 21：显式整体包含语义（嵌套盒 / 错位盒 / 远离盒）。
+///
+/// - 嵌套盒：小盒完整落在大盒内部 ⇒ `interference` 必须返回 `Containment`；
+/// - **负控（表面语义不变）**：旧 `colliding_pairs_exhaustive/realtime` 只看表面，
+///   对嵌套盒必须仍返回 0 对（不能把包含误报成表面碰撞，也不能被删掉语义）；
+/// - 错位盒（穿过大盒表面）⇒ `Surface(非空)`；
+/// - 远离盒 ⇒ `None` 且旧表面 API 为空。
+fn case_21_containment() {
+    let big = unit_box_mesh();
+    let small = box_mesh_bounds([0.25, 0.25, 0.25], [0.75, 0.75, 0.75]);
+    let big_bvh = Bvh::build(&big);
+    let small_bvh = Bvh::build(&small);
+    let big_placed = PlacedMesh::new(&big, &big_bvh, Transform::identity());
+    let nested = PlacedMesh::new(&small, &small_bvh, Transform::identity());
+
+    // 嵌套盒 → 整体包含（表面完全不相交）
+    assert!(
+        matches!(
+            interference(&nested, &big_placed, 0.0).expect("interference gap valid"),
+            Interference::Containment { .. }
+        ),
+        "嵌套盒必须判 Containment"
+    );
+    // 负控：旧 colliding_pairs_* 表面口径在嵌套盒仍返回 0 对
+    assert!(
+        colliding_pairs_exhaustive(&nested, &big_placed, 0.0)
+            .expect("gap valid")
+            .is_empty(),
+        "旧穷举表面口径在嵌套盒仍应为 0 对"
+    );
+    assert!(
+        colliding_pairs_realtime(&nested, &big_placed, 0.0)
+            .expect("gap valid")
+            .is_empty(),
+        "旧实时表面口径在嵌套盒仍应为 0 对"
+    );
+
+    // 错位盒（小盒移出边界，穿大盒表面）→ 表面干涉
+    let offset = PlacedMesh::new(&small, &small_bvh, translate([0.5, 0.0, 0.0]));
+    match interference(&offset, &big_placed, 0.0).expect("interference gap valid") {
+        Interference::Surface(pairs) => {
+            assert!(!pairs.is_empty(), "错位盒必须返回非空碰撞对");
+        }
+        other => panic!("错位盒应判 Surface，实得 {other:?}"),
+    }
+    assert!(
+        !colliding_pairs_realtime(&offset, &big_placed, 0.0)
+            .expect("gap valid")
+            .is_empty(),
+        "错位盒表面相交，旧实时表面口径也应非空"
+    );
+
+    // 远离盒 → 无干涉
+    let far = PlacedMesh::new(&small, &small_bvh, translate([5.0, 0.0, 0.0]));
+    assert_eq!(
+        interference(&far, &big_placed, 0.0).expect("interference gap valid"),
+        Interference::None,
+        "远离盒必须判 None"
+    );
+    assert!(
+        colliding_pairs_realtime(&far, &big_placed, 0.0)
+            .expect("gap valid")
+            .is_empty(),
+        "远离盒旧实时表面口径应为空"
+    );
+}
+
 // ---- 汇总门禁 ----
 
-/// G2.1：20 组构造用例穷举模式 20/20，且每组内实时模式无漏报。
+/// G2.1：20 组表面构造用例穷举模式 20/20，且每组内实时模式无漏报。
 #[test]
 fn g21_constructed_cases_20_of_20() {
     let cases = cases();
@@ -464,4 +558,11 @@ fn realtime_sweep_translation_no_false_negatives() {
 #[test]
 fn realtime_sweep_rotation_no_false_negatives() {
     sweep_translation_rotation();
+}
+
+/// G2.1：第 21 组显式整体包含用例（嵌套→Containment / 错位→Surface / 远离→None；
+/// 旧 colliding_pairs_* 表面口径在嵌套盒仍 0 对）。
+#[test]
+fn g21_containment_case_21() {
+    case_21_containment();
 }

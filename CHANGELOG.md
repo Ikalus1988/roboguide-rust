@@ -367,6 +367,21 @@
 
 ### Changed
 
+- **G2.1 后续：整体包含第 21 组构造用例 + `point_inside` BVH 保守射线候选加速（issue #5 后续）**
+  - `crates/rgx-geom/tests/collision_cases.rs` 保留 20 组表面用例与原 `colliding_pairs_*` 表面语义不变，
+    新增 `g21_containment_case_21`：嵌套盒→`Interference::Containment`、错位盒→`Surface(非空)`、
+    远离→`None`；负控断言旧 `colliding_pairs_exhaustive/realtime` 在嵌套盒仍返回 0 对；1mm 边界三连仍由用例 1/2/3 钉死。
+  - `crates/rgx-geom/src/bvh.rs` 新增 `Bvh::ray_candidate_triangles`（slab 粗测 + 相对坐标量级 1e-9 外扩，只剪确定无交/背后节点）；
+    `crates/rgx-geom/src/collide.rs` 的 `point_inside` 改为走 BVH 保守候选，仍用同一 `ray_hits_triangle` 判定全部候选；
+    新增 `point_inside_checked`/`point_inside_full_scan` 与 `GeomError::BvhMeshMismatchHost`：BVH/网格三角形数错配时
+    `point_inside` fail-closed 返回 false、`point_inside_checked`/`interference` 显式 Err，不 panic。
+  - 测试（`collide.rs` 单测）：N=512 随机盒/随机位姿/内外部+边界+近表面点的 BVH vs 全量逐点一致；盒外/顶点/棱/面/擦边、
+    NaN/Inf 探针、近退化薄片与错配 BVH 负控；7500 三角形细分盒大网格候选/耗时对比（实测 avg_candidates=8.12/7500、
+    max=65、fast≈4.36ms vs full≈206ms（speedup≈47x，debug；数字随机器带量级））；`g21_containment_case_21` 负控：临时改反
+    包含判定/删包含分支时该用例必红。
+  - 文档：`docs/acceptance-gates.md` G2.1 行改为「20 表面 + 1 包含」并同步 BVH 等价性/错配 fail-closed 口径；本 CHANGELOG 与
+    `docs/handoff-2027-01-02.md` 续节同步。
+
 - **文档真源收敛 + 防漂移门（docs truth drift）**
   - `docs/acceptance-gates.md` G3.1 收敛为 T-03 已收（2026-12-12，需求 v30–v34；`39336d2`/`113859d`：
     真机 27/27、`rgx kin fk --json` geometry、`rgx kin cfg` 真 cfg、`kin ik --config`/MCP `derive_with_model`），
