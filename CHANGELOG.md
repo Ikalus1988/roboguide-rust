@@ -7,6 +7,25 @@
 
 ### Fixed
 
+- **`g24 merge` 控制器层 JSON 畸形/非有限/缺分量 fail-closed（输入边界审计二轮）**
+  - 修前：`merge_layers` 直接把控制器 JSON 的 `ctrl_doc.get(n)` / `as_f64()` 当缺失跳过：
+    顶层数组/标量/null、空对象、非数字帧号、非对象条目、缺分量、错类型（`"X":"bad"`）、
+    裸 `NaN`/`Infinity`（`sanitize_nan` 洗成 null 后被跳过）、`null`/`1e400` 全部**静默当缺失**，
+    exit 0 输出含 `null` 的假成功 merged.json（overlap_checked 少计）。
+  - 修后：新增 `validate_controller_layer`（`merge_layers` 入口调用，CLI/直接 API 同源）：顶层必须
+    非空对象、键必须非负整数帧号、每帧必须是对象且 `X/Y/Z/W/P/R` 六分量齐全、每个分量必须是有限数字；
+    任一不合规 exit 3、stderr 带 `FAIL`，不打印 merged 成功摘要、旧输出文件字节不动、原子落盘无残留。
+  - 测试：`crates/rgx-cli/tests/g24_bounds.rs` 新增
+    `merge_rejects_malformed_controller_layer_fail_closed`（15 类坏控制器 JSON：空文件/畸形/顶层
+    array/scalar/null/空对象/坏帧号/负帧号/非对象条目/缺分量/错类型/NaN/Infinity/null/1e400，全部
+    exit 3 且旧输出保留）；既有正控 `scene_cli` 4 passed / `g24_bounds` 8 旧测不回归。
+    **注入破坏必红实测**：临时注释掉 `validate_controller_layer(ctrl_doc)?` ⇒ 新测试在
+    `top-level-array` 处 exit 0 即 FAILED；还原后 9 passed。
+  - 二轮审计覆盖注记：`kin ik`/`kin cfg`/`scene`/`g24 interop`/`golden`/`config`/`check` 既有
+    bounds/strict 测试已覆盖 NaN·Inf·溢出·空文件·缺字段·重复帧等（`g24_bounds` / `scene_bounds` /
+    `golden_diff_validation` / `check_numeric_bounds` / `config_strict` / `kin_equiv_nonfinite_cli` 等）；
+    本轮发现的真实 fail-open 缺口在 `g24 merge` 控制器层，已修 + 正负控。
+
 - **`kin fk --tool` / `kin traj` JSON 输入 fail-closed 严格化（输入边界审计）**
   - 修前：`parse_tool_transform` 用 `filter_map(n.as_f64())` 静默吞掉非数字元素
     （`{"xyz":[1,2,3,"extra"]}` 被收成 3 个数字接受）；`parse_pose` 对可选 `w/p/r` 用

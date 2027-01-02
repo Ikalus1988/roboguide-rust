@@ -623,6 +623,53 @@ pub struct MergeStats {
 ///
 /// `tol` 必须是非负有限数：直接调本函数（绕过 CLI 参数校验）时也拒，
 /// 否则 `NaN`/`±inf` 会让 `delta > tol` 恒假 ⇒ 差异被静默放过（假绿）。
+fn validate_controller_layer(ctrl_doc: &serde_json::Value) -> Result<(), String> {
+    let obj = ctrl_doc.as_object().ok_or_else(|| {
+        format!(
+            "控制器层 JSON 顶层必须是对象（帧号 → {{X,Y,Z,W,P,R}}），实际是 {}",
+            frame_json_kind_for_merge(ctrl_doc)
+        )
+    })?;
+    if obj.is_empty() {
+        return Err("控制器层 JSON 没有任何帧条目（空对象拒绝静默 no-op）".to_string());
+    }
+    for (key, val) in obj {
+        let frame_no: i64 = key
+            .parse()
+            .ok()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| format!("控制器层键 {key:?} 不是非负整数帧号"))?;
+        let entry = val.as_object().ok_or_else(|| {
+            format!(
+                "控制器帧 {frame_no} 必须是对象 {{X,Y,Z,W,P,R}}，实际是 {}",
+                frame_json_kind_for_merge(val)
+            )
+        })?;
+        for field in ["X", "Y", "Z", "W", "P", "R"] {
+            let v = entry
+                .get(field)
+                .ok_or_else(|| format!("控制器帧 {frame_no} 缺分量 {field}（必须六分量齐全）"))?;
+            if v.as_f64().is_none_or(|f| !f.is_finite()) {
+                return Err(format!(
+                    "控制器帧 {frame_no} 分量 {field} 必须是有限数字（实际 {v}）"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn frame_json_kind_for_merge(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "布尔",
+        serde_json::Value::Number(_) => "数字",
+        serde_json::Value::String(_) => "字符串",
+        serde_json::Value::Array(_) => "数组",
+        serde_json::Value::Object(_) => "对象",
+    }
+}
+
 pub fn merge_layers(
     layout_raw: &[serde_json::Value],
     ctrl_doc: &serde_json::Value,
@@ -631,6 +678,7 @@ pub fn merge_layers(
     if !tol.is_finite() || tol < 0.0 {
         return Err(format!("tol 必须是非负有限数（收到 {tol}）"));
     }
+    validate_controller_layer(ctrl_doc)?;
     let mut merged: Vec<serde_json::Value> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
     let mut stats = MergeStats::default();
