@@ -16,6 +16,14 @@ use crate::transform::Transform;
 /// 叶节点最多三角形数。
 const MAX_LEAF_TRIS: usize = 4;
 
+/// 射线-AABB 粗测的浮点安全余量（相对量级）。
+///
+/// 保守性：宁可多返回候选，绝不剪掉可能被 `ray_hits_triangle`（含 EPS 容差）
+/// 判为命中的三角形。三角形窄相允许 ±1e-12 重心容差，这里按坐标量级外扩
+/// 1e-9，足以覆盖其浮点舍入而不改变「边界/擦边」的最终判定（最终仍由同一
+/// `ray_hits_triangle` 对候选逐个判定）。
+const RAY_AABB_PAD_REL: f64 = 1e-9;
+
 #[derive(Debug, Clone)]
 enum Node {
     Leaf { aabb: Aabb, start: u32, count: u32 },
@@ -154,6 +162,72 @@ impl Bvh {
     pub fn triangle_count(&self) -> usize {
         self.triangle_count as usize
     }
+
+    /// 保守射线候选：返回本地系射线可能命中的三角形序号（聚在叶节点，无重复）。
+    ///
+    /// 只做节点 AABB 粗测剪枝；被剪掉的盒子与射线的安全外扩区间无交，因此不可能
+    /// 包含会被 [`crate::collide`] 窄相 `ray_hits_triangle` 判命中的三角形。
+    /// 方向无需单位化；只要求有限。
+    pub fn ray_candidate_triangles(&self, origin: [f64; 3], dir: [f64; 3]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root];
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx as usize];
+            if !ray_intersects_aabb(node.aabb(), origin, dir) {
+                continue;
+            }
+            match node {
+                Node::Leaf { start, count, .. } => {
+                    for k in 0..*count {
+                        out.push(self.prim_indices[*start as usize + k as usize]);
+                    }
+                }
+                Node::Internal { left, right, .. } => {
+                    stack.push(*left);
+                    stack.push(*right);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 射线与 AABB 的保守相交测试（slab）。
+///
+/// - 盒先按坐标量级外扩 `RAY_AABB_PAD_REL`，覆盖窄相 EPS 容差与变换舍入；
+/// - 仅当盒完全在射线后方（`t_max <= 0`，窄相要求 `t > EPS > 0`）或 slab 无交时剪枝；
+/// - 轴平行方向（`d_i == 0`）按闭区间判定。
+fn ray_intersects_aabb(aabb: &Aabb, origin: [f64; 3], dir: [f64; 3]) -> bool {
+    let mut scale = 1.0_f64;
+    for ((&o, &mn), &mx) in origin.iter().zip(aabb.min.iter()).zip(aabb.max.iter()) {
+        scale = scale.max(o.abs()).max(mn.abs()).max(mx.abs());
+    }
+    let pad = RAY_AABB_PAD_REL * scale;
+    let mut t_min = f64::NEG_INFINITY;
+    let mut t_max = f64::INFINITY;
+    for ((&o, &d), (&mn, &mx)) in origin
+        .iter()
+        .zip(dir.iter())
+        .zip(aabb.min.iter().zip(aabb.max.iter()))
+    {
+        let lo = mn - pad;
+        let hi = mx + pad;
+        if d == 0.0 {
+            if o < lo || o > hi {
+                return false;
+            }
+            continue;
+        }
+        let t1 = (lo - o) / d;
+        let t2 = (hi - o) / d;
+        let (near, far) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        t_min = t_min.max(near);
+        t_max = t_max.min(far);
+        if t_min > t_max {
+            return false;
+        }
+    }
+    t_max > 0.0
 }
 
 /// 双 BVH 候选三角形对查询（宽相）。
