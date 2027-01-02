@@ -67,6 +67,8 @@ J2/J3 耦合包络、可达性——**别人做 VLA 集成最缺的就是这层�
    「只记不拦」的先例会误导。跳变阈值可配。
 2. **Mimic 式扩增（issue #8）**：`rgx-kin` 刚体变换生成姿态/轨迹变体，过滤复用
    耦合包络 + 限位 + 自碰 + 可达，拒绝原因结构化；输出沿用 kin_calib JSONL schema。
+   输入同时接受 kin_calib JSONL 与 `rgx-golden/v0.1` golden-samples 轨迹行（一行 `samples[{t_ms,j_deg}]`
+   展开为多帧，`t_ms` 严格递增；`--factory-out` 的 `variants.jsonl` 可回喂作 `--samples`）。
    **归属划清**：变体生成 + 过滤在 rgx；**LeRobot 导出、数据工厂、模型训练留在
    roboguide-mcp（#33 / #34）**，rgx 不吞数据链（`repo-boundaries.md`：引用不合并）。
 3. **不动的**：`rgx-drive`（golden/差分）维持冻结；不新增控制器通信（ADR-001）；

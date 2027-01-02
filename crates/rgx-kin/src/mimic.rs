@@ -3,8 +3,10 @@
 //! 目标（`docs/rfc-vla-bridge.md` §三.2）：拿少量教点/轨迹，在任务空间施加**刚体变换族**
 //! 批量生成空间变体，再逐变体过滤并给结构化拒绝原因。本模块只做离线确定性几何：
 //!
-//! 1. **输入**：kin_calib JSONL（每行至少有 `j_deg`〔6〕；`id` / `xyzwpr_f2` / `cfg` 可带）。
-//!    行序即轨迹帧序（0 基 `frame` 随拒绝原因一起报出）。
+//! 1. **输入**：kin_calib JSONL（每行至少有 `j_deg`〔6〕；`id` / `xyzwpr_f2` / `cfg` 可带），
+//!    或 golden-samples 级轨迹行（`rgx-golden/v0.1` 形态：一行含非空 `samples[{t_ms,j_deg}]`，
+//!    `id`/`program` 可带；`t_ms` 必须有限且严格递增）。两者均可混排；展开后的样本序即
+//!    轨迹帧序（0 基 `frame` 随拒绝原因一起报出，`line` 保留原始物理行号）。
 //! 2. **变换**：在基座 / 用户帧 / 工具帧下施加平移+旋转刚体变换（`TransformSpec`）。
 //!    - `base`: `Δ ∘ P`
 //!    - `user`: `UF ∘ Δ ∘ UF⁻¹ ∘ P`
@@ -267,9 +269,9 @@ fn parse_pose_value(v: &Value) -> Result<Pose, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct KinCalibSample {
     pub id: String,
-    /// 0 基样本/轨迹帧序号（非空 JSONL 行计数）。
+    /// 0 基样本/轨迹帧序号（展开后的非空样本计数：普通单帧行=非空行计数）。
     pub frame: usize,
-    /// 1 基原始文件行号（含空行）。
+    /// 1 基原始文件行号（含空行；golden 多帧行展开后各帧共享同一物理行号）。
     pub line: usize,
     pub j_deg: [f64; 6],
     /// 输入里的 `xyzwpr_f2`（可缺；扩增用 FK 重新算，不拿它当真源）。
@@ -277,8 +279,37 @@ pub struct KinCalibSample {
     pub cfg: Option<String>,
 }
 
-/// 解析 kin_calib JSONL。每行至少 `j_deg`（6 个有限数）；缺 `j_deg` 时回落
-/// `target_j_deg`（到位采集行的教点值）。空行跳过但保留原始行号。
+fn parse_jdeg6(j: &Value, line_no: usize, label: &str) -> Result<[f64; 6], String> {
+    let j = j
+        .as_array()
+        .ok_or_else(|| format!("line {line_no}: {label} must be [6 numbers]"))?;
+    if j.len() != 6 {
+        return Err(format!(
+            "line {line_no}: {label} must have 6 numbers, got {}",
+            j.len()
+        ));
+    }
+    let mut joints = [0.0f64; 6];
+    for (i, x) in j.iter().enumerate() {
+        let f = x
+            .as_f64()
+            .ok_or_else(|| format!("line {line_no}: {label}[{i}] must be a number"))?;
+        if !f.is_finite() {
+            return Err(format!("line {line_no}: {label}[{i}] must be finite"));
+        }
+        joints[i] = f;
+    }
+    Ok(joints)
+}
+
+/// 解析 kin_calib / golden-samples JSONL。
+///
+/// - 普通行：至少 `j_deg`（6 个有限数）；缺 `j_deg` 时回落 `target_j_deg`（到位采集行的教点值）。
+/// - golden-samples 行（`rgx-golden/v0.1` 形态，无顶层 `j_deg`/`target_j_deg`）：`samples` 必须为非空
+///   数组，每项 `{t_ms, j_deg}`；`t_ms` 必须为有限数且在同一行内严格递增；`id` 缺省回落非空
+///   `program`，再缺省回落 `lineN`。一行内按 `samples` 顺序展开为多帧（共享物理行号）。
+///
+/// 空行跳过但保留原始行号。
 pub fn parse_kin_calib_jsonl(text: &str) -> Result<Vec<KinCalibSample>, String> {
     let mut out = Vec::new();
     for (lineno, line) in text.lines().enumerate() {
@@ -286,73 +317,140 @@ pub fn parse_kin_calib_jsonl(text: &str) -> Result<Vec<KinCalibSample>, String> 
         if line.is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(line)
-            .map_err(|e| format!("line {}: not JSON: {e}", lineno + 1))?;
+        let line_no = lineno + 1;
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("line {line_no}: not JSON: {e}"))?;
         let obj = v.as_object().ok_or_else(|| {
             format!(
-                "line {}: expected JSON object, got {}",
-                lineno + 1,
+                "line {line_no}: expected JSON object, got {}",
                 json_type_name(&v)
             )
         })?;
-        let j = obj
-            .get("j_deg")
-            .or_else(|| obj.get("target_j_deg"))
-            .and_then(|x| x.as_array())
-            .ok_or_else(|| format!("line {}: needs j_deg (6 numbers)", lineno + 1))?;
-        if j.len() != 6 {
-            return Err(format!(
-                "line {}: j_deg must have 6 numbers, got {}",
-                lineno + 1,
-                j.len()
-            ));
+        let flat = obj.get("j_deg").or_else(|| obj.get("target_j_deg"));
+        if let Some(j) = flat {
+            let joints = parse_jdeg6(j, line_no, "j_deg").map_err(|e| {
+                if j.as_array().is_none() {
+                    format!("line {line_no}: needs j_deg (6 numbers)")
+                } else {
+                    e
+                }
+            })?;
+            let id = match obj.get("id") {
+                None | Some(Value::Null) => format!("line{line_no}"),
+                Some(Value::String(s)) => s.to_string(),
+                Some(other) => {
+                    return Err(format!(
+                        "line {line_no}: id must be a string (got {})",
+                        json_type_name(other)
+                    ));
+                }
+            };
+            let xyzwpr_f2 = match obj.get("xyzwpr_f2") {
+                None | Some(Value::Null) => None,
+                Some(x) => Some(
+                    parse_pose_value(x).map_err(|e| format!("line {line_no}: xyzwpr_f2: {e}"))?,
+                ),
+            };
+            let cfg = match obj.get("cfg") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.to_string()),
+                Some(other) => {
+                    return Err(format!(
+                        "line {line_no}: cfg must be a string (got {})",
+                        json_type_name(other)
+                    ));
+                }
+            };
+            out.push(KinCalibSample {
+                id,
+                frame: out.len(),
+                line: line_no,
+                j_deg: joints,
+                xyzwpr_f2,
+                cfg,
+            });
+            continue;
         }
-        let mut joints = [0.0f64; 6];
-        for (i, x) in j.iter().enumerate() {
-            let f = x
-                .as_f64()
-                .ok_or_else(|| format!("line {}: j_deg[{i}] must be a number", lineno + 1))?;
-            if !f.is_finite() {
-                return Err(format!("line {}: j_deg[{i}] must be finite", lineno + 1));
-            }
-            joints[i] = f;
+        let Some(samples_value) = obj.get("samples") else {
+            return Err(format!("line {line_no}: needs j_deg (6 numbers)"));
+        };
+        let samples_arr = samples_value
+            .as_array()
+            .ok_or_else(|| format!("line {line_no}: samples must be an array"))?;
+        if samples_arr.is_empty() {
+            return Err(format!("line {line_no}: samples is empty"));
         }
-        let id = match obj.get("id") {
-            None | Some(Value::Null) => format!("line{}", lineno + 1),
-            Some(Value::String(s)) => s.to_string(),
+        let explicit_id = match obj.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.to_string()),
             Some(other) => {
                 return Err(format!(
-                    "line {}: id must be a string (got {})",
-                    lineno + 1,
+                    "line {line_no}: id must be a string (got {})",
                     json_type_name(other)
                 ));
             }
         };
-        let xyzwpr_f2 = match obj.get("xyzwpr_f2") {
+        let program_id = match obj.get("program") {
             None | Some(Value::Null) => None,
-            Some(x) => Some(
-                parse_pose_value(x).map_err(|e| format!("line {}: xyzwpr_f2: {e}", lineno + 1))?,
-            ),
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
+            Some(Value::String(_)) => None,
+            Some(other) => {
+                return Err(format!(
+                    "line {line_no}: program must be a string (got {})",
+                    json_type_name(other)
+                ));
+            }
         };
+        let id = explicit_id
+            .or(program_id)
+            .unwrap_or_else(|| format!("line{line_no}"));
         let cfg = match obj.get("cfg") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.to_string()),
             Some(other) => {
                 return Err(format!(
-                    "line {}: cfg must be a string (got {})",
-                    lineno + 1,
+                    "line {line_no}: cfg must be a string (got {})",
                     json_type_name(other)
                 ));
             }
         };
-        out.push(KinCalibSample {
-            id,
-            frame: out.len(),
-            line: lineno + 1,
-            j_deg: joints,
-            xyzwpr_f2,
-            cfg,
-        });
+        let mut prev_t: Option<f64> = None;
+        for (i, item) in samples_arr.iter().enumerate() {
+            let sobj = item
+                .as_object()
+                .ok_or_else(|| format!("line {line_no}: samples[{i}] must be an object"))?;
+            let t = match sobj.get("t_ms") {
+                Some(t) => t
+                    .as_f64()
+                    .ok_or_else(|| format!("line {line_no}: samples[{i}].t_ms must be a number"))?,
+                None => {
+                    return Err(format!("line {line_no}: samples[{i}].t_ms is required"));
+                }
+            };
+            if !t.is_finite() {
+                return Err(format!("line {line_no}: samples[{i}].t_ms must be finite"));
+            }
+            if let Some(prev) = prev_t
+                && t <= prev
+            {
+                return Err(format!(
+                    "line {line_no}: samples[{i}].t_ms must be strictly increasing ({prev} then {t})"
+                ));
+            }
+            prev_t = Some(t);
+            let j = sobj
+                .get("j_deg")
+                .ok_or_else(|| format!("line {line_no}: samples[{i}] needs j_deg (6 numbers)"))?;
+            let joints = parse_jdeg6(j, line_no, &format!("samples[{i}].j_deg"))?;
+            out.push(KinCalibSample {
+                id: id.clone(),
+                frame: out.len(),
+                line: line_no,
+                j_deg: joints,
+                xyzwpr_f2: None,
+                cfg: cfg.clone(),
+            });
+        }
     }
     if out.is_empty() {
         return Err("no samples in JSONL".to_string());
@@ -1183,6 +1281,82 @@ mod tests {
         assert_eq!(got[1].j_deg, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert!(parse_kin_calib_jsonl("{\"id\":\"x\"}").is_err());
         assert!(parse_kin_calib_jsonl("{\"j_deg\":[1,2,3]}").is_err());
+    }
+
+    #[test]
+    fn parses_golden_samples_rows_and_expands_frames() {
+        let text = concat!(
+            "\n",
+            r#"{"schema_version":"rgx-golden/v0.1","program":"TRAJ_A","robot_model":"SYNTH 6AX","samples":[{"t_ms":0.0,"j_deg":[0,0,0,0,0,0]},{"t_ms":100.0,"j_deg":[10,20,20,0,10,0]}]}"#,
+            "\n\n",
+            r#"{"id":"EXPLICIT","program":"IGNORED","samples":[{"t_ms":0.0,"j_deg":[1,2,3,4,5,6]}]}"#,
+            "\n",
+            r#"{"samples":[{"t_ms":5.0,"j_deg":[0,0,0,0,0,0]}]}"#,
+            "\n",
+        );
+        let got = parse_kin_calib_jsonl(text).expect("golden samples parse");
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].id, "TRAJ_A");
+        assert_eq!(got[0].frame, 0);
+        assert_eq!(got[0].line, 2);
+        assert_eq!(got[0].j_deg, [0.0; 6]);
+        assert_eq!(got[1].id, "TRAJ_A");
+        assert_eq!(got[1].frame, 1);
+        assert_eq!(got[1].line, 2);
+        assert_eq!(got[1].j_deg, [10.0, 20.0, 20.0, 0.0, 10.0, 0.0]);
+        assert_eq!(got[2].id, "EXPLICIT");
+        assert_eq!(got[2].frame, 2);
+        assert_eq!(got[2].line, 4);
+        assert_eq!(got[3].id, "line5");
+        assert_eq!(got[3].frame, 3);
+        assert_eq!(got[3].line, 5);
+    }
+
+    #[test]
+    fn golden_samples_row_rejects_malformed_contract() {
+        let cases: &[(&str, &[&str])] = &[
+            (r#"{"samples":{}}"#, &["line 1", "samples must be an array"]),
+            (r#"{"samples":[]}"#, &["line 1", "samples is empty"]),
+            (
+                r#"{"samples":[1]}"#,
+                &["line 1", "samples[0]", "must be an object"],
+            ),
+            (
+                r#"{"samples":[{"j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "samples[0].t_ms is required"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":"0","j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "samples[0].t_ms must be a number"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":0}]}"#,
+                &["line 1", "samples[0]", "needs j_deg"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":0,"j_deg":[0,0,0,0,0,0]},{"t_ms":0,"j_deg":[1,2,3,4,5,6]}]}"#,
+                &["line 1", "samples[1].t_ms", "strictly increasing"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":10,"j_deg":[0,0,0,0,0,0]},{"t_ms":5,"j_deg":[1,2,3,4,5,6]}]}"#,
+                &["line 1", "samples[1].t_ms", "strictly increasing"],
+            ),
+            (
+                r#"{"program":123,"samples":[{"t_ms":0,"j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "program must be a string"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":0,"j_deg":[0,0,0,0,0,"x"]}]}"#,
+                &["line 1", "samples[0].j_deg[5]", "must be a number"],
+            ),
+        ];
+        for (text, needles) in cases {
+            let err = parse_kin_calib_jsonl(text)
+                .expect_err(&format!("malformed golden row must fail: {text}"));
+            for needle in *needles {
+                assert!(err.contains(needle), "err={err:?} missing {needle:?}");
+            }
+        }
     }
 
     #[test]
