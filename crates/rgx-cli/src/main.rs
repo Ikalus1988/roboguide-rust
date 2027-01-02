@@ -1102,6 +1102,18 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
             }
         }
     }
+    if let Some(extra) = positional.get(2) {
+        eprintln!(
+            "golden diff: unexpected extra positional argument {extra:?} (expected up to two tolerances)"
+        );
+        return ExitCode::from(2);
+    }
+    if tcp_gate && model_spec.is_none() {
+        eprintln!(
+            "--tcp-gate requires --model <label|def> (refuse silently skipping the TCP gate)"
+        );
+        return ExitCode::from(2);
+    }
     let (a, b) = match (load_report(a_path), load_report(b_path)) {
         (Ok(a), Ok(b)) => (a, b),
         (ra, rb) => {
@@ -1147,6 +1159,7 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
     // 口径写明：按样本下标配对（时间栅格的插值对齐仍以关节角那条为准）；
     // FK 未与 ROBOGUIDE 校准，所以默认只报数，`--tcp-gate` 才计入判据。
     let mut tcp_dirty = false;
+    let mut tcp_gate_error: Option<String> = None;
     if let Some(spec) = model_spec {
         let model = match kin_resolve_model(spec) {
             Ok(m) => m,
@@ -1180,19 +1193,26 @@ fn golden_diff(a_path: &Path, b_path: &Path, tol_args: &[&str]) -> ExitCode {
                 );
             }
             Err(e) => {
-                println!("tcp compare skipped: {e}");
+                if tcp_gate {
+                    println!("TCP VIOLATION tcp compare failed: {e}");
+                    tcp_gate_error = Some(e.to_string());
+                } else {
+                    println!("tcp compare skipped: {e}");
+                }
             }
         }
     }
 
-    if r.is_clean() && !tcp_dirty {
+    if r.is_clean() && !tcp_dirty && tcp_gate_error.is_none() {
         println!("DIFF CLEAN");
         ExitCode::SUCCESS
     } else {
-        let reason = if r.is_clean() {
-            "tcp violation".to_string()
-        } else {
+        let reason = if !r.is_clean() {
             format!("{} violations", r.violations.len())
+        } else if let Some(e) = tcp_gate_error {
+            format!("tcp gate failed: {e}")
+        } else {
+            "tcp violation".to_string()
         };
         println!("DIFF DIRTY ({reason})");
         ExitCode::FAILURE

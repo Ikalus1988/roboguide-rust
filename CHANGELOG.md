@@ -7,6 +7,43 @@
 
 ### Fixed
 
+- **第四轮离线健壮性审计（rgx-cli golden / replay / rgx-viz replay 公共 API）——参数、时间轴与 plan JSONL fail-closed**
+  - **`rgx golden diff` 参数与 TCP 门静默吞错（已修）**
+    - 修前：第 3 个及以后位置参数被静默忽略（`golden diff a b 0.1 7 extra` exit 0 CLEAN）；
+      `--tcp-gate` 但无 `--model` 时 TCP 门被静默跳过仍输出 `DIFF CLEAN`；开启 `--tcp-gate` 后若
+      `tcp_deviation` 返回 Err（如 5 轴 def ⇒ `JointCountMismatch`），旧实现只打印
+      `tcp compare skipped:` 后仍 `DIFF CLEAN` exit 0（假绿）。
+    - 修后：多余位置参数 exit 2 且 stdout 为空；`--tcp-gate` 无 `--model` exit 2（拒绝静默跳过门）；
+      `--tcp-gate` 下 TCP 对比 Err 打印 `TCP VIOLATION tcp compare failed:` 并以 `DIFF DIRTY` exit 1；
+      合法 `--model <def> --tcp-gate` 正控仍 `DIFF CLEAN` exit 0。
+    - 测试：`crates/rgx-cli/tests/golden_diff_validation.rs` 新增
+      `tcp_gate_arguments_and_skipped_compare_are_fail_closed`（extra/无 model 负控 + 合法 def 正控 +
+      5 轴 def 触发 TCP 门失败负控）；**注入破坏必红**：临时还原旧参数/跳过分支 ⇒ extra 用例收到
+      exit 0 CLEAN FAILED；还原后 5 passed。
+  - **`rgx-viz::replay` / `rgx-replay` / `rgx-plan-rrd` 畸形 golden/plan 与时间轴溢出（已修）**
+    - 修前：`log_report` 只检查 `samples.is_empty()`，未调用 `GoldenReport::validate()`：坏 schema、
+      非严格递增/重复 `t_ms`、NaN 关节、负 profiler 仍写 `.rrd` 返回 Ok（`rgx-replay` exit 0）；
+      `s.t_ms as i64` 对 `> i64::MAX` 的 `t_ms` 静默变负；`parse_plan_jsonl` 把畸形 `tcp`（字符串/
+      数组/缺 `x,y,z`/错类型/未知键）静默当 `None`，并接受超出 i64 毫秒轴的 `t_s`（1e308）；
+      `log_plan` 对手工构造的 NaN/负/超大 `t_s`、非有限 `joints`/`tcp` 也照画。
+    - 修后：`log_report` 先 `validate()`（点名字段/错因）并拒绝 `t_ms > i64::MAX`；`parse_plan_jsonl`
+      在跳过 `joints:null` 前严格校验 `tcp`（缺键/null 才是无 TCP，其余必须对象、允许键
+      `x,y,z,w,p,r`、`x/y/z` 必填、存在字段必须有限数字）且拒绝超 i64 毫秒的 `t_s`；
+      `log_plan` 同样校验 `t_s` 有限且在 `[0, MAX]`、`joints`/`tcp` 全有限；坏输入 exit 2/FAIL、
+      不产出/清除假 `.rrd`，合法 golden/plan 仍 exit 0 且字节 > 0。
+    - 测试：`crates/rgx-viz/src/replay.rs` 新增
+      `parse_plan_jsonl_rejects_malformed_tcp_and_unrepresentable_time`、
+      `log_report_rejects_invalid_golden_and_unrepresentable_timestamps`、
+      `log_plan_rejects_nonfinite_or_out_of_range_samples`；新增
+      `crates/rgx-viz/tests/replay_cli_bounds.rs`（`rgx-replay` 坏 schema 不落 .rrd + 合法正控；
+      `rgx-plan-rrd` 缺 tcp.z exit2 不落 .rrd + 六键正控）；**注入破坏必红**：临时去掉 validate/时间
+      范围/tcp 校验/plan 校验/旧 golden 参数分支 ⇒ 对应单测与两个 CLI 测试全部 FAILED；还原全绿。
+  - 审计覆盖与其余面结论：`rgx-cli` `check`/`emit`/`fmt`/`scene`/`g24 interop` 既有 bounds/strict
+    测试（`check_numeric_bounds`/`emit_cli`/`emit_bounds`/`scene_bounds`/`g24_bounds`/`malformed_cli`
+    等）复核无新增缺口；`rgx-drive::golden` diff/selfcheck/refine 边界经上一轮与
+    `golden_diff_validation`/`golden_key_order_bounds`/`selfcheck_bounds` 复核；本轮实际修的两组
+    公共 API/CLI 真实漏洞未硬造 PR；不碰真机/GUI/凭据/语料。
+
 - **第三轮离线健壮性审计（rgx-fmt / rgx-golden / rgx-kin）——写面速度与金标准中点溢出 fail-closed**
   - **`rgx-fmt::emit::render_speed` / `render` 速度非有限/非正/越界 fail-open（已修）**
     - 修前：`render_speed` 直接 `format!` 所有 `Speed` 数值，不校验有限性或值域；
