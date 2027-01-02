@@ -1,0 +1,16 @@
+{
+ "schema": "rgx/g24-frames/v0.1",
+ "source": "synthetic CONFLICT fixture for g24 merge CLI: JIG02_RH X differs from controller by 9mm",
+ "frames": [
+  {
+   "name": "JIG01_LH",
+   "frame_num": 1,
+   "xyzwpr": [-2091.8, -664.58, -75.8, 89.93, null, -0.06]
+  },
+  {
+   "name": "JIG02_RH",
+   "frame_num": 2,
+   "xyzwpr": [1200.0, 1248.11, -745.388, 179.97, -0.04, -59.32]
+  }
+ ]
+}

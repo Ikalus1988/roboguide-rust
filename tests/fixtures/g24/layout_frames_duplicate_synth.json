@@ -1,0 +1,16 @@
+{
+ "schema": "rgx/g24-frames/v0.1",
+ "source": "synthetic DUPLICATE fixture for g24 merge CLI: two frames share name DUP_FR",
+ "frames": [
+  {
+   "name": "DUP_FR",
+   "frame_num": 1,
+   "xyzwpr": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  },
+  {
+   "name": "DUP_FR",
+   "frame_num": 2,
+   "xyzwpr": [10.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  }
+ ]
+}

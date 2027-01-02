@@ -499,6 +499,20 @@
 
 ### Tests
 
+- **`rgx g24 merge` CLI 级合成夹具证据（#49，G2.4 工具链）**
+  - 新增合成 JSON 夹具：`tests/fixtures/g24/layout_frames_synth.json`（`JIG01_LH` 的 `P=null` 缺分量、
+    `JIG02_RH` 6 分量齐全、`TIPDRESS` 布局层独有）、`controller_mnuframe_synth.json`、
+    `layout_frames_conflict_synth.json`（`JIG02_RH.X` 差 8.87mm 冲突）、
+    `layout_frames_duplicate_synth.json`（同名 `DUP_FR` 重复帧）。
+  - `crates/rgx-cli/tests/scene_cli.rs` 新增
+    `g24_merge_compares_then_fills_and_rejects_conflicts_and_duplicates`：正控等值保留 + `P` 缺分量补齐 +
+    布局层独有帧保留（`merged frames=3 filled=1 overlap_checked=11 worst_delta=0`）；负控冲突
+    exit 1（stderr 点名 `JIG02_RH`/`X`/不一致/不合并，不落盘）；重复帧 exit 3（点名 `DUP_FR`/拒绝静默覆写，
+    不落盘）；失败路径无残留文件。
+  - `docs/g24-issue49-closeout.md` §2.3/§3 判据 5 由 ⚠ 证据指向收口为 ✅ 实跑证据；验证：
+    `cargo test -p rgx-cli --test scene_cli` ⇒ 4 passed；`cargo fmt --all -- --check` /
+    `cargo clippy -p rgx-cli --all-targets -- -D warnings` rc=0。
+
 - **issue #5（G2.1 碰撞判对 — 穷举 + 实时双模式）：新增离线随机 fuzz 回归**
   `crates/rgx-geom/tests/realtime_fuzz.rs`（仅新增测试，不改生产代码 `collide.rs`）。
   - 固定 seed `0xC0FFEE` 的确定性 splitmix64 生成 **N = 256** 组用例

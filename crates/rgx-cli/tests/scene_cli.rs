@@ -183,3 +183,108 @@ fn interop_reports_incomplete_when_a_frame_is_not_comparable() {
     assert!(stdout.contains("PARTIAL"), "{stdout}");
     assert!(stdout.contains("verdict: INCOMPLETE"), "{stdout}");
 }
+
+#[test]
+fn g24_merge_compares_then_fills_and_rejects_conflicts_and_duplicates() {
+    let dir = tmp_dir("merge");
+    let out = dir.join("merged.json");
+
+    // 正控：两侧重叠分量等值保留；布局层缺的 P 从控制器层补齐；布局层独有帧原样保留。
+    let (code, stdout, stderr) = rgx(&[
+        "g24",
+        "merge",
+        "--layout",
+        &fixture("g24/layout_frames_synth.json"),
+        "--controller",
+        &fixture("g24/controller_mnuframe_synth.json"),
+        "--out",
+        out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("merged frames=3"), "{stdout}");
+    assert!(stdout.contains("filled=1"), "{stdout}");
+    assert!(stdout.contains("overlap_checked=11"), "{stdout}");
+    assert!(stdout.contains("worst_delta=0.000000000"), "{stdout}");
+    let doc = read_frames(out.to_str().expect("utf8"));
+    assert_eq!(doc["schema"], "rgx/g24-frames/v0.1");
+    assert_eq!(doc["frames"].as_array().expect("frames").len(), 3);
+    let jig01 = frame_of(&doc, "JIG01_LH");
+    assert!(
+        (jig01[4] - 0.0).abs() < 1e-12,
+        "布局层缺的 P 必须由控制器层补齐：{jig01:?}"
+    );
+    assert!((jig01[0] + 2091.8).abs() < 1e-9 && (jig01[3] - 89.93).abs() < 1e-9);
+    let jig02 = frame_of(&doc, "JIG02_RH");
+    for (got, want) in jig02
+        .iter()
+        .zip([1191.13, 1248.11, -745.388, 179.97, -0.04, -59.32])
+    {
+        assert!((got - want).abs() < 1e-9, "等值分量必须保留：{jig02:?}");
+    }
+    let tipdress = frame_of(&doc, "TIPDRESS");
+    for (got, want) in tipdress.iter().zip([500.0, 200.0, 100.0, 0.0, 0.0, 0.0]) {
+        assert!(
+            (got - want).abs() < 1e-9,
+            "布局层独有帧原样保留：{tipdress:?}"
+        );
+    }
+
+    // 负控 1：两侧重叠分量不一致（JIG02_RH X 差 8.87mm）⇒ FAIL(exit 1)，不落 out。
+    let conflict_out = dir.join("conflict_merged.json");
+    let (code, stdout, stderr) = rgx(&[
+        "g24",
+        "merge",
+        "--layout",
+        &fixture("g24/layout_frames_conflict_synth.json"),
+        "--controller",
+        &fixture("g24/controller_mnuframe_synth.json"),
+        "--out",
+        conflict_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    assert!(stderr.contains("FAIL"), "{stderr}");
+    assert!(
+        stderr.contains("JIG02_RH") && stderr.contains("X"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("不一致") && stderr.contains("不合并"),
+        "{stderr}"
+    );
+    assert!(
+        !conflict_out.exists(),
+        "冲突时不得写出 merged.json（先比后补，不许边比边写）"
+    );
+
+    // 负控 2：布局层同名重复帧 ⇒ 输入错 exit 3，拒绝静默覆写，不落 out。
+    let dup_out = dir.join("dup_merged.json");
+    let (code, stdout, stderr) = rgx(&[
+        "g24",
+        "merge",
+        "--layout",
+        &fixture("g24/layout_frames_duplicate_synth.json"),
+        "--controller",
+        &fixture("g24/controller_mnuframe_synth.json"),
+        "--out",
+        dup_out.to_str().expect("utf8"),
+    ]);
+    assert_eq!(code, 3, "stdout={stdout}\nstderr={stderr}");
+    assert!(stderr.contains("同名重复帧"), "{stderr}");
+    assert!(stderr.contains("DUP_FR"), "{stderr}");
+    assert!(stderr.contains("拒绝静默覆写"), "{stderr}");
+    assert!(!dup_out.exists(), "重复帧被拒绝时不得写出 merged.json");
+
+    // 失败路径同样不得遗留临时文件（atomic write 未进入；目录里只有正控 out）。
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "merged.json")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "merge 失败路径遗留文件：{leftovers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
