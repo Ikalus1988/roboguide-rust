@@ -256,3 +256,78 @@ fn tolerance_arguments_reject_invalid_tokens_with_exit_2() {
         assert_no_panic(&stderr);
     }
 }
+
+/// `golden diff` 参数与 TCP 门 fail-closed：多余位置参数、`--tcp-gate` 无 `--model`
+/// 不得静默忽略/CLEAN；`--tcp-gate` 下 TCP 对比失败不得被 `skipped` 吞成 CLEAN。
+#[test]
+fn tcp_gate_arguments_and_skipped_compare_are_fail_closed() {
+    let f = fixture("golden_synth.json");
+
+    // 多余位置参数（旧实现静默忽略并 CLEAN exit 0）。
+    let (code, stdout, stderr) = run(&["golden", "diff", &f, &f, "0.1", "7.0", "extra"]);
+    assert_eq!(
+        code, 2,
+        "extra arg must exit 2; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("DIFF CLEAN") && stdout.trim().is_empty(),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("extra") && stderr.contains("positional"),
+        "{stderr}"
+    );
+
+    // `--tcp-gate` 但没给 `--model`（旧实现静默跳过 TCP 门并 CLEAN exit 0）。
+    let (code, stdout, stderr) = run(&["golden", "diff", &f, &f, "--tcp-gate"]);
+    assert_eq!(
+        code, 2,
+        "--tcp-gate no model must exit 2; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("DIFF CLEAN") && stdout.trim().is_empty(),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("--tcp-gate") && stderr.contains("--model"),
+        "{stderr}"
+    );
+
+    // 正控：给合法 def + --tcp-gate 仍能跑 TCP 对比并 CLEAN。
+    let def = fixture("synth6-3d.def");
+    let (code, stdout, stderr) = run(&["golden", "diff", &f, &f, "--model", &def, "--tcp-gate"]);
+    assert_eq!(
+        code, 0,
+        "valid model+gate must clean; stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("tcp model="), "{stdout}");
+    assert!(stdout.trim_end().ends_with("DIFF CLEAN"), "{stdout}");
+
+    // 负控：模型只有 5 轴（def 删掉 Axis6）⇒ tcp_deviation 返回 JointCountMismatch；
+    // 旧实现打印 skipped 后仍 DIFF CLEAN exit 0，开启 --tcp-gate 必须 FAIL。
+    let def_text = std::fs::read_to_string(&def).expect("read synth def");
+    let start = def_text
+        .find("<UnitLink Name=\"Axis6\"")
+        .expect("Axis6 block");
+    let end =
+        def_text[start..].find("</UnitLink>").expect("Axis6 end") + start + "</UnitLink>".len();
+    let mut five_axis = String::new();
+    five_axis.push_str(&def_text[..start]);
+    five_axis.push_str(&def_text[end..]);
+    let dir = tmpdir("tcp-gate-5axis");
+    let five_path = dir.join("five_axis.def");
+    std::fs::write(&five_path, five_axis).expect("write 5-axis def");
+    let five = five_path.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = run(&["golden", "diff", &f, &f, "--model", &five, "--tcp-gate"]);
+    assert_eq!(
+        code, 1,
+        "tcp gate compare error must not clean; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("DIFF DIRTY") && stdout.contains("tcp gate failed"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("DIFF CLEAN"), "{stdout}");
+    assert_no_panic(&stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

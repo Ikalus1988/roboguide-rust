@@ -20,6 +20,9 @@ use rgx_kin::model::{self, RobotModel};
 /// golden 的 `j_deg` 固定装 J1–J6 ⇒ FK 最多能吃到 6 根轴。
 const GOLDEN_JOINTS: usize = 6;
 
+/// 回放时间轴（Rerun `set_time_sequence`）是 i64 毫秒；`t_s` 超出此值会饱和/回绕。
+const MAX_REPLAY_T_S: f64 = (i64::MAX / 1000) as f64;
+
 /// 模型名候选序列：golden 的 `robot_model` 是**采集标签**，与库文件名不一定一致。
 ///
 /// 实测（2026-12-09）：golden 写 `M-10iA/12`，`RobotCadFile/@Name` 是 `M-10iA 12`，
@@ -133,6 +136,19 @@ pub fn log_report(
     if rep.samples.is_empty() {
         return Err(format!("{label}: empty samples"));
     }
+    if let Err(errs) = rep.validate() {
+        return Err(format!(
+            "{label}: invalid golden report: {}",
+            errs.join("; ")
+        ));
+    }
+    if let Some(s) = rep.samples.iter().find(|s| s.t_ms > i64::MAX as u64) {
+        return Err(format!(
+            "{label}: samples t_ms={} exceeds i64 timeline range (max {})",
+            s.t_ms,
+            i64::MAX
+        ));
+    }
     // 对照线：关节空间全程线（J1,J2,J3 作 XYZ，**不是**真实位置）。保留它 = 目视对照。
     let joint_pts: Vec<[f64; 3]> = rep
         .samples
@@ -225,6 +241,54 @@ pub fn parse_plan_jsonl(text: &str) -> Result<(Vec<PlanSample>, usize), String> 
                 n + 1
             ));
         }
+        if t_s > MAX_REPLAY_T_S {
+            return Err(format!(
+                "line {}: t_s={t_s} exceeds replay millisecond range (max {MAX_REPLAY_T_S} s)",
+                n + 1
+            ));
+        }
+
+        // `tcp` 显式校验（在 joints 跳过之前）：缺键/null 才是「无 TCP」；
+        // 存在但非对象/缺 x,y,z/错类型/未知键/非有限一律 Err，不静默当 None。
+        let tcp = match v.get("tcp") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(t) => {
+                let obj = t.as_object().ok_or_else(|| {
+                    format!(
+                        "line {}: tcp must be null or an object with x,y,z, got {t}",
+                        n + 1
+                    )
+                })?;
+                for key in obj.keys() {
+                    if !["x", "y", "z", "w", "p", "r"].contains(&key.as_str()) {
+                        return Err(format!(
+                            "line {}: tcp has unknown key {key:?} (allowed: x,y,z,w,p,r)",
+                            n + 1
+                        ));
+                    }
+                }
+                for key in ["x", "y", "z", "w", "p", "r"] {
+                    if let Some(x) = obj.get(key) {
+                        let f = x.as_f64().ok_or_else(|| {
+                            format!("line {}: tcp.{key} must be a number, got {x}", n + 1)
+                        })?;
+                        if !f.is_finite() {
+                            return Err(format!("line {}: tcp.{key} is not finite: {f}", n + 1));
+                        }
+                    }
+                }
+                let mut vals = [0.0f64; 3];
+                for (i, key) in ["x", "y", "z"].iter().enumerate() {
+                    let x = obj
+                        .get(*key)
+                        .ok_or_else(|| format!("line {}: tcp missing required key {key}", n + 1))?;
+                    vals[i] = x
+                        .as_f64()
+                        .ok_or_else(|| format!("line {}: tcp.{key} must be a number", n + 1))?;
+                }
+                Some(vals)
+            }
+        };
 
         // `joints` 缺键或 `null` ⇒ 保留 missing 语义（跳过并计数）；
         // 存在但不是「6 个有限数字的数组」⇒ Err（修前非数组类型被静默并入 skipped）。
@@ -251,13 +315,6 @@ pub fn parse_plan_jsonl(text: &str) -> Result<(Vec<PlanSample>, usize), String> 
             }
             *slot = x;
         }
-        let tcp = v.get("tcp").and_then(|t| {
-            let g = |k: &str| t.get(k).and_then(|x| x.as_f64());
-            match (g("x"), g("y"), g("z")) {
-                (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-                _ => None,
-            }
-        });
         samples.push(PlanSample {
             t_s,
             joints: j,
@@ -281,6 +338,26 @@ pub fn log_plan(
 ) -> Result<(), String> {
     if samples.is_empty() {
         return Err(format!("{label}: empty samples"));
+    }
+    for (i, s) in samples.iter().enumerate() {
+        if !s.t_s.is_finite() || s.t_s < 0.0 || s.t_s > MAX_REPLAY_T_S {
+            return Err(format!(
+                "{label}: samples[{i}].t_s={} must be finite in [0, {MAX_REPLAY_T_S}]",
+                s.t_s
+            ));
+        }
+        if let Some((j, v)) = s.joints.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(format!(
+                "{label}: samples[{i}].joints[{j}] is not finite ({v})"
+            ));
+        }
+        if let Some(tcp) = s.tcp
+            && let Some((k, v)) = tcp.iter().enumerate().find(|(_, v)| !v.is_finite())
+        {
+            return Err(format!(
+                "{label}: samples[{i}].tcp[{k}] is not finite ({v})"
+            ));
+        }
     }
     let joint_pts: Vec<[f64; 3]> = samples
         .iter()
@@ -580,6 +657,139 @@ mod tests {
         drop(rec);
         let size = std::fs::metadata(&out).map(|md| md.len()).unwrap_or(0);
         assert!(size > 0, "{} bytes", size);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn parse_plan_jsonl_rejects_malformed_tcp_and_unrepresentable_time() {
+        let bad: &[(&str, &str)] = &[
+            (r#"{"t_s":0.0,"joints":null,"tcp":"bad"}"#, "tcp"),
+            (r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":[1,2,3]}"#, "tcp"),
+            (
+                r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":{"x":1,"y":2}}"#,
+                "tcp",
+            ),
+            (
+                r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":{"x":1,"y":2,"z":"3"}}"#,
+                "tcp",
+            ),
+            (
+                r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":{"x":1,"y":2,"z":null}}"#,
+                "tcp",
+            ),
+            (
+                r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":{"x":1,"y":2,"z":3,"w":"bad"}}"#,
+                "tcp",
+            ),
+            (
+                r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":{"x":1,"y":2,"z":3,"extra":4}}"#,
+                "tcp",
+            ),
+            (r#"{"t_s":1e308,"joints":null}"#, "t_s"),
+        ];
+        for (row, needle) in bad {
+            let err = parse_plan_jsonl(row)
+                .err()
+                .unwrap_or_else(|| panic!("坏 plan 行必须 Err：{row}"));
+            assert!(err.contains("line 1"), "{row}: {err}");
+            assert!(err.contains(needle), "{row}: {err}");
+        }
+
+        // 正控：六键 tcp / null / 缺全省略语义不变。
+        let (samples, skipped) = parse_plan_jsonl(concat!(
+            r#"{"t_s":0.0,"joints":[0,0,0,0,0,0],"tcp":{"x":1,"y":2,"z":3,"w":4,"p":5,"r":6}}"#,
+            "\n",
+            r#"{"t_s":0.1,"joints":null,"tcp":null}"#,
+            "\n",
+            r#"{"t_s":0.2,"joints":[0,0,0,0,0,0]}"#,
+            "\n"
+        ))
+        .expect("合法 plan 行");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(skipped, 1);
+        assert_eq!(samples[0].tcp, Some([1.0, 2.0, 3.0]));
+        assert_eq!(samples[1].tcp, None);
+    }
+
+    #[test]
+    fn log_report_rejects_invalid_golden_and_unrepresentable_timestamps() {
+        let m = synth_model();
+        let out =
+            std::env::temp_dir().join(format!("rgx-viz-replay-invalid-{}.rrd", std::process::id()));
+        let rec = rerun::RecordingStreamBuilder::new("rgx_viz_invalid_test")
+            .save(&out)
+            .expect("open rrd");
+        let mut bad_schema = fixture_report();
+        bad_schema.schema_version = "rgx-golden/v9.9".to_string();
+        let mut bad_grid = fixture_report();
+        bad_grid.samples[1].t_ms = bad_grid.samples[0].t_ms;
+        let mut bad_joint = fixture_report();
+        bad_joint.samples[0].j_deg[0] = f64::NAN;
+        let mut bad_prof = fixture_report();
+        bad_prof.profiler.io_wait_s = -1.0;
+        let mut huge_t = report(vec![[0.0; 6]]);
+        huge_t.samples[0].t_ms = u64::MAX;
+        for (name, rep, needle) in [
+            ("schema", bad_schema, "schema_version"),
+            ("grid", bad_grid, "t_ms"),
+            ("joint", bad_joint, "j_deg"),
+            ("profiler", bad_prof, "profiler.io_wait_s"),
+            ("huge_t", huge_t, "timeline"),
+        ] {
+            let err = log_report(&rec, "bad", &rep, Some(&m))
+                .expect_err("invalid golden must fail replay");
+            assert!(err.contains(needle), "{name}: {err}");
+        }
+        // 空样本仍报 empty samples。
+        let empty = report(vec![]);
+        let err = log_report(&rec, "empty", &empty, Some(&m)).expect_err("empty");
+        assert!(err.contains("empty samples"), "{err}");
+        drop(rec);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn log_plan_rejects_nonfinite_or_out_of_range_samples() {
+        let out =
+            std::env::temp_dir().join(format!("rgx-viz-plan-invalid-{}.rrd", std::process::id()));
+        let rec = rerun::RecordingStreamBuilder::new("rgx_viz_plan_invalid")
+            .save(&out)
+            .expect("open rrd");
+        let base = PlanSample {
+            t_s: 0.1,
+            joints: [0.0; 6],
+            tcp: Some([1.0, 2.0, 3.0]),
+        };
+        for (name, mutate, needle) in [
+            (
+                "nan_t",
+                Box::new(|s: &mut PlanSample| s.t_s = f64::NAN) as Box<dyn Fn(&mut PlanSample)>,
+                "t_s",
+            ),
+            ("neg_t", Box::new(|s: &mut PlanSample| s.t_s = -1.0), "t_s"),
+            (
+                "huge_t",
+                Box::new(|s: &mut PlanSample| s.t_s = 1e308),
+                "t_s",
+            ),
+            (
+                "inf_joint",
+                Box::new(|s: &mut PlanSample| s.joints[2] = f64::INFINITY),
+                "joints",
+            ),
+            (
+                "nan_tcp",
+                Box::new(|s: &mut PlanSample| s.tcp = Some([1.0, f64::NAN, 3.0])),
+                "tcp",
+            ),
+        ] {
+            let mut s = base.clone();
+            mutate(&mut s);
+            let err = log_plan(&rec, "bad", std::slice::from_ref(&s))
+                .expect_err("bad plan sample must fail");
+            assert!(err.contains(needle), "{name}: {err}");
+        }
+        drop(rec);
         let _ = std::fs::remove_file(&out);
     }
 }
