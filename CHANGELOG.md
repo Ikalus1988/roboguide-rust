@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+### Added
+
+- **任务 L 设备/数据验收准备包（纯离线，不启动真机/GUI）**
+  - **#8 判据①真实仿真摆姿回读 harness**：新增 `crates/rgx-cli/tests/issue8_readback_harness.rs`
+    （独立纯函数 `evaluate_readback` + env 驱动真跑测试）；固化合成契约夹具
+    `tests/fixtures/mimic_accepted_synth.jsonl`（12 accepted）与
+    `tests/fixtures/mimic_readback_synth.jsonl`（12 行 mock readback，source 显式标 synthetic-mock）。
+    判据：accepted/readback `variant_id` 集合精确相等、`arrived=true`、`error` 为空、`source` 必填且真跑拒绝
+    mock 来源、至少一个 6 有限数 `j_deg_readback`（FK 算 TCP）或 `xyzwpr_readback`、回读对
+    `target_xyzwpr_f2` 位置 ≤0.05mm / 姿态测地角 ≤0.01°（G3.1/mimic 同门）。缺真实数据时 env 测试显式
+    `SKIP (issue #8 criterion 1 ...)`（不把 mock 当证据），真实跑命令/期望 PASS 输出/失败判据写在
+    `docs/issue8-criterion1-readback-prep.md`。测试：mock 正控 + 14 类坏 readback 负控全过。
+  - **#51 R558LAB 几何真源数据请求与验收脚本**：新增 `docs/issue51-r558lab-geometry-data-request.md`
+    （owner/数据侧交付清单：几何 CAD/glTF/STL/OBJ 或测量帧表、布局 `.frw`/`layout_frames.json`、
+    可选 `controller_mnuframe.json`、provenance；目录约定、格式细则、到手后跑既定 G2.4 门的命令、
+    期望输出/退出码/失败判据、收口与证据留档边界，明确当前仍 data-gate 未闭）；新增
+    `scripts/r558lab_data_gate.sh`：缺/空 bundle 显式 `SKIP` exit3、部分/畸形/合并冲突/门 FAIL 或
+    INCOMPLETE 一律 `FAIL` exit1、完整且既有 `g24_scene_gate.sh`（Rust+Python 对拍）PASS 才 exit0；
+    缺数据绝不报 PASS。测试 `crates/rgx-cli/tests/acceptance_prep.rs` 3 项覆盖缺数据/空目录 SKIP、
+    部分/坏 JSON/坏 controller FAIL、合成 scene+layout 正控 PASS、FR_A +1mm 负控 FAIL。
+  - 同步：`docs/pending-todos.md` #8/#51 入口链接、`docs/requirements.md` v101、
+    `docs/handoff-2027-01-02.md` 续节、`memory/2027-01-02.md`、`PROGRESS.md`。
+
 ### Fixed
 
 - **任务 K 残余风险清扫：G2.1 摘要文档对齐 + mimic golden t_ms u64 严格化 + render_speed tiny 速度**

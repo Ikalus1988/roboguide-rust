@@ -6,10 +6,10 @@
 > - **开放待办只剩**：T-10（BULK00006/013 `.pc` 注册，需控制器时段）、T-11 第 2/3 件（帧内同刻性，需运动窗口）。
 > - **已摘牌**：T-03 已收（2026-12-12，需求 v30–v34；`39336d2` / `113859d`：F/N=`J5>0` 腕解支、U/D=def 四杆链 `elbow_angle_deg<0`、T/B=`wrist_x_mm>0`，真机 27/27；`rgx kin cfg`/`kin ik --config` 落地）；T-06 已由 hp 侧 12-01 收口（见下）。
 > - **issue 级状态（不再只列 T-*）**：
->   - **#8**（Mimic 式示教扩增 / VLA 数据侧）：离线核心 `rgx kin augment` + `--factory-out`（要求 v72）+ golden-samples 示教轨迹输入已合入 main（PR #319 `5e66096`）；**仍开放的是判据①真实仿真侧摆姿回读**（需实机/仿真器；离线 FK/IK 回读门、结构化拒绝与覆盖对照已落）。
+>   - **#8**（Mimic 式示教扩增 / VLA 数据侧）：离线核心 `rgx kin augment` + `--factory-out`（要求 v72）+ golden-samples 示教轨迹输入已合入 main（PR #319 `5e66096`）；**仍开放的是判据①真实仿真侧摆姿回读**（需实机/仿真器；离线 FK/IK 回读门、结构化拒绝与覆盖对照已落）。 离线验收准备包（harness/合成 mock 夹具/待跑命令/失败判据）：[`docs/issue8-criterion1-readback-prep.md`](issue8-criterion1-readback-prep.md)、`crates/rgx-cli/tests/issue8_readback_harness.rs`（真实数据未到显式 SKIP，不假绿）。
 >   - **#18**（Mac 独立发版）：Q2=A（Windows 优先）+ 需求 v8「Mac 发版暂缓」⇒ 整体后移、只保跨平台编译不坏；公网/内部包 ktrans 边界按 Q3 双轨（公网包零 FANUC 二进制，内部包许可待确认）。
 >   - **#49**（G2.4 工具链）：工具链/换算链闭环与关单证据已落 `docs/g24-issue49-closeout.md`（PR #287 `f81a0c5`）；**门本体未闭部分转 #51**。
->   - **#51**（G2.4 R558LAB 几何真源，data-gate）：缺子工位 CAD/测量真值（STL/IGES/STEP/OBJ、关键件坐标或带布局帧表的同类工位）；拿到即可直接用 `rgx scene frames`/`g24 merge`/`g24 interop`，判据不改。
+>   - **#51**（G2.4 R558LAB 几何真源，data-gate）：缺子工位 CAD/测量真值（STL/IGES/STEP/OBJ、关键件坐标或带布局帧表的同类工位）；拿到即可直接用 `rgx scene frames`/`g24 merge`/`g24 interop`，判据不改。 数据请求/目录格式/验收判据/到手后命令：[`docs/issue51-r558lab-geometry-data-request.md`](issue51-r558lab-geometry-data-request.md)；校验脚本 `scripts/r558lab_data_gate.sh`（缺数据 `SKIP` exit3、坏数据 `FAIL` exit1、完整才 PASS exit0）、测试 `crates/rgx-cli/tests/acceptance_prep.rs`。
 >   - **#265**（python budget 零余量）：已修并合入 main（PR #318 `346d7de`，2027-01-02）——固定余量口径 `budget.lines = ceil(实测 py_prod × 1.03)`（15037 = ceil(14599×1.03)，余量 438 行）；`docs/acceptance-gates.md` 与 `scripts/test_gate_python_budget.py`（离线组 18）同步。
 > 报数**必须带分母**。
 
