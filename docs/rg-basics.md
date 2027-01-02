@@ -29,6 +29,7 @@
 6. 注册 TP 程序 + 让 TP `CALL` KAREL 垫片
 7. KAREL 语言坑表、MI 包/CM 脚本安装（含阻断级卡点）
 8. 菜单导航（genlink 免点击）与 ROBOGUIDE GUI 操作
+9. **TP 屏控制工作流（娴熟操作 playbook）** → 共享文档 `roboguide-mcp/docs/tp-screen-workflow.md`（知识图节点 `DD`；2027-01-02）
 
 ## 三、本仓特有的离线侧增量
 
@@ -38,6 +39,7 @@
 | 采集链搬迁 | `kin_calib_sample.py` 内含 G13X 实测的**六个坑**，逐条覆盖情况见 `docs/six-pitfalls-coverage.md` | `docs/collab-roboguide-mcp.md` §二.2 |
 | 工位字段 / 批量采集 / 可达性 | 本仓 runbook 与协议 | `docs/workcell-fields.md`、`docs/runbook-bulk-capture.md`、`docs/c2-reach-protocol.md` |
 | 跨仓接口口径 | 「关节走 RPC（高精度）、cfg/坐标系走 CURPOS.DG」是**跨仓接口口径**，不是实现细节 | `knowledge-map.md` 节点 BX→rgx 采集 |
+| 三仓共享 TP 屏控制工作流（离线复用） | 本仓**不直接点 TP 屏**；用共享 playbook `tp-screen-workflow.md` 的屏态签名、键位坐标/模式切换、信号模拟路径、彩屏表单（`DISCTRL_FORM`/`.FVR`/`LOAD FORM`）契约与失败判据，对齐 `.tp/.ls` 解析、夹具与离线回归口径 | `roboguide-mcp/docs/knowledge-map.md` 节点 `DD`/`DB`/`DC`；`roboguide-mcp/docs/tp-screen-workflow.md` |
 
 ## 四、三仓共享知识图谱的用法
 
@@ -45,6 +47,7 @@
 - 本仓新增的 RG 操作经验按该文件 §5 维护规则回写（加节点行、补关系边）；
 - 本仓 `memory/*.md` 按日期存**本仓**经验，`memory/lessons/` 存本仓教训；
 - 三仓 `docs/rg-basics.md` 统一作薄指针入口。
+- **2027-01-02 同步 pcode 最新推送入图**：节点 `DB`（V9.40 原生彩屏表单 `DISCTRL_FORM`/`.FVR` 热加载与引擎边界，`MI03_GRP_GUI v8.1–v8.4`）、`DC`（`MI03_MHV v9.0`：6 抓手×64 阀组、四层彩屏、`CALL MI03_GRP(...)`、`APSH-100` 报警、`V9.40179 18/18`）、`DD`（`tp-screen-workflow.md` 三仓共享 TP 屏控制工作流）。本仓离线侧只在夹具/解析/回归口径上引用，不在线控制 TP。
 
 ## 五、维护规则
 
