@@ -1882,19 +1882,28 @@ pub(crate) fn parse_tool_transform(spec: &str) -> Result<rgx_kin::pose::Pose, St
     let text = std::fs::read_to_string(spec).map_err(|e| format!("cannot read {spec}: {e}"))?;
     let doc: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{spec}: not JSON: {e}"))?;
-    let nums = |key: &str| -> Option<Vec<f64>> {
-        doc.get(key)
+    let vec3 = |key: &str| -> Result<[f64; 3], String> {
+        let arr = doc
+            .get(key)
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|n| n.as_f64()).collect())
+            .ok_or_else(|| format!("{spec}: needs \"xyz\": [x,y,z] and \"wpr\": [w,p,r]"))?;
+        if arr.len() != 3 {
+            return Err(format!(
+                "{spec}: {key} must have 3 numbers (got {})",
+                arr.len()
+            ));
+        }
+        let mut out = [0.0f64; 3];
+        for (i, item) in arr.iter().enumerate() {
+            out[i] = item
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("{spec}: {key}[{i}] must be a finite number"))?;
+        }
+        Ok(out)
     };
-    let (Some(xyz), Some(wpr)) = (nums("xyz"), nums("wpr")) else {
-        return Err(format!(
-            "{spec}: needs \"xyz\": [x,y,z] and \"wpr\": [w,p,r]"
-        ));
-    };
-    if xyz.len() != 3 || wpr.len() != 3 {
-        return Err(format!("{spec}: xyz/wpr must have 3 numbers"));
-    }
+    let xyz = vec3("xyz")?;
+    let wpr = vec3("wpr")?;
     Ok(rgx_kin::pose::Pose::new(
         xyz[0], xyz[1], xyz[2], wpr[0], wpr[1], wpr[2],
     ))
@@ -2582,18 +2591,31 @@ fn move_label(mv: &rgx_kin::traj::Move) -> &'static str {
 }
 
 fn parse_pose(v: &serde_json::Value) -> Result<rgx_kin::pose::Pose, String> {
-    let get = |k: &str| {
-        v.get(k)
-            .and_then(|x| x.as_f64())
-            .ok_or_else(|| format!("missing '{k}'"))
+    let required = |k: &str| -> Result<f64, String> {
+        match v.get(k) {
+            None | Some(serde_json::Value::Null) => Err(format!("missing '{k}'")),
+            Some(x) => x
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("'{k}' must be a finite number")),
+        }
+    };
+    let optional = |k: &str| -> Result<f64, String> {
+        match v.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(0.0),
+            Some(x) => x
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("'{k}' must be a finite number")),
+        }
     };
     Ok(rgx_kin::pose::Pose::new(
-        get("x")?,
-        get("y")?,
-        get("z")?,
-        get("w").unwrap_or(0.0),
-        get("p").unwrap_or(0.0),
-        get("r").unwrap_or(0.0),
+        required("x")?,
+        required("y")?,
+        required("z")?,
+        optional("w")?,
+        optional("p")?,
+        optional("r")?,
     ))
 }
 
@@ -2604,7 +2626,10 @@ fn parse_joints(v: &serde_json::Value) -> Result<[f64; 6], String> {
     }
     let mut out = [0.0; 6];
     for (i, x) in arr.iter().enumerate() {
-        out[i] = x.as_f64().ok_or("joint value must be a number")?;
+        out[i] = x
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("joint value {} must be a finite number", i))?;
     }
     Ok(out)
 }
@@ -2622,19 +2647,32 @@ fn parse_moves(doc: &serde_json::Value) -> Result<Vec<rgx_kin::traj::Move>, Stri
             .get("kind")
             .and_then(|k| k.as_str())
             .ok_or("move needs 'kind'")?;
-        let term = match m.get("term").and_then(|t| t.as_str()).unwrap_or("FINE") {
-            "FINE" | "fine" => Termination::Fine,
-            other if other.len() > 3 && other.starts_with("CNT") => Termination::Cnt(
-                other[3..]
-                    .parse::<u8>()
-                    .map_err(|_| format!("bad CNT value '{other}'"))?,
-            ),
-            other => return Err(format!("move {idx}: unknown term '{other}'")),
+        let term = match m.get("term") {
+            None | Some(serde_json::Value::Null) => Termination::Fine,
+            Some(serde_json::Value::String(t)) => match t.as_str() {
+                "FINE" | "fine" => Termination::Fine,
+                other if other.len() > 3 && other.starts_with("CNT") => Termination::Cnt(
+                    other[3..]
+                        .parse::<u8>()
+                        .map_err(|_| format!("bad CNT value '{other}'"))?,
+                ),
+                other => return Err(format!("move {idx}: unknown term '{other}'")),
+            },
+            Some(other) => {
+                return Err(format!("move {idx}: 'term' must be a string (got {other})"));
+            }
         };
-        let speed = match (
-            m.get("seconds").and_then(|s| s.as_f64()),
-            m.get("mm_per_s").and_then(|s| s.as_f64()),
-        ) {
+        let opt_speed = |key: &str| -> Result<Option<f64>, String> {
+            match m.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(Some)
+                    .ok_or_else(|| format!("move {idx}: '{key}' must be a finite number")),
+            }
+        };
+        let speed = match (opt_speed("seconds")?, opt_speed("mm_per_s")?) {
             (Some(d), None) => Speed::Seconds(d),
             (None, Some(v)) => Speed::MmPerSec(v),
             _ => {

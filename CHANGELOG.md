@@ -7,7 +7,26 @@
 
 ### Fixed
 
-- **python budget 门改固定余量口径（#265）**
+- **`kin fk --tool` / `kin traj` JSON 输入 fail-closed 严格化（输入边界审计）**
+  - 修前：`parse_tool_transform` 用 `filter_map(n.as_f64())` 静默吞掉非数字元素
+    （`{"xyz":[1,2,3,"extra"]}` 被收成 3 个数字接受）；`parse_pose` 对可选 `w/p/r` 用
+    `unwrap_or(0.0)`，把**存在但类型错**的字段（如 `"w":"bad"`）也静默当 0；`parse_moves`
+    对非字符串 `term` 默认 `FINE`，对非数字 `seconds`/`mm_per_s` 静默当缺失（配合另一合法速度
+    字段即可绕过）；`parse_joints` 未显式校验有限数。
+  - 修后：`parse_tool_transform` 要求 `xyz`/`wpr` 恰为 3 个有限数字（错长度/非数字/缺字段/畸形
+    JSON/NaN·Infinity 字面量/1e400 溢出均失败，rc=2）；`parse_pose` 仅缺省/null 的 `w/p/r` 默认 0，
+    存在但非有限/非数字一律报错（点名字段）；`parse_joints` 逐值要求有限数；`parse_moves`
+    对 `term` 错类型、`seconds`/`mm_per_s` 错类型/非有限/两者同时或都缺均 fail-closed；
+    空文件/畸形 JSON/缺字段/超大有限时长（1e308 秒 ⇒ 采样前 `non-finite trajectory input`）
+    全部 exit 非 0、stdout 无成功产物、绝不 panic。
+  - 测试：新增 `crates/rgx-cli/tests/input_boundary_audit.rs`（`kin_fk_tool_json_is_strict_fail_closed`
+    11 类坏输入 + 合法正控；`kin_traj_moves_json_is_strict_fail_closed` 23 类坏输入 + 合法夹具正控）；
+    **注入破坏必红实测**：把 `parse_pose` 可选字段退回 `unwrap_or(0.0)` ⇒ `kin_traj` 测试红；
+    把 `parse_tool_transform` 退回 `filter_map` ⇒ `kin fk` 测试红；还原后全绿。
+  - 验证：`cargo test -p rgx-cli`（含既有 `kin_traj_bounds` / `plan_numeric_bounds` / `emit_cli` /
+    `check_cli` / `check_batch_cli` / `mcp_bounds` / `malformed_cli`）全绿；fmt/clippy rc=0。
+
+- **python budget 门改固定余量口径（#265）**- **python budget 门改固定余量口径（#265）**
   - 修前：`docs/python-debt-budget.json` 按「零余量」登记 `budget.lines = 实测 py_prod`
     （14598 = 14598），任何给 `scripts/*.py`（非 `test_*`）加一行非空行都会直接转红（issue #265）。
   - 修后：按 Lead 裁定改为固定余量 `budget.lines = ceil(实测 py_prod × 1.03)`（+3% 向上取整）；
