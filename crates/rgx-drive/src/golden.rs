@@ -476,11 +476,16 @@ pub fn refine_with_midpoints(report: &GoldenReport) -> GoldenReport {
     for w in report.samples.windows(2) {
         samples.push(w[0].clone());
         let (a, b) = (&w[0], &w[1]);
-        let t = (a.t_ms + b.t_ms) / 2;
+        // 防御：大 t_ms 时 `a + b` 会 u64 溢出 panic；非递增栅格时 `b - a` 会下溢 panic。
+        // 先做 checked_sub，再按 `a + (b-a)/2` 求中点（严格递增时必然不溢出）。
+        let Some(delta) = b.t_ms.checked_sub(a.t_ms) else {
+            continue; // 坏栅格：跳过该对中点，仍保留端点，不 panic
+        };
+        let t = a.t_ms + delta / 2;
         if t == a.t_ms || t == b.t_ms {
             continue; // 整数毫秒放不下中点，跳过（结点对不受影响）
         }
-        let span = (b.t_ms - a.t_ms) as f64;
+        let span = delta as f64;
         let u = (t - a.t_ms) as f64 / span;
         let mut j = [0.0f64; 6];
         for (c, jc) in j.iter_mut().enumerate() {
@@ -949,5 +954,35 @@ mod tests {
             "{:?}",
             d.violations
         );
+    }
+
+    #[test]
+    fn refine_with_midpoints_handles_huge_and_unsorted_timestamps_without_panic() {
+        // 超大 t_ms：a+b 会 u64 溢出（旧实现 panic）。严格递增且差 2 时中点仍可表示。
+        let huge = report_with(vec![sample(u64::MAX - 2, 0.0), sample(u64::MAX, 1.0)], 7.0);
+        assert!(huge.validate().is_ok(), "严格递增的极大 t_ms 通过 validate");
+        let r = refine_with_midpoints(&huge);
+        let times: Vec<u64> = r.samples.iter().map(|s| s.t_ms).collect();
+        assert_eq!(
+            times,
+            vec![u64::MAX - 2, u64::MAX - 1, u64::MAX],
+            "中点必须精确且不得溢出"
+        );
+        assert!(diff_aligned(&r, &r, DiffTolerances::default()).is_clean());
+
+        // 差 1 的相邻采样放不下整数中点：保持结点不变。
+        let adjacent = report_with(vec![sample(u64::MAX - 1, 0.0), sample(u64::MAX, 1.0)], 7.0);
+        let r = refine_with_midpoints(&adjacent);
+        let times: Vec<u64> = r.samples.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, vec![u64::MAX - 1, u64::MAX]);
+
+        // 非递增栅格：旧实现 `b-a` 下溢 panic；新实现跳过坏中点并保留端点。
+        let unsorted = report_with(
+            vec![sample(0, 0.0), sample(1000, 1.0), sample(500, 2.0)],
+            7.0,
+        );
+        let r = refine_with_midpoints(&unsorted);
+        let times: Vec<u64> = r.samples.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, vec![0, 500, 1000, 500], "坏对跳中点但端点保留");
     }
 }

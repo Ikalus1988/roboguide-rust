@@ -279,3 +279,74 @@ fn valid_joint_home_comment_roundtrips() {
     assert!(render_position_block(&p).is_ok());
     assert!(render_pr_table_va(std::slice::from_ref(&p)).is_ok());
 }
+
+/// 速度写面边界：`render_speed` 与 `render` 对非有限（NaN/±Inf/溢出）、非正、
+/// Percent >100 的数值一律拒绝，不得产出 `NaN%`/`infmm/sec` 假 .ls。
+#[test]
+fn non_finite_or_out_of_range_speed_rejected_by_render_speed_and_render() {
+    use rgx_fmt::emit::render_speed;
+
+    let bad_cases: Vec<Speed> = vec![
+        Speed::Percent(f64::NAN),
+        Speed::Percent(f64::INFINITY),
+        Speed::Percent(f64::NEG_INFINITY),
+        Speed::Percent(0.0),
+        Speed::Percent(-1.0),
+        Speed::Percent(101.0),
+        Speed::MmPerSec(f64::NAN),
+        Speed::MmPerSec(f64::INFINITY),
+        Speed::MmPerSec(f64::NEG_INFINITY),
+        Speed::MmPerSec(0.0),
+        Speed::MmPerSec(-0.5),
+        Speed::DegPerSec(f64::NAN),
+        Speed::DegPerSec(f64::INFINITY),
+        Speed::DegPerSec(0.0),
+        Speed::DegPerSec(-10.0),
+        Speed::Sec(f64::NAN),
+        Speed::Sec(f64::INFINITY),
+        Speed::Sec(0.0),
+        Speed::Sec(-0.25),
+    ];
+    for speed in &bad_cases {
+        let err = render_speed(speed).expect_err("坏速度必须被 render_speed 拒绝");
+        assert!(
+            matches!(err, EmitError::BadSpeedSpec { .. }),
+            "{speed:?}: {err:?}"
+        );
+
+        let mut req = joint_req(EmitPoint::joint(1, [0.0; 6]));
+        req.motions[0].speed = speed.clone();
+        let err = render(&req).expect_err("坏速度必须被 render 拒绝");
+        assert!(
+            matches!(err, EmitError::BadSpeedSpec { .. }),
+            "joint {speed:?}: {err:?}"
+        );
+
+        let mut req = cartesian_req(EmitPoint::cartesian(1, [0.0; 6]));
+        req.motions[0].speed = speed.clone();
+        let err = render(&req).expect_err("坏速度必须被 render 拒绝（笛卡尔）");
+        assert!(
+            matches!(err, EmitError::BadSpeedSpec { .. }),
+            "cart {speed:?}: {err:?}"
+        );
+    }
+
+    // 正控：合法边界与常见速度仍精确输出。
+    assert_eq!(render_speed(&Speed::Percent(100.0)).expect("100%"), "100%");
+    assert_eq!(render_speed(&Speed::Percent(0.5)).expect("0.5%"), "0.5%");
+    assert_eq!(
+        render_speed(&Speed::MmPerSec(0.1)).expect("0.1mm/sec"),
+        "0.1mm/sec"
+    );
+    assert_eq!(
+        render_speed(&Speed::DegPerSec(90.0)).expect("90deg/sec"),
+        "90deg/sec"
+    );
+    assert_eq!(render_speed(&Speed::Sec(0.5)).expect("0.5sec"), "0.5sec");
+    let mut req = joint_req(EmitPoint::joint(1, [0.0; 6]));
+    req.motions[0].speed = Speed::Percent(100.0);
+    let out = render(&req).expect("合法速度仍可渲染");
+    let text = String::from_utf8(out.ls).expect("ASCII");
+    assert!(text.contains("J P[1] 100% FINE"), "{text}");
+    assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
+}
