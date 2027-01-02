@@ -569,3 +569,90 @@ fn interop_json_is_published_atomically_without_temp_leftovers() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `merge` 的控制器层 JSON 必须 fail-closed：顶层非对象/空对象/坏帧号/坏条目/
+/// 缺分量/错类型/NaN·Infinity 字面量/null/1e400 溢出一律 exit 3，且旧输出文件字节不动。
+#[test]
+fn merge_rejects_malformed_controller_layer_fail_closed() {
+    let dir = tmpdir("bad-controller");
+    let layout = dir.join("layout.json");
+    let controller = dir.join("controller.json");
+    let merged = dir.join("merged.json");
+    write(
+        &layout,
+        r#"{"frames":[{"name":"JIG01","frame_num":1,"xyzwpr":[1,2,3,0,null,0]}]}"#,
+    );
+    let cases: &[(&str, &str)] = &[
+        ("empty-file", ""),
+        ("malformed-json", "{"),
+        ("top-level-array", "[1,2,3]"),
+        ("top-level-scalar", "\"oops\""),
+        ("top-level-null", "null"),
+        ("empty-object", "{}"),
+        (
+            "bad-frame-key",
+            r#"{"frame1":{"X":1,"Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+        (
+            "negative-frame-key",
+            r#"{"-1":{"X":1,"Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+        ("non-object-entry", r#"{"1":[1,2,3,0,0,0]}"#),
+        (
+            "missing-component",
+            r#"{"1":{"X":1,"Y":2,"Z":3,"W":0,"P":0}}"#,
+        ),
+        (
+            "wrong-type-component",
+            r#"{"1":{"X":"bad","Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+        (
+            "nan-literal",
+            r#"{"1":{"X":NaN,"Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+        (
+            "infinity-literal",
+            r#"{"1":{"X":Infinity,"Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+        (
+            "null-component",
+            r#"{"1":{"X":null,"Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+        (
+            "overflow-component",
+            r#"{"1":{"X":1e400,"Y":2,"Z":3,"W":0,"P":0,"R":0}}"#,
+        ),
+    ];
+    for (name, body) in cases {
+        write(&controller, body);
+        write(&merged, "old bytes\n");
+        let out = run_g24(&[
+            "merge",
+            "--layout",
+            layout.to_str().expect("utf8 path"),
+            "--controller",
+            controller.to_str().expect("utf8 path"),
+            "--out",
+            merged.to_str().expect("utf8 path"),
+        ]);
+        let err = stderr(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "[{name}] 控制器层坏 JSON 必须 exit 3：stdout={} stderr={err}",
+            stdout(&out)
+        );
+        assert!(err.contains("FAIL"), "[{name}] stderr 应带 FAIL：{err}");
+        assert!(
+            !stdout(&out).contains("merged frames="),
+            "[{name}] 失败不得打印 merged 成功摘要：{}",
+            stdout(&out)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&merged).expect("read merged"),
+            "old bytes\n",
+            "[{name}] 失败时旧目标字节必须保留"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
