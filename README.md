@@ -41,7 +41,7 @@ See [docs/mcp-guide.md](docs/mcp-guide.md) for the full CLI, MCP, and workbench 
 ### Windows release
 
 > **v0.2.2 release candidate (prepared 2027-01-02; not yet tagged/published):** `main` includes the
-> v0.2.2 fixes and release-prep changes (#275/#277, #318–#327). See
+> v0.2.2 fixes and release-prep changes (#275/#277, #318–#328). See
 > [v0.2.2 release notes](docs/release-notes/v0.2.2.md) and
 > [v0.2.2 release checklist](docs/release-checklist-v0.2.2.md). The downloads below remain the latest
 > published v0.2.1 archive until the owner tags and publishes v0.2.2.

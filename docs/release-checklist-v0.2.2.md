@@ -111,7 +111,7 @@ RGX_CORPUS_DIR=/mnt/d/roboguide-rust-data bash scripts/gate.sh --require-corpus
 
 ## 六、2027-01-02 发布准备新鲜门禁实跑记录
 
-- **执行环境**：最新 main `60bbe74cde585a16ac9624c9987ccba97bb6b39f`（主工作树），
+- **执行环境**：当时 main `60bbe74cde585a16ac9624c9987ccba97bb6b39f`（主工作树；随后 `#328` 以普通 merge 并入本分支，未重跑完整 11 门，语料缺项结论不变），
   WSL/Linux 侧 `bash scripts/gate.sh --require-corpus`（与 Windows `release-gate.ps1 -RequireCorpus`
   共用 `scripts/gate_core.py`，判据同一份）；`RGX_CORPUS_DIR=/mnt/d/roboguide-rust-data`，
   独立 `CARGO_TARGET_DIR=/mnt/e/cargo-target-v022-main`。

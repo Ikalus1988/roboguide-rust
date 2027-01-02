@@ -497,7 +497,7 @@ fn factory_transform_json(
 ///
 /// - `variants.jsonl` 覆盖全部尝试过的变体（接受 + 拒绝）：拒绝行也必须有变体记录，
 ///   `filter_report.jsonl` 的 `variant_id`/`frame_index` 才能通过 `validate_filter_report`
-///   的交叉对账（每条变体单帧 `t_ms=0.0`，故拒绝行恒为 `frame_index=0`）。
+///   的交叉对账（每条变体单帧 `t_ms=0`，故拒绝行恒为 `frame_index=0`）。
 /// - 行序固定按 `variant_id` 升序，保证同输入双跑逐字节可复现。
 /// - 拒绝行的 `j_deg` 取最深失败候选解（`candidate_joints`），无可达候选解时回落
 ///   源样本教点关节角（仅作契约占位，拒绝结论由 `filter_report.jsonl` 表达）。
@@ -515,7 +515,7 @@ fn build_factory_jsonl(
             "schema_version": GOLDEN_SCHEMA,
             "program": format!("{}_{}", v.source_id, v.id),
             "robot_model": model.name,
-            "samples": [{"t_ms": 0.0, "j_deg": v.j_deg}],
+            "samples": [{"t_ms": 0, "j_deg": v.j_deg}],
             "lineage": {
                 "source_id": v.source_id,
                 "transform": factory_transform_json(
@@ -539,7 +539,7 @@ fn build_factory_jsonl(
             "schema_version": GOLDEN_SCHEMA,
             "program": format!("{}_{}", r.source_id, r.variant_id),
             "robot_model": model.name,
-            "samples": [{"t_ms": 0.0, "j_deg": j_deg}],
+            "samples": [{"t_ms": 0, "j_deg": j_deg}],
             "lineage": {
                 "source_id": r.source_id,
                 "transform": factory_transform_json(

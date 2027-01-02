@@ -10,9 +10,32 @@ _（暂无；下一版变更在此登记）_
 ## [v0.2.2] - 2027-01-02（发布准备稿，未 tag/未发布）
 
 > 本段由 2027-01-02 发布准备场将原 `[Unreleased]` 全部条目与 2026-12-26 的 v0.2.2 初稿归并，
-> 覆盖 v0.2.1 之后 main 全部已合变更（含 #318–#327）；最终发布日期、打包/tag/Release 由 owner 决定。
+> 覆盖 v0.2.1 之后 main 全部已合变更（含 #318–#328）；最终发布日期、打包/tag/Release 由 owner 决定。
 
 ### Fixed
+
+- **任务 K 残余风险清扫：G2.1 摘要文档对齐 + mimic golden t_ms u64 严格化 + render_speed tiny 速度**
+  - **G2.1 摘要文档与 #323 验收口径对齐**：`docs/architecture-decisions.md`、`docs/error-bands.md`、
+    `docs/plan.md`、`docs/requirements.md`（+ `docs/rfc-vla-bridge.md`）里仍只写「20/20」的摘要统一改为
+    **「20 表面用例 20/20 + 第21组整体包含」**（保留 20 表面用例仍 20/20 的原义，补第 21 组
+    `interference=Containment` 用例；不改 `docs/acceptance-gates.md` 既有正确表述）。`docs_truth_drift.rs`
+    扩 4 条防漂移断言（4 份摘要文档各自要求新口径且 forbid 旧句），并在负控注入表新增 4 条旧 20/20 摘要句
+    （`G2.1 已 20/20` / `穷举 20/20` / `内核 v0 已收口（20/20 + 无漏报）` / `碰撞 20/20（G2.1）`）⇒ 临时副本注入必红；
+    正控仓内 5 文档+新增 4 文档全绿（docs_truth_drift 2 passed）。
+  - **#319 mimic golden-samples `t_ms` 严格对齐 `rgx-golden/v0.1` 的 u64**：`parse_kin_calib_jsonl`
+    不再用 `as_f64`（会接收负数/小数且在 >2^53 时把相邻 u64 精度塌缩成相等误拒），改为 `as_u64()` +
+    `prev_t: Option<u64>` 严格递增；错误点名 `t_ms must be a non-negative integer (u64)`。既有夹具/测试里
+    曾有 `t_ms: 0.0/100.0/5.0` 小数写法（不满足 golden schema 的 u64，旧解析器顺带接受）以及 factory writer
+    输出 `"t_ms": 0.0`：已全部改为整数 `0/100/5`（factory.jsonl 可回喂仍逐字节契约一致；PR 说明兼容性变化）。
+    新增 `golden_samples_u64_t_ms_preserve_precision_and_strict_order`（相邻 >2^53 u64 正控 + 逆序负控）、
+    坏契约表新增负数/小数/指数/字符串用例；mimic_cli 新增 decimal/negative `t_ms` CLI 负控。
+    **注入破坏必红**：临时退回 `as_f64` 解析块 ⇒ `golden_samples_*` 2 单测 + mimic_cli golden e2e FAILED；还原全绿。
+  - **#326 `render_speed` 极端 tiny 正数不再写出 `0%`/`0mm/sec`/`0sec`**：常规仍按原精度
+    （Percent 0/1 位小数、其余 3 位小数）输出；仅当正数会被当前精度舍成 0 时提升到 15 位小数
+    （如 `0.04%`/`0.0004mm/sec`/`0.0004sec` 可渲染且能被 `parse_speed_spec` 读回非零），15 位后仍为 0
+    的极端 tiny 值（如 `1e-300`）显式返回 `BadSpeedSpec`，绝不写假 0 速度。`emit_bounds` 坏速度表加
+    `Percent/MmPerSec/DegPerSec/Sec(1e-300)` + 微小正数非零回读正控；**注入破坏必红**：临时退回旧
+    `emit.rs` ⇒ 新测试在 `Percent(1e-300)` 返回 `Ok("0%")` 处 FAILED；还原全绿。
 
 - **第四轮离线健壮性审计（rgx-cli golden / replay / rgx-viz replay 公共 API）——参数、时间轴与 plan JSONL fail-closed**
   - **`rgx golden diff` 参数与 TCP 门静默吞错（已修）**
