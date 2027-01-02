@@ -2,10 +2,16 @@
 
 > 只记「**需要动作**、且现在做不了/没做」的事，每条写清：为什么、卡在谁、怎么算做完。
 > 已完成的不在这里（去 `PROGRESS.md` 与 handoff 看）。裁定类问题在 `docs/decision-queue.md`。
-> 最后更新：2026-12-02 晚（**白天全部落卷并已进 main**：T-07 细分归因收口 —— 尾巴 = 3 行采样侧「不同刻」、剔除后 max 0.001182mm；
-> `efit --diagnose` 过门也打；**T-11 第 1 件**（`arrival_gap_rows` 带分母）与**第 2 件离线支**（`require_identity` 改 FK 对拍）；
-> **T-04 裁定收在 34/39 + `CTVI` 永不注册**；`rgx_com.kcl` 的 `Execute` 假成员修复。
-> 报数**必须带分母**。**当前开放项只剩：T-10（控制器）、T-11 第 2/3 件（运动窗口）、T-03（真机手册）**）
+> **最后更新：2027-01-02（文档真源收敛场）**。旧版 2026-12-02 表头已过时，按当前 main 事实刷新：
+> - **开放待办只剩**：T-10（BULK00006/013 `.pc` 注册，需控制器时段）、T-11 第 2/3 件（帧内同刻性，需运动窗口）。
+> - **已摘牌**：T-03 已收（2026-12-12，需求 v30–v34；`39336d2` / `113859d`：F/N=`J5>0` 腕解支、U/D=def 四杆链 `elbow_angle_deg<0`、T/B=`wrist_x_mm>0`，真机 27/27；`rgx kin cfg`/`kin ik --config` 落地）；T-06 已由 hp 侧 12-01 收口（见下）。
+> - **issue 级状态（不再只列 T-*）**：
+>   - **#8**（Mimic 式示教扩增 / VLA 数据侧）：离线核心 `rgx kin augment` + `--factory-out`（要求 v72）+ golden-samples 示教轨迹输入已合入 main（PR #319 `5e66096`）；**仍开放的是判据①真实仿真侧摆姿回读**（需实机/仿真器；离线 FK/IK 回读门、结构化拒绝与覆盖对照已落）。
+>   - **#18**（Mac 独立发版）：Q2=A（Windows 优先）+ 需求 v8「Mac 发版暂缓」⇒ 整体后移、只保跨平台编译不坏；公网/内部包 ktrans 边界按 Q3 双轨（公网包零 FANUC 二进制，内部包许可待确认）。
+>   - **#49**（G2.4 工具链）：工具链/换算链闭环与关单证据已落 `docs/g24-issue49-closeout.md`（PR #287 `f81a0c5`）；**门本体未闭部分转 #51**。
+>   - **#51**（G2.4 R558LAB 几何真源，data-gate）：缺子工位 CAD/测量真值（STL/IGES/STEP/OBJ、关键件坐标或带布局帧表的同类工位）；拿到即可直接用 `rgx scene frames`/`g24 merge`/`g24 interop`，判据不改。
+>   - **#265**（python budget 零余量）：已修并合入 main（PR #318 `346d7de`，2027-01-02）——固定余量口径 `budget.lines = ceil(实测 py_prod × 1.03)`（15037 = ceil(14599×1.03)，余量 438 行）；`docs/acceptance-gates.md` 与 `scripts/test_gate_python_budget.py`（离线组 18）同步。
+> 报数**必须带分母**。
 
 ## 优先级总表
 
@@ -19,7 +25,7 @@
 | ~~P3~~ | ~~T-09~~ | ~~`efit` 的 `NoZeroPose` 误导性报错~~ | ✅ **12-02 夜场已收**：拆出 `AllCandidatesFailed`，`NoZeroPose` 只剩真缺零位（`dde6688`） | — |
 | ~~P3~~ | ~~T-02~~ | ~~域/分支计数换真样本口径~~ | ✅ **hp 侧 12-01 已收**（`out_of_domain_rows=0`、`branch_flip_rows`=23/156（=40/196，分母不同）；E1→E2 已写回 decision-queue） | — |
 | **P2** | **T-10** | BULK00006/013 新世代 `.pc` 在控制器上注册（`Load('UD1:…',0)` 静默 no-op；`Programs.Count` 恒 286） | **控制器时段**（要重启工位让 boot 扫 MD: 注册）+ 四步接续见正文；**禁止**反复敲、禁止再试 `Load('MD:', 0)` | 半天 |
-| P3 | T-03 | 构型字母的 FANUC 语义（U/D、T/B） | 真机手册或真机样本 | — |
+| ~~P3~~ | ~~T-03~~ | ~~构型字母的 FANUC 语义（U/D、T/B）~~ | ✅ **2026-12-12 已收（需求 v30–v34）**：F/N=`J5>0` 腕解支、U/D=`elbow_angle_deg<0`、T/B=`wrist_x_mm>0`，真机 **27/27**；`rgx kin cfg` 直接产真 cfg（`39336d2` / `113859d`） | — |
 | P3 | T-11 | 采集链 `readback()` 关节与笛卡尔的**同刻性**（数据侧尾巴的唯一来源） | **第 1 件（报数）已收**（efit/selrate 自报 15/1226、max Δj 0.00093°）；**第 2 件走了离线支**（身份核对改 FK 对拍，正例 0.0002mm / 负例 100mm，PR #12 CI 绿）；帧内同刻性仍要运动窗口 | 半天（余） |
 | ~~P3~~ | ~~T-04~~ | ~~运动选项词根逐条 typed（`syntax-coverage`）~~ | ✅ **12-02 正式收在 34/39**（非门禁指标）：剩 5 根（`CTVI`/`CRY`/`RAMPTO`/`UPDET_OFS`/`SIGNAL`）**不发明形态**；`CTVI` 按裁定**永不注册**（幻影）；逐根成色见下方 T-04 节，台账见 [`t04-remaining-five.md`](t04-remaining-five.md)，注册表登记在 `crates/rgx-fmt/src/coverage.rs` | — |
 | ~~P3~~ | ~~T-05~~ | ~~凸包穿透深度（`ConvexPolyhedron` 近似）~~ | ✅ **12-02 已关闭（不实现）**：适用边界与失效条件见 `error-bands.md` D10 | — |
@@ -483,9 +489,9 @@ PYTHONIOENCODING=utf-8 python scripts/t08_branch_analysis.py bulk330l_all.jsonl 
 
 ---
 
-## T-03 / T-04 / T-05
+## T-03（✅ 2026-12-12 已收） / T-04 / T-05
 
-- **T-03 构型字母真机语义**：`U/D`、`T/B` 的反类样本来自虚拟控制器，不是真机手册口径。要真机手册或真机样本。
+- **T-03 构型字母真机语义**：✅ **已收（需求 v30–v34；`39336d2` / `113859d`）**：F/N=`J5>0` 腕解支、U/D=def 四杆链 `elbow_angle_deg<0`、T/B=`wrist_x_mm>0`，真机 **27/27**，翻转边界（J3 25/26、71/72）实测=模型结构零；`rgx kin cfg` 产真 cfg（含 turn）、`kin ik --config`/MCP 选支与报串走 `derive_with_model`；12-13 探针清零 + 软限位入账。
 - **T-04 ADR-004 ③** `rgx fmt syntax-coverage`（RUKUS 45 条运动选项当尺子）：
   ✅ **12-02 正式收在 34/39**（本条摘牌）。判据已过门（G1.1 零丢失），补它不改变任何门禁结论
   ——`StatementKind::Other` 已保证未结构化语句原文带过。**剩 5 根不发明形态**，逐根成色：

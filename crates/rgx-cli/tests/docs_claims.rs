@@ -71,18 +71,18 @@ fn check_mcp_guide(text: &str) -> Result<(), String> {
 
 fn check_readme(text: &str) -> Result<(), String> {
     for needle in [
-        "rgx compat ls",
-        "rgx compat scan",
-        "rgx check <dir> --model <M> --compat --json",
-        "rgx studio apply",
-        "15 个离线 MCP 工具",
-        "其中 14 个只读、emit_ls 可选落盘",
+        "offline, format-first Rust kernel for FANUC robot cells",
+        "rgx scan <backup-dir> --json",
+        "rgx fmt roundtrip <program.ls>",
+        "rgx check",
+        "15 offline tools (14 read-only; `emit_ls` can optionally write files)",
+        "Not included in this open-source repository",
     ] {
         if !text.contains(needle) {
-            return Err(format!("README 常用命令缺少 '{needle}'"));
+            return Err(format!("README 常用命令/边界声明缺少 '{needle}'"));
         }
     }
-    if text.contains("15 个只读") {
+    if text.contains("15 offline tools (15 read-only") || text.contains("15 个只读") {
         return Err("README 不得把 15 个工具全部描述成只读（emit_ls 可选落盘）".to_string());
     }
     Ok(())
@@ -96,27 +96,35 @@ fn check_readme_release_claims(text: &str) -> Result<(), String> {
         return Err("README 不得仍把 v0.2.0 写成当前发布标题".to_string());
     }
     for needle in [
-        "### 已发布 v0.2.1",
         README_V021_ASSET,
-        "28,244,333 B",
         "SHA256SUMS",
-        README_V021_SHA256,
-        "历史版本 v0.2.0",
-        "rgx-v0.2.0-win-x64.zip",
-        "已知回归提示",
-        "#275",
-        "796",
-        "a6fa6c7",
-        "main",
-        "tag",
-        "v0.2.2",
+        "Known issue in v0.2.1",
+        "rgx compat",
+        "underscores",
+        "v0.2.1 release notes",
+        "`main` currently tracks version `0.2.2`",
+        "latest published Windows archive is `v0.2.1`",
     ] {
         if !text.contains(needle) {
             return Err(format!("README 缺少 v0.2.1 发布/已知回归声明 '{needle}'"));
         }
     }
-    if text.matches("已知回归提示").count() < 2 || text.matches("#275").count() < 2 {
-        return Err("README 需在顶部与 Windows 桌面版两处标注 #275 已知回归提示".to_string());
+    Ok(())
+}
+
+fn check_release_notes_v021(text: &str) -> Result<(), String> {
+    for needle in [
+        "已知回归提示",
+        "#275",
+        "796",
+        "a6fa6c7",
+        "rgx compat",
+        README_V021_ASSET,
+        README_V021_SHA256,
+    ] {
+        if !text.contains(needle) {
+            return Err(format!("v0.2.1 release notes 缺少 '{needle}'"));
+        }
     }
     Ok(())
 }
@@ -178,13 +186,16 @@ fn readme_commands_cover_new_surface() {
     let text = read_doc("README.md");
     check_readme(&text).unwrap_or_else(|e| panic!("{e}"));
 
-    // 负例有牙：缺 --compat 或缺 studio apply 都必须被拦下。
-    let missing_compat = text.replace("--compat", "--no-such-flag");
+    // 负例有牙：缺离线命令/扫描 JSON 选项都必须被拦下。
+    let missing_compat = text.replace("--json", "--no-such-flag");
     assert!(check_readme(&missing_compat).is_err());
-    let missing_studio = text.replace("rgx studio apply", "rgx studio removed");
-    assert!(check_readme(&missing_studio).is_err());
+    let missing_check = text.replace("rgx check", "rgx removed");
+    assert!(check_readme(&missing_check).is_err());
     // 负例有牙：把 15 个工具全说成只读必须被拦下。
-    let all_readonly = text.replace("其中 14 个只读、emit_ls 可选落盘", "15 个只读");
+    let all_readonly = text.replace(
+        "15 offline tools (14 read-only; `emit_ls` can optionally write files)",
+        "15 offline tools (15 read-only)",
+    );
     assert!(check_readme(&all_readonly).is_err());
 }
 
@@ -193,21 +204,28 @@ fn readme_v021_release_claims_and_known_regression_notice() {
     let text = read_doc("README.md");
     check_readme_release_claims(&text).unwrap_or_else(|e| panic!("{e}"));
 
-    // 负例有牙：删掉 #275 已知回归提示必须被拦下。
-    let without_notice = text
-        .replace("已知回归提示", "发布提示")
-        .replace("#275", "#000");
+    // 负例有牙：删掉 v0.2.1 已知问题声明必须被拦下。
+    let without_notice = text.replace("Known issue in v0.2.1", "General note");
     assert!(check_readme_release_claims(&without_notice).is_err());
 
-    // 负例有牙：标题改回「已发布 v0.2.0」必须被拦下。
-    let stale_title = text.replace("### 已发布 v0.2.1", "### 已发布 v0.2.0");
-    assert!(check_readme_release_claims(&stale_title).is_err());
+    // 负例有牙：版本口径改错必须被拦下。
+    let stale_version = text.replace(
+        "`main` currently tracks version `0.2.2`",
+        "`main` currently tracks version `0.2.1`",
+    );
+    assert!(check_readme_release_claims(&stale_version).is_err());
 
-    // 负例有牙：资产 hash 漂移 / 缺 v0.2.1 资产名都必须被拦下。
-    let bad_hash = text.replace(README_V021_SHA256, "0000");
-    assert!(check_readme_release_claims(&bad_hash).is_err());
+    // 负例有牙：缺 v0.2.1 资产名必须被拦下。
     let missing_asset = text.replace(README_V021_ASSET, "rgx-missing.zip");
     assert!(check_readme_release_claims(&missing_asset).is_err());
+
+    // 回归详情仍由 v0.2.1 release notes 承载（#275/796/a6fa6c7/资产 hash）。
+    let notes = read_doc("docs/release-notes/v0.2.1.md");
+    check_release_notes_v021(&notes).unwrap_or_else(|e| panic!("{e}"));
+    let stale_notes = notes.replace("#275", "#000");
+    assert!(check_release_notes_v021(&stale_notes).is_err());
+    let bad_hash = notes.replace(README_V021_SHA256, "0000");
+    assert!(check_release_notes_v021(&bad_hash).is_err());
 }
 
 #[test]

@@ -367,6 +367,23 @@
 
 ### Changed
 
+- **文档真源收敛 + 防漂移门（docs truth drift）**
+  - `docs/acceptance-gates.md` G3.1 收敛为 T-03 已收（2026-12-12，需求 v30–v34；`39336d2`/`113859d`：
+    真机 27/27、`rgx kin fk --json` geometry、`rgx kin cfg` 真 cfg、`kin ik --config`/MCP `derive_with_model`），
+    删除旧「仍未闭（条款级）/ FANUC 语义仍未确认」挂账。
+  - `PROGRESS.md` 顶部当前任务与时间线 12-10/11/12/13 同步（T-03 收口、K4 已收口、G3.1① 1226/1226、
+    requirements v92、2027-01-02 更新）；T-06/T-03 复选框同步为 `[x]`（与 `docs/pending-todos.md` 一致）。
+  - `docs/pending-todos.md` 表头刷新：列出 issue 级状态 **#8/#18/#49/#51/#265**（#8 离线核心+轨迹输入已入 main、
+    判据①待仿真回读；#18 Mac 发版按 Q2=A/v8 暂缓；#49 工具链证据已落、门本体转 #51 几何真源 data-gate；
+    #265 已由 #318 改固定余量口径），T-03 摘牌；`docs/plan.md` T-03 挂账同步清零。
+  - `docs/handoff-2026-12-27.md` 顶部标注**历史记录**：对应 PR #309–#317 均已合入 main
+    （`5d3374f`…#317 `87d5e30`）；提交里的 `Refs: #5` 是当日挂载串号，不表示属于 issue #5。
+  - 防漂移门：新增 `crates/rgx-cli/tests/docs_truth_drift.rs`（正控读仓内 5 份文档；负控把 6 类旧句逐条注入
+    临时副本，门必须变红；未注入必须通过）。`crates/rgx-cli/tests/docs_claims.rs` 同步当前英文 README 首页
+    与 v0.2.1 release notes 契约（旧断言已失效导致基线 `docs_claims` 2 条红）。
+  - 验证：`cargo test -p rgx-cli --test docs_claims --test docs_desensitize --test docs_truth_drift` 全绿；
+    `cargo fmt --all -- --check` / `cargo clippy -p rgx-cli --all-targets -- -D warnings` rc=0。
+
 - **CLI 帮助文案与实际行为对齐（`rgx --help` / `rgx gen poses` / `rgx mcp`）**
   - `rgx --help` 结尾原称「子命令参数也可用 `rgx <command> --help` 查看」，但实际只有
     `kin cfit`/`kin efit`/`kin augment`/`gen poses`/`fmt syntax-coverage` 实现了 `--help`，其余落到

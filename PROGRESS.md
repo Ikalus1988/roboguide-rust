@@ -6,49 +6,38 @@
 ## 当前任务
 
 - **任务**: rgx（roboguide-rust）—— FANUC OLP 内核重构；本阶段 **Windows 主力版 + 与 RG 对拍**
-  （requirements **v23**；Mac 发版暂缓 v8）
-- **进度（2026-12-09 场，PR #42 `b917220` / #43 `f5a683d` / #44 `64be978`）**：
-  - **P0 已完成，且归因被实测推翻**：`P350iA_45` 假不可达**不是** IK 数值精度（单边差分雅可比），
-    而是该 def 第一节写**自闭合** `<UnitLink ... />`，旧解析器把 `LinkBase` 与 Axis1 的闭合成对 ⇒
-    Axis1 消失、FK 少一个自由度（`joint_count()` 仍是 6 ⇒ 不报错）。修在 `model.rs`（`a1fedbe`），
-    IK 求解器与容差零改动；修后 `kin ik` 4 解、best `pos_err=1.53e-7 mm`；
-  - **全库冒烟**：**`pass=118 / fail=0 / skip=38`**（2026-12-09 首次零失败；`P-700iA-15P` 的
-    真因是「多变体 def 只选到没几何的那个」，不是缺 DH 数据，`e6a6b56`）；330L/280 零退化；
-  - **`rgx mcp` 10 → 12 工具**：只读 `compat_ls` / `diff_rg`；`diff-rg --json` 序列化抽成
-    `diff_rg::to_json_value` 单一入口（CLI 与 MCP 共用，MCP 只追加 5 个键）；
-  - **规则自验**：装载器规则 1–10 变异测试 10/10 命中具体 `codes[]`；
-  - **外部借鉴评估**：`docs/external-borrows-2026-12-09.md`（100 对象 / 16 强相关逐条判，守 ADR-004）；
-  - 装载器规则 1–10 真机矩阵（99 份真备份 `tp=50/tn=49/0 假接受/0 假拒收`）仍是 12-08 快照；
-  - **WPR 口径缺陷已修（需求 v22，`d7d1753`）**：`Pose` 的 `w`/`r` 存的是绕 Z/X，与 FANUC（W 绕 X、R 绕 Z）相反；
-    修正后 6 组姿态与控制器逐位一致；**G3.1① 金标准差分未复跑（本机无语料）⇒ 待补**；
-  - **K4 第一轮（需求 v21，2026-12-11）**：现建 `CR-14iA/L` 工位（`RGXCRX01HandlingPRO1`），
-    三个姿态（含 J2=30° 曲柄、J6=30° 腕部）与 `rgx kin fk` **逐位相同** ⇒ `<ParallelLink>` 四杆分支在 CR 系上有真值；
-    方法/坑见 `docs/k4-cr14-result.md`（`RUN` 需 unprotect KCL；对拍前必须回读实际关节角）；
-  - **装载器规则 11/12（需求 v20，`4e72716`）**：Lead 在 `M4_R558_TEST` 真机投 5 份探针 —— 缺 `/POS` 段头与
-    `/MN` 语句缺行号前缀**确实被拒**（`ASBN-031 Expecting ':'`，台账新码），已补判据；
-    161 份真实语料重扫 `66→66` **零假拒收**；残存盲区：缺 `};` 的**最后一个**位置块仍不判（已入账）。
-  - **CRX 腕部拓扑门控（需求 v16，`f5a683d`）**：`wrist_topology()` 按腕部轴线距离分类；
-    真库实测 210F/330L `d_wrist≈1e-13 mm`（Spherical）、CRX 5 台 130/150/150/150/185 mm（Offset），
-    `J5=0°` 上球腕报 `[WristPoleZero]`、CRX 报 `[]`（原来无条件按 `|sin J5|` 报，是假的）；
-  - **P1 无头仿真半场（需求 v17，`64be978`）**：`rgx-replay` 写真实 `tcp_space`/`tcp_cursor`
-    （`fk::forward` 同源，保留 `joint_space` 对照）；`model_smoke.sh --sim` 每机型加 9/9 自检
-    + `.rrd` 导出（默认 7 机型全 PASS，不带 `--sim` 输出逐字节不变）；
-  - **C2 窗口层 ALSA 障碍已拆（需求 v18，`edff57d`）**：`bevy` 改 `default-features=false` +
-    22 项显式 feature，**audio 与 `bevy_gilrs` 两条都要关**（后者经 `libudev-sys` 也跑 pkg-config）；
-    `rgx-gui` 在 WSL `--features workbench` 构建退出 0、依赖树零 alsa/libudev ⇒ **只证编得过**。
+  （requirements **v92**：含 #319 golden-samples 轨迹输入与 #318 python budget 固定余量口径；Mac 发版暂缓 v8）
+- **当前进度（2027-01-02 与下方时间线同步；关键大节点 2026-12-10/11/12/13 场 + 2026-12-25/#318/#319）**：
+  - **T-03 构型字母已收口（2026-12-12，需求 v30–v34；`39336d2` / `113859d`）**：`F/N = J5>0` 腕解支、
+    `U/D = def 四杆链 elbow_angle_deg <0`、`T/B = wrist_x_mm >0`，真机 **27/27**，边界 J3 25/26 与 71/72
+    实测翻转点 = 模型结构零；`rgx kin cfg` 直接产真 cfg（含 turn），`kin ik --config`/MCP 选支与报串走
+    `derive_with_model`（`G-90A` 与真机逐位一致）；12-13 探针清零、软限位入账（v33/v34）。
+  - **WPR 字母归位 + G3.1①/②**：需求 v22（`d7d1753`）修 `Pose.w/r` 轴口径；2026-12-11 补跑 G3.1①
+    闭合（def 链 **1226/1226**、WPR 归位对残差零影响）；G3.1② 独立留出 **32/32 = 100%**；
+    G1.5 `golden selfcheck` 合成夹具 OK（真金标准语料仍在采集机）。
+  - **K4 CR-14iA/L 真机核 `<ParallelLink>` 已完成（需求 v21；`docs/k4-cr14-result.md`）**：三个姿态
+    （含 J2=30° 曲柄、J6=30° 腕部）与 `rgx kin fk` 逐位相同；K4 已收口，不再作为挂账待办。
+  - **P0/全库冒烟**：`P350iA_45` 自闭合 `<UnitLink/>` 与 `P-700iA-15P` 变体选择已修，全库
+    `pass=118 / fail=0 / skip=38`；WPR 修正后 6 组姿态与控制器逐位一致。
+  - **窗口/工具链/IK/VLA 线（时间线 2026-12-13 起）**：`rgx mcp` 工具扩至 15（14 只读 + `emit_ls` 可选落盘）；
+    G1.4 虚拟腿回执（Δpos 0.0031mm / Δori 0.0072°）；G2.4 工具链/换算链闭环（#49/#287，几何真源仍挂 #51
+    data-gate）；Studio 实时 TCP 拖动 + selftest 13/13；IK 性能优化（#87 等）；#265 python budget 固定余量
+    口径已合入（#318，`346d7de`，预算 `ceil(py_prod*1.03)`）；#8 Mimic 离线核心 + golden-samples 轨迹输入
+    已合入（v72 + #319 `5e66096`；判据①真实仿真侧回摆仍待实机/仿真器）。
+  - **装载器规则 1–13**：规则 1–12 真机矩阵 + 规则 13（缺尾部分号 `LBL/JMP` 拒收）已落；161 份语料重扫零假拒收。
 - **C1 现状**: **未闭合**（碰撞两项无非 GUI 取数路径），`fully_compared` 恒 `false`、退出码 `3`；**不得写成已验**
-- **下一步（`docs/handoff-2026-12-09.md` §3.2）**：
-  - ~~**P1**~~ **全部已完成**（replay TCP + `--sim` + `bevy` 关 audio/gilrs，均入 main）；
-  - ~~**CRX offset-wrist 离线 K1–K3**~~ **已完成**（需求 v16）；**K4 仍需工位**（RG 真值核 `<ParallelLink>`）；
-  - **4 处「假接受」漏报需一次 RG 实测定向**（未结算位置块、缺 `/POS` 段头等），改前不得先拒收；
-  - **P2/P3** 常见机型 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）；
-  - ~~**P4** 的 C 部分（`P-700iA-15P` DH-only）~~ **已提前完成**（`e6a6b56`，需求 v19）；只剩 C3/C6（需 Profiler）。
-  - **已拍板不做**：备份只读体检（断 `CALL`/负载哨兵）与扩 `.va` 三类 ⇒ 用户定「先搁置」，不派卡。
-- **卡点**: GitHub Actions 因账户账单 **job 未启动**（非代码失败）⇒ 验收以本地门禁为准；
-  真屏窗口与常见机型 C2 需外部条件。
-- **工位状态**: `M4_R558_TEST` 的 `$RMT_MASTER=2`（已复原）、`$KAREL_ENB=1`（按用户指示保留）。
-- **上次更新**: 2026-12-09 场（P0 收口 + mcp 12 工具 + 规则变异测试 + 借鉴评估）
-- **交接文档**: `docs/handoff-2026-12-09.md`（三段式）+ `docs/next-round-plan.md` + `docs/external-borrows-2026-12-09.md`
+- **下一步（按 `docs/pending-todos.md` 2027-01-02 表头）**：
+  - 开放待办只剩：T-10（BULK `.pc` 注册，需控制器时段）、T-11 第 2/3 件（运动窗口同刻性）。
+  - issue 级：**#51** R558LAB 几何真源（data-gate；拿到即可用现有 scene frames/g24 merge/g24 interop）、
+    **#8** 判据①仿真回读（需实机/仿真器）、**#18** Mac 独立发版已按 Q2=A/v8 暂缓（只保跨平台编译不坏）、
+    **#265** 已由 #318 修复（固定余量口径）、**#49** 工具链关单证据已落（门本体转 #51）。
+  - **P2/P3** 常见机型 C2 ≥100 点对拍（需工位）/ Windows 真屏验窗口（需真显示器）。
+  - **已拍板不做**：备份只读体检与扩 `.va` 三类 ⇒ 用户定「先搁置」，不派卡。
+- **卡点**: GitHub Actions 已按 #95 移除/不依赖云端 runner ⇒ 验收以本地门禁 `scripts/gate_core.py` /
+  `release-gate.ps1` 为准；真屏窗口与常见机型 C2 需外部条件。
+- **工位状态**: `M4_R558_TEST` 真机探针已清零（12-13），`$RMT_MASTER=2`（已复原）、`$KAREL_ENB=1`（按用户指示保留）。
+- **上次更新**: 2027-01-02（文档真源收敛；此前 2026-12-13 场 T-03 收口 + G2.4 工具链）
+- **交接文档**: `docs/handoff-2027-01-02.md` + `docs/handoff-2026-12-27.md`（历史归档）+ `docs/handoff-2026-12-13.md` + `docs/next-round-plan.md`
 
 ## 里程碑
 
@@ -77,8 +66,7 @@
       COM vs mcp 关节差 ≤2.7e-4°/位置差 ≤0.0049mm/cfg 一致、**CURPOS.DG 原子**（worst 0.0047mm）
 - [x] **T-07（P2）330L 复核 J4 修复**：✅ **12-02 两线合流收口** —— 根因 = 单轴族「零位」判据按角度而非按位移
       ⇒ 修后 worst **0.014177mm**（超门行 0/1283）；结构侧（hp）= 与 def 链等价、差恒定 10mm 工具偏置 ⇒ 非结构性
-- [ ] **T-06（P2，依赖数据）本地等效模型重拟** —— ⚠ 实测**本机做不了**：76 点集缺零位与 J5 单轴族；
-      要么补采样（控制器时段），要么等 hp 重拟
+- [x] **T-06（P2，依赖数据）本地等效模型重拟** —— ✅ **hp 侧 12-01 已收**：预设被数据推翻（干净族拟合参数不变、补适用域块）；本机 76 点集缺零位/J5 单轴族是当时的限制记录，不再挂待办
 - [x] **T-08（P3）`branch_flip_rows`（def 链）来源** —— ✅ **12-02 两线合流**：不是阈值 ⇒ 是 **P=±90° 万向锁**
       （65/1226 到位 · 85/1283 全量，**必须带分母**；「70」是陈旧数字）⇒ **不得收紧阈值**
 - [x] **T-12（P3）`pair`/`bulk` 各 5 条原始行** —— ✅ **hp 侧 12-01 已收**（数据就在采集机，无需再送 5+5；原误编 T-02，2026-12-02 改号防撞）
@@ -86,7 +74,7 @@
       **不发明形态**、不注册（逐根成色见 `docs/pending-todos.md` T-04 节；登记在 `crates/rgx-fmt/src/coverage.rs`）
 - [x] **T-05 凸包穿透深度** —— ✅ **12-02 已关闭（不实现）**：深度非门 + 真实连杆网格不存在 + 误差单向
       ⇒ 保持 `OverlappingNoDepth`（适用边界与失效条件见 `docs/error-bands.md` D10）
-- [ ] T-03 构型字母真机语义（需真机手册/样本）
+- [x] **T-03 构型字母真机语义** —— ✅ **2026-12-12 收口（需求 v30–v34；`39336d2` / `113859d`）**：F/N=`J5>0` 腕解支、U/D=`elbow_angle_deg<0`、T/B=`wrist_x_mm>0`，真机 **27/27**；`rgx kin cfg`/`kin ik --config` 直接产/选真 cfg
 - [ ] `kin_calib_sample.py` 迁移 roboguide-mcp（**已知违例**）：
       ✅ 覆盖确认（`docs/six-pitfalls-coverage.md`）✅ 分层（`123fd32`）
       ✅ mcp 侧 cfg 通道 + 机型身份（`a4d0a62`）✅ `McpChannel` 读半边对拍（`cbce352`）
@@ -291,3 +279,4 @@ python3 "C:/Users/Eric Jia/scripts/progress_memory.py" checkpoint -m "<一行摘
 - 2026-12-25 12:xx: Issue #49（G2.4 自研场景帧表）关单证据映射（docs/g24-issue49-closeout 自 origin/main b66a9a4，只开 draft PR，纯文档不改代码）：新增 `docs/g24-issue49-closeout.md`，把 #49 每条判据 → 命令/文件(`main.rs:94-96`/`scene.rs:172`/`gltf.rs:359,366`/`g24.rs:462,837`)/测试名(`crates/rgx-cli/tests/scene_cli.rs` 三测) → 实测输出逐一映射；实跑 `cargo test -p rgx-cli --test scene_cli`（3 passed）与 `bash scripts/g24_scene_gate.sh --selftest`（EXIT=0，①→⑤全绿，④两套实现对拍 verdict=PASS，⑤ 1mm 负控 FAIL），另手工复现 1mm 扰动 `verdict: FAIL` EXIT=1。**诚实边界**：G2.4 **工具链闭环**可关 #49，但 R558LAB 几何真源(#51)属 data-gate，**不得宣称 G2.4 真源已闭**（量到的是重建残差非 CAD 保真度）。文档同批。
 - 2027-01-02 15:xx: Issue #265 python budget 门零余量 → 固定余量 +3%（fix/265-python-budget-margin 自 origin/main e1676e349342，只开 PR）：budget.lines 由 ceil 实测 14598 改按公式 ceil(实测 py_prod × 1.03)=15037（py_prod=14599，余量 438）；gate_core.py / preflight.sh 文案改固定余量，新增 scripts/test_gate_python_budget.py 正负控（14/14，纳入 OFFLINE_SCRIPTS 17→18），test_preflight_degradation 同步；验收真源 acceptance-gates + requirements v91 + CHANGELOG + handoff-2027-01-02。
 - 2027-01-02 16:xx: Issue #8 Mimic 扩增补 golden-samples 示教轨迹输入缺口（feat/mimic-posegen-8 自 origin/main 346d7de，只开 PR）：`parse_kin_calib_jsonl` 支持 `rgx-golden/v0.1` 行 `samples[{t_ms,j_deg}]` 展开多帧（t_ms 有限严格递增、id 回落 program/lineN、帧序连续/行号保留、坏形态带行号 fail-closed）；`--factory-out` variants.jsonl 可回喂 --samples；rgx-kin 单测 +2、mimic_cli 端到端新增（2 帧×5 变换=10 尝试/8 接受/2 拒绝）；fmt/clippy rc=0、cargo test rgx-kin + mimic_cli 9 passed；requirements v92、rfc-vla-bridge、CHANGELOG、handoff-2027-01-02。
+- 2027-01-02 15:5x: 任务 C 文档真源收敛 + 防漂移门（fix/docs-truth-drift-gate 自 origin/main 5e66096，只开 PR）：acceptance-gates G3.1 改 T-03 已收（v30–v34/39336d2/113859d/27/27/kin cfg），PROGRESS 顶部同步 12-10..13 且 T-06/T-03 勾选，pending-todos 表头收录 #8/#18/#49/#51/#265，plan.md T-03 挂账清零，handoff-2026-12-27 标历史归档 + PR #309–#317 已合 main + Refs:#5 属挂载串号；新增 docs_truth_drift.rs 正负控（临时副本注入 6 类旧句必须红）+ docs_claims 同步英文 README/v0.2.1 notes；fmt/clippy rc=0、docs_truth_drift 2 passed/docs_claims 6/docs_desensitize 1；requirements v93。
