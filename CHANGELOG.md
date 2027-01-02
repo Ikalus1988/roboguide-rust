@@ -452,6 +452,15 @@
 
 ### Added
 
+- **`rgx kin augment` 支持 golden-samples 示教轨迹输入（#8）**
+  `rgx_kin::mimic::parse_kin_calib_jsonl` 在既有 kin_calib JSONL 之外支持 `rgx-golden/v0.1` 形态的
+  轨迹行：一行含非空 `samples[{t_ms,j_deg}]`，`t_ms` 必须有限且同一行内严格递增；一行按
+  `samples` 顺序展开为多帧（0 基 `frame` 连续，`line` 保留原物理行号；`id` 缺省回落非空
+  `program`，再回落 `lineN`），可与普通单帧行混排。`--factory-out` 产出的 `variants.jsonl`（golden
+  schema）可直接回喂作 `--samples`。非法 `samples` 形状/空数组/缺 `j_deg`/坏 `t_ms`/非递增/坏
+  `program` 均带行号退出 2（fail-closed）。测试：`rgx-kin` 新增 2 条单测（展开+帧/行号、10 类
+  坏形态拒绝）、`mimic_cli` 新增 golden 轨迹端到端（2 帧×5 变换=10 尝试/8 接受/2 可达拒绝、
+  factory 回喂 10 样本、坏 t_ms 负控 exit 2）。
 - **`rgx-kin::traj` 类型加性切片：`Speed::Percent` / `CntPolicy::Blend` 变体（#R1）**
   `traj::Speed` 新增 `Percent(f64)`（J 运动 FANUC `%` 口径，`duration_s` 报
   `TrajError::PercentNeedsEnvelope`，需 opt-in `Move::duration_with_envelope(&SpeedEnvelope)`

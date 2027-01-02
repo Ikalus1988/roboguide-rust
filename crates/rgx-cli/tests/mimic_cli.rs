@@ -232,6 +232,157 @@ fn augments_synth_fixture_writes_kin_calib_jsonl_and_reproducible_coverage() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn golden_samples_trajectory_input_expands_frames_and_roundtrips_factory_variants() {
+    let dir = tmp_dir("golden_traj");
+    let traj = dir.join("traj.jsonl");
+    std::fs::write(
+        &traj,
+        concat!(
+            r#"{"schema_version":"rgx-golden/v0.1","program":"TRAJ01","robot_model":"SYNTH 6AX","samples":[{"t_ms":0.0,"j_deg":[0,0,0,0,0,0]},{"t_ms":100.0,"j_deg":[10,20,20,0,10,0]}]}"#,
+            "\n",
+        ),
+    )
+    .expect("write golden trajectory jsonl");
+    let out = dir.join("out.jsonl");
+    let report = dir.join("report.json");
+    let factory = dir.join("factory");
+    let (code, stdout, stderr) = rgx(&[
+        "kin",
+        "augment",
+        "--samples",
+        &traj.to_string_lossy(),
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--transforms",
+        &fixture("mimic_transforms_synth.json"),
+        "--limits-file",
+        &fixture("limits_synth6.json"),
+        "--robot-mesh",
+        &fixture("rig_synth_clear.json"),
+        "--out",
+        &out.to_string_lossy(),
+        "--report",
+        &report.to_string_lossy(),
+        "--factory-out",
+        &factory.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let rep: Value = serde_json::from_str(stdout.trim()).expect("stdout JSON");
+    assert_eq!(rep["counts"]["samples"], 2, "{rep}");
+    assert_eq!(rep["counts"]["transforms"], 5, "{rep}");
+    assert_eq!(rep["counts"]["attempted"], 10, "{rep}");
+    assert_eq!(rep["counts"]["accepted"], 8, "{rep}");
+    assert_eq!(rep["counts"]["rejected"], 2, "{rep}");
+    assert_eq!(
+        rep["counts"]["rejected_by_criterion"]["reachability"], 2,
+        "{rep}"
+    );
+    assert_eq!(rep["coverage"]["samples_before"], 2, "{rep}");
+    assert_eq!(rep["coverage"]["samples_added"], 8, "{rep}");
+    assert_eq!(rep["coverage"]["samples_after"], 10, "{rep}");
+    let rejections = rep["rejections"].as_array().expect("rejections");
+    assert_eq!(rejections.len(), 2);
+    for (i, r) in rejections.iter().enumerate() {
+        assert_eq!(r["frame"], i as u64, "{r}");
+        assert_eq!(r["source_id"], "TRAJ01", "{r}");
+        assert_eq!(r["source_line"], 1, "{r}");
+        assert_eq!(r["transform_id"], "far", "{r}");
+        assert_eq!(r["criterion"], "reachability", "{r}");
+    }
+    let legacy = read_jsonl_values(&out);
+    assert_eq!(legacy.len(), 8, "8 accepted variants");
+    assert!(
+        legacy.iter().all(|v| v["source_id"] == "TRAJ01"),
+        "{legacy:?}"
+    );
+    let ids: Vec<String> = legacy
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(ids.contains(&"AUG_0000_000".to_string()), "{ids:?}");
+    assert!(ids.contains(&"AUG_0001_000".to_string()), "{ids:?}");
+
+    let variants = read_jsonl_values(&factory.join("variants.jsonl"));
+    assert_eq!(variants.len(), 10, "8 accepted + 2 rejected");
+    for row in &variants {
+        assert_eq!(row["schema_version"], "rgx-golden/v0.1", "{row}");
+        let lineage = row["lineage"].as_object().expect("lineage");
+        assert_eq!(lineage["source_id"], "TRAJ01", "{row}");
+        let params = &lineage["transform"]["params"];
+        assert_eq!(params["source_line"], 1, "{row}");
+        assert!(
+            params["source_frame"] == 0 || params["source_frame"] == 1,
+            "{row}"
+        );
+        assert!(
+            row["program"].as_str().unwrap().starts_with("TRAJ01_AUG_"),
+            "{row}"
+        );
+    }
+
+    // 生成的 golden schema variants.jsonl 可回喂为示教轨迹输入（多帧行展开）。
+    let identity_tf = dir.join("identity.json");
+    std::fs::write(
+        &identity_tf,
+        r#"{"frame":"base","transforms":[{"id":"identity"}]}"#,
+    )
+    .expect("write identity transforms");
+    let roundtrip_out = dir.join("roundtrip.jsonl");
+    let (code2, stdout2, stderr2) = rgx(&[
+        "kin",
+        "augment",
+        "--samples",
+        &factory.join("variants.jsonl").to_string_lossy(),
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--transforms",
+        &identity_tf.to_string_lossy(),
+        "--limits-file",
+        &fixture("limits_synth6.json"),
+        "--robot-mesh",
+        &fixture("rig_synth_clear.json"),
+        "--out",
+        &roundtrip_out.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code2, 0, "stdout={stdout2}\nstderr={stderr2}");
+    let rep2: Value = serde_json::from_str(stdout2.trim()).expect("roundtrip JSON");
+    assert_eq!(rep2["counts"]["samples"], 10, "{rep2}");
+    assert_eq!(rep2["counts"]["attempted"], 10, "{rep2}");
+
+    // 负控：golden samples 行坏 t_ms（非严格递增）必须退出 2 且点名行/样本。
+    let bad = dir.join("bad_golden.jsonl");
+    std::fs::write(
+        &bad,
+        r#"{"program":"BAD","samples":[{"t_ms":0,"j_deg":[0,0,0,0,0,0]},{"t_ms":0,"j_deg":[1,2,3,4,5,6]}]}"#,
+    )
+    .expect("write bad golden row");
+    let (code3, _stdout3, stderr3) = rgx(&[
+        "kin",
+        "augment",
+        "--samples",
+        &bad.to_string_lossy(),
+        "--model",
+        &fixture("synth6-3d.def"),
+        "--transforms",
+        &fixture("mimic_transforms_synth.json"),
+        "--limits-file",
+        &fixture("limits_synth6.json"),
+        "--robot-mesh",
+        &fixture("rig_synth_clear.json"),
+        "--out",
+        &dir.join("bad_out.jsonl").to_string_lossy(),
+    ]);
+    assert_eq!(code3, 2, "stderr={stderr3}");
+    assert!(stderr3.contains("line 1"), "{stderr3}");
+    assert!(stderr3.contains("strictly increasing"), "{stderr3}");
+    assert!(!dir.join("bad_out.jsonl").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn write_limits(path: &PathBuf, j1_limit: [f64; 2], couplings: Option<&str>) {
     let mut lim = String::from(
         r#"{
