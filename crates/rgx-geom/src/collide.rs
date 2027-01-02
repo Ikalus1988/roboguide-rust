@@ -167,23 +167,71 @@ pub fn interference(
         else {
             continue;
         };
-        if point_inside(host, probe_world) {
+        if point_inside_checked(host, probe_world)? {
             return Ok(Interference::Containment { probe: probe_world });
         }
     }
     Ok(Interference::None)
 }
 
-/// 世界系点是否在放置体内部（射线奇偶，三个非轴对齐方向取多数，抑制退化）。
-///
-/// 语义：**包围体表面上的点**按「不在内部」处理（表面相交由窄相负责）。
-pub fn point_inside(host: &PlacedMesh<'_>, p: [f64; 3]) -> bool {
-    // 三条互不平行的方向：避免与轴对齐/共面三角形擦边导致奇偶抖动。
-    let dirs: [[f64; 3]; 3] = [
+/// 三条互不平行的射线方向（避免与轴对齐/共面三角形擦边导致奇偶抖动）。
+fn point_inside_dirs() -> [[f64; 3]; 3] {
+    [
         normalize([1.0, 1.0, 1.0]),
         normalize([1.0, -1.0, 0.0]),
         normalize([1.0, 2.0, -3.0]),
-    ];
+    ]
+}
+
+/// 世界系点是否在放置体内部（射线奇偶，三个非轴对齐方向取多数，抑制退化）。
+///
+/// 语义与历史实现一致：**包围体表面上的点**不是「内部」（表面相交由窄相负责）。
+/// 生产实现走 `host.bvh` 的保守射线候选（只剪确定与射线无交的节点），最终仍用
+/// 同一个 [`ray_hits_triangle`] 对候选三角形判定；`host.bvh` 与 `host.mesh`
+/// 三角形数错配时 **fail-closed 返回 false**（`point_inside_checked` 返回错误，
+/// `interference` 会向上传播错误；不 panic、不信任错配索引）。
+pub fn point_inside(host: &PlacedMesh<'_>, p: [f64; 3]) -> bool {
+    point_inside_checked(host, p).unwrap_or(false)
+}
+
+/// [`point_inside`] 的显式错误版本：校验 host BVH 与 mesh 三角形数一致；
+/// 错配返回 [`GeomError::BvhMeshMismatchHost`]（fail-closed）。
+pub fn point_inside_checked(host: &PlacedMesh<'_>, p: [f64; 3]) -> Result<bool, GeomError> {
+    let host_bvh = host.bvh.triangle_count();
+    let host_mesh = host.mesh.triangle_count();
+    if host_bvh != host_mesh {
+        return Err(GeomError::BvhMeshMismatchHost {
+            bvh: host_bvh,
+            mesh: host_mesh,
+        });
+    }
+    // 与历史全量扫描同口径：非有限探针不会命中任何三角形 ⇒ not inside。
+    if !p.iter().all(|c| c.is_finite()) {
+        return Ok(false);
+    }
+    let inv = host.transform.inverse();
+    let origin_local = inv.apply_point(p);
+    let mut inside_votes = 0;
+    for d in point_inside_dirs() {
+        let d_local = normalize(inv.apply_vector(d));
+        let mut crossings = 0usize;
+        for idx in host.bvh.ray_candidate_triangles(origin_local, d_local) {
+            let tri = transform_tri(host.mesh.triangle_vertices(idx as usize), &host.transform);
+            if ray_hits_triangle(p, d, &tri) {
+                crossings += 1;
+            }
+        }
+        if crossings % 2 == 1 {
+            inside_votes += 1;
+        }
+    }
+    Ok(inside_votes >= 2)
+}
+
+/// 全量扫描参照实现（不依赖 BVH，保留原始语义；用于测试/对拍基线）。
+pub fn point_inside_full_scan(host: &PlacedMesh<'_>, p: [f64; 3]) -> bool {
+    // 三条互不平行的方向：避免与轴对齐/共面三角形擦边导致奇偶抖动。
+    let dirs = point_inside_dirs();
     let tris: Vec<Triangle> = (0..host.mesh.triangle_count())
         .map(|i| transform_tri(host.mesh.triangle_vertices(i), &host.transform))
         .collect();
@@ -434,6 +482,399 @@ mod tests {
                 b_bvh: 12,
                 b_mesh: 1,
             })
+        );
+    }
+
+    // ---- G2.1 后续：point_inside BVH 加速等价性 / 负控 / 大网格性能（合成夹具） ----
+
+    struct TestRng {
+        state: u64,
+    }
+
+    impl TestRng {
+        fn new(seed: u64) -> TestRng {
+            TestRng { state: seed }
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_f64(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.next_f64()
+        }
+    }
+
+    /// 任意轴对齐盒子网格（12 三角形，合成）。
+    fn box_mesh_bounds(lo: [f64; 3], hi: [f64; 3]) -> TriMesh {
+        let (x0, y0, z0) = (lo[0], lo[1], lo[2]);
+        let (x1, y1, z1) = (hi[0], hi[1], hi[2]);
+        #[rustfmt::skip]
+        let v = vec![
+            [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+            [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+        ];
+        #[rustfmt::skip]
+        let t = vec![
+            [0, 2, 1], [0, 3, 2],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6],
+            [1, 2, 6], [1, 6, 5],
+            [0, 4, 7], [0, 7, 3],
+        ];
+        TriMesh::new(v, t).expect("synthetic box bounds must be non-degenerate")
+    }
+
+    /// 细分立方体表面网格：6 面 × n×n 格 × 2 三角形 = 12 n² 三角形。
+    fn subdivided_cube_mesh(n: usize) -> TriMesh {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        type Quad = ([f64; 3], [f64; 3], [f64; 3], [f64; 3]);
+        let faces: [Quad; 6] = [
+            (
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ), // z=0
+            (
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ), // z=1
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+            ), // y=0
+            (
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ), // y=1
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ), // x=0
+            (
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ), // x=1
+        ];
+        for (o, u, uv, v) in faces {
+            let base = vertices.len() as u32;
+            for iy in 0..=n {
+                for ix in 0..=n {
+                    let fu = ix as f64 / n as f64;
+                    let fv = iy as f64 / n as f64;
+                    let p = [
+                        o[0] + u[0] * fu + v[0] * fv + (uv[0] - u[0] - v[0]) * fu * fv,
+                        o[1] + u[1] * fu + v[1] * fv + (uv[1] - u[1] - v[1]) * fu * fv,
+                        o[2] + u[2] * fu + v[2] * fv + (uv[2] - u[2] - v[2]) * fu * fv,
+                    ];
+                    vertices.push(p);
+                }
+            }
+            let row = (n + 1) as u32;
+            for iy in 0..n as u32 {
+                for ix in 0..n as u32 {
+                    let a = base + iy * row + ix;
+                    let b = a + 1;
+                    let c = a + row;
+                    let d = c + 1;
+                    triangles.push([a, b, d]);
+                    triangles.push([a, d, c]);
+                }
+            }
+        }
+        TriMesh::new(vertices, triangles).expect("synthetic subdivided cube")
+    }
+
+    #[test]
+    fn point_inside_bvh_matches_full_scan_on_512_random_points() {
+        let mut rng = TestRng::new(0x5EED_C0DE);
+        let mut compared = 0usize;
+        let mut inside_hits = 0usize;
+        let mut outside_hits = 0usize;
+        for case in 0..16 {
+            let lo = [
+                -rng.range(0.3, 1.5),
+                -rng.range(0.3, 1.5),
+                -rng.range(0.3, 1.5),
+            ];
+            let hi = [
+                rng.range(0.3, 1.5),
+                rng.range(0.3, 1.5),
+                rng.range(0.3, 1.5),
+            ];
+            let host = box_mesh_bounds(lo, hi);
+            let bvh = Bvh::build(&host);
+            let mut axis = [
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            ];
+            if axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] < 1e-6 {
+                axis = [1.0, 0.0, 0.0];
+            }
+            let rot = Transform::from_axis_angle(axis, rng.range(0.0, std::f64::consts::TAU))
+                .expect("finite rotation");
+            let tr = Transform::from_translation([
+                rng.range(-20.0, 20.0),
+                rng.range(-20.0, 20.0),
+                rng.range(-20.0, 20.0),
+            ])
+            .expect("finite translation");
+            let placed = PlacedMesh::new(&host, &bvh, tr.compose(&rot));
+            for k in 0..32 {
+                let mut local = [0.0_f64; 3];
+                match k % 4 {
+                    // 体内点
+                    0 => {
+                        for i in 0..3 {
+                            local[i] = lo[i] + (hi[i] - lo[i]) * rng.range(0.05, 0.95);
+                        }
+                    }
+                    // 体外点（一个坐标越界，其余在范围内）
+                    1 => {
+                        for i in 0..3 {
+                            local[i] = lo[i] + (hi[i] - lo[i]) * rng.range(0.05, 0.95);
+                        }
+                        let axis = (k / 4) % 3;
+                        if (k / 4) % 2 == 0 {
+                            local[axis] = hi[axis] + rng.range(0.05, 2.0);
+                        } else {
+                            local[axis] = lo[axis] - rng.range(0.05, 2.0);
+                        }
+                    }
+                    // 表面/棱/顶点边界点（覆盖射线擦边）
+                    2 => {
+                        for i in 0..3 {
+                            local[i] = lo[i] + (hi[i] - lo[i]) * rng.range(0.0, 1.0);
+                        }
+                        let axis = (k / 4) % 3;
+                        local[axis] = if (k / 4) % 2 == 0 { lo[axis] } else { hi[axis] };
+                    }
+                    // 近表面 ±微小偏移点
+                    _ => {
+                        for i in 0..3 {
+                            local[i] = lo[i] + (hi[i] - lo[i]) * rng.range(0.05, 0.95);
+                        }
+                        let axis = (k / 4) % 3;
+                        let delta = rng.range(1e-9, 1e-3);
+                        local[axis] = if (k / 4) % 2 == 0 {
+                            hi[axis] + delta
+                        } else {
+                            lo[axis] - delta
+                        };
+                    }
+                }
+                let world = placed.transform.apply_point(local);
+                let fast = point_inside(&placed, world);
+                let full = point_inside_full_scan(&placed, world);
+                assert_eq!(
+                    fast, full,
+                    "case={case} k={k} p={world:?}: BVH 与全量扫描不一致"
+                );
+                compared += 1;
+                if fast {
+                    inside_hits += 1;
+                }
+                if k % 4 == 1 && !fast {
+                    outside_hits += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 512, "N>=256 属性对比");
+        assert!(inside_hits > 0, "随机点必须覆盖内部命中");
+        assert!(outside_hits > 0, "随机点必须覆盖外部未命中");
+    }
+
+    #[test]
+    fn point_inside_boundary_nan_sliver_and_mismatch_fail_closed() {
+        let host = box_mesh(0.0, 1.0);
+        let bvh = Bvh::build(&host);
+        let placed = PlacedMesh::new(&host, &bvh, Transform::identity());
+
+        // 盒外 / 顶点 / 棱中点 / 面中心 / 擦边射线（[1,1,1] 穿过两个顶点）
+        let boundary_pts: [[f64; 3]; 15] = [
+            [2.0, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+            [0.5, -0.5, 0.5],
+            [0.5, 0.5, -0.5],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.5, 1.0],
+            [-0.5, -0.5, -0.5],
+            [1.5, 1.5, 1.5],
+        ];
+        for p in boundary_pts {
+            assert_eq!(
+                point_inside(&placed, p),
+                point_inside_full_scan(&placed, p),
+                "边界/擦边点 {p:?} BVH 与全量扫描必须一致"
+            );
+        }
+
+        // 非有限探针：两边都不 panic 且结果一致（not inside）
+        for p in [
+            [f64::NAN, 0.5, 0.5],
+            [0.5, f64::INFINITY, 0.5],
+            [0.5, 0.5, f64::NEG_INFINITY],
+        ] {
+            assert_eq!(point_inside(&placed, p), point_inside_full_scan(&placed, p));
+            assert!(!point_inside(&placed, p));
+        }
+
+        // 近退化薄片（合法非零面积）：不影响逐点一致 / 不 panic
+        let sliver = box_mesh_bounds([0.0, 0.0, 0.0], [1.0, 1.0, 1e-9]);
+        let sliver_bvh = Bvh::build(&sliver);
+        let sliver_placed = PlacedMesh::new(&sliver, &sliver_bvh, Transform::identity());
+        for p in [
+            [0.5, 0.5, 0.0],
+            [0.5, 0.5, 5e-10],
+            [0.5, 0.5, 1e-9],
+            [0.5, 0.5, 2e-9],
+        ] {
+            assert_eq!(
+                point_inside(&sliver_placed, p),
+                point_inside_full_scan(&sliver_placed, p),
+                "薄片点 {p:?} BVH 与全量扫描必须一致"
+            );
+        }
+
+        // BVH 与 mesh 三角形数错配：bool 版 fail-closed=false；checked 版显式 Err
+        let other = single_tri_mesh();
+        let other_bvh = Bvh::build(&other);
+        let mismatched = PlacedMesh::new(&host, &other_bvh, Transform::identity());
+        assert!(!point_inside(&mismatched, [0.5, 0.5, 0.5]));
+        assert_eq!(
+            point_inside_checked(&mismatched, [0.5, 0.5, 0.5]),
+            Err(GeomError::BvhMeshMismatchHost { bvh: 1, mesh: 12 })
+        );
+        // 配对入口仍由既有 BvhMeshMismatch 拦截（interference 不 panic）
+        let ok_mesh = single_tri_mesh();
+        let ok_placed = PlacedMesh::new(&ok_mesh, &other_bvh, Transform::identity());
+        assert_eq!(
+            interference(&mismatched, &ok_placed, 0.0),
+            Err(GeomError::BvhMeshMismatch {
+                a_bvh: 1,
+                a_mesh: 12,
+                b_bvh: 1,
+                b_mesh: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn point_inside_bvh_is_faster_and_fewer_candidates_on_large_mesh() {
+        let n = 25usize;
+        let mesh = subdivided_cube_mesh(n);
+        let total = mesh.triangle_count();
+        assert_eq!(total, 12 * n * n, "细分立方体三角形数应为 12 n^2");
+        let bvh = Bvh::build(&mesh);
+        let placed = PlacedMesh::new(&mesh, &bvh, Transform::identity());
+
+        let mut rng = TestRng::new(0xC0FFEE);
+        let mut pts: Vec<[f64; 3]> = Vec::new();
+        for i in 0..32 {
+            let mut p = [
+                rng.range(-0.2, 1.2),
+                rng.range(-0.2, 1.2),
+                rng.range(-0.2, 1.2),
+            ];
+            if i % 2 == 0 {
+                p = [
+                    rng.range(0.2, 0.8),
+                    rng.range(0.2, 0.8),
+                    rng.range(0.2, 0.8),
+                ];
+            }
+            pts.push(p);
+        }
+
+        // 候选三角形数：B 的每条射线候选必须显著少于全量
+        let dirs = point_inside_dirs();
+        let mut sum_cands = 0usize;
+        let mut max_cands = 0usize;
+        for p in &pts {
+            for d in dirs {
+                let c = bvh.ray_candidate_triangles(*p, d).len();
+                sum_cands += c;
+                max_cands = max_cands.max(c);
+            }
+        }
+        let avg_cands = sum_cands as f64 / (pts.len() * dirs.len()) as f64;
+        assert!(
+            max_cands < total / 4,
+            "大网格单射线候选应显著小于全量：max={max_cands} total={total}"
+        );
+        assert!(
+            avg_cands < (total as f64) / 10.0,
+            "大网格平均候选应显著小于全量：avg={avg_cands:.2} total={total}"
+        );
+
+        // 正确性：大网格上 BVH 与全量逐点一致
+        for p in &pts {
+            assert_eq!(
+                point_inside(&placed, *p),
+                point_inside_full_scan(&placed, *p),
+                "大网格 p={p:?} BVH 与全量扫描不一致"
+            );
+        }
+
+        // 耗时：重复查询计时（debug 测试也应有显著差距；记录数字供人工复核）
+        let reps = 8usize;
+        let t0 = std::time::Instant::now();
+        let mut fast_sink = 0usize;
+        for _ in 0..reps {
+            for p in &pts {
+                fast_sink += usize::from(point_inside(&placed, *p));
+            }
+        }
+        let fast_elapsed = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut full_sink = 0usize;
+        for _ in 0..reps {
+            for p in &pts {
+                full_sink += usize::from(point_inside_full_scan(&placed, *p));
+            }
+        }
+        let full_elapsed = t1.elapsed();
+        assert_eq!(fast_sink, full_sink, "计时同时必须结果一致");
+        assert!(
+            fast_elapsed.saturating_mul(2) < full_elapsed,
+            "BVH 应显著快于全量扫描：fast={fast_elapsed:?} full={full_elapsed:?}"
+        );
+        println!(
+            "G21_POINT_INSIDE_BVH: tris={} pts={} rays/point={} avg_candidates={:.2} max_candidates={} fast_elapsed={:?} full_elapsed={:?} speedup={:.1}x",
+            total,
+            pts.len(),
+            dirs.len(),
+            avg_cands,
+            max_cands,
+            fast_elapsed,
+            full_elapsed,
+            full_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64()
         );
     }
 }
