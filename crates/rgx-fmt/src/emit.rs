@@ -714,17 +714,45 @@ pub fn parse_speed_spec(spec: &str) -> Result<Speed, EmitError> {
 ///
 /// `Percent` 是本仓 `ls::Speed` 的 **`f64`**（不是 u8），小数位按需保留。
 pub fn render_speed(s: &Speed) -> Result<String, EmitError> {
+    let bad = |spec: String, why: &'static str| EmitError::BadSpeedSpec { spec, why };
+    let finite_positive = |v: f64, spec: String, why: &'static str| -> Result<(), EmitError> {
+        if !v.is_finite() {
+            return Err(bad(spec, "必须是有限数（拒绝 NaN / ±Inf / 溢出）"));
+        }
+        if v <= 0.0 {
+            return Err(bad(spec, why));
+        }
+        Ok(())
+    };
     Ok(match s {
         Speed::Percent(v) => {
+            if !v.is_finite() {
+                return Err(bad(
+                    format!("{v}%"),
+                    "百分比必须是有限数（拒绝 NaN / ±Inf）",
+                ));
+            }
+            if *v <= 0.0 || *v > 100.0 {
+                return Err(bad(format!("{v}%"), "百分比必须在 (0, 100] 内"));
+            }
             if (v.fract()).abs() < f64::EPSILON {
                 format!("{v:.0}%")
             } else {
                 format!("{v:.1}%")
             }
         }
-        Speed::MmPerSec(v) => format!("{}mm/sec", num(*v)),
-        Speed::DegPerSec(v) => format!("{}deg/sec", num(*v)),
-        Speed::Sec(v) => format!("{}sec", num(*v)),
+        Speed::MmPerSec(v) => {
+            finite_positive(*v, format!("{v}mm/sec"), "线速度必须为正")?;
+            format!("{}mm/sec", num(*v))
+        }
+        Speed::DegPerSec(v) => {
+            finite_positive(*v, format!("{v}deg/sec"), "角速度必须为正")?;
+            format!("{}deg/sec", num(*v))
+        }
+        Speed::Sec(v) => {
+            finite_positive(*v, format!("{v}sec"), "时长必须为正")?;
+            format!("{}sec", num(*v))
+        }
         Speed::Other(s) if s.is_empty() => String::new(),
         Speed::Other(s) => return Err(EmitError::UnrenderableSpeed(Speed::Other(s.clone()))),
     })

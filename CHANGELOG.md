@@ -7,6 +7,38 @@
 
 ### Fixed
 
+- **第三轮离线健壮性审计（rgx-fmt / rgx-golden / rgx-kin）——写面速度与金标准中点溢出 fail-closed**
+  - **`rgx-fmt::emit::render_speed` / `render` 速度非有限/非正/越界 fail-open（已修）**
+    - 修前：`render_speed` 直接 `format!` 所有 `Speed` 数值，不校验有限性或值域；
+      `Speed::Percent(NaN)` 产出 `NaN%`、`Speed::MmPerSec(inf)` 产出 `infmm/sec`、
+      `Percent(101)`/`Percent(-1)`/`MmPerSec(0)`/`DegPerSec(-5)`/`Sec(0)` 也会被 `render`
+      写进 `.ls`（返回 Ok/rc0，读回自检只比位置块故不拦截）；与 `parse_speed_spec` 的
+      `(0,100]`/正有限口径不一致。
+    - 修后：`render_speed` 对 `Percent` 要求有限且 `0 < v <= 100`；`MmPerSec`/`DegPerSec`/`Sec`
+      要求有限且 `> 0`；坏值返回 `EmitError::BadSpeedSpec`，`render`（J/L/C 全部路径）整体
+      拒绝、不产出半截 `.ls`；正常 `100%`/`0.5%`/`0.1mm/sec`/`90deg/sec`/`0.5sec` 字节不变。
+    - 测试：`crates/rgx-fmt/tests/emit_bounds.rs` 新增
+      `non_finite_or_out_of_range_speed_rejected_by_render_speed_and_render`（19 类坏速度 ×
+      `render_speed`+J/L 两种 `render`；正控边界值精确输出）；**注入破坏必红实测**：临时跳过
+      `Percent` 校验 ⇒ `render_speed(Percent(NaN))` 返回 `Ok("NaN%")`，新测试直接 FAILED；还原全绿。
+  - **`rgx-drive::golden::refine_with_midpoints` 超大/非递增 `t_ms` 溢出 panic（已修）**
+    - 修前：中点用 `(a.t_ms + b.t_ms) / 2`，两份合法严格递增样本 `u64::MAX-2`/`u64::MAX`
+      即可在 debug 下 `attempt to add with overflow` panic（CLI `golden selfcheck` 校验通过后
+      直接调用）；非递增样本 `b.t_ms - a.t_ms` 下溢 panic。
+    - 修后：先 `b.t_ms.checked_sub(a.t_ms)`（坏栅格跳过该对中点、端点保留，不 panic），中点用
+      `a.t_ms + delta/2`（严格递增且不溢出）；`diff_aligned` 契约与正常中点值不变。
+    - 测试：`crates/rgx-drive/src/golden.rs` 新增
+      `refine_with_midpoints_handles_huge_and_unsorted_timestamps_without_panic`（`u64::MAX-2..MAX`
+      中点 `u64::MAX-1` 精确；差 1 保持端点；乱序 `[0,1000,500]` 不 panic）；**注入破坏必红实测**：
+      临时退回旧 `x+y`/`b-a` 实现 ⇒ `attempt to add with overflow` FAILED；还原 21 passed。
+  - 审计覆盖与其余面结论：`rgx-kin` 公共 API（`ik`/`fk`/`config`/`limits`/`model`/`equiv`/
+    `posegen`/`mimic`/`traj`）复核既有 strict/bounds 测试（`ik_target_bounds`、`config_strict`、
+    `limits_strict`、`model_bounds`、`posegen_parse_strict`、`mimic_strict`、`equiv_strict`、
+    `fk_bounds`、`traj_bounds` 等）已覆盖 NaN/Inf/溢出/缺字段/坏 JSON/重复变换等；`rgx-fmt`
+    读面/`.ls`/`.tp`/`.sv`/`.va` 既有 32 畸形夹具 0-panic 与 `ls_bounds`/`tp_bounds`/`va_bounds`/
+    `binary_bounds`/`emit_bounds` 本次未发现新增 panic/静默吞错（除上述速度写面）。本轮实际修的两处
+    均属公共 API 真实漏洞，未硬造 PR；不碰真机/GUI/凭据/语料。
+
 - **`g24 merge` 控制器层 JSON 畸形/非有限/缺分量 fail-closed（输入边界审计二轮）**
   - 修前：`merge_layers` 直接把控制器 JSON 的 `ctrl_doc.get(n)` / `as_f64()` 当缺失跳过：
     顶层数组/标量/null、空对象、非数字帧号、非对象条目、缺分量、错类型（`"X":"bad"`）、
