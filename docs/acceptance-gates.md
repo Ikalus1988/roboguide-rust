@@ -54,6 +54,30 @@
 `test_extraction_parity.py` 不在本组（无租约明确 SKIP，不自动申请/释放租约）；
 完整清单与「发版必跑/开发自测/需控制器 SKIP」分类见 [agent-sop.md](agent-sop.md) §4.1。
 
+### 语料 5 项只读预检（2027-01-02 任务 P2，不替代正式门）
+
+正式 11 门口径不变；为在缺语料机器或 `hp-71` 语料恢复后先做只读就绪检查，新增
+`scripts/corpus_precheck.py`（只读、不跑 `rgx`、不伪造数据）：
+
+```bash
+RGX_CORPUS_DIR=/path/to/corpus python3 scripts/corpus_precheck.py
+# 或：python3 scripts/corpus_precheck.py --corpus-dir /path/to/corpus
+```
+
+逐项检查发布清单 5 项：`tpcheck_corpus.jsonl`（`tpcheck`/`tpbytes` 共用，非空合法 JSONL 对象行）、
+`ls_pairs_rg_all.jsonl`（`crosscheck` 同上）、`golden/`（至少一个非空 `.json` 报告）、
+`compat_scan/`（递归至少一个 `.ls`/`.LS`）、`compat_scan_baseline.json`（非空合法 JSON 且
+`schema="rgx/compat-baseline/v0.1"`、`scan_root` 非空、`files` 非空对象）。路径口径与
+`gate_core.py` 一致：`RGX_CORPUS_DIR` 优先（默认 `D:\roboguide-rust-data`），
+`RGX_COMPAT_SCAN_DIR`/`RGX_COMPAT_BASELINE` 可覆盖兼容项。退出码：5/5 齐备且结构通过 →
+`PASS (corpus precheck)` **0**；语料根未提供/不存在/为空 → `SKIP (corpus precheck)` **3**
+（列出全部 5 项缺失，绝不 PASS）；根是文件/缺任一项/空文件/坏目录/结构不完整 → `FAIL` **1**；
+用法/环境错 → **2**。本预检只做缺项与结构就绪检查，**不等于 11/11**，也不改变正式门判据；
+最终签收仍须在最终发布 commit 上跑 `gate_core.py --require-corpus`
+（`RELEASE GATE PASSED - ok to ship (11/11 gates)`）。正/负控测试：
+`crates/rgx-cli/tests/corpus_precheck.rs`（完整合成正控/缺根空根 SKIP/逐项缺失/空/坏目录/坏 JSONL/非对象行/
+坏 baseline/类型不符均非 0 不假绿）。
+
 ### compat 真机语料假拒收回归门（issue #275 P1 下半程，2026-12-24）
 
 **判据**：对 `RGX_CORPUS_DIR` 下的真机 `.ls` 跑 `rgx compat scan <dir> --baseline <baseline.json> --json`，由 Rust 侧逐份比对登记基线；
@@ -77,7 +101,7 @@ ADR-005 的预算门是 **绝对行数预算**：`py_prod`（`scripts/*.py` 非 
 - ⇒ **任何给 `scripts/*.py`（非 `test_*`）新增/删除行数的改动，必须在同一提交里按同一公式重算 `budget.lines`**（用实测 `py_prod`，不是把 budget 同步成实测、否则会把 +3% 余量吃掉）并写清来源；超预算会直接转红。
 - **为什么留固定余量**：零余量口径下任何一行非空新增都必红（issue #265 现象 `py_prod=14292 budget=14292`）；+3% 向上取整兜住零散小改，同时预算仍随实测滚动、每次变更都须重新登记归类。
 - **正/负控自检**：`scripts/test_gate_python_budget.py`（离线，进发版离线测试组）覆盖 `py_prod < / == / > budget`、`test_*.py` 不计入、预算表缺失/坏 JSON、真仓按 `ceil(py_prod*1.03)` 登记且有余量。
-- **当前登记**：`py_prod = 14599`，`budget.lines = ceil(14599 × 1.03) = 15037`（余量 438 行；2027-01-02 #265：`gate_core.py` 净 +1 行，增列 `test_gate_python_budget.py` 到 `OFFLINE_SCRIPTS`，离线组 17 → 18）。
+- **当前登记**：`py_prod = 14855`，`budget.lines = ceil(14855 × 1.03) = 15301`（余量 446 行；2027-01-02 任务 P2 新增 `scripts/corpus_precheck.py` 256 行后按同一公式重算；此前 #265 登记 14599/15037 及离线组 17→18 不变）。
 
 ## Kill / 降级判据
 

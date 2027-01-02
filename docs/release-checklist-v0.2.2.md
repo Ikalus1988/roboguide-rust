@@ -41,6 +41,24 @@
 > 诚实口径：语料文件缺失时（即使根目录存在）语料门只能是 SKIP；`--require-corpus` 下
 > **SKIP 判 FAIL**，必须补齐语料/基线后才能签收 11/11，不许把 `PARTIAL` 写成全绿。
 
+### 语料 5 项只读预检（`scripts/corpus_precheck.py`，2027-01-02 任务 P2 加）
+
+在跑正式门禁之前，可先做只读就绪检查（不运行 `rgx`、不写文件、不伪造缺失语料）：
+
+```bash
+# 本机/采集机均可；路径口径同 gate_core（RGX_CORPUS_DIR 优先）
+RGX_CORPUS_DIR=/path/to/corpus python3 scripts/corpus_precheck.py
+# 或显式：
+python3 scripts/corpus_precheck.py --corpus-dir /path/to/corpus
+```
+
+逐项检查上面 5 项缺口语料：`tpcheck_corpus.jsonl`、`ls_pairs_rg_all.jsonl`（非空且每行合法
+JSON 对象）、`golden/`（至少一个非空 `.json`）、`compat_scan/`（递归至少一个 `.ls`/`.LS`）、
+`compat_scan_baseline.json`（非空合法 JSON 且 `schema`/`scan_root`/`files` 结构齐全）。
+退出码：`0`=5/5 齐备 `PASS`；`3`=语料根未提供/不存在/为空 `SKIP`（列出 5 项缺失，绝不 PASS）；
+`1`=根坏/缺任一项/空文件/坏目录/结构不完整 `FAIL`；`2`=用法/环境错误。**预检通过只说明
+5 项语料就绪，不等于 11/11**；正式签收仍必须按下节在最终发布 commit 实跑 `--require-corpus`。
+
 ## 二、打包产物端到端冒烟（Rust 集成测试）
 
 文件 `crates/rgx-cli/tests/release_artifact_smoke.rs` 直接拉起 `env!("CARGO_BIN_EXE_rgx")`
@@ -70,6 +88,13 @@ cargo build --release -p rgx-cli -p rgx-viz
 
 # 本地完整离线门禁（含 release 构建；无语料真源时 6/11 PARTIAL + 5 SKIP）
 python3 scripts/gate_core.py
+```
+
+语料真源到手后的只读预检（先确认 5 项齐备，再跑正式 11 门）：
+
+```bash
+RGX_CORPUS_DIR=/path/to/corpus python3 scripts/corpus_precheck.py
+# 期望：PASS (corpus precheck): 5/5 语料项齐备（只读预检；正式 11/11 仍以 gate_core 为准）
 ```
 
 语料真源齐全时在最终发布 commit 上签收（SKIP 判 FAIL）：
@@ -146,6 +171,11 @@ RGX_CORPUS_DIR=/mnt/d/roboguide-rust-data bash scripts/gate.sh --require-corpus
 - **发布前补救**：补齐上述 5 项语料/基线真源（或在采集机）在最终发布 commit 上重跑
   `--require-corpus`，取得 `RELEASE GATE PASSED - ok to ship (11/11 gates)` 与离线脚本组
   （Windows 入口应无 `test_package_release_ps.py` SKIP）后方可进入 owner tag/Release。
+- **2027-01-02 任务 P2 补记**：上节实跑是当时快照（`py_prod=14599 / budget=15037`）。随后新增
+  `scripts/corpus_precheck.py` 后按固定余量公式重算为 `py_prod=14855 / budget=15301`（见
+  `docs/python-debt-budget.json`）；§六的 6/11+5 skipped 结论与缺项仍有效，并新增只读预检命令：
+  `RGX_CORPUS_DIR=/path/to/corpus python3 scripts/corpus_precheck.py`（缺根/空根 `SKIP` exit3、缺项/坏数据
+  `FAIL` exit1、5/5 齐备才 `PASS` exit0，**不替代** `--require-corpus`）。
 
 ## 七、回退路径
 

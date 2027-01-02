@@ -12,6 +12,7 @@
 //!    「开放项只剩 T-10/T-11/T-03」；
 //! 5. `plan.md` T-03 不再挂账、不再写「真机只支撑 F/N / U/D 不泛化 / T/B 无样本」；
 //! 6. `handoff-2026-12-27.md` 标注历史归档 + PR #309–#317 已合入 main + `Refs: #5` 是挂载串号非 #5。
+//! 7. `docs/requirements.md` 的变更历史表版本号（`| **vN** |`）必须唯一，禁止撞号（如两行 v101）。
 //!
 //! **负控（防纸面绿）**：把上述旧句分别注入临时副本，`check_complete` 必须返回 Err；
 //! 未注入时临时副本必须 Ok（证明不是「恒红」或「只查不存在的文件」）。
@@ -233,11 +234,49 @@ fn check_g21_requirements(text: &str) -> Result<(), String> {
     )
 }
 
+fn check_requirements_versions(text: &str) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut duplicates: BTreeSet<String> = BTreeSet::new();
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("| **v") else {
+            continue;
+        };
+        let Some(end) = rest.find("**") else {
+            return Err(format!("requirements: 版本号行无法解析：{trimmed}"));
+        };
+        let digits = &rest[..end];
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!(
+                "requirements: 非法版本号 v{digits}（只允许 v+数字）"
+            ));
+        }
+        let ver = format!("v{digits}");
+        count += 1;
+        if !seen.insert(ver.clone()) {
+            duplicates.insert(ver);
+        }
+    }
+    if count == 0 {
+        return Err("requirements: 找不到任何 | **vN** | 变更历史版本号".to_string());
+    }
+    if !duplicates.is_empty() {
+        let list: Vec<String> = duplicates.into_iter().collect();
+        return Err(format!(
+            "requirements: 变更历史版本号重复（撞号）：{}",
+            list.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 type DocCheck = fn(&str) -> Result<(), String>;
 
 fn check_complete(root: &Path) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
-    let checks: [(&str, DocCheck); 9] = [
+    let checks: [(&str, DocCheck); 10] = [
         ("docs/acceptance-gates.md", check_acceptance_gate_g31),
         ("PROGRESS.md", check_progress),
         ("docs/pending-todos.md", check_pending_todos),
@@ -247,6 +286,7 @@ fn check_complete(root: &Path) -> Result<(), Vec<String>> {
         ("docs/architecture-decisions.md", check_g21_architecture),
         ("docs/error-bands.md", check_g21_error_bands),
         ("docs/requirements.md", check_g21_requirements),
+        ("docs/requirements.md", check_requirements_versions),
     ];
     for (rel, check) in checks {
         match read_file(root, rel) {
@@ -378,6 +418,12 @@ fn stale_sentence_injected_into_temp_copy_makes_drift_gate_fail() {
             "碰撞 20 表面用例 20/20 + 第21组整体包含（G2.1）",
             "碰撞 20/20（G2.1）（旧摘要注入）",
             "碰撞 20/20（G2.1）",
+        ),
+        (
+            "docs/requirements.md",
+            "| **v102** | 2027-01-02 | **任务 L",
+            "| **v101** | 2027-01-02 | **任务 L",
+            "版本号重复（撞号）：v101",
         ),
     ];
 
