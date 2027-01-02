@@ -191,9 +191,8 @@ def main() -> int:
         root = tmp_root / "loose_budget"
         build(root, budget=budget_doc(99, ["one.py"]))
         rc, out = run(root)
-        check("py_prod < 预算 ⇒ 提醒「预算偏松」，不是 ✓",
-              any("预算偏松" in ln for ln in out.splitlines())
-              and not any("= 预算" in ln for ln in ok_lines(out)),
+        check("py_prod < 预算 ⇒ ✓ 且报固定余量（#265）",
+              rc == 0 and any("固定余量口径" in ln and "余量" in ln for ln in ok_lines(out)),
               next((ln.strip() for ln in out.splitlines() if "预算" in ln), ""))
 
         # ---- 登记与 duplicate ------------------------------------------------
@@ -267,7 +266,7 @@ def main() -> int:
         print(f"\033[31mFAIL\033[0m：{len(FAILED)}/{CHECKS} 条未过 → {FAILED}")
         return 1
     print(f"\033[32mPASS\033[0m：{CHECKS} 条退化判据全过"
-          "（无 crates / 缺预算表 / 预算表坏 / 超预算 / 预算偏松 / 未登记 / duplicate 缺偿还条件 / 悬空 / 无 handoff / git 不可用）")
+          "（无 crates / 缺预算表 / 预算表坏 / 超预算 / 预算内固定余量 / 未登记 / duplicate 缺偿还条件 / 悬空 / 无 handoff / git 不可用）")
     return 0
 
 

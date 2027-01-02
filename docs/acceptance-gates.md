@@ -48,7 +48,7 @@
 发版/签收门禁 = **固定 6 门 + 语料 5 门 = 11 门**（`SKIP ≠ PASS`；跑 `--require-corpus` 时 SKIP 判 FAIL）。
 固定 6 门：fmt / clippy / test / release build / artifact smoke / python budget。
 语料 5 门：tpcheck / tpbytes / crosscheck / golden selfcheck / **compat 假拒收回归**。
-另在固定 6 门后追加**离线脚本测试组**（`gate_core.py::OFFLINE_SCRIPTS`，17 个纯离线
+另在固定 6 门后追加**离线脚本测试组**（`gate_core.py::OFFLINE_SCRIPTS`，18 个纯离线
 `scripts/test_*.py`；逐脚本打印输出与 PASS/FAIL/SKIP，任一 FAIL ⇒ 门禁 FAIL；
 **不计入原 11 门计数**，原 6+5 口径/判据不变）。需语料+运动租约的
 `test_extraction_parity.py` 不在本组（无租约明确 SKIP，不自动申请/释放租约）；
@@ -67,16 +67,17 @@ v0.2.1 的 `prog_name_underscore` 把 796 份真实产线 `.ls` 判成不可装�
 - **基线生成**：`python scripts/gate_core.py --write-compat-baseline <out.json>`（对同一扫描根跑一遍 `rgx compat scan` 落盘；键为相对扫描根的路径，跨机可复跑）。
 - **正/负控回归测试**：`scripts/test_gate_compat.py`（离线，假 `rgx` 注入，覆盖正控/负控/红后恢复绿/全缺失/坏 JSON/缺 baseline_diff/SKIP 语义）+ `crates/rgx-cli/tests/compat_cli.rs`（真二进制跑 `--baseline` 红→恢复绿、坏基线 exit 2、部分缺失/新增文件记账）。
 
-### Python 债务预算门的零余量口径（issue #265，2026-12-24 落定）
+### Python 债务预算门的固定余量口径（issue #265，2026-12-24 提出 / 2027-01-02 落定）
 
 ADR-005 的预算门是 **绝对行数预算**：`py_prod`（`scripts/*.py` 非 `test_*` 行数）不得超过 `docs/python-debt-budget.json` 的 `budget.lines`。
-现行口径为**零余量**：
+现行口径为**固定余量（+3%，issue #265 Lead 裁定）**：
 
-- **`budget.lines` 始终等于实测 `py_prod`**（不留缓冲，登记值即实测值）。
-- 门禁判据**仍是** `py_prod > budget.lines ⇒ FAIL`；`py_prod < budget.lines` 只提示「预算偏松、建议收紧」、**不 FAIL**（沿用既有策略，不改主人未裁定的预算哲学）。
-- ⇒ **任何给 `scripts/*.py`（非 `test_*`）新增/删除行数的改动，必须在同一提交里把 `budget.lines` 精确改成新的实测值并写清来源**；加行不改预算会直接转红（`preflight.sh` ⑥ 与 release-gate 的 python budget 门都会报）。
-- **为什么有意为零余量**：用红/黄灯强制每次改动都重新登记预算、逼出归类讨论（ADR-005「预算 + 归类」意图），而不是把余量当默认。
-- **当前登记**：`py_prod = budget.lines = 14598`（2026-12-28：`gate_core.py` 新增离线脚本测试组（`OFFLINE_SCRIPTS` 17 个逐脚本留痕，任一 FAIL 阻塞发版；原 11 门计数不变）+ `--offline-tests-only` 调试入口 + UTF-8/encoding 修正，+96 行；14502 → 14598）。
+- **`budget.lines = ceil(实测 py_prod × 1.03)`**（+3% 向上取整）——预算公式、日期与每次登记来源写在 `docs/python-debt-budget.json` 的 `metric.fixed_margin_policy` 与 `budget.note`。
+- 门禁判据**仍是** `py_prod > budget.lines ⇒ FAIL`；`py_prod ≤ budget.lines`（含预算内 +3% 余量）⇒ **PASS**（`gate_core.py` 打印 `headroom=N lines`；`preflight.sh` ⑥ 同样报 ✓ 余量）。
+- ⇒ **任何给 `scripts/*.py`（非 `test_*`）新增/删除行数的改动，必须在同一提交里按同一公式重算 `budget.lines`**（用实测 `py_prod`，不是把 budget 同步成实测、否则会把 +3% 余量吃掉）并写清来源；超预算会直接转红。
+- **为什么留固定余量**：零余量口径下任何一行非空新增都必红（issue #265 现象 `py_prod=14292 budget=14292`）；+3% 向上取整兜住零散小改，同时预算仍随实测滚动、每次变更都须重新登记归类。
+- **正/负控自检**：`scripts/test_gate_python_budget.py`（离线，进发版离线测试组）覆盖 `py_prod < / == / > budget`、`test_*.py` 不计入、预算表缺失/坏 JSON、真仓按 `ceil(py_prod*1.03)` 登记且有余量。
+- **当前登记**：`py_prod = 14599`，`budget.lines = ceil(14599 × 1.03) = 15037`（余量 438 行；2027-01-02 #265：`gate_core.py` 净 +1 行，增列 `test_gate_python_budget.py` 到 `OFFLINE_SCRIPTS`，离线组 17 → 18）。
 
 ## Kill / 降级判据
 
