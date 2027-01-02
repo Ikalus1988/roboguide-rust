@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+_（暂无；下一版变更在此登记）_
+
+## [v0.2.2] - 2027-01-02（发布准备稿，未 tag/未发布）
+
+> 本段由 2027-01-02 发布准备场将原 `[Unreleased]` 全部条目与 2026-12-26 的 v0.2.2 初稿归并，
+> 覆盖 v0.2.1 之后 main 全部已合变更（含 #318–#328）；最终发布日期、打包/tag/Release 由 owner 决定。
+
 ### Fixed
 
 - **任务 K 残余风险清扫：G2.1 摘要文档对齐 + mimic golden t_ms u64 严格化 + render_speed tiny 速度**
@@ -118,7 +125,12 @@
     `golden_diff_validation` / `check_numeric_bounds` / `config_strict` / `kin_equiv_nonfinite_cli` 等）；
     本轮发现的真实 fail-open 缺口在 `g24 merge` 控制器层，已修 + 正负控。
 
-- **`kin fk --tool` / `kin traj` JSON 输入 fail-closed 严格化（输入边界审计）**
+- **撤销 `rgx compat` 的 `prog_name_underscore` 误拒（#275 / #277，提交 `a6fa6c7`）**
+  v0.2.1 的 `rgx compat` 曾把 `/PROG` 名含下划线的 `.ls` 判为不可装载，依据不成立。
+  修复提交 `a6fa6c7`（#277）已并入 `main`，移除该规则，`rgx compat ls/scan` 恢复接受含下划线的
+  `/PROG` 名（采集机 796 份真实 `.ls` 误拒由此消除）；生成期 `emit ls --name` 程序名规则另见 #276。
+
+- **`kin fk --tool` / `kin traj` JSON 输入 fail-closed 严格化（#324，输入边界审计）**
   - 修前：`parse_tool_transform` 用 `filter_map(n.as_f64())` 静默吞掉非数字元素
     （`{"xyz":[1,2,3,"extra"]}` 被收成 3 个数字接受）；`parse_pose` 对可选 `w/p/r` 用
     `unwrap_or(0.0)`，把**存在但类型错**的字段（如 `"w":"bad"`）也静默当 0；`parse_moves`
@@ -137,7 +149,7 @@
   - 验证：`cargo test -p rgx-cli`（含既有 `kin_traj_bounds` / `plan_numeric_bounds` / `emit_cli` /
     `check_cli` / `check_batch_cli` / `mcp_bounds` / `malformed_cli`）全绿；fmt/clippy rc=0。
 
-- **python budget 门改固定余量口径（#265）**- **python budget 门改固定余量口径（#265）**
+- **python budget 门改固定余量口径（#265）**
   - 修前：`docs/python-debt-budget.json` 按「零余量」登记 `budget.lines = 实测 py_prod`
     （14598 = 14598），任何给 `scripts/*.py`（非 `test_*`）加一行非空行都会直接转红（issue #265）。
   - 修后：按 Lead 裁定改为固定余量 `budget.lines = ceil(实测 py_prod × 1.03)`（+3% 向上取整）；
@@ -497,6 +509,12 @@
 
 ### Changed
 
+- **README / release-notes 标注 v0.2.1 已知 #275 回归（#283）**
+  README 顶部与 Windows 桌面版两处新增「已知回归提示（v0.2.1 Latest）」：`v0.2.1` tag 二进制
+  `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`），修复 `a6fa6c7`（#277）
+  仅在 `main`、尚未入 tag；同步更新 v0.2.1 下载资产名/大小/SHA256SUMS/sha256，v0.2.0 降为历史版本，
+  `docs/release-notes/v0.2.1.md` 同步回归提示。
+
 - **G2.1 后续：整体包含第 21 组构造用例 + `point_inside` BVH 保守射线候选加速（issue #5 后续）**
   - `crates/rgx-geom/tests/collision_cases.rs` 保留 20 组表面用例与原 `colliding_pairs_*` 表面语义不变，
     新增 `g21_containment_case_21`：嵌套盒→`Interference::Containment`、错位盒→`Surface(非空)`、
@@ -595,8 +613,6 @@
     （下游 exhaustive `match` 需补 arm；内部可控）。CLI/MCP/GUI 工具面与默认口径均未改。
   - 测试：`tests/blend_geometry.rs` 加 `leg < tangent` 负例与 `leg >= tangent` 正例；
     `tests/envelope_bounds.rs` 加 `axis = 6` / `usize::MAX` 负例。
-
-### Changed
 
 - **程序名校验默认放宽到真机名（#276，API/CLI/MCP/GUI 同源）**
   `rgx-fmt::emit` 新增硬长度上限常量 `MAX_PROG_NAME_HARD_LEN = 36`（保留旧
@@ -697,20 +713,3 @@
   - **边界（未变）**：真连杆网格（`.csb` 本体 / 连杆 STL ↔ 关节绑定）仍受 **D6**
     约束（`docs/error-bands.md` D6：owner/data-gate —— 缺真机连杆网格资产），本 fuzz
     只强化**合成夹具**下的双模式一致性，不改变判据口径，也不代表真机本体无干涉。
-
-## [v0.2.2] - 2026-12-26
-
-### Fixed
-
-- **撤销 `rgx compat` 的 `prog_name_underscore` 误拒（#275 / #277，提交 `a6fa6c7`）**
-  v0.2.1 的 `rgx compat` 曾把 `/PROG` 名含下划线的 `.ls` 判为不可装载，依据不成立。
-  修复提交 `a6fa6c7`（#277）已并入 `main`，移除该规则，`rgx compat ls/scan` 恢复接受含下划线的
-  `/PROG` 名（采集机 796 份真实 `.ls` 误拒由此消除）；生成期 `emit ls --name` 程序名规则另见 #276。
-
-### Changed
-
-- **README / release-notes 标注 v0.2.1 已知 #275 回归（#283）**
-  README 顶部与 Windows 桌面版两处新增「已知回归提示（v0.2.1 Latest）」：`v0.2.1` tag 二进制
-  `rgx compat` 含 #275 回归（`prog_name_underscore` 误拒 796 份真实 `.ls`），修复 `a6fa6c7`（#277）
-  仅在 `main`、尚未入 tag；同步更新 v0.2.1 下载资产名/大小/SHA256SUMS/sha256，v0.2.0 降为历史版本，
-  `docs/release-notes/v0.2.1.md` 同步回归提示。

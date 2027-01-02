@@ -248,7 +248,7 @@ fn gates_prints_real_commands_without_executing_subprocesses() {
         "cargo build --release -p rgx-cli --bin rgx",
         "scripts/gate_core.py",
         "--require-corpus",
-        "docs/release-checklist-v0.2.1.md",
+        "docs/release-checklist-v0.2.2.md",
         "SKIP",
     ] {
         assert!(

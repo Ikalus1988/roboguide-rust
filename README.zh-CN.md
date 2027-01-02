@@ -40,6 +40,12 @@
 
 ### Windows 发行包
 
+> **v0.2.2 发布候选（2027-01-02 已准备发布说明；尚未 tag/发布）：** `main` 已包含
+> v0.2.2 的修复与发布准备变更（#275/#277、#318–#328）。详见
+> [v0.2.2 发布说明](docs/release-notes/v0.2.2.md) 与
+> [v0.2.2 离线签收清单](docs/release-checklist-v0.2.2.md)。下方仍是当前最新已发布的
+> v0.2.1 包；在 owner 正式 tag/发布 v0.2.2 前请勿把候选稿当作已发布版本。
+
 从 [v0.2.1 release](https://github.com/Ikalus1988/roboguide-rust/releases/tag/v0.2.1) 下载 `rgx-v0.2.1-win-x64.zip` 与 `SHA256SUMS`，校验后解压，运行 `rgx.exe --help` 或双击 `rgx-gui.exe`。
 
 > **v0.2.1 已知问题：** 发布二进制中的 `rgx compat` 存在回归，会误拒程序名中包含下划线的合法 `.ls`。修复已在 `main`，但尚未进入该 tag。依赖 `rgx compat` 的用户请从 `main` 构建或等待下一版。详见 [v0.2.1 发布说明](docs/release-notes/v0.2.1.md)。
@@ -93,6 +99,8 @@ cargo run -p rgx-viz --bin rgx-studio-selftest
 - [误差带与已知偏差](docs/error-bands.md)
 - [CLI / MCP / 工作台指南](docs/mcp-guide.md)
 - [v0.2.1 发布说明](docs/release-notes/v0.2.1.md)
+- [v0.2.2 发布说明](docs/release-notes/v0.2.2.md)
+- [v0.2.2 离线签收清单](docs/release-checklist-v0.2.2.md)
 - [概览视频（40 秒，MP4）](docs/assets/rgx-overview.mp4)
 - [变更日志](CHANGELOG.md)
 - [English README](README.md)

@@ -1,4 +1,4 @@
-//! 用户文档声明与代码事实对齐：v0.2.1 签收清单 / MCP 指南 / README 常用命令。
+//! 用户文档声明与代码事实对齐：v0.2.2 签收清单 / MCP 指南 / README 常用命令。
 //!
 //! 纯 stdlib 读仓内文档；负例只在内存字符串上验证断言有牙，不写任何仓内文件。
 
@@ -104,9 +104,37 @@ fn check_readme_release_claims(text: &str) -> Result<(), String> {
         "v0.2.1 release notes",
         "`main` currently tracks version `0.2.2`",
         "latest published Windows archive is `v0.2.1`",
+        "v0.2.2 release notes",
+        "v0.2.2 release checklist",
+        "not yet",
+        "tagged or published",
+        "v0.2.1 archive",
     ] {
         if !text.contains(needle) {
-            return Err(format!("README 缺少 v0.2.1 发布/已知回归声明 '{needle}'"));
+            return Err(format!("README 缺少 v0.2.1/0.2.2 发布准备声明 '{needle}'"));
+        }
+    }
+    Ok(())
+}
+
+fn check_release_notes_v022(text: &str) -> Result<(), String> {
+    for needle in [
+        "未 tag / 未发布",
+        "#275 / #277",
+        "#318",
+        "#319",
+        "#320",
+        "#321",
+        "#322",
+        "#323",
+        "#324",
+        "BvhMeshMismatchHost",
+        "公开 API / semver 说明",
+        "owner",
+        "release-checklist-v0.2.2.md",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!("v0.2.2 release notes 缺少 '{needle}'"));
         }
     }
     Ok(())
@@ -148,9 +176,16 @@ fn check_changelog(text: &str) -> Result<(), String> {
             "CHANGELOG 必须恰有一个 '{CHANGELOG_UNRELEASED}'（现在 {count} 个）"
         ));
     }
-    for needle in ["compat scan --baseline", "reach --frames"] {
+    for needle in [
+        "## [v0.2.2]",
+        "compat scan --baseline",
+        "reach --frames",
+        "#318",
+        "#324",
+        "BvhMeshMismatchHost",
+    ] {
         if !text.contains(needle) {
-            return Err(format!("CHANGELOG [Unreleased] 缺少 '{needle}'"));
+            return Err(format!("CHANGELOG 缺少发布准备条目 '{needle}'"));
         }
     }
     Ok(())
@@ -158,8 +193,15 @@ fn check_changelog(text: &str) -> Result<(), String> {
 
 #[test]
 fn release_checklist_claims_15_tools() {
-    let text = read_doc("docs/release-checklist-v0.2.1.md");
+    let text = read_doc("docs/release-checklist-v0.2.2.md");
     check_checklist(&text).unwrap_or_else(|e| panic!("{e}"));
+    for needle in [
+        "0.2.2",
+        "未 tag / 未发布",
+        "release-gate.ps1 -RequireCorpus",
+    ] {
+        assert!(text.contains(needle), "v0.2.2 checklist 缺少 '{needle}'");
+    }
 
     // 负例有牙：旧数字必须被拦下。
     let stale = text.replace("15 个工具", "14 个工具");
@@ -218,6 +260,11 @@ fn readme_v021_release_claims_and_known_regression_notice() {
     // 负例有牙：缺 v0.2.1 资产名必须被拦下。
     let missing_asset = text.replace(README_V021_ASSET, "rgx-missing.zip");
     assert!(check_readme_release_claims(&missing_asset).is_err());
+    // 负例有牙：缺 v0.2.2 候选说明/「尚未发布」必须被拦下。
+    let missing_v022 = text.replace("v0.2.2 release notes", "release notes");
+    assert!(check_readme_release_claims(&missing_v022).is_err());
+    let claims_published = text.replace("not yet", "already");
+    assert!(check_readme_release_claims(&claims_published).is_err());
 
     // 回归详情仍由 v0.2.1 release notes 承载（#275/796/a6fa6c7/资产 hash）。
     let notes = read_doc("docs/release-notes/v0.2.1.md");
@@ -234,6 +281,8 @@ fn docs_exist_valid_utf8_and_desensitized() {
         "README.md",
         "docs/mcp-guide.md",
         "docs/release-checklist-v0.2.1.md",
+        "docs/release-checklist-v0.2.2.md",
+        "docs/release-notes/v0.2.2.md",
         "CHANGELOG.md",
     ] {
         let path = repo_root().join(name);
@@ -261,4 +310,22 @@ fn changelog_unreleased_tracks_baseline_and_frames() {
     // 负例有牙：出现两个 [Unreleased] 标题必须被拦下。
     let double_heading = format!("{text}\n{CHANGELOG_UNRELEASED}\n");
     assert!(check_changelog(&double_heading).is_err());
+    // 负例有牙：v0.2.2 发布条目缺 #324 必须被拦下。
+    let missing_v022 = text.replace("#324", "#000");
+    assert!(check_changelog(&missing_v022).is_err());
+    let missing_header = text.replace("## [v0.2.2]", "## [v0.0.0]");
+    assert!(check_changelog(&missing_header).is_err());
+}
+
+#[test]
+fn release_notes_v022_records_candidates_and_api_boundary() {
+    let text = read_doc("docs/release-notes/v0.2.2.md");
+    check_release_notes_v022(&text).unwrap_or_else(|e| panic!("{e}"));
+
+    let missing_324 = text.replace("#324", "#000");
+    assert!(check_release_notes_v022(&missing_324).is_err());
+    let missing_api = text.replace("BvhMeshMismatchHost", "SomeVariant");
+    assert!(check_release_notes_v022(&missing_api).is_err());
+    let claims_published = text.replace("未 tag / 未发布", "已发布");
+    assert!(check_release_notes_v022(&claims_published).is_err());
 }
