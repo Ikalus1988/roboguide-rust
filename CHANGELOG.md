@@ -7,6 +7,31 @@
 
 ### Added
 
+- **v0.2.2 阻断解除准备（任务 P2，只开 PR，纯离线）：requirements 版本撞号修复 + 语料 5 项只读预检**
+  - **requirements 撞号修复 + 唯一性门**：`docs/requirements.md` 保留最早 v101（#329 发布准备），
+    把后一条重复 v101（任务 L）顺延为 **v102**，同步 CHANGELOG/PROGRESS/memory 引用；新增唯一性断言
+    同时发现历史重复 v17，保留最早 v17 并把后一条 P1 无头半场顺延为 **v103**（同步
+    `docs/handoff-2026-12-09.md` 引用）。`crates/rgx-cli/tests/docs_truth_drift.rs` 新增
+    `check_requirements_versions`（`| **vN** |` 行版本号唯一，checks 9→10）；负控临时副本把 v102 行
+    改回 v101 注入重复 ⇒ `check_complete` 必 Err，仓内正控全绿（2 passed）。
+  - **语料 5 项只读预检**：新增 `scripts/corpus_precheck.py`（不可写、不跑 `rgx`、不伪造数据）：
+    `--corpus-dir` 或 `RGX_CORPUS_DIR`（默认 `D:\roboguide-rust-data`，路径口径同 `rgx_paths.corpus_dir`），
+    尊重 `RGX_COMPAT_SCAN_DIR`/`RGX_COMPAT_BASELINE`；逐项检查 5 项语料——
+    `tpcheck_corpus.jsonl`、`ls_pairs_rg_all.jsonl`（非空且每行合法 JSON 对象）、
+    `golden/`（至少一个非空 `.json`）、`compat_scan/`（递归至少一个 `.ls/.LS`）、
+    `compat_scan_baseline.json`（非空合法 JSON 且 `schema`/`scan_root`/`files` 结构齐全）。
+    退出码：缺根/空根 → `SKIP` exit3 并列出 5 项缺失（绝不 PASS）；根坏/缺任一项/空文件/坏目录/
+    结构不完整 → `FAIL` exit1；5/5 齐备才 `PASS` exit0；不改变正式 gate 语义（正式签收仍以
+    `gate_core.py --require-corpus` 11/11 为准）。新增 `crates/rgx-cli/tests/corpus_precheck.rs`
+    6 项正/负控（完整合成正控两入口、`RGX_COMPAT_SCAN_DIR`/`RGX_COMPAT_BASELINE` 覆盖语义、缺根/空根 SKIP、逐项缺失、
+    空文件/空目录/无 `.ls`、坏 JSONL/非对象行/坏 baseline/缺字段/类型不符均非 0 不假绿）；本机 `D:/roboguide-rust-data` 实测 exit1
+    列出 5 项 `MISSING`。
+  - **预算/文档同步**：`docs/python-debt-budget.json` 按固定余量公式重算 `py_prod=14855`
+    （原 14599 + `corpus_precheck.py` 256 行）⇒ `budget.lines=15301`（余量 446）；同步
+    `docs/acceptance-gates.md`、`docs/release-checklist-v0.2.2.md`（§三预检命令/§六补记）、
+    `docs/release-notes/v0.2.2.md`、`docs/requirements.md` v104、handoff/memory/PROGRESS；
+    不 tag/不发布/不改 main，v0.2.2 仍 6/11 passed + 5 skipped 非 11/11。
+
 - **任务 L 设备/数据验收准备包（纯离线，不启动真机/GUI）**
   - **#8 判据①真实仿真摆姿回读 harness**：新增 `crates/rgx-cli/tests/issue8_readback_harness.rs`
     （独立纯函数 `evaluate_readback` + env 驱动真跑测试）；固化合成契约夹具
@@ -25,8 +50,9 @@
     INCOMPLETE 一律 `FAIL` exit1、完整且既有 `g24_scene_gate.sh`（Rust+Python 对拍）PASS 才 exit0；
     缺数据绝不报 PASS。测试 `crates/rgx-cli/tests/acceptance_prep.rs` 3 项覆盖缺数据/空目录 SKIP、
     部分/坏 JSON/坏 controller FAIL、合成 scene+layout 正控 PASS、FR_A +1mm 负控 FAIL。
-  - 同步：`docs/pending-todos.md` #8/#51 入口链接、`docs/requirements.md` v101、
+  - 同步：`docs/pending-todos.md` #8/#51 入口链接、`docs/requirements.md` v102（任务 L 撞号修复后编号）、
     `docs/handoff-2027-01-02.md` 续节、`memory/2027-01-02.md`、`PROGRESS.md`。
+
 ## [v0.2.2] - 2027-01-02（发布准备稿，未 tag/未发布）
 > 本段由 2027-01-02 发布准备场将原 `[Unreleased]` 全部条目与 2026-12-26 的 v0.2.2 初稿归并，
 > 覆盖 v0.2.1 之后 main 全部已合变更（含 #318–#328）；最终发布日期、打包/tag/Release 由 owner 决定。
