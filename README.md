@@ -40,6 +40,12 @@ See [docs/mcp-guide.md](docs/mcp-guide.md) for the full CLI, MCP, and workbench 
 
 ### Windows release
 
+> **v0.2.2 release candidate (prepared 2027-01-02; not yet tagged/published):** `main` includes the
+> v0.2.2 fixes and release-prep changes (#275/#277, #318–#327). See
+> [v0.2.2 release notes](docs/release-notes/v0.2.2.md) and
+> [v0.2.2 release checklist](docs/release-checklist-v0.2.2.md). The downloads below remain the latest
+> published v0.2.1 archive until the owner tags and publishes v0.2.2.
+
 Download `rgx-v0.2.1-win-x64.zip` and `SHA256SUMS` from the [v0.2.1 release](https://github.com/Ikalus1988/roboguide-rust/releases/tag/v0.2.1), verify the checksum, extract, then run `rgx.exe --help` or launch `rgx-gui.exe`.
 
 > **Known issue in v0.2.1:** the released `rgx compat` binary contains a regression that rejects valid `.ls` program names containing underscores. The fix is on `main` but was not included in the tag. If you rely on `rgx compat`, build from `main` or wait for the next release. See [v0.2.1 release notes](docs/release-notes/v0.2.1.md).
@@ -70,6 +76,9 @@ cargo run -p rgx-viz --bin rgx-studio-selftest
 ```
 
 `main` currently tracks version `0.2.2`; the latest published Windows archive is `v0.2.1`.
+The v0.2.2 release candidate notes/checklist are prepared for owner sign-off and **not yet
+tagged or published** (see [v0.2.2 release notes](docs/release-notes/v0.2.2.md) and
+[v0.2.2 release checklist](docs/release-checklist-v0.2.2.md)).
 
 ## How it is built
 
@@ -93,6 +102,8 @@ Design principles: one pure Rust core shared by CLI, MCP, and GUI; evidence befo
 - [Error bands and known deviations](docs/error-bands.md)
 - [CLI / MCP / workbench guide](docs/mcp-guide.md)
 - [v0.2.1 release notes](docs/release-notes/v0.2.1.md)
+- [v0.2.2 release notes](docs/release-notes/v0.2.2.md)
+- [v0.2.2 release checklist](docs/release-checklist-v0.2.2.md)
 - [Overview video (40s, MP4)](docs/assets/rgx-overview.mp4)
 - [Changelog](CHANGELOG.md)
 - [中文说明](README.zh-CN.md)

@@ -259,7 +259,7 @@ fn print_gates() {
     println!("  python3 scripts/gate_core.py");
     println!("  python3 scripts/gate_core.py --require-corpus   # 采集机/发版签收（SKIP 判 FAIL）");
     println!();
-    println!("说明: 门禁口径以 scripts/gate_core.py 与 docs/release-checklist-v0.2.1.md 为准；");
+    println!("说明: 门禁口径以 scripts/gate_core.py 与 docs/release-checklist-v0.2.2.md 为准；");
     println!("      无语料机器上 gate_core 只有 6 门 + 5 SKIP，不等于 11/11。");
 }
 
