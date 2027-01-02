@@ -735,23 +735,39 @@ pub fn render_speed(s: &Speed) -> Result<String, EmitError> {
             if *v <= 0.0 || *v > 100.0 {
                 return Err(bad(format!("{v}%"), "百分比必须在 (0, 100] 内"));
             }
-            if (v.fract()).abs() < f64::EPSILON {
+            let base = if (v.fract()).abs() < f64::EPSILON {
                 format!("{v:.0}%")
             } else {
                 format!("{v:.1}%")
+            };
+            if rendered_positive(base.trim_end_matches('%')) {
+                base
+            } else {
+                let precise = format!("{}%", trim_fixed(*v, 15));
+                if rendered_positive(precise.trim_end_matches('%')) {
+                    precise
+                } else {
+                    return Err(bad(
+                        format!("{v}%"),
+                        "数值过小：按 15 位小数渲染后仍为 0（拒绝写出 0 速度）",
+                    ));
+                }
             }
         }
         Speed::MmPerSec(v) => {
             finite_positive(*v, format!("{v}mm/sec"), "线速度必须为正")?;
-            format!("{}mm/sec", num(*v))
+            let token = render_nonzero_num(*v, "mm/sec")?;
+            format!("{token}mm/sec")
         }
         Speed::DegPerSec(v) => {
             finite_positive(*v, format!("{v}deg/sec"), "角速度必须为正")?;
-            format!("{}deg/sec", num(*v))
+            let token = render_nonzero_num(*v, "deg/sec")?;
+            format!("{token}deg/sec")
         }
         Speed::Sec(v) => {
             finite_positive(*v, format!("{v}sec"), "时长必须为正")?;
-            format!("{}sec", num(*v))
+            let token = render_nonzero_num(*v, "sec")?;
+            format!("{token}sec")
         }
         Speed::Other(s) if s.is_empty() => String::new(),
         Speed::Other(s) => return Err(EmitError::UnrenderableSpeed(Speed::Other(s.clone()))),
@@ -776,8 +792,8 @@ pub fn render_termination(t: &Termination) -> Result<String, EmitError> {
 }
 
 /// 数值渲染：最多 3 位小数，去掉多余的零（`200.000` → `200`，`30.5` → `30.5`）。
-fn num(v: f64) -> String {
-    let mut s = format!("{v:.3}");
+fn trim_fixed(v: f64, decimals: usize) -> String {
+    let mut s = format!("{v:.decimals$}");
     while s.ends_with('0') {
         s.pop();
     }
@@ -785,6 +801,27 @@ fn num(v: f64) -> String {
         s.pop();
     }
     if s == "-0" { "0".to_string() } else { s }
+}
+
+fn rendered_positive(token: &str) -> bool {
+    token.parse::<f64>().is_ok_and(|v| v > 0.0)
+}
+
+/// 速度标量渲染：常规 3 位小数；仅当正数会被舍成 `0` 时提升精度到 15 位，
+/// 仍无法渲染为正数则报错，绝不写出 `0mm/sec`/`0sec` 假速度。
+fn render_nonzero_num(v: f64, unit: &str) -> Result<String, EmitError> {
+    let base = trim_fixed(v, 3);
+    if rendered_positive(&base) {
+        return Ok(base);
+    }
+    let precise = trim_fixed(v, 15);
+    if rendered_positive(&precise) {
+        return Ok(precise);
+    }
+    Err(EmitError::BadSpeedSpec {
+        spec: format!("{v}{unit}"),
+        why: "数值过小：按 15 位小数渲染后仍为 0（拒绝写出 0 速度）",
+    })
 }
 
 // ---------------------------------------------------------------- 集中输入校验
