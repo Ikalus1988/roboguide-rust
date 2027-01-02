@@ -1006,3 +1006,580 @@ fn usage_and_input_errors_exit_2() {
     assert!(stderr.contains("j_deg"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn finite_array(v: &Value, len: usize) -> bool {
+    v.as_array()
+        .is_some_and(|a| a.len() == len && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)))
+}
+
+fn factory_criterion_for(report_criterion: &str) -> Option<&'static str> {
+    match report_criterion {
+        "reachability" => Some("reach"),
+        "joint_limits" => Some("limit"),
+        "coupling" => Some("coupling"),
+        "acceptance_surface" => Some("acceptance"),
+        "self_collision" => Some("collision"),
+        _ => None,
+    }
+}
+
+/// `rgx kin augment` 输出契约复核（测试专用）：
+/// 接受/拒绝分层闭合、离线诚实标记、accepted JSONL 字段、rejected 结构化字段、
+/// factory variants/filter_report 交叉映射、排序与逐字节确定性的前置结构检查。
+fn verify_augment_cli_contract(
+    report: &Value,
+    out_rows: &[Value],
+    variant_rows: &[Value],
+    filter_rows: &[Value],
+    expected_samples: usize,
+    expected_transforms: usize,
+) -> Result<(), String> {
+    if report["schema_version"] != "rgx/mimic-augment/v0.1" {
+        return Err(format!(
+            "report schema_version 错：{}",
+            report["schema_version"]
+        ));
+    }
+    let ver = &report["verification"];
+    if ver["pending_real_readback"] != true {
+        return Err("pending_real_readback 必须保持 true（判据①待实机，不得改 false）".into());
+    }
+    if ver["criterion_1_simulation_readback"] != "PENDING_REAL_SIM_OR_CONTROLLER" {
+        return Err(
+            "criterion_1_simulation_readback 必须保持 PENDING_REAL_SIM_OR_CONTROLLER".into(),
+        );
+    }
+    if ver["offline_fk_ik_roundtrip"] != true {
+        return Err("offline_fk_ik_roundtrip 必须为 true".into());
+    }
+    let counts = &report["counts"];
+    if counts["samples"].as_u64() != Some(expected_samples as u64)
+        || counts["transforms"].as_u64() != Some(expected_transforms as u64)
+    {
+        return Err(format!(
+            "counts samples/transforms 不符：{} / {}",
+            counts["samples"], counts["transforms"]
+        ));
+    }
+    let attempted = expected_samples * expected_transforms;
+    if counts["attempted"].as_u64() != Some(attempted as u64) {
+        return Err(format!(
+            "attempted 应为 {attempted}，实得 {}",
+            counts["attempted"]
+        ));
+    }
+    let rejections = report["rejections"]
+        .as_array()
+        .ok_or_else(|| "report.rejections 不是数组".to_string())?;
+    let accepted_n = out_rows.len() as u64;
+    let rejected_n = rejections.len() as u64;
+    if counts["accepted"].as_u64() != Some(accepted_n)
+        || counts["rejected"].as_u64() != Some(rejected_n)
+    {
+        return Err(format!(
+            "counts accepted/rejected 与实际行数不符：report {} / {} vs rows {} / {}",
+            counts["accepted"], counts["rejected"], accepted_n, rejected_n
+        ));
+    }
+    if accepted_n + rejected_n != attempted as u64 {
+        return Err(format!(
+            "accepted({accepted_n})+rejected({rejected_n}) != attempted({attempted})"
+        ));
+    }
+
+    let mut accepted_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for row in out_rows {
+        let id = row["id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("accepted 行缺 id：{row}"))?
+            .to_string();
+        if !accepted_ids.insert(id.clone()) {
+            return Err(format!("accepted id 重复：{id}"));
+        }
+        if !finite_array(&row["j_deg"], 6) {
+            return Err(format!("accepted {id} j_deg 非 6 个有限数"));
+        }
+        if !finite_array(&row["xyzwpr_f2"], 6) {
+            return Err(format!("accepted {id} xyzwpr_f2 非 6 个有限数"));
+        }
+        if row["cfg"].as_str().is_none_or(|c| c.trim().is_empty()) {
+            return Err(format!("accepted {id} cfg 为空"));
+        }
+        if row["arrived"] != true || row["pending_real_readback"] != true {
+            return Err(format!(
+                "accepted {id} 必须 arrived=true 且 pending_real_readback=true（离线回读诚实标记）"
+            ));
+        }
+        if row["verification"] != "offline_fk_ik_roundtrip" {
+            return Err(format!("accepted {id} verification 口径错"));
+        }
+        if row["source_id"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+            || row["transform_id"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(format!("accepted {id} 缺 source_id/transform_id"));
+        }
+        let sf = row["source_frame"]
+            .as_u64()
+            .ok_or_else(|| format!("accepted {id} source_frame 非整数"))?;
+        if sf as usize >= expected_samples {
+            return Err(format!("accepted {id} source_frame={sf} 越界"));
+        }
+        let pos = row["pos_err_mm"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| format!("accepted {id} pos_err_mm 非有限"))?;
+        let ori = row["ori_err_deg"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| format!("accepted {id} ori_err_deg 非有限"))?;
+        if pos > 0.05 + 1e-9 || ori > 0.01 + 1e-9 {
+            return Err(format!("accepted {id} 超离线回读门 {pos}mm/{ori}°"));
+        }
+        if row.get("criterion").is_some() {
+            return Err(format!("accepted {id} 不应带 criterion（拒绝层字段串层）"));
+        }
+    }
+
+    let allowed_report = [
+        "reachability",
+        "joint_limits",
+        "coupling",
+        "acceptance_surface",
+        "self_collision",
+    ];
+    let mut rejected_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut rejection_info: std::collections::HashMap<String, (&str, u64, &str, u64, &str)> =
+        std::collections::HashMap::new();
+    let mut tally: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for r in rejections {
+        let id = r["variant_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("rejected 缺 variant_id：{r}"))?;
+        if accepted_ids.contains(id) {
+            return Err(format!(
+                "同一 variant_id 同时出现在 accepted 与 rejected（错层）：{id}"
+            ));
+        }
+        if !rejected_ids.insert(id.to_string()) {
+            return Err(format!("rejected variant_id 重复：{id}"));
+        }
+        let frame = r["frame"]
+            .as_u64()
+            .ok_or_else(|| format!("rejected {id} frame 非整数"))?;
+        if frame as usize >= expected_samples {
+            return Err(format!("rejected {id} frame={frame} 越界"));
+        }
+        let source_line = r["source_line"]
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| format!("rejected {id} source_line 非法"))?;
+        let source_id = r["source_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("rejected {id} 缺 source_id"))?;
+        let transform_id = r["transform_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("rejected {id} 缺 transform_id"))?;
+        let criterion = r["criterion"]
+            .as_str()
+            .filter(|c| allowed_report.contains(c))
+            .ok_or_else(|| format!("rejected {id} 非法 criterion：{}", r["criterion"]))?;
+        if r["detail"].as_str().is_none_or(|d| d.trim().is_empty()) {
+            return Err(format!("rejected {id} detail 为空"));
+        }
+        if !finite_array(&r["target_xyzwpr_f2"], 6) {
+            return Err(format!("rejected {id} target_xyzwpr_f2 非有限/长度错"));
+        }
+        if !r["candidate_joints"].is_null() && !finite_array(&r["candidate_joints"], 6) {
+            return Err(format!(
+                "rejected {id} candidate_joints 非 null 且非 6 有限数"
+            ));
+        }
+        *tally.entry(criterion).or_insert(0) += 1;
+        rejection_info.insert(
+            id.to_string(),
+            (criterion, frame, source_id, source_line, transform_id),
+        );
+    }
+    let by_crit = &counts["rejected_by_criterion"];
+    let mut reported_sum = 0u64;
+    for c in allowed_report {
+        let got = by_crit[c]
+            .as_u64()
+            .ok_or_else(|| format!("rejected_by_criterion.{c} 非整数"))?;
+        let want = *tally.get(c).unwrap_or(&0);
+        if got != want {
+            return Err(format!(
+                "rejected_by_criterion.{c} 不符：report {got} vs 实际 {want}"
+            ));
+        }
+        reported_sum += got;
+    }
+    if reported_sum != rejected_n {
+        return Err(format!(
+            "rejected_by_criterion 求和 {reported_sum} != rejected {rejected_n}"
+        ));
+    }
+
+    let allowed_factory = ["reach", "limit", "coupling", "acceptance", "collision"];
+    let mut filter_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut prev_filter_id: Option<String> = None;
+    for row in filter_rows {
+        if row["schema_version"] != "roboguide-mcp/filter-report/v0.1" {
+            return Err(format!("filter_report schema 错：{row}"));
+        }
+        let id = row["variant_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("filter_report 行缺 variant_id：{row}"))?;
+        if accepted_ids.contains(id) {
+            return Err(format!("filter_report 指向 accepted 变体（错层）：{id}"));
+        }
+        if !filter_ids.insert(id.to_string()) {
+            return Err(format!("filter_report variant_id 重复：{id}"));
+        }
+        let (report_crit, _, _, _, _) = rejection_info
+            .get(id)
+            .ok_or_else(|| format!("filter_report variant_id 缺 rejections 映射：{id}"))?;
+        let expected_factory = factory_criterion_for(report_crit)
+            .ok_or_else(|| format!("report criterion 无法映射：{report_crit}"))?;
+        let crit = row["criterion"]
+            .as_str()
+            .filter(|c| allowed_factory.contains(c))
+            .ok_or_else(|| format!("filter_report {id} 非法 criterion：{}", row["criterion"]))?;
+        if crit != expected_factory {
+            return Err(format!(
+                "filter_report {id} criterion 映射错：{crit} vs 期望 {expected_factory}"
+            ));
+        }
+        if row["frame_index"] != 0 || row["verdict"] != "reject" {
+            return Err(format!(
+                "filter_report {id} frame_index/verdict 口径错：{row}"
+            ));
+        }
+        if row["detail"].as_str().is_none_or(|d| d.trim().is_empty()) {
+            return Err(format!("filter_report {id} detail 为空"));
+        }
+        if let Some(prev) = &prev_filter_id
+            && prev > &id.to_string()
+        {
+            return Err(format!(
+                "filter_report 未按 variant_id 升序：{prev} -> {id}"
+            ));
+        }
+        prev_filter_id = Some(id.to_string());
+    }
+    for id in &rejected_ids {
+        if !filter_ids.contains(id) {
+            return Err(format!("拒绝行缺 filter_report 映射：{id}"));
+        }
+    }
+
+    let mut variant_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut prev_variant_id: Option<String> = None;
+    for row in variant_rows {
+        if row["schema_version"] != "rgx-golden/v0.1" {
+            return Err(format!("variants.jsonl schema 错：{row}"));
+        }
+        let id = row["variant_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("variants.jsonl 行缺 variant_id：{row}"))?;
+        if !variant_ids.insert(id.to_string()) {
+            return Err(format!("variants.jsonl variant_id 重复：{id}"));
+        }
+        if row["program"].as_str().is_none_or(|s| s.trim().is_empty())
+            || row["robot_model"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(format!("variants {id} 缺 program/robot_model"));
+        }
+        let samples = row["samples"]
+            .as_array()
+            .filter(|a| a.len() == 1)
+            .ok_or_else(|| format!("variants {id} samples 必须为单帧（1 条）"))?;
+        if !finite_array(&samples[0]["j_deg"], 6) {
+            return Err(format!("variants {id} samples[0].j_deg 非有限/长度错"));
+        }
+        let lineage = &row["lineage"];
+        let sid = lineage["source_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("variants {id} 缺 lineage.source_id"))?;
+        let params = &lineage["transform"]["params"];
+        let frame = params["source_frame"]
+            .as_u64()
+            .ok_or_else(|| format!("variants {id} 缺 transform.params.source_frame"))?;
+        if frame as usize >= expected_samples {
+            return Err(format!(
+                "variants {id} transform.params.source_frame={frame} 越界"
+            ));
+        }
+        let tf_id = params["transform_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("variants {id} 缺 transform.params.transform_id"))?;
+        if let Some(info) = rejection_info.get(id) {
+            let (_, r_frame, r_sid, r_line, r_tf) = info;
+            if frame != *r_frame
+                || params["source_line"].as_u64() != Some(*r_line)
+                || sid != *r_sid
+                || tf_id != *r_tf
+            {
+                return Err(format!(
+                    "variants rejected 行 {id} 血缘/rejection 映射不一致"
+                ));
+            }
+        } else {
+            let out = out_rows
+                .iter()
+                .find(|r| r["id"].as_str() == Some(id))
+                .ok_or_else(|| format!("variants {id} 不在 accepted 也不在 rejected"))?;
+            if sid != out["source_id"].as_str().unwrap_or("")
+                || frame != out["source_frame"].as_u64().unwrap_or(u64::MAX)
+                || tf_id != out["transform_id"].as_str().unwrap_or("")
+            {
+                return Err(format!("variants accepted 行 {id} 血缘/out 映射不一致"));
+            }
+        }
+        if let Some(prev) = &prev_variant_id
+            && prev > &id.to_string()
+        {
+            return Err(format!(
+                "variants.jsonl 未按 variant_id 升序：{prev} -> {id}"
+            ));
+        }
+        prev_variant_id = Some(id.to_string());
+    }
+    let mut union = accepted_ids.clone();
+    union.extend(rejected_ids.iter().cloned());
+    if variant_ids != union {
+        return Err(format!(
+            "variants.jsonl 未与 accepted+rejected 精确对账（variant_ids={} union={}）",
+            variant_ids.len(),
+            union.len()
+        ));
+    }
+    Ok(())
+}
+
+fn splitmix_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn splitmix_range(state: &mut u64, lo: f64, hi: f64) -> f64 {
+    let u = (splitmix_next(state) >> 11) as f64 / (1u64 << 53) as f64;
+    lo + (hi - lo) * u
+}
+
+#[test]
+fn fixed_seed_augment_cli_contract_determinism_and_negative_controls() {
+    let dir = tmp_dir("fixed_seed_contract");
+    let mut state = 0x2027_0102_0008_0002u64;
+    let mut sample_lines = String::new();
+    for i in 0..4usize {
+        let mut j = [0.0f64; 6];
+        if i != 0 {
+            for (k, v) in j.iter_mut().enumerate() {
+                *v = if k == 1 || k == 2 {
+                    splitmix_range(&mut state, -22.0, 22.0)
+                } else {
+                    splitmix_range(&mut state, -30.0, 30.0)
+                };
+            }
+        }
+        let row = serde_json::json!({"id": format!("SEED{i:02}"), "j_deg": j});
+        sample_lines.push_str(&row.to_string());
+        sample_lines.push('\n');
+    }
+    let samples_path = dir.join("samples.jsonl");
+    std::fs::write(&samples_path, sample_lines).expect("write samples");
+    let transforms_path = dir.join("transforms.json");
+    std::fs::write(
+        &transforms_path,
+        r#"{"frame":"base","transforms":[
+            {"id":"identity"},
+            {"id":"dx10","translate":[10.0,0.0,0.0]},
+            {"id":"dz_m5","translate":[0.0,0.0,-5.0]},
+            {"id":"yaw5","rotate_wpr_deg":[0.0,0.0,5.0]},
+            {"id":"far","translate":[100000.0,0.0,0.0]}
+        ]}"#,
+    )
+    .expect("write transforms");
+    let limits_path = dir.join("limits.json");
+    write_limits(
+        &limits_path,
+        [-180.0, 180.0],
+        Some(
+            r#"{"coeffs":{"j2":1.0,"j3":1.0},"min":-15.0,"max":15.0,"source":"fixed-seed synthetic coupling"}"#,
+        ),
+    );
+
+    let out1 = dir.join("out.jsonl");
+    let report1 = dir.join("report.json");
+    let factory1 = dir.join("factory");
+    let run = || -> (i32, String, String) {
+        rgx(&[
+            "kin",
+            "augment",
+            "--samples",
+            &samples_path.to_string_lossy(),
+            "--model",
+            &fixture("synth6-3d.def"),
+            "--transforms",
+            &transforms_path.to_string_lossy(),
+            "--limits-file",
+            &limits_path.to_string_lossy(),
+            "--robot-mesh",
+            &fixture("rig_synth_clear.json"),
+            "--out",
+            &out1.to_string_lossy(),
+            "--report",
+            &report1.to_string_lossy(),
+            "--factory-out",
+            &factory1.to_string_lossy(),
+            "--max-seeds",
+            "12",
+            "--json",
+        ])
+    };
+    let (code1, stdout1, stderr1) = run();
+    assert_eq!(code1, 0, "stdout={stdout1}\nstderr={stderr1}");
+    let first_out = std::fs::read(&out1).expect("out1");
+    let first_report = std::fs::read(&report1).expect("report1");
+    let first_factory: Vec<Vec<u8>> = ["variants.jsonl", "filter_report.jsonl"]
+        .iter()
+        .map(|rel| std::fs::read(factory1.join(rel)).expect("factory1"))
+        .collect();
+    let (code2, stdout2, stderr2) = run();
+    assert_eq!(code2, 0, "stdout={stdout2}\nstderr={stderr2}");
+    assert_eq!(stdout1, stdout2, "同输入双跑 stdout(JSON) 必须逐字节一致");
+    assert_eq!(
+        first_out,
+        std::fs::read(&out1).expect("out2"),
+        "out JSONL 双跑逐字节一致"
+    );
+    assert_eq!(
+        first_report,
+        std::fs::read(&report1).expect("report2"),
+        "report JSON 双跑逐字节一致"
+    );
+    for (idx, rel) in ["variants.jsonl", "filter_report.jsonl"].iter().enumerate() {
+        assert_eq!(
+            first_factory[idx],
+            std::fs::read(factory1.join(rel)).expect("factory2"),
+            "factory {rel} 双跑逐字节一致"
+        );
+    }
+
+    let report = read_json(&report1);
+    let out_rows = read_jsonl_values(&out1);
+    let variant_rows = read_jsonl_values(&factory1.join("variants.jsonl"));
+    let filter_rows = read_jsonl_values(&factory1.join("filter_report.jsonl"));
+    verify_augment_cli_contract(&report, &out_rows, &variant_rows, &filter_rows, 4, 5)
+        .expect("固定 seed CLI 正控必须满足契约");
+    assert!(
+        report["counts"]["accepted"].as_u64().unwrap_or(0) > 0,
+        "固定 seed 需覆盖 accepted：{report}"
+    );
+    assert!(
+        report["counts"]["rejected"].as_u64().unwrap_or(0) > 0,
+        "far 变换需覆盖 rejected：{report}"
+    );
+    assert_eq!(report["verification"]["pending_real_readback"], true);
+    assert_eq!(
+        report["verification"]["criterion_1_simulation_readback"],
+        "PENDING_REAL_SIM_OR_CONTROLLER"
+    );
+    for row in &out_rows {
+        assert_eq!(row["pending_real_readback"], true, "{row}");
+        assert_eq!(row["verification"], "offline_fk_ik_roundtrip", "{row}");
+    }
+
+    // 负控（注入故障必须让契约复核变红；证明门有牙而非纸面绿）。
+    let rejections = report["rejections"].as_array().expect("rejections");
+    let rejection_id = rejections[0]["variant_id"]
+        .as_str()
+        .expect("rejection id")
+        .to_string();
+
+    // 1) 错层：把 accepted 行改成 rejected 的 variant_id（同一 ID 跨层）。
+    let mut bad_out = out_rows.clone();
+    bad_out[0]["id"] = serde_json::json!(rejection_id);
+    let err = verify_augment_cli_contract(&report, &bad_out, &variant_rows, &filter_rows, 4, 5)
+        .expect_err("accepted/rejected 错层必须红");
+    assert!(err.contains("错层") || err.contains("重复"), "{err}");
+
+    // 2) 坏变量：accepted 的 j_deg 变成非法长度。
+    let mut bad_out = out_rows.clone();
+    bad_out[0]["j_deg"] = serde_json::json!([0.0, 0.0, 0.0]);
+    let err = verify_augment_cli_contract(&report, &bad_out, &variant_rows, &filter_rows, 4, 5)
+        .expect_err("坏 j_deg 变量必须红");
+    assert!(err.contains("j_deg"), "{err}");
+
+    // 3) 非有限值：accepted xyzwpr_f2 注入 null（JSON 非有限/缺值路径）。
+    let mut bad_out = out_rows.clone();
+    bad_out[0]["xyzwpr_f2"][0] = serde_json::Value::Null;
+    let err = verify_augment_cli_contract(&report, &bad_out, &variant_rows, &filter_rows, 4, 5)
+        .expect_err("非有限 accepted 位姿必须红");
+    assert!(err.contains("xyzwpr_f2"), "{err}");
+
+    // 4) 非法 criterion：report rejection 的 criterion 改成未知词。
+    let mut bad_report = report.clone();
+    bad_report["rejections"][0]["criterion"] = serde_json::json!("bogus");
+    let err =
+        verify_augment_cli_contract(&bad_report, &out_rows, &variant_rows, &filter_rows, 4, 5)
+            .expect_err("非法 report criterion 必须红");
+    assert!(err.contains("criterion"), "{err}");
+
+    // 5) 拒绝行缺映射：删掉 filter_report 一条拒绝行。
+    let mut bad_filter = filter_rows.clone();
+    bad_filter.pop();
+    let err = verify_augment_cli_contract(&report, &out_rows, &variant_rows, &bad_filter, 4, 5)
+        .expect_err("拒绝行缺 filter_report 映射必须红");
+    assert!(err.contains("缺 filter_report 映射"), "{err}");
+
+    // 6) 非法 criterion（filter_report 开放词表外）⇒ 必须红。
+    let mut bad_filter = filter_rows.clone();
+    bad_filter[0]["criterion"] = serde_json::json!("bogus");
+    let err = verify_augment_cli_contract(&report, &out_rows, &variant_rows, &bad_filter, 4, 5)
+        .expect_err("filter_report 非法 criterion 必须红");
+    assert!(err.contains("非法 criterion"), "{err}");
+
+    // 6b) filter_report criterion 映射错：reach 写成 limit。
+    let mut bad_filter = filter_rows.clone();
+    let old_crit = bad_filter[0]["criterion"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    bad_filter[0]["criterion"] = serde_json::json!(if old_crit == "reach" {
+        "limit"
+    } else {
+        "reach"
+    });
+    let err = verify_augment_cli_contract(&report, &out_rows, &variant_rows, &bad_filter, 4, 5)
+        .expect_err("factory criterion 映射错必须红");
+    assert!(err.contains("映射错"), "{err}");
+
+    // 7) 诚实标记：把 pending_real_readback 改成 false ⇒ 必须红。
+    let mut bad_report = report.clone();
+    bad_report["verification"]["pending_real_readback"] = serde_json::json!(false);
+    let err =
+        verify_augment_cli_contract(&bad_report, &out_rows, &variant_rows, &filter_rows, 4, 5)
+            .expect_err("pending_real_readback=false 必须红");
+    assert!(err.contains("pending_real_readback"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

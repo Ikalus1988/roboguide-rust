@@ -1466,6 +1466,512 @@ mod tests {
         assert!(r.rejections.iter().all(|x| x.detail.contains("link 1 ↔ 5")));
     }
 
+    struct SeedRng(u64);
+
+    impl SeedRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            let u = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            lo + (hi - lo) * u
+        }
+    }
+
+    fn seed_inputs() -> (
+        RobotModel,
+        Vec<KinCalibSample>,
+        TransformSpec,
+        AugmentOptions,
+    ) {
+        let model = synth6();
+        let mut rng = SeedRng(0x2027_0102_0008_0001);
+        let mut samples = vec![KinCalibSample {
+            id: "SEED_ZERO".into(),
+            frame: 0,
+            line: 1,
+            j_deg: [0.0; 6],
+            xyzwpr_f2: None,
+            cfg: None,
+        }];
+        for i in 1..6usize {
+            let mut j = [0.0f64; 6];
+            for (k, v) in j.iter_mut().enumerate() {
+                // J2+J3 有正有负，便于覆盖 coupling 拒绝；其余轴也在合成模型可达区。
+                *v = if k == 1 || k == 2 {
+                    rng.range(-22.0, 22.0)
+                } else {
+                    rng.range(-30.0, 30.0)
+                };
+            }
+            samples.push(KinCalibSample {
+                id: format!("SEED_{i:02}"),
+                frame: i,
+                line: i + 1,
+                j_deg: j,
+                xyzwpr_f2: None,
+                cfg: None,
+            });
+        }
+        let spec = spec(
+            TransformFrame::Base,
+            vec![
+                ("identity", Pose::ZERO),
+                ("dx10", Pose::new(10.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+                ("dy5", Pose::new(0.0, 5.0, 0.0, 0.0, 0.0, 0.0)),
+                ("dz_m5", Pose::new(0.0, 0.0, -5.0, 0.0, 0.0, 0.0)),
+                ("yaw10", Pose::new(0.0, 0.0, 0.0, 0.0, 0.0, 10.0)),
+                ("far", Pose::new(100_000.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            ],
+        );
+        let opts = AugmentOptions {
+            limits: Some([[-60.0, 60.0]; 6]),
+            couplings: vec![CouplingLimit {
+                coeffs: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                min: Some(-15.0),
+                max: Some(15.0),
+                source: "fixed-seed synthetic coupling".into(),
+            }],
+            acceptance: Some(AcceptanceSurface {
+                min_j2_plus_j3: Some(-120.0),
+                max_wrist_x_mm: Some(5000.0),
+                source: "fixed-seed synthetic acceptance".into(),
+            }),
+            max_seeds: Some(8),
+            ..AugmentOptions::default()
+        };
+        (model, samples, spec, opts)
+    }
+
+    fn seed_collision(joints: &[f64; 6]) -> Option<String> {
+        if joints[4].abs() > 30.0 {
+            Some("fixed-seed synthetic self collision".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn pose_close(a: &Pose, b: &Pose, pos_tol: f64, ori_tol: f64) -> bool {
+        pose_distance_mm(a, b) <= pos_tol
+            && pose::rotation_angle_deg_mat(&a.to_mat4(), &b.to_mat4()) <= ori_tol
+    }
+
+    fn finite_pose(p: &Pose) -> bool {
+        [p.x, p.y, p.z, p.w, p.p, p.r].iter().all(|v| v.is_finite())
+    }
+
+    /// 契约复核（测试专用；与生产实现独立重算/复核）：
+    /// - accepted：逐条 FK 回读门 + target 重算 + 限位/耦合/接受面/自碰 + IK 可达+过滤复核 + JSON 诚实标记；
+    /// - rejected：结构化字段（criterion/frame/variant_id/source_line/transform/detail）+ 判据自洽；
+    /// - 分区：accepted/rejected 的 variant_id 恰好覆盖 attempted 且不重叠/不缺失。
+    fn verify_augment_contract(
+        model: &RobotModel,
+        samples: &[KinCalibSample],
+        spec: &TransformSpec,
+        opts: &AugmentOptions,
+        collision: Option<&SelfCollisionFn<'_>>,
+        res: &AugmentResult,
+    ) -> Result<(), String> {
+        use crate::ik::solve_with_prepared;
+        let expected_attempted = samples.len() * spec.transforms.len();
+        if res.attempted != expected_attempted {
+            return Err(format!(
+                "attempted={} 与 samples({})×transforms({})={} 不符",
+                res.attempted,
+                samples.len(),
+                spec.transforms.len(),
+                expected_attempted
+            ));
+        }
+        if res.accepted() + res.rejected() != res.attempted {
+            return Err(format!(
+                "accepted({})+rejected({}) != attempted({})",
+                res.accepted(),
+                res.rejected(),
+                res.attempted
+            ));
+        }
+        if res.coverage.samples_before != samples.len()
+            || res.coverage.samples_added != res.accepted()
+            || res.coverage.samples_after != samples.len() + res.accepted()
+        {
+            return Err("coverage 计数与 accepted/samples 不符".to_string());
+        }
+        for ax in res
+            .coverage
+            .joint_deg
+            .iter()
+            .chain(res.coverage.tcp_position_mm.iter())
+            .chain(res.coverage.tcp_orientation_deg.iter())
+        {
+            if ax.before.iter().sum::<usize>() != samples.len()
+                || ax.added.iter().sum::<usize>() != res.accepted()
+                || ax.after.iter().sum::<usize>() != samples.len() + res.accepted()
+            {
+                return Err(format!("coverage 桶守恒失败：{}", ax.axis));
+            }
+        }
+
+        let mut expected_ids = std::collections::BTreeSet::new();
+        for s in samples {
+            for tf_idx in 0..spec.transforms.len() {
+                expected_ids.insert(format!("AUG_{:04}_{:03}", s.frame, tf_idx));
+            }
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let prepared = PreparedModel::new(model);
+
+        for v in &res.variants {
+            if !seen_ids.insert(v.id.clone()) {
+                return Err(format!("accepted variant_id 重复：{}", v.id));
+            }
+            if !expected_ids.contains(&v.id) {
+                return Err(format!("accepted variant_id 不在期望集合：{}", v.id));
+            }
+            let Some(s) = samples.iter().find(|s| s.frame == v.source_frame) else {
+                return Err(format!(
+                    "accepted {} source_frame={} 越界",
+                    v.id, v.source_frame
+                ));
+            };
+            let Some(tf_idx) = spec.transforms.iter().position(|t| t.id == v.transform_id) else {
+                return Err(format!(
+                    "accepted {} transform_id 未知：{}",
+                    v.id, v.transform_id
+                ));
+            };
+            let want_id = format!("AUG_{:04}_{:03}", s.frame, tf_idx);
+            if v.id != want_id {
+                return Err(format!("accepted variant_id={} 期望 {}", v.id, want_id));
+            }
+            if v.source_id != s.id {
+                return Err(format!(
+                    "accepted {} source_id={} 与样本 {} 不符",
+                    v.id, v.source_id, s.id
+                ));
+            }
+            if !v.j_deg.iter().all(|x| x.is_finite())
+                || !finite_pose(&v.target_pose)
+                || !finite_pose(&v.xyzwpr_f2)
+                || !v.pos_err_mm.is_finite()
+                || !v.ori_err_deg.is_finite()
+                || v.pos_err_mm < 0.0
+                || v.ori_err_deg < 0.0
+            {
+                return Err(format!("accepted {} 含非有限变量/数值", v.id));
+            }
+            if v.pos_err_mm > opts.position_tolerance_mm + 1e-9
+                || v.ori_err_deg > opts.orientation_tolerance_deg + 1e-9
+            {
+                return Err(format!(
+                    "accepted {} 超离线 FK 回读门 {:.4}mm/{:.4}°",
+                    v.id, v.pos_err_mm, v.ori_err_deg
+                ));
+            }
+            if let Some(detail) = candidate_rejection(model, &v.j_deg, opts, collision) {
+                return Err(format!(
+                    "accepted {} 未过过滤复核（{:?}: {}）",
+                    v.id, detail.0, detail.1
+                ));
+            }
+            let chain = fk::forward(model, &v.j_deg)
+                .map_err(|e| format!("accepted {} FK 失败: {e}", v.id))?;
+            let fk_pose = Pose::from_mat4(&chain.tcp);
+            if !pose_close(&fk_pose, &v.xyzwpr_f2, 1e-9, 1e-9) {
+                return Err(format!("accepted {} xyzwpr_f2 与 FK 回读不一致", v.id));
+            }
+            let source_pose = fk::forward(model, &s.j_deg)
+                .map_err(|e| format!("sample {} FK 失败: {e}", s.id))?
+                .tcp_pose();
+            let tf = &spec.transforms[tf_idx];
+            let expected_target =
+                apply_delta(spec.frame, &spec.user_frame, &source_pose, &tf.delta);
+            if !pose_close(&expected_target, &v.target_pose, 1e-9, 1e-9) {
+                return Err(format!("accepted {} target_pose 与变换族重算不一致", v.id));
+            }
+            let re_pos = pose_distance_mm(&fk_pose, &v.target_pose);
+            let re_ori = pose::rotation_angle_deg_mat(&chain.tcp, &v.target_pose.to_mat4());
+            if (re_pos - v.pos_err_mm).abs() > 1e-6 || (re_ori - v.ori_err_deg).abs() > 1e-6 {
+                return Err(format!(
+                    "accepted {} 回读误差字段与重算不符（{:?}/{:?}）",
+                    v.id, re_pos, re_ori
+                ));
+            }
+            if re_pos > opts.position_tolerance_mm + 1e-9
+                || re_ori > opts.orientation_tolerance_deg + 1e-9
+            {
+                return Err(format!("accepted {} 重算 FK 回读超门", v.id));
+            }
+            let mut ik_opts = IkOptions::default();
+            if let Some(n) = opts.max_seeds {
+                ik_opts.max_seeds = n.max(1);
+            }
+            ik_opts.extra_seeds = vec![s.j_deg];
+            ik_opts.limits = None;
+            let solutions = solve_with_prepared(model, &prepared, &v.target_pose, &ik_opts)
+                .map_err(|e| format!("accepted {} 可达复核 IK 失败: {e}", v.id))?;
+            if !solutions
+                .iter()
+                .any(|sol| candidate_rejection(model, &sol.joints, opts, collision).is_none())
+            {
+                return Err(format!("accepted {} IK 解全部未过过滤复核", v.id));
+            }
+            let want_cfg = opts
+                .convention
+                .derive_with_model(&v.j_deg, Some(model as &dyn KinematicModel))
+                .to_string();
+            if want_cfg != v.cfg {
+                return Err(format!("accepted {} cfg 与 convention 重算不符", v.id));
+            }
+            let row = v.to_json(opts.convention.synthetic);
+            if row["arrived"] != true
+                || row["pending_real_readback"] != true
+                || row["verification"] != "offline_fk_ik_roundtrip"
+                || row["id"] != v.id
+                || row.get("criterion").is_some()
+            {
+                return Err(format!("accepted {} JSON 契约/诚实标记不符：{row}", v.id));
+            }
+        }
+
+        let allowed = [
+            Criterion::Reachability,
+            Criterion::JointLimits,
+            Criterion::Coupling,
+            Criterion::AcceptanceSurface,
+            Criterion::SelfCollision,
+        ];
+        for r in &res.rejections {
+            if r.variant_id.trim().is_empty() {
+                return Err("rejected variant_id 为空".to_string());
+            }
+            if !seen_ids.insert(r.variant_id.clone()) {
+                return Err(format!(
+                    "rejected variant_id 与 accepted/其它 rejected 重复：{}",
+                    r.variant_id
+                ));
+            }
+            if !expected_ids.contains(&r.variant_id) {
+                return Err(format!(
+                    "rejected variant_id 不在期望集合：{}",
+                    r.variant_id
+                ));
+            }
+            let Some(s) = samples.iter().find(|s| s.frame == r.source_frame) else {
+                return Err(format!(
+                    "rejected {} frame={} 越界",
+                    r.variant_id, r.source_frame
+                ));
+            };
+            let Some(tf_idx) = spec.transforms.iter().position(|t| t.id == r.transform_id) else {
+                return Err(format!("rejected {} transform_id 未知", r.variant_id));
+            };
+            let want_id = format!("AUG_{:04}_{:03}", s.frame, tf_idx);
+            if r.variant_id != want_id {
+                return Err(format!(
+                    "rejected variant_id={} 期望 {}",
+                    r.variant_id, want_id
+                ));
+            }
+            if r.source_id != s.id || r.source_line != s.line {
+                return Err(format!(
+                    "rejected {} 源样本绑定不符（{}@{} vs {}@{}）",
+                    r.variant_id, r.source_id, r.source_line, s.id, s.line
+                ));
+            }
+            if !allowed.contains(&r.criterion) {
+                return Err(format!("rejected {} 非法 criterion", r.variant_id));
+            }
+            if r.detail.trim().is_empty() {
+                return Err(format!("rejected {} detail 为空", r.variant_id));
+            }
+            if !finite_pose(&r.target_pose)
+                || r.candidate_joints
+                    .is_some_and(|j| !j.iter().all(|x| x.is_finite()))
+            {
+                return Err(format!("rejected {} 含非有限目标/变量", r.variant_id));
+            }
+            match r.criterion {
+                Criterion::Reachability => {
+                    let mut ik_opts = IkOptions::default();
+                    if let Some(n) = opts.max_seeds {
+                        ik_opts.max_seeds = n.max(1);
+                    }
+                    ik_opts.extra_seeds = vec![s.j_deg];
+                    ik_opts.limits = None;
+                    if let Some(joints) = r.candidate_joints {
+                        let chain = fk::forward(model, &joints)
+                            .map_err(|e| format!("rejected {} 候选 FK 失败: {e}", r.variant_id))?;
+                        let pos = pose_distance_mm(&Pose::from_mat4(&chain.tcp), &r.target_pose);
+                        let ori =
+                            pose::rotation_angle_deg_mat(&chain.tcp, &r.target_pose.to_mat4());
+                        if pos <= opts.position_tolerance_mm + 1e-9
+                            && ori <= opts.orientation_tolerance_deg + 1e-9
+                        {
+                            return Err(format!(
+                                "rejected {} 判 reachability 但候选在回读门内",
+                                r.variant_id
+                            ));
+                        }
+                    } else if solve_with_prepared(model, &prepared, &r.target_pose, &ik_opts)
+                        .is_ok()
+                    {
+                        return Err(format!(
+                            "rejected {} 判 reachability 但 IK 可达复核成功",
+                            r.variant_id
+                        ));
+                    }
+                }
+                other => {
+                    let Some(joints) = r.candidate_joints else {
+                        return Err(format!(
+                            "rejected {} criterion={} 缺 candidate_joints",
+                            r.variant_id,
+                            other.as_str()
+                        ));
+                    };
+                    match candidate_rejection(model, &joints, opts, collision) {
+                        Some((crit, _)) if crit == other => {}
+                        got => {
+                            return Err(format!(
+                                "rejected {} criterion={} 与候选复核不一致：{:?}",
+                                r.variant_id,
+                                other.as_str(),
+                                got
+                            ));
+                        }
+                    }
+                }
+            }
+            let row = r.to_json();
+            if row["variant_id"] != r.variant_id
+                || row["frame"] != r.source_frame
+                || row["source_line"] != r.source_line
+                || row["transform_id"] != r.transform_id
+                || row["criterion"] != r.criterion.as_str()
+                || row["detail"].as_str().is_none_or(|d| d.trim().is_empty())
+                || row["target_xyzwpr_f2"]
+                    .as_array()
+                    .is_none_or(|a| a.len() != 6)
+            {
+                return Err(format!(
+                    "rejected {} JSON 结构化字段缺失/错配：{row}",
+                    r.variant_id
+                ));
+            }
+        }
+        if seen_ids != expected_ids {
+            let missing: Vec<_> = expected_ids.difference(&seen_ids).collect();
+            let extra: Vec<_> = seen_ids.difference(&expected_ids).collect();
+            return Err(format!(
+                "accepted+rejected 未恰好覆盖 attempted：缺={missing:?} 多={extra:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn run_seed_augment() -> (
+        RobotModel,
+        Vec<KinCalibSample>,
+        TransformSpec,
+        AugmentOptions,
+        AugmentResult,
+    ) {
+        let (model, samples, spec, opts) = seed_inputs();
+        let collision: &SelfCollisionFn = &seed_collision;
+        let res = augment(&model, &samples, &spec, &opts, Some(collision)).expect("seed augment");
+        (model, samples, spec, opts, res)
+    }
+
+    #[test]
+    fn fixed_seed_augment_property_rechecks_filters_and_is_deterministic() {
+        let (model, samples, spec, opts, res1) = run_seed_augment();
+        let collision: &SelfCollisionFn = &seed_collision;
+        verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &res1)
+            .expect("固定 seed 正控必须满足完整契约");
+        assert!(
+            res1.accepted() > 0,
+            "固定 seed 需覆盖 accepted 路径：{res1:?}"
+        );
+        assert!(res1.rejected() > 0, "far 变换必须覆盖 rejected 路径");
+        assert!(
+            res1.rejected_by(Criterion::Reachability) >= samples.len(),
+            "far 变换每个样本都应 rejected（reachability）：{res1:?}"
+        );
+
+        // 同输入重复运行：结果结构与 accepted_jsonl 逐字节一致。
+        let (_, _, _, _, res2) = run_seed_augment();
+        assert_eq!(res1, res2, "同 seed 重复运行结果必须完全一致");
+        assert_eq!(
+            res1.accepted_jsonl(opts.convention.synthetic),
+            res2.accepted_jsonl(opts.convention.synthetic),
+            "accepted JSONL 双跑必须逐字节一致"
+        );
+    }
+
+    #[test]
+    fn augment_contract_checker_fails_on_injected_accept_reject_and_nonfinite_faults() {
+        let (model, samples, spec, opts, valid) = run_seed_augment();
+        let collision: &SelfCollisionFn = &seed_collision;
+        verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &valid)
+            .expect("valid baseline");
+
+        // 负控 1（非有限值）：accepted 变体关节注入 NaN。
+        let mut bad = valid.clone();
+        bad.variants[0].j_deg[0] = f64::NAN;
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &bad)
+            .expect_err("accepted 非有限关节必须红");
+        assert!(err.contains("非有限"), "{err}");
+
+        // 负控 2（坏变量/错当 accepted）：把 accepted 关节挪出单轴限位。
+        let mut bad = valid.clone();
+        bad.variants[0].j_deg[0] = opts.limits.unwrap()[0][1] + 30.0;
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &bad)
+            .expect_err("accepted 越限位必须红");
+        assert!(err.contains("过滤复核"), "{err}");
+
+        // 负控 3（错当 accepted）：把 accepted 变体交给「必撞」闭包 ⇒ 必须红。
+        let always_hit: &SelfCollisionFn = &|_: &[f64; 6]| Some("injected collision".to_string());
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(always_hit), &valid)
+            .expect_err("accepted 实际自碰必须红");
+        assert!(err.contains("过滤复核"), "{err}");
+
+        // 负控 4（错层/重复）：把同一 accepted 变体重复放入 accepted 层。
+        let mut bad = valid.clone();
+        let dup = bad.variants[0].clone();
+        bad.variants.push(dup);
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &bad)
+            .expect_err("accepted 重复/错层必须红");
+        assert!(err.contains("attempted") || err.contains("重复"), "{err}");
+
+        // 负控 5（拒绝行缺字段/缺映射）：清空 variant_id / 越界 frame / 删掉一条拒绝。
+        let mut bad = valid.clone();
+        bad.rejections[0].variant_id.clear();
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &bad)
+            .expect_err("rejected 缺 variant_id 必须红");
+        assert!(err.contains("variant_id"), "{err}");
+
+        let mut bad = valid.clone();
+        bad.rejections[0].source_frame = samples.len() + 7;
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &bad)
+            .expect_err("rejected frame 越界必须红");
+        assert!(err.contains("frame"), "{err}");
+
+        let mut bad = valid.clone();
+        bad.rejections.remove(0);
+        let err = verify_augment_contract(&model, &samples, &spec, &opts, Some(collision), &bad)
+            .expect_err("删除拒绝行（缺映射/覆盖不全）必须红");
+        assert!(
+            err.contains("attempted") || err.contains("未恰好覆盖"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn bin_counts_handles_empty_and_single_edge_without_panic() {
         // 空边：无桶，返回空（曾因 `edges.len()-1` 下溢 panic）。
