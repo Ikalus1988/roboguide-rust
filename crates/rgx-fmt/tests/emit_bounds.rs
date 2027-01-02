@@ -306,6 +306,10 @@ fn non_finite_or_out_of_range_speed_rejected_by_render_speed_and_render() {
         Speed::Sec(f64::INFINITY),
         Speed::Sec(0.0),
         Speed::Sec(-0.25),
+        Speed::Percent(1e-300),
+        Speed::MmPerSec(1e-300),
+        Speed::DegPerSec(1e-300),
+        Speed::Sec(1e-300),
     ];
     for speed in &bad_cases {
         let err = render_speed(speed).expect_err("坏速度必须被 render_speed 拒绝");
@@ -343,6 +347,25 @@ fn non_finite_or_out_of_range_speed_rejected_by_render_speed_and_render() {
         "90deg/sec"
     );
     assert_eq!(render_speed(&Speed::Sec(0.5)).expect("0.5sec"), "0.5sec");
+    // 微小但常规可表示的正数：保留非零精度，渲染结果可被 parse_speed_spec 读回非零。
+    assert_eq!(render_speed(&Speed::Percent(0.04)).expect("0.04%"), "0.04%");
+    assert_eq!(
+        render_speed(&Speed::MmPerSec(0.0004)).expect("0.0004mm/sec"),
+        "0.0004mm/sec"
+    );
+    assert_eq!(
+        render_speed(&Speed::Sec(0.0004)).expect("0.0004sec"),
+        "0.0004sec"
+    );
+    for token in ["0.04%", "0.0004mm/sec", "0.0004sec"] {
+        let parsed = rgx_fmt::emit::parse_speed_spec(token).expect("渲染结果须能被解析回非零");
+        match parsed {
+            Speed::Percent(v) | Speed::MmPerSec(v) | Speed::DegPerSec(v) | Speed::Sec(v) => {
+                assert!(v.is_finite() && v > 0.0, "{token}: {parsed:?}");
+            }
+            other => panic!("unexpected parsed speed {other:?}"),
+        }
+    }
     let mut req = joint_req(EmitPoint::joint(1, [0.0; 6]));
     req.motions[0].speed = Speed::Percent(100.0);
     let out = render(&req).expect("合法速度仍可渲染");

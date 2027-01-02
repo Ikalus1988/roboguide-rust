@@ -190,16 +190,63 @@ fn check_handoff_1227(text: &str) -> Result<(), String> {
     )
 }
 
+fn g21_summary_check(what: &str, text: &str, forbidden: &[&str]) -> Result<(), String> {
+    forbid_all(what, text, forbidden)?;
+    require_all(what, text, &["20 表面用例 20/20", "第21组整体包含"])
+}
+
+fn check_g21_architecture(text: &str) -> Result<(), String> {
+    g21_summary_check(
+        "architecture-decisions G2.1",
+        text,
+        &[
+            "G2.1 已 20/20",
+            "G2.1 的 20/20 判据",
+            "G2.1 的 20/20 **必须走自研路径**",
+            "G2.1 的 20/20 在两种配置",
+            "**不受影响**：20/20",
+        ],
+    )
+}
+
+fn check_g21_error_bands(text: &str) -> Result<(), String> {
+    g21_summary_check(
+        "error-bands G2.1",
+        text,
+        &[
+            "穷举 20/20、实时模式无漏报",
+            "G2.1 的 20/20 是构造用例",
+            "20/20 对凹度零证据",
+        ],
+    )
+}
+
+fn check_g21_plan(text: &str) -> Result<(), String> {
+    g21_summary_check("plan.md G2.1", text, &["内核 v0 已收口（20/20 + 无漏报）"])
+}
+
+fn check_g21_requirements(text: &str) -> Result<(), String> {
+    g21_summary_check(
+        "requirements G2.1",
+        text,
+        &["碰撞 20/20（G2.1）", "G2.1（20/20 边界用例）"],
+    )
+}
+
 type DocCheck = fn(&str) -> Result<(), String>;
 
 fn check_complete(root: &Path) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
-    let checks: [(&str, DocCheck); 5] = [
+    let checks: [(&str, DocCheck); 9] = [
         ("docs/acceptance-gates.md", check_acceptance_gate_g31),
         ("PROGRESS.md", check_progress),
         ("docs/pending-todos.md", check_pending_todos),
         ("docs/plan.md", check_plan),
+        ("docs/plan.md", check_g21_plan),
         ("docs/handoff-2026-12-27.md", check_handoff_1227),
+        ("docs/architecture-decisions.md", check_g21_architecture),
+        ("docs/error-bands.md", check_g21_error_bands),
+        ("docs/requirements.md", check_g21_requirements),
     ];
     for (rel, check) in checks {
         match read_file(root, rel) {
@@ -218,12 +265,15 @@ fn check_complete(root: &Path) -> Result<(), Vec<String>> {
     }
 }
 
-const FILES: [&str; 5] = [
+const FILES: [&str; 8] = [
     "docs/acceptance-gates.md",
     "PROGRESS.md",
     "docs/pending-todos.md",
     "docs/plan.md",
     "docs/handoff-2026-12-27.md",
+    "docs/architecture-decisions.md",
+    "docs/error-bands.md",
+    "docs/requirements.md",
 ];
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -268,7 +318,7 @@ fn stale_sentence_injected_into_temp_copy_makes_drift_gate_fail() {
     copy_repo_docs(&root, &tmp);
     check_complete(&tmp).expect("未注入旧句的临时副本必须通过（证明门不是在空转）");
 
-    let cases: [(&str, &str, &str, &str); 6] = [
+    let cases: &[(&str, &str, &str, &str)] = &[
         (
             "docs/acceptance-gates.md",
             "**T-03 已收（2026-12-12",
@@ -304,6 +354,30 @@ fn stale_sentence_injected_into_temp_copy_makes_drift_gate_fail() {
             "> **历史记录（2026-12-27 场，已归档）**：",
             "> 常规记录（旧版未归档）：",
             "历史记录",
+        ),
+        (
+            "docs/architecture-decisions.md",
+            "G2.1 的 20 表面用例 20/20（另第21组整体包含用例已补，见 acceptance-gates）。",
+            "G2.1 已 20/20。（旧摘要注入）",
+            "G2.1 已 20/20",
+        ),
+        (
+            "docs/error-bands.md",
+            "穷举 20 表面用例 20/20 + 第21组整体包含（interference）、实时模式无漏报",
+            "穷举 20/20、实时模式无漏报（旧摘要注入）",
+            "穷举 20/20、实时模式无漏报",
+        ),
+        (
+            "docs/plan.md",
+            "内核 v0 已收口（20 表面用例 20/20 + 无漏报 + 第21组整体包含）",
+            "内核 v0 已收口（20/20 + 无漏报）（旧摘要注入）",
+            "内核 v0 已收口（20/20 + 无漏报）",
+        ),
+        (
+            "docs/requirements.md",
+            "碰撞 20 表面用例 20/20 + 第21组整体包含（G2.1）",
+            "碰撞 20/20（G2.1）（旧摘要注入）",
+            "碰撞 20/20（G2.1）",
         ),
     ];
 

@@ -5,7 +5,7 @@
 //!
 //! 1. **输入**：kin_calib JSONL（每行至少有 `j_deg`〔6〕；`id` / `xyzwpr_f2` / `cfg` 可带），
 //!    或 golden-samples 级轨迹行（`rgx-golden/v0.1` 形态：一行含非空 `samples[{t_ms,j_deg}]`，
-//!    `id`/`program` 可带；`t_ms` 必须有限且严格递增）。两者均可混排；展开后的样本序即
+//!    `id`/`program` 可带；`t_ms` 必须为 `rgx-golden/v0.1` 的非负整数 u64 且严格递增）。两者均可混排；展开后的样本序即
 //!    轨迹帧序（0 基 `frame` 随拒绝原因一起报出，`line` 保留原始物理行号）。
 //! 2. **变换**：在基座 / 用户帧 / 工具帧下施加平移+旋转刚体变换（`TransformSpec`）。
 //!    - `base`: `Δ ∘ P`
@@ -306,7 +306,7 @@ fn parse_jdeg6(j: &Value, line_no: usize, label: &str) -> Result<[f64; 6], Strin
 ///
 /// - 普通行：至少 `j_deg`（6 个有限数）；缺 `j_deg` 时回落 `target_j_deg`（到位采集行的教点值）。
 /// - golden-samples 行（`rgx-golden/v0.1` 形态，无顶层 `j_deg`/`target_j_deg`）：`samples` 必须为非空
-///   数组，每项 `{t_ms, j_deg}`；`t_ms` 必须为有限数且在同一行内严格递增；`id` 缺省回落非空
+///   数组，每项 `{t_ms, j_deg}`；`t_ms` 必须为 u64 非负整数（拒绝负数/小数/非整数）且在同一行内严格递增；`id` 缺省回落非空
 ///   `program`，再缺省回落 `lineN`。一行内按 `samples` 顺序展开为多帧（共享物理行号）。
 ///
 /// 空行跳过但保留原始行号。
@@ -414,22 +414,23 @@ pub fn parse_kin_calib_jsonl(text: &str) -> Result<Vec<KinCalibSample>, String> 
                 ));
             }
         };
-        let mut prev_t: Option<f64> = None;
+        let mut prev_t: Option<u64> = None;
         for (i, item) in samples_arr.iter().enumerate() {
             let sobj = item
                 .as_object()
                 .ok_or_else(|| format!("line {line_no}: samples[{i}] must be an object"))?;
+            // `rgx-golden/v0.1` 的 t_ms 是 u64 毫秒：严格按非负整数解析，
+            // 不经 as_f64（否则 >2^53 的相邻整数会精度塌缩，且负数/小数会被接收）。
             let t = match sobj.get("t_ms") {
-                Some(t) => t
-                    .as_f64()
-                    .ok_or_else(|| format!("line {line_no}: samples[{i}].t_ms must be a number"))?,
+                Some(t) => t.as_u64().ok_or_else(|| {
+                    format!(
+                        "line {line_no}: samples[{i}].t_ms must be a non-negative integer (u64), got {t}"
+                    )
+                })?,
                 None => {
                     return Err(format!("line {line_no}: samples[{i}].t_ms is required"));
                 }
             };
-            if !t.is_finite() {
-                return Err(format!("line {line_no}: samples[{i}].t_ms must be finite"));
-            }
             if let Some(prev) = prev_t
                 && t <= prev
             {
@@ -1287,11 +1288,11 @@ mod tests {
     fn parses_golden_samples_rows_and_expands_frames() {
         let text = concat!(
             "\n",
-            r#"{"schema_version":"rgx-golden/v0.1","program":"TRAJ_A","robot_model":"SYNTH 6AX","samples":[{"t_ms":0.0,"j_deg":[0,0,0,0,0,0]},{"t_ms":100.0,"j_deg":[10,20,20,0,10,0]}]}"#,
+            r#"{"schema_version":"rgx-golden/v0.1","program":"TRAJ_A","robot_model":"SYNTH 6AX","samples":[{"t_ms":0,"j_deg":[0,0,0,0,0,0]},{"t_ms":100,"j_deg":[10,20,20,0,10,0]}]}"#,
             "\n\n",
-            r#"{"id":"EXPLICIT","program":"IGNORED","samples":[{"t_ms":0.0,"j_deg":[1,2,3,4,5,6]}]}"#,
+            r#"{"id":"EXPLICIT","program":"IGNORED","samples":[{"t_ms":0,"j_deg":[1,2,3,4,5,6]}]}"#,
             "\n",
-            r#"{"samples":[{"t_ms":5.0,"j_deg":[0,0,0,0,0,0]}]}"#,
+            r#"{"samples":[{"t_ms":5,"j_deg":[0,0,0,0,0,0]}]}"#,
             "\n",
         );
         let got = parse_kin_calib_jsonl(text).expect("golden samples parse");
@@ -1327,7 +1328,23 @@ mod tests {
             ),
             (
                 r#"{"samples":[{"t_ms":"0","j_deg":[0,0,0,0,0,0]}]}"#,
-                &["line 1", "samples[0].t_ms must be a number"],
+                &["line 1", "samples[0].t_ms", "non-negative integer (u64)"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":-1,"j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "samples[0].t_ms", "non-negative integer (u64)"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":0.5,"j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "samples[0].t_ms", "non-negative integer (u64)"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":100.0,"j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "samples[0].t_ms", "non-negative integer (u64)"],
+            ),
+            (
+                r#"{"samples":[{"t_ms":1e3,"j_deg":[0,0,0,0,0,0]}]}"#,
+                &["line 1", "samples[0].t_ms", "non-negative integer (u64)"],
             ),
             (
                 r#"{"samples":[{"t_ms":0}]}"#,
@@ -1357,6 +1374,29 @@ mod tests {
                 assert!(err.contains(needle), "err={err:?} missing {needle:?}");
             }
         }
+    }
+
+    #[test]
+    fn golden_samples_u64_t_ms_preserve_precision_and_strict_order() {
+        // 2^53 以上相邻 u64：旧 as_f64 会塌缩成相等被误判非递增；严格 u64 必须接受。
+        let text = concat!(
+            r#"{"program":"BIG","samples":[{"t_ms":9007199254740992,"j_deg":[0,0,0,0,0,0]},"#,
+            r#"{"t_ms":9007199254740993,"j_deg":[1,2,3,4,5,6]}]}"#,
+            "\n"
+        );
+        let got = parse_kin_calib_jsonl(text).expect("相邻大 u64 t_ms 必须可解析且严格递增");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].frame, 0);
+        assert_eq!(got[1].frame, 1);
+        assert_eq!(got[0].id, "BIG");
+
+        // 反向顺序仍拒绝（严格递增是 u64 比较，不因精度丢失放行）。
+        let rev = text
+            .replace("9007199254740992", "TEMP")
+            .replace("9007199254740993", "9007199254740992")
+            .replace("TEMP", "9007199254740993");
+        let err = parse_kin_calib_jsonl(&rev).expect_err("大 u64 逆序必须拒绝");
+        assert!(err.contains("strictly increasing"), "{err}");
     }
 
     #[test]

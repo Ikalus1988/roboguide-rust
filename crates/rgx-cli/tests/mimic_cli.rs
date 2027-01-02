@@ -239,7 +239,7 @@ fn golden_samples_trajectory_input_expands_frames_and_roundtrips_factory_variant
     std::fs::write(
         &traj,
         concat!(
-            r#"{"schema_version":"rgx-golden/v0.1","program":"TRAJ01","robot_model":"SYNTH 6AX","samples":[{"t_ms":0.0,"j_deg":[0,0,0,0,0,0]},{"t_ms":100.0,"j_deg":[10,20,20,0,10,0]}]}"#,
+            r#"{"schema_version":"rgx-golden/v0.1","program":"TRAJ01","robot_model":"SYNTH 6AX","samples":[{"t_ms":0,"j_deg":[0,0,0,0,0,0]},{"t_ms":100,"j_deg":[10,20,20,0,10,0]}]}"#,
             "\n",
         ),
     )
@@ -379,6 +379,41 @@ fn golden_samples_trajectory_input_expands_frames_and_roundtrips_factory_variant
     assert!(stderr3.contains("line 1"), "{stderr3}");
     assert!(stderr3.contains("strictly increasing"), "{stderr3}");
     assert!(!dir.join("bad_out.jsonl").exists());
+
+    // 负控：小数/负数 t_ms 不再被 as_f64 接收，必须退出 2 且点名 u64 契约。
+    for (tag, literal) in [("decimal", "0.5"), ("negative", "-1")] {
+        let bad_t = dir.join(format!("bad_t_{tag}.jsonl"));
+        std::fs::write(
+            &bad_t,
+            format!(
+                r#"{{"program":"BAD","samples":[{{"t_ms":{literal},"j_deg":[0,0,0,0,0,0]}}]}}"#
+            ),
+        )
+        .expect("write bad t_ms row");
+        let out_t = dir.join(format!("bad_t_out_{tag}.jsonl"));
+        let (code_t, _stdout_t, stderr_t) = rgx(&[
+            "kin",
+            "augment",
+            "--samples",
+            &bad_t.to_string_lossy(),
+            "--model",
+            &fixture("synth6-3d.def"),
+            "--transforms",
+            &fixture("mimic_transforms_synth.json"),
+            "--limits-file",
+            &fixture("limits_synth6.json"),
+            "--robot-mesh",
+            &fixture("rig_synth_clear.json"),
+            "--out",
+            &out_t.to_string_lossy(),
+        ]);
+        assert_eq!(code_t, 2, "{tag}: stderr={stderr_t}");
+        assert!(
+            stderr_t.contains("t_ms") && stderr_t.contains("non-negative integer (u64)"),
+            "{tag}: {stderr_t}"
+        );
+        assert!(!out_t.exists(), "{tag}: 坏 t_ms 不得落盘");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
