@@ -499,6 +499,28 @@
 
 ### Tests
 
+- **`rgx kin augment` 过滤/输出契约固定 seed 属性回归（#8）**
+  - `crates/rgx-kin/src/mimic.rs` 新增固定 seed（SplitMix64 `0x2027_0102_0008_0001`，6 样本 × 6 变换 =
+    36 尝试；含 limits/coupling/acceptance/self-collision 闭包）属性测试 + 契约复核器：
+    - accepted 逐条独立复核：离线 FK 回读 ≤0.05mm/0.01°、target 变换重算、单轴限位 / 耦合 / 接受面 /
+      自碰闭包、IK 可达+过滤复核、`cfg` 重算、JSON 诚实标记（`arrived=true`、`pending_real_readback=true`、
+      `verification=offline_fk_ik_roundtrip`，不得带 rejected 层 `criterion`）；
+    - rejected 逐条结构化字段（`variant_id`/`frame`/`source_line`/`source_id`/`transform_id`/`criterion`/
+      `detail`/`target_xyzwpr_f2`/`candidate_joints`）+ criterion 与候选复核自洽（reachability 候选 FK
+      超门或 IK 不可达复核；其余四类与 `candidate_rejection` 一致）；
+    - accepted+rejected 的 id 恰好覆盖 attempted 且不重叠；同输入双跑 `AugmentResult` 与
+      `accepted_jsonl` 逐字节一致；
+    - 负控：accepted 注入 NaN / 越限位 / 必碰闭包 / 重复错层、rejected 清空 id / 越界 frame / 删行，
+      契约复核器全部必须报错（测试内断言 Err）。
+  - `crates/rgx-cli/tests/mimic_cli.rs` 新增固定 seed CLI 契约测试：生成 samples/transforms 后同路径双跑
+    `rgx kin augment --factory-out`，stdout、out、report、`variants.jsonl`、`filter_report.jsonl` 全部逐字节
+    一致；复核 report/rejections/factory 交叉映射与排序、`pending_real_readback=true` 与
+    `criterion_1_simulation_readback=PENDING_REAL_SIM_OR_CONTROLLER` 诚实口径；负控注入错层 accepted/rejected
+    同 id、坏 j_deg 长度、非有限 `xyzwpr_f2`、非法 report/filter criterion、filter 映射缺失/映射错、
+    `pending_real_readback=false` ⇒ 复核器必须红。
+  - 验证：`cargo test -p rgx-kin --lib mimic` 11 passed、`mimic_strict` 7 passed、
+    `cargo test -p rgx-cli --test mimic_cli` 10 passed；fmt/clippy rc=0。
+
 - **`rgx g24 merge` CLI 级合成夹具证据（#49，G2.4 工具链）**
   - 新增合成 JSON 夹具：`tests/fixtures/g24/layout_frames_synth.json`（`JIG01_LH` 的 `P=null` 缺分量、
     `JIG02_RH` 6 分量齐全、`TIPDRESS` 布局层独有）、`controller_mnuframe_synth.json`、
