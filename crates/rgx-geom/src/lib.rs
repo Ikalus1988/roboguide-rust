@@ -74,7 +74,7 @@ pub use aabb::Aabb;
 pub use bvh::Bvh;
 pub use collide::{
     Interference, PlacedMesh, colliding_pairs_exhaustive, colliding_pairs_realtime, interference,
-    point_inside,
+    point_inside, point_inside_checked, point_inside_full_scan,
 };
 pub use gltf::{
     Affine, BindSpace, GltfImport, GltfJointBinding, GltfLinkBinding, GltfMesh, GltfNode,
@@ -132,6 +132,8 @@ pub enum GeomError {
         b_bvh: usize,
         b_mesh: usize,
     },
+    /// 单侧（host）BVH 与网格三角形数不一致（`point_inside_checked` 拒绝用错配 BVH）。
+    BvhMeshMismatchHost { bvh: usize, mesh: usize },
 }
 
 impl std::fmt::Display for GeomError {
@@ -162,6 +164,10 @@ impl std::fmt::Display for GeomError {
             } => write!(
                 f,
                 "BVH 与网格三角形数不一致（a: bvh={a_bvh} mesh={a_mesh}，b: bvh={b_bvh} mesh={b_mesh}），拒绝用错配索引"
+            ),
+            GeomError::BvhMeshMismatchHost { bvh, mesh } => write!(
+                f,
+                "BVH 与网格三角形数不一致（host: bvh={bvh} mesh={mesh}），拒绝用错配索引"
             ),
         }
     }
